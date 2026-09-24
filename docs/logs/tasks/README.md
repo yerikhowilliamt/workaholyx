@@ -1,0 +1,87 @@
+# Task Handoffs
+
+One handoff entry per finished task (or handoff group) and one per phase close, written with the `tasks-writer` skill. Their purpose is to let the next agent session continue without re-reading the codebase or earlier conversations.
+
+## Current status
+
+Update this block every time an entry is added. It is the first thing the next agent reads.
+
+| Item | Value |
+| --- | --- |
+| Current phase | B0 — Backend Foundation ([plan](../../plannings/01-b0-backend-foundation.md)) |
+| Last finished task | — (none yet) |
+| Next task | B0.1 — Workspace and tooling ([micro-tasks](../../plannings/01-b0-micro-tasks.md)) |
+| Blocked on | — |
+| Last updated | 2026-09-24 |
+
+## Index (newest first)
+
+Add every new entry as the **first row** below the header. Do not reorder older rows.
+
+| Date | Task | Entry | Status | Summary |
+| --- | --- | --- | --- | --- |
+| | | | | *No entries yet. The first entry will be for B0.1.* |
+
+*Status values:* `Done` (acceptance criteria verified), `Partial` (some criteria unverified; the entry says which), `Blocked` (needs a decision; the entry says which), `Phase closed` (gate passed), `Gate failed`.
+
+## Writing an entry
+
+**File name:** `YYYY-MM-DD-<task-id>-<short-slug>.md`
+
+- A single task: `2026-09-25-B0.1-workspace-tooling.md`
+- A handoff group: `2026-09-27-B0.5-B0.8-persistence-test-harness.md`
+- A phase close: `2026-10-08-B0-phase-close.md`
+
+**Steps:**
+
+1. Write the entry file using the structure below.
+2. Add its row at the **top** of the index.
+3. Update the **Current status** block.
+4. If the task created error or tech-debt entries, list their IDs in section 8 of the handoff.
+
+**Rules:**
+
+- "Done" means verified by tests or an explicit check, not "code written". Say "implemented, not tested" when that is the truth.
+- Record the *why* of decisions that the diff does not show.
+- Scope the entry to its task. Link to plans and design documents instead of restating them.
+- Include actual hours spent when known; phase-close entries must include them, because the plan is re-estimated from them.
+- Paste real failing test output in short form when something is not done; never describe a failure as a success.
+
+## Entry structure (mirrors `tasks-writer`)
+
+```markdown
+# Task Handoff: <Task ID> — <Task Name>
+
+**Date:** YYYY-MM-DD
+**Phase:** <phase> · **Micro-task plan:** <link>
+**Status:** Done | Partial | Blocked
+**Actual hours:** <number, if known>
+
+## 1. Task Summary
+One paragraph: what the task set out to do and why (link the micro-task entry).
+
+## 2. Current State
+What is done and verified, concretely. Mark anything "implemented, not tested".
+
+## 3. Decisions Made This Session
+- **Decision:**
+- **Why:**
+- **Alternatives considered (if any):**
+
+## 4. Not Done Yet
+Deferred or incomplete items, marked "intentionally deferred" or "blocked, needs input".
+
+## 5. Blockers / Open Questions
+Decisions or external input needed before continuing.
+
+## 6. Next Steps
+Ordered, concrete actions for the next session (usually the next micro-task ID).
+
+## 7. Acceptance Criteria
+Each criterion of the micro-task with pass/fail and the evidence (test name, command, output).
+
+## 8. Relevant Files & References
+Files touched; links to plans, PRD/System Design/ERD sections, ADRs; error (ERR-NNN) and tech-debt (TD-NNN) entries created.
+```
+
+For a **phase close**, sections 2 and 7 hold the gate results from the phase plan's definition of done and the verification entries (V-xx), and section 6 holds the re-estimate for the next phase.
