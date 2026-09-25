@@ -21,6 +21,7 @@ In scope:
 - Reauthorization of every socket's subscriptions every 30 seconds; revocation events from B1 governance commands remove affected sockets from rooms on every process.
 - Redis adapter and a Compose profile running two API processes behind a reverse proxy with sticky sessions for long-polling.
 - Readiness reports Redis loss as degraded, not failed.
+- Rate-limit counters on the two-process profile: share them between processes, or document that each process counts separately (System Design §7.1).
 
 Out of scope: client reconnection logic, stale indicators and draft handling (F3); dispute-related invalidations beyond what the case revision needs (added in B4 using the same publisher).
 
@@ -59,5 +60,5 @@ New Realtime module. Every command path from B1 and B2 gains one post-commit pub
 ## 8. Definition of done
 
 - V-10 passes on the two-process profile.
-- Every summary-visible command path from B2 has a test asserting its invalidation.
+- Every path in the path table that changes visible state (B1 governance paths, B2 command and job paths) has a test asserting its invalidation; B4 and B5 extend the table.
 - No regression; context log written.

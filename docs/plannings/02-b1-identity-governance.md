@@ -8,13 +8,13 @@
 
 Build who a user is and what they may do: accounts and sessions, organizations and workspaces, membership episodes, invitations, last-owner protection, cross-scope cascades and reviewer eligibility. Because invitations and verification emails are the first external effect, this phase also builds the durable PostgreSQL job runner used by every later phase.
 
-Covers FR-01–FR-12 (except card-level parts of FR-12), FR-41 metadata for organizations and workspaces, D-15, D-19, D-20, D-21, D-24, AC-01–AC-04, AC-25, AC-26, AC-30–AC-32, AC-36 (org/workspace), AC-41, AC-49, AC-50, AC-53.
+Covers FR-01–FR-12 (except card-level parts of FR-12), FR-41 metadata for organizations and workspaces, D-15, D-19, D-20, D-21, D-24, AC-01–AC-04, AC-25, AC-26, AC-30 (part: eligibility grant and revoke, membership kept), AC-31, AC-32, AC-36 (part: organization and workspace metadata), AC-41 (part: departure, cascades and last-owner protection), AC-49, AC-50, AC-53. The card effects of AC-30 and AC-41 are verified in B2.
 
 ## 2. Scope
 
 In scope:
 
-- ERD §2.1 (User, PasswordCredential, GoogleIdentity, AuthToken, Session) and §2.2 (Organization, OrganizationMembership, Workspace, WorkspaceStatusLabel, WorkspaceMembership, MembershipEvent, Invitation), Job from §2.7, with the raw SQL constraints and triggers from ERD §5.2.
+- ERD §2.1 (User, PasswordCredential, GoogleIdentity, AuthToken, Session) and §2.2 (Organization, OrganizationMembership, Workspace, WorkspaceStatusLabel, WorkspaceMembership, MembershipEvent, Invitation), Job from §2.7, with the raw SQL constraints and triggers from ERD §5.2. Enums are created with all their ERD values, including `CardStatus` for the status labels and `JobType` for jobs ([README §7](README.md)).
 - Registration, email verification, login, logout, password reset, password change (revokes other sessions), adding a password to a Google-first account, explicit Google linking.
 - Server-side sessions (verifier stored, rotation, idle 7 days / absolute 30 days), CSRF protection, origin allow-list.
 - Organization creation, metadata edits, workspace creation (pending until the first owner accepts), workspace metadata, timezone (D-18), review policy toggle before first use, status labels.
@@ -24,7 +24,7 @@ In scope:
 - Central authorization policy module (D-01) evaluated on fresh database context.
 - Job runner: typed jobs, `FOR UPDATE SKIP LOCKED` claims, lease generation fencing, bounded backoff, `DEAD` state; `SEND_EMAIL` handler with token re-derivation (D-21).
 - `SecurityEventPublisher` port called after commit for every access-reducing event, with a local adapter. The S3 security journal adapter is added in B5.
-- Rate limits for unauthenticated auth routes.
+- Rate limits (System Design §7.1): per account and route for authenticated requests, and IP-based for unauthenticated auth routes behind the configured trusted proxy. Initial values are chosen and reported as security settings (AGENTS.md); V-13 confirms they do not throttle the 15-user workload. In-memory counters are acceptable for one process; B3 handles the two-process profile.
 
 Out of scope: boards and cards (B2), handler release on membership change (B4 adds it to the cascade), realtime revocation events (B3 adds them), S3 journals (B5).
 
@@ -45,7 +45,7 @@ New modules: Identity, Organization and membership, Workspace (governance part),
 - **Invitation acceptance versus cancellation.** Same coordination; must be tested with a barrier in both orders.
 - **Token leakage.** Tokens must never enter job payloads or logs. Add a log-redaction test.
 - **Hook points for later phases.** Membership end must later release dispute handlers (B4) and publish realtime revocations (B3). Leave explicit, tested extension points in the cascade instead of retrofitting.
-- **Approval gates:** Argon2 library, Google auth library, SMTP library.
+- **Approval gates:** Argon2 library, Google auth library, SMTP library, and a rate-limiting library if one is used.
 
 ## 6. Implementation steps
 
@@ -67,11 +67,11 @@ New modules: Identity, Organization and membership, Workspace (governance part),
 - Unit: authorization policy tables, token derivation, invitation state transitions.
 - Integration (real PostgreSQL): every command's constraints and cascades; partial unique indexes; triggers reject demotion and review-policy changes after first use (the first-use marker itself is set in B2, so B1 tests set it directly).
 - Concurrency (barriers): two last-owner removals; acceptance versus cancellation; promotion versus removal; job claim by two workers; stale worker cannot record completion after lease reclaim.
-- Security: session rotation, other sessions revoked on password change, tokens absent from logs and job payloads, resend invalidates the old link, retried email carries the same link.
+- Security: session rotation, other sessions revoked on password change, tokens absent from logs and job payloads, resend invalidates the old link, retried email carries the same link, rate limits per account and route and per IP.
 
 ## 8. Definition of done
 
 - V-01 passes (all entries except those that need cards, which are re-run in B2).
-- AC-01–AC-04, AC-25, AC-26, AC-30–AC-32, AC-41, AC-49, AC-50, AC-53 have API-level tests.
+- AC-01–AC-04, AC-25, AC-26, AC-30 (part), AC-31, AC-32, AC-36 (part), AC-41 (part), AC-49, AC-50 and AC-53 have API-level tests for the parts §1 names.
 - Job runner recovers work after a killed worker.
 - No regression in B0 tests; context log written.

@@ -7,15 +7,16 @@
 
 Build every non-dispute screen: organization and workspace administration, invitations and memberships, boards, card detail, workflow actions, comments, attachments, history, notifications, ordering and deadlines, all usable on phone and desktop without relying on drag.
 
-Covers the UI side of FR-02–FR-26, FR-32, FR-38–FR-41; AC-01–AC-14, AC-20, AC-27–AC-36, AC-41, AC-45, AC-48.
+Covers the UI side of FR-02–FR-26, FR-32, FR-38–FR-41; AC-01–AC-14, AC-20, AC-25–AC-30, AC-32–AC-36, AC-41, AC-45, AC-48, AC-49 (part: no owner demotion in membership screens), AC-50, AC-53. AC-31 is covered in F1.
 
 ## 2. Scope
 
 In scope:
 
 - Organization and workspace settings, metadata, timezone, review policy and labels, reviewer eligibility.
-- Invitations (create, resend, cancel, accept), membership removal, deactivation, reactivation, departure, with last-owner errors explained.
+- Invitations (create, resend, cancel, accept, including acceptance that also creates an organization membership, and the readmission error of D-24); membership removal, deactivation, reactivation and departure at workspace and organization level, with cascade and last-owner errors explained.
 - Board list, board view with columns and custom labels, card previews per FR-26 and `design.md` §6.2, assignment-hold indicators.
+- Search by card title, filters by assignee, reviewer, priority and due date, and the Cancelled filter (FR-26, `design.md` §4.4); a reorder while filtered follows System Design §4.6.
 - Card creation and metadata edit; workflow actions requesting summaries and reasons; cancellation.
 - Comments with edit markers and version history; attachments with upload progress, format and size errors, retained files through history.
 - Activity history.

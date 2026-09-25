@@ -106,11 +106,15 @@ Do the following and change no production code unless a check fails and I approv
    test as a defect; do not add retries.
 3. For each verification entry of this phase ({{V_IDS}}, System Design §9.2), show the test
    that proves it and confirm it uses the required evidence type.
-4. For each FR/AC the phase plan lists, name the test that covers it, or mark it missing.
-5. Check the definition of done item by item.
-6. List every Open High item in docs/logs/tech-debts/README.md that affects this phase's
+4. For each FR/AC the phase plan lists (for an entry marked "(part)", each part it names),
+   name the test that covers it, or mark it missing.
+5. For a backend phase: show that the path table covers every path and rule this phase added
+   (docs/plannings/README.md §4, rule 6), and that read responses carry the data design.md
+   §5–§6 needs for the states that exist so far (rule 7).
+6. Check the definition of done item by item.
+7. List every Open High item in docs/logs/tech-debts/README.md that affects this phase's
    verification entries; the gate cannot pass while one is neither Paid nor explicitly accepted.
-7. Write docs/logs/tasks/{{DATE}}-{{PHASE}}-phase-close.md (tasks-writer skill) with the
+8. Write docs/logs/tasks/{{DATE}}-{{PHASE}}-phase-close.md (tasks-writer skill) with the
    results, total actual hours ({{ACTUAL_HOURS}}), and a re-estimate for the next phase.
    Add its row at the TOP of the index and update the "Current status" block to the next phase.
 
@@ -133,6 +137,10 @@ Follow the format of docs/plannings/01-b0-micro-tasks.md exactly: task IDs {{PHA
 one vertical slice per task (one command or endpoint top to bottom with its tests), and for
 every task: Scope, Depends on, Do NOT touch, Acceptance criteria, Notes. List handoff points
 at the end. If the phase plan's milestones exist, group tasks by milestone.
+In Scope, name every schema object staged to or from another phase
+(docs/plannings/README.md §7) and every path-table entry the task adds (§4, rule 6).
+In Notes, list every package the task adds under "Approval gate" (AGENTS.md gate 1). Never
+call a package "expected": AGENTS.md exempts expected packages from approval.
 
 Save it as docs/plannings/{{NN}}-{{phase-lowercase}}-micro-tasks.md. Do not write code.
 If the phase plan is ambiguous in a way that changes the task list, ask me before writing.

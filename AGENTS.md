@@ -27,7 +27,7 @@ When instructions conflict: (1) the user's explicit instruction in the current s
   - `docs/logs/**` is always writable for the logs duty; a task's "Do NOT touch: `docs/`" means the design and plan documents.
   - `docs/plannings/**` and `docs/design.md` change only when the task is to write or revise them.
   - For a request outside the micro-task plan, the user's message is the Scope; restate it in your plan.
-- **No git write operations** unless the user directly tells you to in the current session: `init`, `add`, `commit`, `push`, opening a pull request, creating or switching branches, and anything destructive (see gate 6). Read-only commands (`status`, `diff`, `log`, `show`) are allowed. A git step in a task's Scope (e.g. B0.1 "Initialize git") also waits for that direct instruction; approval of a plan or "proceed" does not count.
+- **No git write operations** unless the user directly tells you to in the current session: `init`, `add`, `commit`, `push`, opening a pull request, creating or switching branches, and anything destructive (see gate 6). Read-only commands (`status`, `diff`, `log`, `show`) are allowed. A git step in a task's Scope (for example a commit) also waits for that direct instruction; approval of a plan or "proceed" does not count.
 - **No real secrets.** Never write a real secret into any file (code, `.env*`, Compose, CI) or into a report; values you create for development and tests must be obviously fake. Redact pasted test output the same way as logs.
 
 ## Approval gates — STOP and ask before
