@@ -1,3 +1,8 @@
 packages:
   - apps/*
   - packages/*
+
+# Install scripts stay disabled; these packages ship prebuilt native binaries.
+allowBuilds:
+  '@parcel/watcher': false
+  unrs-resolver: false

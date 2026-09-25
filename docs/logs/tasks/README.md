@@ -9,8 +9,8 @@ Update this block every time an entry is added. It is the first thing the next a
 | Item | Value |
 | --- | --- |
 | Current phase | B0 — Backend Foundation ([plan](../../plannings/01-b0-backend-foundation.md)) |
-| Last finished task | B0.2 — Local infrastructure with Docker Compose ([entry](2026-09-25-B0.2-local-infrastructure.md)) |
-| Next task | B0.3 — API and worker skeleton with configuration module ([micro-tasks](../../plannings/01-b0-micro-tasks.md)) |
+| Last finished task | B0.3 — API and worker skeleton with configuration module ([entry](2026-09-25-B0.3-api-worker-skeleton.md)) |
+| Next task | B0.4 — Persistence spike: prove Prisma against the required database features (stop point) ([micro-tasks](../../plannings/01-b0-micro-tasks.md)) |
 | Blocked on | — |
 | Last updated | 2026-09-25 |
 
@@ -20,6 +20,7 @@ Add every new entry as the **first row** below the header. Do not reorder older 
 
 | Date | Task | Entry | Status | Summary |
 | --- | --- | --- | --- | --- |
+| 2026-09-25 | B0.3 | [2026-09-25-B0.3-api-worker-skeleton.md](2026-09-25-B0.3-api-worker-skeleton.md) | Done | NestJS 12 (ESM) API + worker entrypoints with shutdown hooks; §6.2 values as a frozen versioned constant; env validation; Jest 30 (ESM) brought forward; ERR-003 |
 | 2026-09-25 | B0.2 | [2026-09-25-B0.2-local-infrastructure.md](2026-09-25-B0.2-local-infrastructure.md) | Done | Compose: PostgreSQL 18.6 (commit timestamps, UTC), Chainguard MinIO pinned by digest + bucket bootstrap, Mailpit; localhost-only ports; ERR-002 |
 | 2026-09-25 | B0.1 | [2026-09-25-B0.1-workspace-tooling.md](2026-09-25-B0.1-workspace-tooling.md) | Done | pnpm workspace, strict TS, ESLint/Prettier, pinned Node 24.21.0 / pnpm 11.21.0, husky + lint-staged hook |
 

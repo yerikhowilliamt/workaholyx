@@ -86,6 +86,7 @@ The root `package.json` scripts and `docker-compose.yml` are the source of truth
 
 - `pnpm install`: installs dependencies and the pre-commit hook (husky sets `core.hooksPath`; the hook runs lint-staged: Prettier check and ESLint on staged files).
 - `pnpm lint` (ESLint), `pnpm typecheck` (`tsc --build --noEmit`), `pnpm format` (Prettier write), `pnpm format:check` (Prettier check), `pnpm test` (each workspace package's `test` script).
+- `pnpm --filter @workaholyx/api build`, then `pnpm --filter @workaholyx/api start` (HTTP API) or `start:worker` (worker, no HTTP listener). Both read the root `.env` if present and fail at startup when `DATABASE_URL` is missing; copy `.env.example` to `.env` to run them. The API's `test` script builds first, because the process tests spawn `dist/`.
 
 - `docker compose up -d`: PostgreSQL 18 (`track_commit_timestamp=on`, `timezone=UTC`), MinIO plus a one-shot `minio-init` that creates the attachments bucket, and Mailpit, all on `127.0.0.1` ports. Defaults match `.env.example`; copy it to `.env` only to override (for example `POSTGRES_PORT` when 5432 is taken). Check health with `docker compose ps`; `--wait` exits 1 because `minio-init` exits by design. `docker compose down` keeps data; never add `-v` without approval (gate 6).
 
