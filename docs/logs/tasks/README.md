@@ -9,10 +9,10 @@ Update this block every time an entry is added. It is the first thing the next a
 | Item | Value |
 | --- | --- |
 | Current phase | B0 — Backend Foundation ([plan](../../plannings/01-b0-backend-foundation.md)) |
-| Last finished task | — (none yet) |
-| Next task | B0.1 — Workspace and tooling ([micro-tasks](../../plannings/01-b0-micro-tasks.md)) |
+| Last finished task | B0.1 — Workspace and tooling ([entry](2026-09-25-B0.1-workspace-tooling.md)) |
+| Next task | B0.2 — Local infrastructure with Docker Compose ([micro-tasks](../../plannings/01-b0-micro-tasks.md)) |
 | Blocked on | — |
-| Last updated | 2026-09-24 |
+| Last updated | 2026-09-25 |
 
 ## Index (newest first)
 
@@ -20,7 +20,7 @@ Add every new entry as the **first row** below the header. Do not reorder older 
 
 | Date | Task | Entry | Status | Summary |
 | --- | --- | --- | --- | --- |
-| | | | | *No entries yet. The first entry will be for B0.1.* |
+| 2026-09-25 | B0.1 | [2026-09-25-B0.1-workspace-tooling.md](2026-09-25-B0.1-workspace-tooling.md) | Done | pnpm workspace, strict TS, ESLint/Prettier, pinned Node 24.21.0 / pnpm 11.21.0, husky + lint-staged hook |
 
 *Status values:* `Done` (acceptance criteria verified), `Partial` (some criteria unverified; the entry says which), `Blocked` (needs a decision; the entry says which), `Phase closed` (gate passed), `Gate failed`.
 

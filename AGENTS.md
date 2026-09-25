@@ -82,4 +82,9 @@ This is the canonical list; `docs/plannings/README.md` §5 and the prompt templa
 
 ## Commands
 
-The root `package.json` scripts and `docker-compose.yml` are the source of truth; check them before running anything. Planned: `pnpm install`, `pnpm lint`, `pnpm typecheck`, `pnpm format`, `pnpm test` (B0.1); `docker compose up -d` with PostgreSQL (`track_commit_timestamp=on`), MinIO and Mailpit on localhost-only ports (B0.2). A task that adds or changes a root script or a setup step updates this section.
+The root `package.json` scripts and `docker-compose.yml` are the source of truth; check them before running anything. Node and pnpm are pinned (`.nvmrc`, `packageManager`).
+
+- `pnpm install`: installs dependencies and the pre-commit hook (husky sets `core.hooksPath`; the hook runs lint-staged: Prettier check and ESLint on staged files).
+- `pnpm lint` (ESLint), `pnpm typecheck` (`tsc --build --noEmit`), `pnpm format` (Prettier write), `pnpm format:check` (Prettier check), `pnpm test` (each workspace package's `test` script).
+
+Planned: `docker compose up -d` with PostgreSQL (`track_commit_timestamp=on`), MinIO and Mailpit on localhost-only ports (B0.2). A task that adds or changes a root script or a setup step updates this section.
