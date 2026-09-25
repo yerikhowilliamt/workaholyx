@@ -87,4 +87,6 @@ The root `package.json` scripts and `docker-compose.yml` are the source of truth
 - `pnpm install`: installs dependencies and the pre-commit hook (husky sets `core.hooksPath`; the hook runs lint-staged: Prettier check and ESLint on staged files).
 - `pnpm lint` (ESLint), `pnpm typecheck` (`tsc --build --noEmit`), `pnpm format` (Prettier write), `pnpm format:check` (Prettier check), `pnpm test` (each workspace package's `test` script).
 
-Planned: `docker compose up -d` with PostgreSQL (`track_commit_timestamp=on`), MinIO and Mailpit on localhost-only ports (B0.2). A task that adds or changes a root script or a setup step updates this section.
+- `docker compose up -d`: PostgreSQL 18 (`track_commit_timestamp=on`, `timezone=UTC`), MinIO plus a one-shot `minio-init` that creates the attachments bucket, and Mailpit, all on `127.0.0.1` ports. Defaults match `.env.example`; copy it to `.env` only to override (for example `POSTGRES_PORT` when 5432 is taken). Check health with `docker compose ps`; `--wait` exits 1 because `minio-init` exits by design. `docker compose down` keeps data; never add `-v` without approval (gate 6).
+
+A task that adds or changes a root script or a setup step updates this section.
