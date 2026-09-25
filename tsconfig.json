@@ -1,4 +1,8 @@
 {
   "files": [],
-  "references": [{ "path": "apps/api" }, { "path": "packages/contracts" }]
+  "references": [
+    { "path": "apps/api" },
+    { "path": "packages/contracts" },
+    { "path": "spikes/prisma" }
+  ]
 }

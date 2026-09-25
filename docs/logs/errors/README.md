@@ -20,6 +20,8 @@ Add every new entry as the **first row** below the header.
 
 | ID | Date | Severity | Task | Entry | Lesson (one line) |
 | --- | --- | --- | --- | --- | --- |
+| ERR-005 | 2026-09-25 | Minor | B0.4 | [ERR-005-prisma-commit-error-shape.md](ERR-005-prisma-commit-error-shape.md) | A COMMIT-time error rejects `$transaction` with a bare `DriverAdapterError`; read SQLSTATE from both shapes |
+| ERR-004 | 2026-09-25 | Major | B0.4 | [ERR-004-prisma-migrate-drops-deferrable-unique.md](ERR-004-prisma-migrate-drops-deferrable-unique.md) | Prisma Migrate drops a raw UNIQUE it could express; declare it with `@@unique(..., map:)` and review generated SQL for DROP |
 | ERR-003 | 2026-09-25 | Major | B0.3 | [ERR-003-worker-sigterm-before-shutdown-hooks.md](ERR-003-worker-sigterm-before-shutdown-hooks.md) | A Nest application context runs bootstrap hooks before `enableShutdownHooks()`; start worker work explicitly after it |
 | ERR-002 | 2026-09-25 | Major | B0.2 | [ERR-002-compose-volume-name-collision.md](ERR-002-compose-volume-name-collision.md) | A Compose volume name can silently reuse an older project's data; check `docker volume ls` before the first `up` |
 | ERR-001 | 2026-09-25 | Major | B0.1 | [ERR-001-lint-staged-diff-stages-files.md](ERR-001-lint-staged-diff-stages-files.md) | lint-staged runs `git add` in every mode; verify hooks by running the task commands directly |
