@@ -10,8 +10,8 @@ Update this block every time an entry is added. It is the first thing the next a
 | --- | --- |
 | Current phase | B0 — Backend Foundation ([plan](../../plannings/01-b0-backend-foundation.md)) |
 | Last finished task | B0.4 — Persistence spike: all 10 capabilities pass; capability 7 needs the `@@unique(..., map:)` convention ([entry](2026-09-25-B0.4-persistence-spike.md)) |
-| Next task | B0.5 — Migration convention, Prisma bootstrap and UUIDv7 utility ([micro-tasks](../../plannings/01-b0-micro-tasks.md)), after the user confirms the B0.4 stop point |
-| Blocked on | User decision at the B0.4 stop point (accept Prisma with the capability 7 condition; keep or delete `spikes/prisma`) |
+| Next task | B0.5 — Migration convention, Prisma bootstrap and UUIDv7 utility ([micro-tasks](../../plannings/01-b0-micro-tasks.md)) |
+| Blocked on | — (B0.4 stop point resolved 2026-09-25: Prisma accepted on the capability 7 condition; `spikes/prisma` is deleted at the end of B0.5) |
 | Last updated | 2026-09-25 |
 
 ## Index (newest first)
