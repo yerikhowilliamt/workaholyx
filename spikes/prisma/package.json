@@ -1,0 +1,17 @@
+{
+  "name": "@workaholyx/spike-prisma",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "prisma generate && tsc -p .",
+    "spike": "pnpm run build && node dist/reset-databases.js && prisma migrate deploy && node --test --test-concurrency=1 dist/*.spike.js"
+  },
+  "dependencies": {
+    "@prisma/adapter-pg": "7.10.0",
+    "@prisma/client": "7.10.0"
+  },
+  "devDependencies": {
+    "prisma": "7.10.0"
+  }
+}

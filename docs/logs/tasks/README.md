@@ -9,9 +9,9 @@ Update this block every time an entry is added. It is the first thing the next a
 | Item | Value |
 | --- | --- |
 | Current phase | B0 — Backend Foundation ([plan](../../plannings/01-b0-backend-foundation.md)) |
-| Last finished task | B0.3 — API and worker skeleton with configuration module ([entry](2026-09-25-B0.3-api-worker-skeleton.md)) |
-| Next task | B0.4 — Persistence spike: prove Prisma against the required database features (stop point) ([micro-tasks](../../plannings/01-b0-micro-tasks.md)) |
-| Blocked on | — |
+| Last finished task | B0.4 — Persistence spike: all 10 capabilities pass; capability 7 needs the `@@unique(..., map:)` convention ([entry](2026-09-25-B0.4-persistence-spike.md)) |
+| Next task | B0.5 — Migration convention, Prisma bootstrap and UUIDv7 utility ([micro-tasks](../../plannings/01-b0-micro-tasks.md)), after the user confirms the B0.4 stop point |
+| Blocked on | User decision at the B0.4 stop point (accept Prisma with the capability 7 condition; keep or delete `spikes/prisma`) |
 | Last updated | 2026-09-25 |
 
 ## Index (newest first)
@@ -20,6 +20,7 @@ Add every new entry as the **first row** below the header. Do not reorder older 
 
 | Date | Task | Entry | Status | Summary |
 | --- | --- | --- | --- | --- |
+| 2026-09-25 | B0.4 | [2026-09-25-B0.4-persistence-spike.md](2026-09-25-B0.4-persistence-spike.md) | Done | Prisma 7.10.0 + adapter-pg spike: 10/10 capabilities pass (24 tests, 10 stable reruns); generated migrations spare raw objects if plain UNIQUEs are declared with `map:`; ERR-004, ERR-005 |
 | 2026-09-25 | B0.3 | [2026-09-25-B0.3-api-worker-skeleton.md](2026-09-25-B0.3-api-worker-skeleton.md) | Done | NestJS 12 (ESM) API + worker entrypoints with shutdown hooks; §6.2 values as a frozen versioned constant; env validation; Jest 30 (ESM) brought forward; ERR-003 |
 | 2026-09-25 | B0.2 | [2026-09-25-B0.2-local-infrastructure.md](2026-09-25-B0.2-local-infrastructure.md) | Done | Compose: PostgreSQL 18.6 (commit timestamps, UTC), Chainguard MinIO pinned by digest + bucket bootstrap, Mailpit; localhost-only ports; ERR-002 |
 | 2026-09-25 | B0.1 | [2026-09-25-B0.1-workspace-tooling.md](2026-09-25-B0.1-workspace-tooling.md) | Done | pnpm workspace, strict TS, ESLint/Prettier, pinned Node 24.21.0 / pnpm 11.21.0, husky + lint-staged hook |
