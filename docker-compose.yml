@@ -1,0 +1,92 @@
+# Local development infrastructure (B0.2).
+# Every port is bound to 127.0.0.1: API, worker and database ports are never
+# public mappings (System Design §3). Defaults match .env.example, so
+# `docker compose up -d` works from a fresh clone without a .env file.
+# Redis arrives in B3; Object Lock buckets arrive in B5.
+
+name: workaholyx
+
+services:
+  postgres:
+    image: postgres:18.6-trixie
+    command:
+      - postgres
+      - -c
+      - track_commit_timestamp=on
+      - -c
+      - timezone=UTC
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-workaholyx}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-workaholyx_dev_only_not_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-workaholyx}
+    ports:
+      - 127.0.0.1:${POSTGRES_PORT:-5432}:5432
+    volumes:
+      # PostgreSQL 18+ images keep PGDATA in a versioned folder below this path.
+      # The major version is in the volume name: a major upgrade needs a new data
+      # directory (dump/restore or pg_upgrade), never a reused one.
+      - postgres-18-data:/var/lib/postgresql
+    healthcheck:
+      # TCP probe: the temporary server used during initdb listens on the socket only.
+      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  minio:
+    # The MinIO community images are no longer published on Docker Hub; the
+    # Chainguard build is pinned by digest because its free tier only tags `latest`.
+    image: cgr.dev/chainguard/minio@sha256:bd014394a80898e68c149f2311fdf8d5a2c2f3bb2c33b9327ae6d02b4b065ae1
+    command: ['server', '/data', '--console-address', ':9001']
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-workaholyx_dev}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-workaholyx_dev_only_not_secret}
+    ports:
+      - 127.0.0.1:${MINIO_API_PORT:-9000}:9000
+      - 127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      # The image has bash but no curl or grep, so the probe uses bash builtins only.
+      test:
+        [
+          'CMD',
+          'bash',
+          '-c',
+          'exec 3<>/dev/tcp/127.0.0.1/9000 && printf "GET /minio/health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3 && read -r status <&3 && [[ $$status == *" 200 "* ]]',
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  # One-shot bootstrap: creates the private attachments bucket (no versioning,
+  # System Design §5.4) and exits.
+  minio-init:
+    image: cgr.dev/chainguard/minio-client@sha256:b8b144ab34694ecea25aa352c4be9de4c26ee2a02701521dce02ee5593c57338
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MC_HOST_local: http://${MINIO_ROOT_USER:-workaholyx_dev}:${MINIO_ROOT_PASSWORD:-workaholyx_dev_only_not_secret}@minio:9000
+    command: ['mb', '--ignore-existing', 'local/${S3_BUCKET_ATTACHMENTS:-workaholyx-attachments}']
+    restart: 'no'
+    healthcheck:
+      disable: true
+
+  mailpit:
+    image: axllent/mailpit:v1.31.2
+    ports:
+      - 127.0.0.1:${MAILPIT_SMTP_PORT:-1025}:1025
+      - 127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025
+    healthcheck:
+      test: ['CMD', '/mailpit', 'readyz']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  postgres-18-data:
+  minio-data:
