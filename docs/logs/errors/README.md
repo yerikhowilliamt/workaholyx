@@ -20,7 +20,7 @@ Add every new entry as the **first row** below the header.
 
 | ID | Date | Severity | Task | Entry | Lesson (one line) |
 | --- | --- | --- | --- | --- | --- |
-| | | | | | *No entries yet.* |
+| ERR-001 | 2026-09-25 | Major | B0.1 | [ERR-001-lint-staged-diff-stages-files.md](ERR-001-lint-staged-diff-stages-files.md) | lint-staged runs `git add` in every mode; verify hooks by running the task commands directly |
 
 *Severity is impact-based:* `Critical` (would break a design guarantee or lose/expose data), `Major` (wrong behavior or blocked progress), `Minor` (limited impact, useful lesson).
 
