@@ -17,6 +17,10 @@ export default tseslint.config(
     },
   },
   {
+    // NestJS modules are empty classes carrying a decorator.
+    rules: { '@typescript-eslint/no-extraneous-class': ['error', { allowWithDecorator: true }] },
+  },
+  {
     files: ['**/*.mjs'],
     extends: [tseslint.configs.disableTypeChecked],
   },
