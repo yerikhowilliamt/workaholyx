@@ -2,4 +2,4 @@ docs/
 pnpm-lock.yaml
 dist/
 coverage/
-spikes/*/src/generated/
+apps/api/src/generated/

@@ -1,0 +1,25 @@
+// API and worker schema. Naming follows ERD §1.1: PascalCase singular models
+// mapped with @@map to snake_case plural tables, camelCase fields mapped with
+// @map to snake_case columns. Objects Prisma cannot express are raw SQL in the
+// migrations; read prisma/migrations/README.md before changing this file.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// B0 test harness only (B0.5 Scope), not an ERD entity. Integration tests for
+// the transaction and barrier helpers lock and update these rows.
+// Raw SQL: CHECK harness_counters_name_nonblank (migration 20260925073705_harness_counters).
+model HarnessCounter {
+  id        String   @id @db.Uuid
+  name      String   @unique(map: "harness_counters_name_key")
+  value     Int      @default(0)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("harness_counters")
+}

@@ -12,7 +12,8 @@
     "typecheck": "tsc --build --noEmit",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "pnpm -r --if-present test"
+    "test": "pnpm -r --if-present test",
+    "migrate": "pnpm --filter @workaholyx/api migrate"
   },
   "lint-staged": {
     "*": "prettier --check --ignore-unknown",

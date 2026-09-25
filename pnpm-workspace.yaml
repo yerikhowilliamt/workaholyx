@@ -1,11 +1,10 @@
 packages:
   - apps/*
   - packages/*
-  # B0.4 persistence spike (throwaway; see spikes/prisma/README.md).
-  - spikes/*
 
 # Install scripts stay disabled; these packages ship prebuilt native binaries.
-# Prisma's install scripts download the schema-engine binary (approved in B0.4).
+# Prisma's install scripts download the schema-engine binary (approved in B0.4,
+# used by apps/api since B0.5).
 allowBuilds:
   '@parcel/watcher': false
   unrs-resolver: false
