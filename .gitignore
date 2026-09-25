@@ -19,5 +19,5 @@ coverage/
 *.log
 .DS_Store
 
-# Generated Prisma client (B0.4 spike)
-spikes/*/src/generated/
+# Generated Prisma client
+apps/api/src/generated/
