@@ -9,8 +9,8 @@ Update this block every time an entry is added. It is the first thing the next a
 | Item | Value |
 | --- | --- |
 | Current phase | B0 — Backend Foundation ([plan](../../plannings/01-b0-backend-foundation.md)) |
-| Last finished task | B0.5 — Prisma bootstrap, migration convention, UUIDv7 ([entry](2026-09-25-B0.5-prisma-bootstrap-uuidv7.md)) |
-| Next task | B0.6 — Integration test database per Jest worker ([micro-tasks](../../plannings/01-b0-micro-tasks.md)) |
+| Last finished task | B0.6 — Integration test database per Jest worker ([entry](2026-09-25-B0.6-jest-db-per-worker.md)) |
+| Next task | B0.7 — Transaction helper with ordered locking ([micro-tasks](../../plannings/01-b0-micro-tasks.md)) |
 | Blocked on | — |
 | Last updated | 2026-09-25 |
 
@@ -20,6 +20,7 @@ Add every new entry as the **first row** below the header. Do not reorder older 
 
 | Date | Task | Entry | Status | Summary |
 | --- | --- | --- | --- | --- |
+| 2026-09-25 | B0.6 | [2026-09-25-B0.6-jest-db-per-worker.md](2026-09-25-B0.6-jest-db-per-worker.md) | Done | Jest `unit`/`integration` projects; migrated template cloned per worker, dropped at teardown; `resetDatabase`; cross-worker rendezvous proves isolation (20/20 runs after the ERR-008 fix, fails in band); per-run prefix with advisory lock; automatic reset before every test; ERR-007, ERR-008 |
 | 2026-09-25 | B0.5 | [2026-09-25-B0.5-prisma-bootstrap-uuidv7.md](2026-09-25-B0.5-prisma-bootstrap-uuidv7.md) | Done | Prisma 7.10.0 in `apps/api`, `harness_counters` migration with raw CHECK, `pnpm migrate`, drift check, migration README; in-house UUIDv7; all criteria pass; `spikes/prisma` deleted; ERR-006 |
 | 2026-09-25 | B0.4 | [2026-09-25-B0.4-persistence-spike.md](2026-09-25-B0.4-persistence-spike.md) | Done | Prisma 7.10.0 + adapter-pg spike: 10/10 capabilities pass (24 tests, 10 stable reruns); generated migrations spare raw objects if plain UNIQUEs are declared with `map:`; ERR-004, ERR-005 |
 | 2026-09-25 | B0.3 | [2026-09-25-B0.3-api-worker-skeleton.md](2026-09-25-B0.3-api-worker-skeleton.md) | Done | NestJS 12 (ESM) API + worker entrypoints with shutdown hooks; §6.2 values as a frozen versioned constant; env validation; Jest 30 (ESM) brought forward; ERR-003 |

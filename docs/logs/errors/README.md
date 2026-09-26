@@ -20,6 +20,8 @@ Add every new entry as the **first row** below the header.
 
 | ID | Date | Severity | Task | Entry | Lesson (one line) |
 | --- | --- | --- | --- | --- | --- |
+| ERR-008 | 2026-09-25 | Major | B0.6 | [ERR-008-rendezvous-final-signal-deleted-before-seen.md](ERR-008-rendezvous-final-signal-deleted-before-seen.md) | A barrier's last signal must outlive every waiter, or waiters must accept a later state that implies it |
+| ERR-007 | 2026-09-25 | Minor | B0.6 | [ERR-007-jest-esm-global-setup-imports-not-transformed.md](ERR-007-jest-esm-global-setup-imports-not-transformed.md) | Jest ESM `globalSetup` imports are resolved by Node, not ts-jest; main-process hooks import only packages or `dist/` |
 | ERR-006 | 2026-09-25 | Minor | B0.5 | [ERR-006-pg18-not-null-constraints-in-catalog.md](ERR-006-pg18-not-null-constraints-in-catalog.md) | PostgreSQL 18 stores NOT NULL as `pg_constraint` rows (`contype = 'n'`); filter them in catalog assertions |
 | ERR-005 | 2026-09-25 | Minor | B0.4 | [ERR-005-prisma-commit-error-shape.md](ERR-005-prisma-commit-error-shape.md) | A COMMIT-time error rejects `$transaction` with a bare `DriverAdapterError`; read SQLSTATE from both shapes |
 | ERR-004 | 2026-09-25 | Major | B0.4 | [ERR-004-prisma-migrate-drops-deferrable-unique.md](ERR-004-prisma-migrate-drops-deferrable-unique.md) | Prisma Migrate drops a raw UNIQUE it could express; declare it with `@@unique(..., map:)` and review generated SQL for DROP |

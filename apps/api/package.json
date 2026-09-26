@@ -11,8 +11,8 @@
     "migrate": "prisma migrate deploy",
     "migrate:create": "prisma migrate dev --create-only",
     "migrate:diff": "prisma migrate diff --from-migrations prisma/migrations --to-schema prisma/schema.prisma --exit-code",
-    "test": "pnpm run build && NODE_OPTIONS=--experimental-vm-modules jest",
-    "test:integration": "pnpm run build && NODE_OPTIONS=--experimental-vm-modules jest --testMatch '**/*.int-spec.ts' --runInBand"
+    "test": "pnpm run build && NODE_OPTIONS=--experimental-vm-modules jest --selectProjects unit",
+    "test:integration": "pnpm run build && NODE_OPTIONS=--experimental-vm-modules jest --selectProjects integration --maxWorkers=3 --workerIdleMemoryLimit=1GB"
   },
   "dependencies": {
     "@nestjs/common": "12.1.0",
@@ -30,29 +30,5 @@
     "jest": "30.5.2",
     "prisma": "7.10.0",
     "ts-jest": "29.4.13"
-  },
-  "jest": {
-    "testEnvironment": "node",
-    "roots": [
-      "<rootDir>/src"
-    ],
-    "testMatch": [
-      "**/*.spec.ts"
-    ],
-    "extensionsToTreatAsEsm": [
-      ".ts"
-    ],
-    "moduleNameMapper": {
-      "^(\\.{1,2}/.*)\\.js$": "$1"
-    },
-    "transform": {
-      "^.+\\.ts$": [
-        "ts-jest",
-        {
-          "useESM": true,
-          "tsconfig": "<rootDir>/tsconfig.json"
-        }
-      ]
-    }
   }
 }
