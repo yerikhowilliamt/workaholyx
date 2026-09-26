@@ -20,6 +20,7 @@ Add every new entry as the **first row** below the header.
 
 | ID | Date | Severity | Task | Entry | Lesson (one line) |
 | --- | --- | --- | --- | --- | --- |
+| ERR-009 | 2026-09-26 | Critical | B0.7 | [ERR-009-caught-sql-error-silent-rollback.md](ERR-009-caught-sql-error-silent-rollback.md) | COMMIT on an aborted transaction rolls back without an error; check the transaction is not aborted before reporting success |
 | ERR-008 | 2026-09-25 | Major | B0.6 | [ERR-008-rendezvous-final-signal-deleted-before-seen.md](ERR-008-rendezvous-final-signal-deleted-before-seen.md) | A barrier's last signal must outlive every waiter, or waiters must accept a later state that implies it |
 | ERR-007 | 2026-09-25 | Minor | B0.6 | [ERR-007-jest-esm-global-setup-imports-not-transformed.md](ERR-007-jest-esm-global-setup-imports-not-transformed.md) | Jest ESM `globalSetup` imports are resolved by Node, not ts-jest; main-process hooks import only packages or `dist/` |
 | ERR-006 | 2026-09-25 | Minor | B0.5 | [ERR-006-pg18-not-null-constraints-in-catalog.md](ERR-006-pg18-not-null-constraints-in-catalog.md) | PostgreSQL 18 stores NOT NULL as `pg_constraint` rows (`contype = 'n'`); filter them in catalog assertions |
