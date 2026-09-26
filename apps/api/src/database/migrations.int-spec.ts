@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 
+import { harnessPrefix } from '../testing/integration/database.js';
 import { createPrismaClient, type PrismaClient } from './prisma-client.js';
 import { uuidv7, uuidv7Timestamp } from './uuidv7.js';
 
@@ -25,8 +26,9 @@ function baseDatabaseUrl(): URL {
 }
 
 const base = baseDatabaseUrl();
-// This test's own databases; no other database is created or dropped.
-const TEST_DB = `${base.pathname.slice(1)}_migrate_test`;
+// This test's own databases, named with the run's prefix so that runs at the
+// same time do not collide; no other database is created or dropped.
+const TEST_DB = `${harnessPrefix()}migrate`;
 const SHADOW_DB = `${TEST_DB}_shadow`;
 const testUrl = new URL(base);
 testUrl.pathname = `/${TEST_DB}`;

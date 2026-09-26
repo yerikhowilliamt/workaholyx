@@ -4,8 +4,18 @@ import { PrismaPg } from '@prisma/adapter-pg';
 
 import { PrismaClient } from '../generated/prisma/client.js';
 
-export function createPrismaClient(databaseUrl: string): PrismaClient {
-  return new PrismaClient({ adapter: new PrismaPg({ connectionString: databaseUrl }) });
+/** node-postgres pool settings that callers may override. */
+export interface PoolOptions {
+  /** Maximum number of connections in the pool. */
+  max?: number;
+  /** Milliseconds before an idle connection is closed; `0` keeps it open. */
+  idleTimeoutMillis?: number;
+}
+
+export function createPrismaClient(databaseUrl: string, pool: PoolOptions = {}): PrismaClient {
+  return new PrismaClient({
+    adapter: new PrismaPg({ connectionString: databaseUrl, ...pool }),
+  });
 }
 
 export { PrismaClient };
