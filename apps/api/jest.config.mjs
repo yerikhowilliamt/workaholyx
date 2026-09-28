@@ -11,7 +11,12 @@ const base = {
   testEnvironment: 'node',
   roots: ['<rootDir>/src'],
   extensionsToTreatAsEsm: ['.ts'],
-  moduleNameMapper: { '^(\\.{1,2}/.*)\\.js$': '$1' },
+  moduleNameMapper: {
+    '^(\\.{1,2}/.*)\\.js$': '$1',
+    // The contracts package is TypeScript source in the workspace; transform it
+    // like the API's own files instead of requiring its dist/ build.
+    '^@workaholyx/contracts$': '<rootDir>/../../packages/contracts/src/index.ts',
+  },
   transform: {
     '^.+\\.ts$': ['ts-jest', { useESM: true, tsconfig: '<rootDir>/tsconfig.json' }],
   },

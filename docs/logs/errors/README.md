@@ -20,6 +20,8 @@ Add every new entry as the **first row** below the header.
 
 | ID | Date | Severity | Task | Entry | Lesson (one line) |
 | --- | --- | --- | --- | --- | --- |
+| ERR-011 | 2026-09-27 | Major | B0.9 | [ERR-011-body-parser-errors-not-http-exceptions.md](ERR-011-body-parser-errors-not-http-exceptions.md) | Nest converts only `SyntaxError`/`URIError` to `HttpException`; map body-parser `http-errors` 4xx yourself or they become 500s |
+| ERR-010 | 2026-09-27 | Minor | B0.9 | [ERR-010-tsc-build-trusts-buildinfo-outside-outdir.md](ERR-010-tsc-build-trusts-buildinfo-outside-outdir.md) | `tsc --build` trusts a buildinfo that outlives deleted output; keep `tsBuildInfoFile` under `outDir` |
 | ERR-009 | 2026-09-26 | Critical | B0.7 | [ERR-009-caught-sql-error-silent-rollback.md](ERR-009-caught-sql-error-silent-rollback.md) | COMMIT on an aborted transaction rolls back without an error; check the transaction is not aborted before reporting success |
 | ERR-008 | 2026-09-25 | Major | B0.6 | [ERR-008-rendezvous-final-signal-deleted-before-seen.md](ERR-008-rendezvous-final-signal-deleted-before-seen.md) | A barrier's last signal must outlive every waiter, or waiters must accept a later state that implies it |
 | ERR-007 | 2026-09-25 | Minor | B0.6 | [ERR-007-jest-esm-global-setup-imports-not-transformed.md](ERR-007-jest-esm-global-setup-imports-not-transformed.md) | Jest ESM `globalSetup` imports are resolved by Node, not ts-jest; main-process hooks import only packages or `dist/` |
