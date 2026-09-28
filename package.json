@@ -9,7 +9,7 @@
   "scripts": {
     "prepare": "husky",
     "lint": "eslint .",
-    "typecheck": "tsc --build --noEmit",
+    "typecheck": "tsc --build packages/contracts && tsc -p apps/api --noEmit",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "pnpm -r --if-present test",
