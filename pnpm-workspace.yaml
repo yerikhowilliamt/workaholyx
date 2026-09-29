@@ -10,3 +10,6 @@ allowBuilds:
   unrs-resolver: false
   '@prisma/engines': true
   prisma: true
+
+minimumReleaseAgeExclude:
+  - '@aws-sdk/client-s3@3.1142.0'

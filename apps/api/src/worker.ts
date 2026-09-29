@@ -5,6 +5,7 @@ import { Logger } from 'nestjs-pino';
 
 import { reportBootstrapError } from './bootstrap-error.js';
 import { WorkerModule } from './worker.module.js';
+import { WorkerReadiness } from './worker/worker-readiness.js';
 import { WorkerRunner } from './worker/worker-runner.js';
 
 async function bootstrap(): Promise<void> {
@@ -16,6 +17,7 @@ async function bootstrap(): Promise<void> {
   app.useLogger(app.get(Logger));
   app.enableShutdownHooks();
   app.get(WorkerRunner).start();
+  app.get(WorkerReadiness).start();
 }
 
 bootstrap().catch((error: unknown) => {

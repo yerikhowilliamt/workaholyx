@@ -1,5 +1,7 @@
 import { type ChildProcessByStdio, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
@@ -8,12 +10,20 @@ import { describe, expect, it } from '@jest/globals';
 // Runs the built entrypoints (`pnpm test` builds first) as real processes.
 const DIST = fileURLToPath(new URL('../dist/', import.meta.url));
 const FAKE_DATABASE_URL = 'postgres://fake_user:fake_password@127.0.0.1:5432/fake_db';
+const FAKE_S3_BUCKET = 'fake-bucket';
 const TIMEOUT_MS = 15_000;
 
 interface Run {
   child: ChildProcessByStdio<null, Readable, Readable>;
   output: () => string;
 }
+
+// The readiness file goes to a per-run temp path, never the default location.
+const VALID_ENV = {
+  DATABASE_URL: FAKE_DATABASE_URL,
+  S3_BUCKET_ATTACHMENTS: FAKE_S3_BUCKET,
+  WORKER_READINESS_FILE: join(tmpdir(), `workaholyx-process-spec-${String(process.pid)}.json`),
+};
 
 function start(entry: string, env: NodeJS.ProcessEnv): Run {
   const child = spawn(process.execPath, [`${DIST}${entry}`], {
@@ -70,7 +80,7 @@ describe('entrypoints', () => {
   it(
     'API starts, listens and stops cleanly on SIGTERM',
     async () => {
-      const run = start('main.js', { DATABASE_URL: FAKE_DATABASE_URL, API_PORT: '0' });
+      const run = start('main.js', { ...VALID_ENV, API_PORT: '0' });
       await waitForOutput(run, 'Nest application successfully started');
       expectCleanStop(await stopWithSigterm(run), run.output());
     },
@@ -80,7 +90,7 @@ describe('entrypoints', () => {
   it(
     'worker starts without an HTTP listener and stops cleanly on SIGTERM',
     async () => {
-      const run = start('worker.js', { DATABASE_URL: FAKE_DATABASE_URL });
+      const run = start('worker.js', VALID_ENV);
       await waitForOutput(run, 'Worker started');
       expect(run.output()).not.toContain('NestApplication');
       expectCleanStop(await stopWithSigterm(run), run.output());
@@ -94,7 +104,7 @@ describe('entrypoints', () => {
   ])(
     '%s writes only structured JSON log lines to stdout',
     async (entry, startedMessage) => {
-      const run = start(entry, { DATABASE_URL: FAKE_DATABASE_URL, API_PORT: '0' });
+      const run = start(entry, { ...VALID_ENV, API_PORT: '0' });
       let stdout = '';
       run.child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));
       await waitForOutput(run, startedMessage);
