@@ -20,13 +20,27 @@ describe('loadEnvironment', () => {
       databaseUrl: FAKE_DATABASE_URL,
       apiHost: '127.0.0.1',
       apiPort: 3000,
+      logLevel: 'info',
+      trustedProxyAddresses: [],
     });
   });
 
   it('reads the optional variables when set', () => {
     expect(
-      loadEnvironment({ DATABASE_URL: FAKE_DATABASE_URL, API_HOST: '0.0.0.0', API_PORT: '4000' }),
-    ).toEqual({ databaseUrl: FAKE_DATABASE_URL, apiHost: '0.0.0.0', apiPort: 4000 });
+      loadEnvironment({
+        DATABASE_URL: FAKE_DATABASE_URL,
+        API_HOST: '0.0.0.0',
+        API_PORT: '4000',
+        LOG_LEVEL: 'warn',
+        TRUSTED_PROXY_ADDRESSES: ' 10.0.0.2 , ::1,',
+      }),
+    ).toEqual({
+      databaseUrl: FAKE_DATABASE_URL,
+      apiHost: '0.0.0.0',
+      apiPort: 4000,
+      logLevel: 'warn',
+      trustedProxyAddresses: ['10.0.0.2', '::1'],
+    });
   });
 
   it('fails with a clear message when DATABASE_URL is missing or blank', () => {
@@ -50,5 +64,18 @@ describe('loadEnvironment', () => {
       'API_PORT must be an integer between 0 and 65535, got "abc"',
     ]);
     expect(problemsOf({ DATABASE_URL: FAKE_DATABASE_URL, API_PORT: '70000' })).toHaveLength(1);
+  });
+
+  it('rejects an unknown log level and a trusted proxy that is not an IP address', () => {
+    expect(
+      problemsOf({
+        DATABASE_URL: FAKE_DATABASE_URL,
+        LOG_LEVEL: 'loud',
+        TRUSTED_PROXY_ADDRESSES: '10.0.0.2,proxy.internal',
+      }),
+    ).toEqual([
+      'LOG_LEVEL must be one of fatal, error, warn, info, debug, trace, silent, got "loud"',
+      'TRUSTED_PROXY_ADDRESSES must list IP addresses, got "proxy.internal"',
+    ]);
   });
 });

@@ -20,6 +20,8 @@ const environment: Environment = {
   databaseUrl: 'postgres://fake_user:fake_password@127.0.0.1:5432/fake_db',
   apiHost: '127.0.0.1',
   apiPort: 0,
+  logLevel: 'silent',
+  trustedProxyAddresses: [],
 };
 
 let app: INestApplication;

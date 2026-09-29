@@ -20,6 +20,7 @@ Add every new entry as the **first row** below the header.
 
 | ID | Date | Severity | Task | Entry | Lesson (one line) |
 | --- | --- | --- | --- | --- | --- |
+| ERR-012 | 2026-09-28 | Critical | B0.10 | [ERR-012-pino-child-bindings-skip-log-formatter.md](ERR-012-pino-child-bindings-skip-log-formatter.md) | pino's `formatters.log` misses child bindings; redact the finished line at the destination and test every path into a line; follow-up 2026-09-29: recognize binary in its serialized JSON form |
 | ERR-011 | 2026-09-27 | Major | B0.9 | [ERR-011-body-parser-errors-not-http-exceptions.md](ERR-011-body-parser-errors-not-http-exceptions.md) | Nest converts only `SyntaxError`/`URIError` to `HttpException`; map body-parser `http-errors` 4xx yourself or they become 500s |
 | ERR-010 | 2026-09-27 | Minor | B0.9 | [ERR-010-tsc-build-trusts-buildinfo-outside-outdir.md](ERR-010-tsc-build-trusts-buildinfo-outside-outdir.md) | `tsc --build` trusts a buildinfo that outlives deleted output; keep `tsBuildInfoFile` under `outDir` |
 | ERR-009 | 2026-09-26 | Critical | B0.7 | [ERR-009-caught-sql-error-silent-rollback.md](ERR-009-caught-sql-error-silent-rollback.md) | COMMIT on an aborted transaction rolls back without an error; check the transaction is not aborted before reporting success |

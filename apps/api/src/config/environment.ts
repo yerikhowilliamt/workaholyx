@@ -1,3 +1,5 @@
+import { isIP } from 'node:net';
+
 // Deployment-specific settings read from environment variables. The System
 // Design §6.2 values are not here; they live in configured-values.ts.
 
@@ -5,7 +7,17 @@ export interface Environment {
   readonly databaseUrl: string;
   readonly apiHost: string;
   readonly apiPort: number;
+  /** Minimum pino level written to the log. */
+  readonly logLevel: LogLevel;
+  /**
+   * Socket addresses of the reverse proxy whose `x-request-id` header is
+   * trusted. Empty: the header is ignored and the server creates every ID.
+   */
+  readonly trustedProxyAddresses: readonly string[];
 }
+
+export const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
+export type LogLevel = (typeof LOG_LEVELS)[number];
 
 export class EnvironmentValidationError extends Error {
   constructor(readonly problems: readonly string[]) {
@@ -16,6 +28,11 @@ export class EnvironmentValidationError extends Error {
 
 const DEFAULT_API_HOST = '127.0.0.1';
 const DEFAULT_API_PORT = 3000;
+const DEFAULT_LOG_LEVEL: LogLevel = 'info';
+
+function isLogLevel(value: string): value is LogLevel {
+  return (LOG_LEVELS as readonly string[]).includes(value);
+}
 
 function readOptional(env: NodeJS.ProcessEnv, name: string): string | undefined {
   const value = env[name]?.trim();
@@ -41,9 +58,24 @@ export function loadEnvironment(env: NodeJS.ProcessEnv): Environment {
     problems.push(`API_PORT must be an integer between 0 and 65535, got "${rawPort ?? ''}"`);
   }
 
-  if (problems.length > 0 || databaseUrl === undefined) {
+  const logLevel = readOptional(env, 'LOG_LEVEL') ?? DEFAULT_LOG_LEVEL;
+  if (!isLogLevel(logLevel)) {
+    problems.push(`LOG_LEVEL must be one of ${LOG_LEVELS.join(', ')}, got "${logLevel}"`);
+  }
+
+  const trustedProxyAddresses = (readOptional(env, 'TRUSTED_PROXY_ADDRESSES') ?? '')
+    .split(',')
+    .map((address) => address.trim())
+    .filter((address) => address !== '');
+  for (const address of trustedProxyAddresses) {
+    if (isIP(address) === 0) {
+      problems.push(`TRUSTED_PROXY_ADDRESSES must list IP addresses, got "${address}"`);
+    }
+  }
+
+  if (problems.length > 0 || databaseUrl === undefined || !isLogLevel(logLevel)) {
     throw new EnvironmentValidationError(problems);
   }
 
-  return { databaseUrl, apiHost, apiPort };
+  return { databaseUrl, apiHost, apiPort, logLevel, trustedProxyAddresses };
 }
