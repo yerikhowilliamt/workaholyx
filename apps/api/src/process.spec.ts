@@ -88,6 +88,32 @@ describe('entrypoints', () => {
     TIMEOUT_MS,
   );
 
+  it.each([
+    ['main.js', 'Nest application successfully started'],
+    ['worker.js', 'Worker started'],
+  ])(
+    '%s writes only structured JSON log lines to stdout',
+    async (entry, startedMessage) => {
+      const run = start(entry, { DATABASE_URL: FAKE_DATABASE_URL, API_PORT: '0' });
+      let stdout = '';
+      run.child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));
+      await waitForOutput(run, startedMessage);
+      await stopWithSigterm(run);
+
+      const lines = stdout.trimEnd().split('\n');
+      const entries = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+      for (const logEntry of entries) {
+        expect(logEntry).toEqual(
+          expect.objectContaining({ level: expect.any(String), time: expect.any(String) }),
+        );
+      }
+      expect(entries.map((logEntry) => logEntry.msg)).toEqual(
+        expect.arrayContaining([startedMessage, 'Shutdown hooks completed (signal: SIGTERM)']),
+      );
+    },
+    TIMEOUT_MS,
+  );
+
   it.each(['main.js', 'worker.js'])(
     '%s fails at startup with a clear message when DATABASE_URL is missing',
     async (entry) => {

@@ -42,6 +42,8 @@ describe('ConfigModule', () => {
       databaseUrl: FAKE_DATABASE_URL,
       apiHost: '127.0.0.1',
       apiPort: 3000,
+      logLevel: 'info',
+      trustedProxyAddresses: [],
     });
   });
 

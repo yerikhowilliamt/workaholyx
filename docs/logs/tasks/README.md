@@ -9,10 +9,10 @@ Update this block every time an entry is added. It is the first thing the next a
 | Item | Value |
 | --- | --- |
 | Current phase | B0 — Backend Foundation ([plan](../../plannings/01-b0-backend-foundation.md)) |
-| Last finished task | B0.9 — Contracts package, validation pipe and error envelope ([entry](2026-09-27-B0.9-contracts-validation-errors.md)) |
-| Next task | B0.10 — Structured logging, request IDs and redaction ([micro-tasks](../../plannings/01-b0-micro-tasks.md)) |
+| Last finished task | B0.10 — Structured logging, request IDs and redaction ([entry](2026-09-26-B0.10-structured-logging.md)) |
+| Next task | B0.11 — Health and readiness endpoints ([micro-tasks](../../plannings/01-b0-micro-tasks.md)) |
 | Blocked on | — |
-| Last updated | 2026-09-27 |
+| Last updated | 2026-09-29 |
 
 ## Index (newest first)
 
@@ -20,6 +20,7 @@ Add every new entry as the **first row** below the header. Do not reorder older 
 
 | Date | Task | Entry | Status | Summary |
 | --- | --- | --- | --- | --- |
+| 2026-09-26 | B0.10 | [2026-09-26-B0.10-structured-logging.md](2026-09-26-B0.10-structured-logging.md) | Done | pino 10.3.1 + nestjs-pino 5.2.1 + pino-http 11.0.0; JSON logs for API and worker; request ID (UUIDv7, `x-request-id` trusted only from `TRUSTED_PROXY_ADDRESSES`) in every request line, the envelope and a response header, middleware mounted before the body parser; key-based redaction at any depth plus a per-line destination pass (ERR-012); completion line with `errorCode` and `responseTime`; 91/91 unit, 38/38 integration, 20/20 runs, 4 negative controls (file date from the task prompt, work done 2026-09-28); revised 2026-09-29 after a blind-spot audit: binary data serialized in child bindings and `err` properties is redacted (ERR-012 follow-up), ERD column `reason` and `rawHeaders` redacted, request ID proven after `await`; 97/97 unit, 4 negative controls, integration not re-run (Docker down) |
 | 2026-09-27 | B0.9 | [2026-09-27-B0.9-contracts-validation-errors.md](2026-09-27-B0.9-contracts-validation-errors.md) | Done | `packages/contracts` with the error envelope schema (Zod 4.6.5); global `SchemaValidationPipe` (body/params via `schemaDto`, fails closed without a schema) and `ErrorEnvelopeFilter` (400 `VALIDATION_FAILED` with field issues, generic 500); interim server-side requestId; 10 real-HTTP tests, 20/20 runs, 3 negative controls; ERR-010; revised 2026-09-27 after a blind-spot audit: body-parser 4xx (413/415) keep their status instead of 500 (ERR-011), deliberate 5xx kept, `schemaDto`-typed query fails closed, async schemas, urlencoded parser reported for B1; 65/65 unit, 20/20 runs, 4 negative controls |
 | 2026-09-26 | B0.8 | [2026-09-26-B0.8-barrier-helper.md](2026-09-26-B0.8-barrier-helper.md) | Done | Test-only `Barrier` with named checkpoints on the B0.7 hooks (monotonic state per ERR-008, inert outside tests); self-test: B proven waiting on A via `pg_stat_activity`/`pg_blocking_pids`/`pg_locks`, committed value checked; 34/34 in 20 of 20 runs, negative control fails; handoff point for B0.5–B0.8; revised 2026-09-26 after a blind-spot audit: `track()` fails `reached()` fast, `beforeLock`/deadlock-retry/negative-control tests, ESLint blocks production imports of `src/testing/`; 38/38 in 20 of 20 runs |
 | 2026-09-25 | B0.7 | [2026-09-25-B0.7-transaction-helper.md](2026-09-25-B0.7-transaction-helper.md) | Done | `runInTransaction`: READ COMMITTED, sorted top-down `lockRows` (upward and SHARE→UPDATE rejected), one logged deadlock retry (ADR-0002), post-commit callbacks, hook points; `sqlState` for both error shapes; revised 2026-09-26: IDs sorted across requests within a level, a caught SQL error no longer reports a silent rollback as success (ERR-009); 21 real-PostgreSQL tests, 20/20 runs, 6 negative controls |
