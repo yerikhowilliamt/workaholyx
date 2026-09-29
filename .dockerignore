@@ -1,0 +1,20 @@
+# The image is built from the repository root (`docker build -f apps/api/Dockerfile .`).
+# Keep secrets, build output and anything the build does not read out of the context.
+
+.git
+.github
+.husky
+
+# Dependencies and build output are produced inside the image. tsbuildinfo files
+# stay out too, so the image never trusts a stale one (ERR-010).
+**/node_modules
+**/dist
+**/*.tsbuildinfo
+**/coverage
+apps/api/src/generated
+
+# Environment files never enter an image.
+.env
+.env.*
+
+docs

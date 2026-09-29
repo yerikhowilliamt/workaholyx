@@ -20,6 +20,8 @@ Add every new entry as the **first row** below the header.
 
 | ID | Date | Severity | Task | Entry | Lesson (one line) |
 | --- | --- | --- | --- | --- | --- |
+| ERR-015 | 2026-09-29 | Minor | B0.12 | [ERR-015-prod-install-still-pulls-prisma-cli.md](ERR-015-prod-install-still-pulls-prisma-cli.md) | `--prod` keeps what a production dependency pulls through an optional peer (`@prisma/client` → `prisma`, Studio, react); install with `--no-optional` and check the built image's contents |
+| ERR-014 | 2026-09-29 | Minor | B0.12 | [ERR-014-fresh-clone-lint-needs-generated-prisma-client.md](ERR-014-fresh-clone-lint-needs-generated-prisma-client.md) | Type-aware lint and typecheck need the git-ignored Prisma client; run `prisma:generate` after install on a fresh clone, and replay pipelines on a clean copy |
 | ERR-013 | 2026-09-29 | Major | B0.11 | [ERR-013-pg-pool-hung-connect-blocks-disconnect.md](ERR-013-pg-pool-hung-connect-blocks-disconnect.md) | `pg` waits forever to connect by default; set `connectionTimeoutMillis` or `$disconnect()` blocks shutdown on a server that accepts TCP and stays silent |
 | ERR-012 | 2026-09-28 | Critical | B0.10 | [ERR-012-pino-child-bindings-skip-log-formatter.md](ERR-012-pino-child-bindings-skip-log-formatter.md) | pino's `formatters.log` misses child bindings; redact the finished line at the destination and test every path into a line; follow-up 2026-09-29: recognize binary in its serialized JSON form |
 | ERR-011 | 2026-09-27 | Major | B0.9 | [ERR-011-body-parser-errors-not-http-exceptions.md](ERR-011-body-parser-errors-not-http-exceptions.md) | Nest converts only `SyntaxError`/`URIError` to `HttpException`; map body-parser `http-errors` 4xx yourself or they become 500s |

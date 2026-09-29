@@ -1,0 +1,212 @@
+# CI (B0.12): install → lint → format check → typecheck → unit → integration → migration drift check,
+# then the API image for linux/amd64 and linux/arm64. Nothing is pushed and no
+# repository secret is used: the values the tests need come from .env.example
+# (fake development values). The registry push belongs to the deployment track.
+#
+# PostgreSQL and MinIO run from docker-compose.yml instead of `services:` because a
+# service container cannot override its command, and both need one (PostgreSQL
+# `-c track_commit_timestamp=on -c timezone=UTC`, MinIO `server /data`). CI and local
+# development therefore share one definition (System Design §9.2: real PostgreSQL).
+#
+# Third-party actions are pinned to a commit SHA; the version is in the comment.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # A newer push replaces a running check on a branch or pull request, but never on
+  # main: every commit there keeps its own result (the deployment track builds from it).
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # Immutable: one tag per commit. Not pushed.
+  IMAGE: workaholyx-api:sha-${{ github.sha }}
+
+jobs:
+  verify:
+    name: Lint, typecheck, tests, migration drift
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      # A fresh checkout has no tsbuildinfo, so every push also re-checks ERR-010.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Reads the pnpm version from `packageManager` in package.json.
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # The Prisma client is git-ignored generated code, and lint and typecheck both
+      # need its types. Replaying this workflow on a fresh copy showed lint failing
+      # without this step (ERR-014).
+      - name: Generate Prisma client
+        run: pnpm --filter @workaholyx/api prisma:generate
+
+      - name: Lint
+        run: pnpm lint
+
+      # The pre-commit hook checks formatting locally but can be bypassed.
+      - name: Format check
+        run: pnpm format:check
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      # Before any infrastructure exists: the unit project must not need it.
+      - name: Unit tests
+        run: pnpm test
+
+      # `up --wait` on all services exits 1 because the one-shot minio-init exits by
+      # design, so wait for the two long-running services and run the bootstrap after.
+      # The two settings are asserted, not only printed: the Scope requires PostgreSQL
+      # configured like Compose, and no test depends on `track_commit_timestamp` yet.
+      - name: Start PostgreSQL and MinIO
+        run: |
+          set -eu
+          docker compose up -d --wait postgres minio
+          docker compose run --rm minio-init
+          for setting in "track_commit_timestamp=on" "TimeZone=UTC"; do
+            name=${setting%%=*}
+            want=${setting#*=}
+            got=$(docker compose exec -T postgres psql -U workaholyx -d workaholyx -tAc "SELECT current_setting('$name')")
+            echo "$name = $got"
+            [ "$got" = "$want" ] || { echo "::error::PostgreSQL $name is '$got', expected '$want'"; exit 1; }
+          done
+
+      - name: Test environment (fake values from .env.example)
+        run: cp .env.example .env
+
+      - name: Integration tests
+        run: pnpm --filter @workaholyx/api test:integration
+
+      # `migrate:diff` builds the migrations in `<database>_shadow` and compares them
+      # with schema.prisma; it exits non-zero on drift.
+      - name: Migration drift check
+        run: |
+          docker compose exec -T postgres createdb -U workaholyx workaholyx_shadow
+          pnpm --filter @workaholyx/api migrate:diff
+
+  image:
+    name: API image (amd64 + arm64)
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Native platform first, loaded into the local daemon for the smoke test.
+      - name: Build image (linux/amd64, loaded)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/api/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=api-image
+          cache-to: type=gha,scope=api-image,mode=max
+
+      - name: Image contents
+        run: |
+          set -eu
+          # No Prisma CLI, Studio, react or test tooling in the runtime image (B0.4 note).
+          # The listing is captured first and must contain a production package: a check
+          # that cannot see the packages (layout change, failed `docker run`) must fail,
+          # not pass on an empty list.
+          packages=$(docker run --rm --entrypoint sh "$IMAGE" -c 'ls /app/node_modules/.pnpm')
+          echo "$packages" | grep -q '^pino@' || { echo "::error::cannot list runtime packages (no pino@ in /app/node_modules/.pnpm)"; exit 1; }
+          if echo "$packages" | grep -E '^(prisma@|react@|react-dom@|typescript@|jest@|ts-jest@|@prisma\+studio-core|@electric-sql)'; then
+            echo "::error::development-only packages are in the runtime image"
+            exit 1
+          fi
+          # No environment file, and not root.
+          docker run --rm --entrypoint sh "$IMAGE" -c '
+            test -z "$(find / -xdev -name ".env*" -not -path "/proc/*" 2>/dev/null)" || { echo "::error::env file in image"; exit 1; }
+            test "$(id -u)" != 0 || { echo "::error::image runs as root"; exit 1; }'
+
+      - name: Smoke test (amd64)
+        run: |
+          set -eu
+          # Without its environment each process must refuse to start and say why. The
+          # timeout matters: a process that starts anyway never exits, and the step
+          # would otherwise hang until the job timeout (exit 124 = it started).
+          for entry in dist/main.js dist/worker.js; do
+            code=0
+            out=$(timeout 30 docker run --rm "$IMAGE" node "$entry" 2>&1) || code=$?
+            [ "$code" != 0 ] || { echo "::error::$entry started without DATABASE_URL"; exit 1; }
+            [ "$code" != 124 ] || { echo "$out"; echo "::error::$entry neither refused nor exited within 30 s without DATABASE_URL"; exit 1; }
+            echo "$out" | grep -q "DATABASE_URL" || { echo "$out"; echo "::error::$entry startup error does not name DATABASE_URL"; exit 1; }
+          done
+
+          cp .env.example .env
+          docker compose up -d --wait postgres minio
+          docker compose run --rm minio-init
+          docker run -d --name api --network host --env-file .env.example "$IMAGE"
+
+          ready=""
+          for _ in $(seq 1 30); do
+            if [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/health/live)" = 200 ]; then ready=yes; break; fi
+            sleep 1
+          done
+          if [ -z "$ready" ]; then docker logs api; echo "::error::/health/live never returned 200"; exit 1; fi
+
+          body=$(curl -s -w ' %{http_code}' http://127.0.0.1:3000/health/ready)
+          echo "ready: $body"
+          case "$body" in *' 200') ;; *) docker logs api; echo "::error::/health/ready is not 200"; exit 1 ;; esac
+
+          # SIGTERM must end the process cleanly (shutdown hooks).
+          docker stop --timeout 20 api
+          code=$(docker inspect -f '{{.State.ExitCode}}' api)
+          [ "$code" = 0 ] || { docker logs api; echo "::error::exit code $code after SIGTERM"; exit 1; }
+
+          # The worker is the image's second command and its healthcheck the only health
+          # signal it has (B0.11): start it, wait for `node dist/worker-healthcheck.js`
+          # (run inside the container, as its Docker healthcheck would) to exit 0, then
+          # SIGTERM must end it cleanly too.
+          docker run -d --name worker --network host --env-file .env.example "$IMAGE" node dist/worker.js
+          healthy=""
+          for _ in $(seq 1 30); do
+            if docker exec worker node dist/worker-healthcheck.js; then healthy=yes; break; fi
+            sleep 1
+          done
+          if [ -z "$healthy" ]; then docker logs worker; echo "::error::worker-healthcheck never exited 0"; exit 1; fi
+          docker stop --timeout 20 worker
+          code=$(docker inspect -f '{{.State.ExitCode}}' worker)
+          [ "$code" = 0 ] || { docker logs worker; echo "::error::worker exit code $code after SIGTERM"; exit 1; }
+
+      # The ARM build runs the whole Dockerfile under QEMU, so a native dependency
+      # without an arm64 binary fails here (before Argon2 arrives in B1).
+      - name: Build image (linux/amd64 + linux/arm64, not pushed)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/api/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: ${{ env.IMAGE }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=api-image
+          cache-to: type=gha,scope=api-image,mode=max
