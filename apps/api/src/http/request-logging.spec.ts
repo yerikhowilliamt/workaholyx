@@ -7,6 +7,7 @@ import { AppModule } from '../app.module.js';
 import { ENVIRONMENT } from '../config/config.module.js';
 import type { Environment } from '../config/environment.js';
 import { LOG_DESTINATION } from '../logging/logging.module.js';
+import { testEnvironment } from '../testing/environment.js';
 import { LogCapture, type LogEntry } from '../testing/logging/log-capture.js';
 import { LoggingTestModule } from '../testing/logging/logging-test.module.js';
 import { configureHttpApp } from './configure-http-app.js';
@@ -21,13 +22,7 @@ const PROXY_ID = 'proxy-7f3a.request:42';
 const capture = new LogCapture();
 
 function environment(trustedProxyAddresses: readonly string[]): Environment {
-  return {
-    databaseUrl: 'postgres://fake_user:fake_password@127.0.0.1:5432/fake_db',
-    apiHost: '127.0.0.1',
-    apiPort: 0,
-    logLevel: 'info',
-    trustedProxyAddresses,
-  };
+  return testEnvironment({ logLevel: 'info', trustedProxyAddresses });
 }
 
 async function startApp(trustedProxyAddresses: readonly string[]): Promise<{

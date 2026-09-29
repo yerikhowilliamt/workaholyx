@@ -6,6 +6,7 @@ import { type ErrorEnvelope, errorEnvelopeSchema } from '@workaholyx/contracts';
 import { AppModule } from '../app.module.js';
 import { ENVIRONMENT } from '../config/config.module.js';
 import type { Environment } from '../config/environment.js';
+import { testEnvironment } from '../testing/environment.js';
 import {
   EXCEPTION_MESSAGE,
   handlerCalls,
@@ -16,13 +17,7 @@ import {
 // The real AppModule (global pipe and filter) plus test-only routes, served
 // over real HTTP on loopback.
 const EXAMPLE_ID = '0192f3c4-5b6a-7c8d-9e0f-1a2b3c4d5e6f';
-const environment: Environment = {
-  databaseUrl: 'postgres://fake_user:fake_password@127.0.0.1:5432/fake_db',
-  apiHost: '127.0.0.1',
-  apiPort: 0,
-  logLevel: 'silent',
-  trustedProxyAddresses: [],
-};
+const environment: Environment = testEnvironment();
 
 let app: INestApplication;
 let baseUrl: string;

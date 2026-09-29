@@ -10,6 +10,12 @@ export interface PoolOptions {
   max?: number;
   /** Milliseconds before an idle connection is closed; `0` keeps it open. */
   idleTimeoutMillis?: number;
+  /**
+   * Milliseconds a connection attempt may take, handshake included. Without it
+   * a server that accepts TCP and never answers leaves the attempt pending
+   * forever, and `$disconnect()` (process shutdown) waits for it.
+   */
+  connectionTimeoutMillis?: number;
 }
 
 export function createPrismaClient(databaseUrl: string, pool: PoolOptions = {}): PrismaClient {

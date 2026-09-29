@@ -27,7 +27,11 @@ describe('ConfigModule', () => {
   const originalEnv = process.env;
 
   beforeEach(() => {
-    process.env = { ...originalEnv, DATABASE_URL: FAKE_DATABASE_URL };
+    process.env = {
+      ...originalEnv,
+      DATABASE_URL: FAKE_DATABASE_URL,
+      S3_BUCKET_ATTACHMENTS: 'fake-bucket',
+    };
   });
 
   afterEach(() => {
@@ -44,6 +48,14 @@ describe('ConfigModule', () => {
       apiPort: 3000,
       logLevel: 'info',
       trustedProxyAddresses: [],
+      storage: {
+        bucket: 'fake-bucket',
+        endpoint: undefined,
+        region: 'us-east-1',
+        forcePathStyle: false,
+        credentials: undefined,
+      },
+      workerReadinessFile: expect.stringContaining('workaholyx-worker-readiness.json'),
     });
   });
 
