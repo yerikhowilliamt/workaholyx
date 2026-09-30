@@ -1,11 +1,13 @@
 # System Design: Workaholyx
 
-**Version:** 1.1  
-**Date:** 2026-09-24  
+**Version:** 1.2  
+**Date:** 2026-09-30  
 **Status:** Final — approved design baseline. Final means the design decisions are agreed; it does not claim implementation, passed verification, load testing, a recovery drill, or deployment.  
 **Product baseline:** [PRD v1.2](prd.md), dated 2026-09-24.
 
 Version 1.1 applies the PRD/System Design/ERD consistency review of 2026-09-24. It adds D-20–D-24, corrects the board lock for paths that advance the board revision, defines when retained files may be purged, admits resolution changes as final for board archive, restricts reordering of held cards, and removes stale wording.
+
+Version 1.2 adds D-25, which defines what an owner decision does to the challenged change and to later changes that depended on it, so the impact preview in FR-30 has a fixed rule. It needs no PRD or ERD change.
 
 ## 1. Overview
 
@@ -53,6 +55,7 @@ This document defines mechanisms and verification obligations. It is not an ERD,
 | D-22 | Comment edits and deletions are recorded as card changes with their own seven-day window. These changes do not advance the core card version. | Accepted (v1.1). Comment conflicts therefore use the same matter identity, timeliness and finality as other changes (Section 4.8.2). Manual disputes still cannot target them. |
 | D-23 | A contradiction is eligible only when its `contextRef` is at most 15 minutes old and predates the competing change. When an invalidation reaches a card with an open draft, the client keeps the draft, shows the change, and requires an explicit rebase before submission. | Accepted (v1.1); PRD FR-29 and AC-52. The server enforces the 15-minute rule; the rebase rule makes conflicts arise in practice only from unrefreshed views. |
 | D-24 | If a user's latest organization episode ended with `REMOVED`, a workspace invitation readmits them only when its inviter is an active Organization Owner, checked at issue and at acceptance. | Accepted (v1.1); PRD FR-02 and AC-53. `LEFT` or never-a-member recipients are unaffected. |
+| D-25 | An outcome other than `PRESERVE_SAVED` applies on the state the challenged change started from. The challenged change loses effect, and so does every later non-final change on the card whose command was valid only because the challenged change existed (for example a review start after a submission). The resolution change supersedes them; they stay in history. The card returns to the stage it had before the challenged change, unless the chosen outcome itself sets a stage. The preview lists every change that would lose effect, and an outcome that would supersede a final or already-resolved change is not offered. | Accepted (v1.2). Implements FR-30's impact confirmation: selecting an owner's due-date edit over a saved submission returns the card to In Progress, and the assignee resubmits. Uses the ERD's `CardChange.supersededByChangeId` and `SUPERSEDED` finality; no schema change. The effective completion instant follows Section 5.1. |
 
 PRD v1.1 incorporated the following reconciliation, which [PRD v1.2](prd.md) carries forward:
 
@@ -219,7 +222,7 @@ Ordinary card mutations are frozen during a case. Authorized comments remain ava
 
 An objection references its own challenged change, registration time, reason, requested outcome and immutable evidence references. New objections do not extend other deadlines. A preview includes the case revision and dependency revisions, permitted alternatives, and consequences for subsequent changes. Confirmation rechecks all of them in a short transaction; no database lock is held while a human reads or writes a reason.
 
-Preserve the saved result, select an eligible competing proposal, or grant the requested correction. Require a nonblank decision reason and explicit confirmation of downstream effects. Address all objections consistently before closing; do not overturn another already-final matter. A decision is final for its resolved matter and starts no new appeal window.
+Preserve the saved result, select an eligible competing proposal, or grant the requested correction. Selecting a proposal or granting a correction supersedes the challenged change and the later changes that depended on it (D-25); the preview names each one. Require a nonblank decision reason and explicit confirmation of downstream effects. Address all objections consistently before closing; do not overturn another already-final matter. A decision is final for its resolved matter and starts no new appeal window.
 
 Comments retain author-owned immutable versions and deletion markers. Independent additions both succeed without core-card conflicts. Contradictory edit/delete proposals on the same comment follow the genuine-conflict rules; owners have no general right to edit other authors' comments outside the bounded resolution mechanism. Manual disputes cannot target a comment. Evidence pins a retained version, not the latest rendered text.
 
@@ -691,7 +694,7 @@ Use explicit barriers or controlled dependencies to force an interleaving and in
 | V-03 | Contradictory and independent commands | Same-context approve/revise creates owner resolution; independent comments succeed; same-comment conflicts preserve evidence and target the saved comment change within its window; a resolved comment matter cannot be reopened; stale-but-compatible and newly forbidden actions are distinguished. |
 | V-04 | Duplicate/uncertain operations | Concurrent same-ID requests produce one outcome; payload mismatch is rejected; drop a response after confirmed commit and reconcile from another API process without duplicate history/notifications. |
 | V-05 | Deadline intake and closure | Hold the coordination gate across the deadline: transaction-start time must not confer timeliness. Test before/equal/after boundary, post-boundary commit of timely registration, rollback, duplicate retry and closure waiting for pending intake. |
-| V-06 | Handler and preview | Race claims; reject stale previews; preserve newly accepted objections; handler departure releases responsibility; final decisions cannot be reopened through another claimant or wording. |
+| V-06 | Handler and preview | Race claims; reject stale previews; preserve newly accepted objections; handler departure releases responsibility; final decisions cannot be reopened through another claimant or wording. Selecting an owner edit over a saved submission supersedes the submission and a dependent review start, returns the card to In Progress, keeps both changes in history, and the preview lists exactly those changes; an outcome that would supersede a final change is not offered (D-25). |
 | V-07 | Uploads and retention | Compete for the fifth slot; revoke access before finalization; retain required evidence beyond normal cleanup, including an objection registered in the last minute of the removal change's window and a case opened while cleanup is pending; prevent late-upload and old-object-version resurrection during purge. |
 | V-08 | Deletion and crash recovery | Interrupt after authorization, journal write, object deletion and database purge. Resume safely, retain minimal records only and never report completion early. Restore a backup containing a subsequently deleted card. |
 | V-09 | Security after restore | Old grants, password state, consumed invitations and operation/job records cannot silently revive access or replay harmful effects. Missing journal evidence keeps maintenance closed. A retried invitation email carries the same link; the job payload and logs contain no token. |
@@ -727,4 +730,4 @@ This mapping identifies coverage and remaining gates; it is not an acceptance si
 | OQ-11: realtime and recovery | 3.1, 4.6, 7.1, 8.2 | V-10–V-11, V-13; R-03, R-09 |
 | OQ-12: delivery, cost and learning evidence | 2, 3.1, 7, 9.2 | V-13–V-15; R-06, R-09–R-10; schedule/user research remain planning work |
 
-The [ERD v1.1](erd.md) refines the durable concepts in Section 4.1 and matches this revision, including D-20–D-24 and the retained-file rule. Significant trade-offs recorded here, such as READ COMMITTED with explicit locks, single-transaction command execution, and fail-closed restore, are candidates for formal ADRs.
+The [ERD v1.1](erd.md) refines the durable concepts in Section 4.1 and matches this revision, including D-20–D-24, the retained-file rule, and D-25, which uses existing ERD fields. Significant trade-offs recorded here, such as READ COMMITTED with explicit locks, single-transaction command execution, and fail-closed restore, are candidates for formal ADRs.
