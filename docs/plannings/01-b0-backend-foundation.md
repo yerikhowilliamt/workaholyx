@@ -1,7 +1,7 @@
 # Phase B0: Backend Foundation
 
 **Estimate:** 25–40 focused hours (about 1.5–2 weeks at 20 h/week)
-**Depends on:** approved PRD v1.2, System Design v1.1, ERD v1.1
+**Depends on:** approved PRD v1.2, System Design v1.2, ERD v1.1
 **Micro-tasks:** [01-b0-micro-tasks.md](01-b0-micro-tasks.md)
 
 ## 1. Task summary

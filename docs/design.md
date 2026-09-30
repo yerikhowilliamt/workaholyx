@@ -1,11 +1,13 @@
 # Design System: Workaholyx
 
-**Version:** 1.0
-**Date:** 2026-09-24
+**Version:** 1.1
+**Date:** 2026-09-30
 **Status:** Agreed baseline for frontend implementation.
-**Inputs:** PRD v1.2 (FR-11, FR-16, FR-25–FR-28, FR-38–FR-40, NFR-05), System Design (D-10, D-23, §4.6).
+**Inputs:** PRD v1.2 (FR-11, FR-16, FR-18, FR-22–FR-28, FR-30, FR-38–FR-40, NFR-05), System Design (D-10, D-23, §4.5, §4.6), ERD (`UserBoardPreference`, text limits).
 
 This document defines the visual tokens, the state vocabulary, and the component rules that every frontend micro-task must follow. It is a specification, not generated CSS. Section 8 maps the tokens to Tailwind and shadcn/ui.
+
+Version 1.1 follows the first mockup pass. It lets the desktop board scroll horizontally when the columns do not fit, disables the personal sort toggle while disconnected, fixes the phone sort labels, requires one generic sign-in failure message, settles two ambiguous rules (chip text colour, priority glyph bars), fixes the component sizes that 1.0 left open, and adds the components the board, card detail, dispute and administration screens need (§6.11–§6.19).
 
 ---
 
@@ -189,7 +191,7 @@ The workflow has five columns with review enabled and three without it (FR-16). 
 |---|---|
 | `< 768px` (phone) | **One column per screen.** A segmented switcher at the top shows each column name and its count. Every card has a "Move to…" menu, and every column has an order menu for Workspace Owners (FR-39, FR-40). Drag-and-drop is optional here and never the only path. |
 | `768–1279px` (tablet / small laptop) | Horizontal scroll with scroll-snap per column. Columns are 288px wide. |
-| `≥ 1280px` | All columns visible. Columns are 288–320px wide, and the card detail opens as a right-hand panel (480px) rather than a dialog. |
+| `≥ 1280px` | Columns are 288–320px wide, and the card detail opens as a right-hand panel (480px) rather than a dialog. All columns are visible when they fit; otherwise the board scrolls horizontally with scroll-snap per column, as on tablet. Five columns need 1568px including gaps and gutters, and 480px more while the detail panel is open. The panel never covers the board, and columns never shrink below 288px. |
 
 Touch targets: at least **44×44px** on phones and at least 24×24px everywhere (WCAG 2.2 SC 2.5.8).
 
@@ -231,7 +233,7 @@ At most **two** state chips show on a card preview, in priority order: case/conf
 | Milestone confirmed | FR-16, FR-29 | `state-success` icon only | Milestone toast (§6.8): "Approved · final on 1 Oct, 15:00 WIB". The card itself shows only Saved + the `state-info` non-final chip. |
 | Stale order rejected | FR-39 | `state-info` | Toast: "Order was updated by someone else. Showing the current order." |
 | Validation error | forms | `state-danger` | See Inputs, §6.3 |
-| Disconnected | FR-28 | `state-warning` | Full-width `ConnectionBanner` below the top bar: `wifi-off` + "Offline — changes are paused. Showing data from 14:32." All mutating controls are disabled. |
+| Disconnected | FR-28 | `state-warning` | Full-width `ConnectionBanner` below the top bar: `wifi-off` + "Offline — changes are paused. Showing data from 14:32." All mutating controls are disabled, including the personal sort toggle, which is stored on the server (ERD `UserBoardPreference`). Search and filters stay available over the loaded data. A change that was saving when the connection dropped shows Save uncertain. |
 | Resynchronising | FR-28 | `state-info` | Same banner: spinner + "Reconnected — updating…". Controls stay disabled until resync completes. |
 | Reconnected | FR-28 | `state-success` | Banner shows `check` + "Up to date" for 2s, then collapses. |
 | Client outdated | D-10 | `state-warning` | Persistent banner: "A new version is available. Save or copy your draft, then reload." with a Reload action. Drafts are preserved. |
@@ -242,7 +244,7 @@ Columns use `surface-column`, the `overline` column name (the customised label, 
 
 ### 5.4 Priority
 
-Priority is a monochrome three-bar glyph (12×12px, `radius-xs` bars) followed by the word on hover and in the detail view:
+Priority is a monochrome three-bar glyph (12×12px: three equal-height 3px bars with 1.5px gaps, `radius-xs`) followed by the word on hover and in the detail view. Unfilled bars are a 1px outline in the same colour:
 
 | Priority | Glyph | Color |
 |---|---|---|
@@ -269,7 +271,7 @@ All values reference the tokens above. The focus ring is identical everywhere: *
 
 - Sizes: `sm` 32px tall (padding x 12px), `md` 36px (padding x 16px), `lg` 44px (padding x 20px). **On phones every button renders at least 44px tall.**
 - Radius `radius-sm`. There are no shadows or gradients.
-- **At most one primary button per view region.** Confirming an irreversible action uses Destructive, never Primary.
+- **At most one primary button per view region.** Confirming an irreversible action uses Destructive, never Primary. This includes confirming a dispute decision, which is final for its matter (FR-30).
 - Loading: the label stays visible, and a 14px spinner replaces the leading icon. Width does not change.
 - Disabled controls that are disabled *because of a state* (offline, hold, outdated draft) show a tooltip, or a helper line on touch, naming that state.
 
@@ -287,7 +289,7 @@ All values reference the tokens above. The focus ring is identical everywhere: *
 | Pending move | Stays in its original column with a dashed `border-strong` outline and "Saving…" until confirmed (§5.2) |
 | Read-only (archived board, locked fields) | No hover elevation; cursor default |
 
-Avatars are monochrome initials (`surface-raised` fill, `border-subtle`, `text-secondary`). Colours are not generated per user.
+Avatars are monochrome initials (`surface-raised` fill, `border-subtle`, `text-secondary`): 20px with 11px / 600 initials on cards, 32px with 13px / 500 in the top bar and lists. Colours are not generated per user.
 
 ### 6.3 Inputs (text, textarea, select, date-time)
 
@@ -303,23 +305,25 @@ Avatars are monochrome initials (`surface-raised` fill, `border-subtle`, `text-s
 - Labels always sit **above** the field (`label`, `text-secondary`). Placeholder text is never used as a label.
 - Required transition text (work summary, revision reason, FR-16) is validated before submit. A whitespace-only value is invalid (OQ-09).
 - Deadline inputs show the workspace timezone as a fixed suffix (FR-38).
+- Textareas are at least 88px tall (120px for work summaries and decision reasons). Long text fields show a character counter in `caption`, `text-tertiary`, `tnum`, against the ERD limit, e.g. "0 / 5,000" for work summaries, revision and cancellation reasons, objections and decision reasons.
 
 ### 6.4 State chips and banners
 
-- **Chip:** 20px tall, `radius-xs`, state tint background, state fg icon (12px) and text (`caption`, 500). Used on card previews and lists.
-- **Banner:** full width of its container, state tint background, 1px top/bottom border in the state fg at 40% opacity, icon (16px) + `body` text in `text-primary` + an optional action button (Ghost). Used for card detail headers, the connection state, and board read-only mode.
+- **Chip:** 20px tall, `radius-xs`, state tint background, icon (12px) and text (`caption`, 500) both in the state fg. Used on card previews and lists.
+- **Banner:** full width of its container, state tint background, 1px top/bottom border in the state fg at 40% opacity, icon (16px) + `body` text in `text-primary` + an optional action button (Ghost). Minimum height 40px, padding `2` vertical and `4` horizontal. Used for card detail headers, the connection state, and board read-only mode.
 
 ### 6.5 Menus, popovers, dialogs, sheets
 
-- Menus and popovers use `surface-raised`, `elevation-2`, `radius-md`, padding `1`, with items 32px tall (44px on phone), `radius-sm`, and hover `surface-hover`.
+- Menus and popovers use `surface-raised`, `elevation-2`, `radius-md`, padding `1`, with items 32px tall (44px on phone), `radius-sm`, and hover `surface-hover`. Menus are at least 224px wide. A destructive menu item (for example "Remove from workspace…") uses `state-danger` text and icon.
 - The **"Move to…" menu** lists only transitions permitted for the current user (FR-16). A transition requiring text opens a dialog before anything is sent (FR-26).
 - Dialogs use `surface-raised`, `elevation-3`, `overlay-scrim`, `radius-md`, padding `6`, and a max width of 480px (560px for impact-preview confirmations).
-- On phones, dialogs become bottom sheets (full width, top corners `radius-md`, drag handle).
+- On phones, dialogs and popovers become bottom sheets (full width, top corners `radius-md`, a 32×4px `border-strong` drag handle). Buttons in a sheet stack full width at 44px, primary first.
 
 ### 6.6 Navigation and tabs
 
 - The top bar is 56px tall with `surface-canvas` and a bottom `border-subtle`. The product wordmark is set in Cormorant Garamond 600 at 24px, the single allowed exception to the ≥ 32px rule, because it is a fixed logotype rather than text.
-- Tabs and the phone column switcher are segmented controls. The active item uses an `accent-subtle` background with `text-primary`, and inactive items use `text-secondary`. There is no thick underline bar.
+- Tabs and the phone column switcher are segmented controls. The active item uses an `accent-subtle` background with `text-primary`, and inactive items use `text-secondary`. There is no thick underline bar. Items are 28px tall on desktop and 36px on phone; the phone column switcher scrolls horizontally.
+- The order toggle reads "Manual order" / "Sort by priority and deadline" on desktop and "Manual" / "By priority" on phones.
 
 ### 6.7 Notifications (FR-25)
 
@@ -329,7 +333,7 @@ Avatars are monochrome initials (`surface-raised` fill, `border-subtle`, `text-s
 
 ### 6.8 Toasts
 
-- Toasts appear bottom-right on desktop and at the top on phones. They use `surface-raised`, `elevation-2`, and `radius-md`, with the state icon in the state fg and the text in `text-primary`.
+- Toasts appear bottom-right on desktop and at the top on phones. They are 360px wide (full width on phones) and use `surface-raised`, `elevation-2`, and `radius-md`, with the state icon in the state fg and the text in `text-primary`.
 - A toast confirms or informs. It **never** replaces an inline state that must persist (hold, disconnected, uncertain save).
 
 **Milestone toast.** This toast acknowledges a positive outcome without implying finality (NFR-05). It follows these rules:
@@ -359,6 +363,63 @@ Avatars are monochrome initials (`surface-raised` fill, `border-subtle`, `text-s
 
 - Use lucide icons with **stroke width 1.5** (not the default 2), at 16px in the UI and 20px in the top bar and empty states. Icons take `currentColor`.
 - Icon-only buttons always have an `aria-label` and a tooltip.
+
+### 6.11 Tooltips
+
+- `surface-raised`, 1px `border-strong` (`border-subtle` in light), `radius-sm`, `elevation-2`, padding `1` vertical and `2` horizontal, `caption` text in `text-primary`.
+- Shown on hover and focus after the delay Radix uses, never as the only place a required instruction appears. On touch, a disabled control names its state in a helper line instead (§6.1).
+
+### 6.12 Checkboxes and radios
+
+- Native inputs, 16×16px, `accent-color: accent`, with a visible label to the right in `body`. The whole label row is the hit target: at least 32px tall on desktop and 44px on phone.
+- **Choice cards** (a radio per option, for example dispute outcomes): each option is a bordered row with a `title-sm` label and a `body` description in `text-secondary`, padding `3`, `radius-sm`, 1px `border-input`. The selected option uses a 1px `accent` border on `accent-subtle`. Group them in a `fieldset` with a visible `legend`.
+- Disabled: `border-subtle` and `text-disabled`, with the reason stated nearby ("Claim the case to decide").
+
+### 6.13 Tables and stacked rows
+
+- Tables sit on `surface-card` with a 1px `border-subtle` outline and `radius-md`. Header cells use `overline` in `text-tertiary` over a 1px `border-strong` rule; body cells have padding `3` vertical and `4` horizontal and a 1px `border-subtle` bottom rule. No zebra striping and no coloured header.
+- Row actions sit in the last column: at most one visible text button (for example Reactivate) plus an overflow menu (`ellipsis`, §6.5).
+- Below 768px each row becomes a stacked card (`surface-card`, `border-subtle`, `radius-md`, padding `3`), with the primary identity first, secondary facts in one wrapped line, and actions at 44px.
+- A state without a §5 meaning (for example a deactivated membership) is neutral text in `text-tertiary` with an icon, not a state hue.
+
+### 6.14 Progress bar
+
+- 4px tall, `radius-full`, track `border-subtle`, fill `text-secondary`. Progress is neither an interaction nor a state, so it uses neither champagne nor a state hue.
+- Always paired with a text status ("Uploading… 3.1 of 4.8 MB", `tnum`) and `role="progressbar"` with its value.
+
+### 6.15 Attachment rows
+
+- Each file is a row on `surface-column` with a 1px `border-subtle` outline, `radius-md`, padding `2` vertical and `3` horizontal: a 20px file-type icon in `text-secondary`, the filename in `body`, then size, uploader and upload time in `caption`, `text-tertiary`, `tnum` (FR-22). Actions are icon buttons: Download, and Delete only where the user may delete.
+- The section header shows the active count against the limit ("2 of 5").
+- Uploading: the row shows the progress bar (§6.14) and a Cancel upload button.
+- Rejected: the row takes a 1px `state-danger` border, a `circle-alert` icon and a `caption` reason in `state-danger` ("Not uploaded: 14.2 MB is over the 10 MB limit per file."), with a Dismiss button. It never looks like a stored file.
+- Locked (review, dispute, archived board): no upload or delete controls, and a `caption` line with a `lock` icon says why.
+
+### 6.16 Comments
+
+- Avatar (32px), author name in `title-sm`, the author's role on the card in `caption` where it helps, time in `caption`, `tnum`, then the body in `body-lg`.
+- Edited: a small ghost "edited" control after the time opens the version history (FR-23).
+- Deleted by the author: the body is replaced by a `trash-2` icon and "Deleted by the author · <time>" in `text-tertiary`, with a "View versions" control for readers who may see history. The marker must not suggest the content was erased.
+
+### 6.17 Activity history
+
+- A vertical timeline: a 1px `border-subtle` line joining 32px circular markers (`surface-card`, `border-subtle`) that hold the event icon. Dispute events use a `state-case` icon; other events use `text-secondary`.
+- Each entry states the actor in 600 weight, the action and its before → after values in `body`, and the time in `caption`, `tnum`. Summaries and reasons appear in a `surface-column` block under their entry.
+- Newest first.
+
+### 6.18 Dispute case
+
+- The case page shows each objection as its own `surface-card` section: the kind as a chip (`git-compare` "Conflicting change" or `scale` "Manual objection"), the saved or challenged change and any competing proposal as `surface-column` blocks with an `overline` tag, the change's own dispute window (`clock`, `caption`, `tnum`), the reason, expected outcome and evidence, then its outcome choice cards (§6.12).
+- Evidence references are neutral 1px `border-subtle` chips (`radius-sm`, `caption`, a 12px type icon) that name the pinned version or file.
+- The side panel (a stacked section on phones) shows status, handler with Claim or Transfer, the card, and the handler history.
+- Decision: a required reason with a counter (§6.3), a note that the decision is final and opens no new window, then "Review impact…". The impact confirmation is a 560px dialog (bottom sheet on phones) that lists the server's consequences per objection and confirms with Destructive (§6.1).
+- Until the case is claimed, choice cards are disabled and a primary "Claim case" is the only action.
+
+### 6.19 Form-level errors and sign in
+
+- An error that belongs to the whole form (not one field) sits above the form fields: `state-danger` tint, a 1px `state-danger` border at 40%, `radius-sm`, padding `3`, a `circle-alert` icon and `body` text in `text-primary`, announced with `role="alert"`.
+- A failed sign-in shows one message whether the email is unknown or the password is wrong: "Email or password is incorrect. Try again, or reset your password." The UI must not reveal whether an account exists.
+- The Google button uses Google's own sign-in button, not a Workaholyx recreation.
 
 ---
 

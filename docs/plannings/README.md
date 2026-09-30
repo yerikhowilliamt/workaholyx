@@ -1,7 +1,7 @@
 # Implementation Plan: Workaholyx
 
 **Date:** 2026-09-24
-**Baseline:** [PRD v1.2](../prd.md), [System Design v1.1](../system-design.md), [ERD v1.1](../erd.md), [ADRs](../adrs/README.md), [Design System](../design.md)
+**Baseline:** [PRD v1.2](../prd.md), [System Design v1.2](../system-design.md), [ERD v1.1](../erd.md), [ADRs](../adrs/README.md), [Design System](../design.md)
 **Status:** Draft. The phase breakdown is agreed; each phase plan is refined into micro-tasks before that phase starts.
 **Revised:** 2026-09-24, after the planning review: deployment track added (§1, §3); per-path coverage and designed-state checks added to the gate rules (§4, rules 6–7); phase-staged schema (§7); requirement entries that span phases split into parts (§2).
 
