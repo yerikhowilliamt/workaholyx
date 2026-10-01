@@ -19,7 +19,7 @@ You are implementing the Workaholyx project, one planned micro-task at a time.
 ## Task
 Phase: {{PHASE}}                      (e.g. B0 — Backend Foundation)
 Task(s): {{TASK_IDS}}                 (e.g. B0.1, or B0.1–B0.3 up to the handoff point)
-Micro-task plan: docs/plannings/{{MICRO_TASK_FILE}}   (e.g. 01-b0-micro-tasks.md)
+Micro-task plan: docs/plannings/micro-tasks/{{MICRO_TASK_FILE}}   (e.g. 01-b0-micro-tasks.md)
 Phase plan: docs/plannings/{{PHASE_PLAN_FILE}}        (e.g. 01-b0-backend-foundation.md)
 
 ## Read first
@@ -133,7 +133,7 @@ Read docs/plannings/README.md, docs/plannings/{{PHASE_PLAN_FILE}}, the closing l
 previous phase in docs/logs/tasks/, AGENTS.md, docs/guide.md, and the PRD / System Design /
 ERD / ADR sections that the phase plan references.
 
-Follow the format of docs/plannings/01-b0-micro-tasks.md exactly: task IDs {{PHASE}}.N,
+Follow the format of docs/plannings/micro-tasks/01-b0-micro-tasks.md exactly: task IDs {{PHASE}}.N,
 one vertical slice per task (one command or endpoint top to bottom with its tests), and for
 every task: Scope, Depends on, Do NOT touch, Acceptance criteria, Notes. List handoff points
 at the end. If the phase plan's milestones exist, group tasks by milestone.
@@ -142,7 +142,7 @@ In Scope, name every schema object staged to or from another phase
 In Notes, list every package the task adds under "Approval gate" (AGENTS.md gate 1). Never
 call a package "expected": AGENTS.md exempts expected packages from approval.
 
-Save it as docs/plannings/{{NN}}-{{phase-lowercase}}-micro-tasks.md. Do not write code.
+Save it as docs/plannings/micro-tasks/{{NN}}-{{phase-lowercase}}-micro-tasks.md. Do not write code.
 If the phase plan is ambiguous in a way that changes the task list, ask me before writing.
 Report back in Indonesian with the task count and anything you had to assume.
 ```
@@ -154,7 +154,7 @@ Report back in Indonesian with the task count and anything you had to assume.
 ```text
 Phase: B0 — Backend Foundation
 Task(s): B0.1
-Micro-task plan: docs/plannings/01-b0-micro-tasks.md
+Micro-task plan: docs/plannings/micro-tasks/01-b0-micro-tasks.md
 Phase plan: docs/plannings/01-b0-backend-foundation.md
 Doc sections: none beyond the plans
 Commit instruction: (leave empty)

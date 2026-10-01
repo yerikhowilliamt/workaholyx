@@ -18,7 +18,7 @@ In scope:
 - Registration, email verification, login, logout, password reset, password change (revokes other sessions), adding a password to a Google-first account, explicit Google linking.
 - Server-side sessions (verifier stored, rotation, idle 7 days / absolute 30 days), CSRF protection, origin allow-list.
 - Organization creation, metadata edits, workspace creation (pending until the first owner accepts), workspace metadata, timezone (D-18), review policy toggle before first use, status labels.
-- Invitations: create (duplicate returns existing, D-19), resend, cancel, accept, expiry; promotion in place (D-20); readmission rule (D-24); organization membership created by workspace invitation (D-15).
+- Invitations: create (duplicate returns existing, D-19), resend, cancel, accept, lazy expiry (a pending row past its expiry is marked `EXPIRED` under the organization lock when touched; the ERD has no expiry job type); promotion in place (D-20); readmission rule (D-24); organization membership created by workspace invitation (D-15).
 - Membership removal, deactivation, reactivation, voluntary departure, organization cascade, last-active-owner guard across every affected scope.
 - Reviewer eligibility grant and revoke.
 - Central authorization policy module (D-01) evaluated on fresh database context.
@@ -56,7 +56,7 @@ New modules: Identity, Organization and membership, Workspace (governance part),
 5. Governance schema and constraints (partial uniques, composite FKs, promotion-only trigger).
 6. Authorization policy module and the organization-access guard helper.
 7. Organization create and metadata; workspace create (pending), metadata, timezone, review policy, labels.
-8. Invitations: create, duplicate, resend, cancel, accept (including D-15, D-20, D-24), expiry job.
+8. Invitations: create, duplicate, resend, cancel, accept (including D-15, D-20, D-24), lazy expiry marking (no expiry job: the ERD `JobType` has no such value).
 9. Membership removal, deactivation, reactivation, departure, organization cascade, last-owner guard.
 10. Reviewer eligibility.
 11. `SecurityEventPublisher` calls at every access-reducing event.

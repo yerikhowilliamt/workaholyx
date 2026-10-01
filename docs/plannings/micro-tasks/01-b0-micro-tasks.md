@@ -2,7 +2,7 @@
 
 ## 1. Scope
 
-This plan breaks down [Phase B0](01-b0-backend-foundation.md) of the [implementation plan](README.md). Scope is **backend-only**: repository, tooling, local infrastructure, persistence layer, test harness, observability baseline, CI and developer documentation. No business feature and no frontend code.
+This plan breaks down [Phase B0](../01-b0-backend-foundation.md) of the [implementation plan](../README.md). Scope is **backend-only**: repository, tooling, local infrastructure, persistence layer, test harness, observability baseline, CI and developer documentation. No business feature and no frontend code.
 
 Task IDs use the `B0.N` form so they are not confused with phase names (B1, B2, …).
 
@@ -59,7 +59,7 @@ Two rules apply to every task below:
 - **Depends on:** B0.4 passed.
 - **Do NOT touch:** any ERD entity (B1 onward).
 - **Acceptance criteria:** `pnpm migrate` applies migrations to a clean database; a migration containing raw SQL applies and is reversible by re-creating the database; unit tests for UUIDv7 ordering and time extraction pass.
-- **Notes:** Document in the migration folder README which objects must be raw SQL (ERD §5.2), how later generated migrations are kept from touching them (the result of B0.4 capability 7), and the phase-staged schema rule ([README §7](README.md)). **Approval gate:** a UUIDv7 library, and Prisma if B0.4 did not already cover it.
+- **Notes:** Document in the migration folder README which objects must be raw SQL (ERD §5.2), how later generated migrations are kept from touching them (the result of B0.4 capability 7), and the phase-staged schema rule ([README §7](../README.md)). **Approval gate:** a UUIDv7 library, and Prisma if B0.4 did not already cover it.
 
 ### [B0.6] Integration test database per Jest worker
 
@@ -133,4 +133,4 @@ Write a task handoff entry in `docs/logs/tasks/` at these points before continui
 - After B0.4 (spike result; mandatory because it is a stop point).
 - After B0.8 (persistence and test foundation complete).
 - After B0.11 (cross-cutting pieces complete).
-- After B0.13 (phase closed; include actual hours spent to recalibrate the next estimates). The next work is DT1 of the [deployment track](12-dt-deployment-track.md), then B1.
+- After B0.13 (phase closed; include actual hours spent to recalibrate the next estimates). The next work is DT1 of the [deployment track](../12-dt-deployment-track.md), then B1.
