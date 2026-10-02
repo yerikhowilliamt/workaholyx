@@ -22,14 +22,14 @@ A consequence: V-11 (client cache and drafts), V-12 (phone parity), the browser-
 
 | # | Phase | Plan | Main verification (System Design §9.2) | Estimate (focused hours) |
 | --- | --- | --- | --- | ---: |
-| B0 | Backend foundation | [01-b0-backend-foundation.md](01-b0-backend-foundation.md) · [micro-tasks](01-b0-micro-tasks.md) | CI green; concurrency harness proven | 25–40 |
+| B0 | Backend foundation | [01-b0-backend-foundation.md](01-b0-backend-foundation.md) · [micro-tasks](micro-tasks/01-b0-micro-tasks.md) | CI green; concurrency harness proven | 25–40 |
 | DT | Deployment track (after B0, alongside B1–BG) | [12-dt-deployment-track.md](12-dt-deployment-track.md) | ARM image and memory on the real host; external alarm delivery; rollback rehearsal | 35–50 |
-| B1 | Identity, governance and jobs | [02-b1-identity-governance.md](02-b1-identity-governance.md) | V-01, V-09 (token/email part) | 90–130 |
-| B2 | Kanban core | [03-b2-kanban-core.md](03-b2-kanban-core.md) | V-02, V-04, V-17, V-07 (upload part), V-12 (API part) | 130–180 |
-| B3 | Realtime | [04-b3-realtime.md](04-b3-realtime.md) | V-10 | 50–70 |
-| B4 | Conflicts, disputes, deletion request, archive | [05-b4-conflicts-disputes.md](05-b4-conflicts-disputes.md) | V-03, V-05, V-06, V-16 | 110–160 |
-| B5 | Retention, purge, backup and restore | [06-b5-retention-backup-restore.md](06-b5-retention-backup-restore.md) | V-07, V-08, V-09, V-16 (restore part) | 60–90 |
-| BG | Backend gate | [07-bg-backend-gate.md](07-bg-backend-gate.md) | Full regression, V-13 (API), V-15 | 30–50 |
+| B1 | Identity, governance and jobs | [02-b1-identity-governance.md](02-b1-identity-governance.md) · [micro-tasks](micro-tasks/02-b1-micro-tasks.md) | V-01, V-09 (token/email part) | 90–130 |
+| B2 | Kanban core | [03-b2-kanban-core.md](03-b2-kanban-core.md) · [micro-tasks](micro-tasks/03-b2-micro-tasks.md) | V-02, V-04, V-17, V-07 (upload part), V-12 (API part) | 130–180 |
+| B3 | Realtime | [04-b3-realtime.md](04-b3-realtime.md) · [micro-tasks](micro-tasks/04-b3-micro-tasks.md) | V-10 | 50–70 |
+| B4 | Conflicts, disputes, deletion request, archive | [05-b4-conflicts-disputes.md](05-b4-conflicts-disputes.md) · [micro-tasks](micro-tasks/05-b4-micro-tasks.md) | V-03, V-05, V-06, V-16 | 110–160 |
+| B5 | Retention, purge, backup and restore | [06-b5-retention-backup-restore.md](06-b5-retention-backup-restore.md) · [micro-tasks](micro-tasks/06-b5-micro-tasks.md) | V-07, V-08, V-09, V-16 (restore part) | 60–90 |
+| BG | Backend gate | [07-bg-backend-gate.md](07-bg-backend-gate.md) · [micro-tasks](micro-tasks/07-bg-micro-tasks.md) | Full regression, V-13 (API), V-15 | 30–50 |
 | F1 | Frontend foundation | [08-f1-frontend-foundation.md](08-f1-frontend-foundation.md) | Auth flows, operation-state client | 50–70 |
 | F2 | Governance and board UI | [09-f2-governance-board-ui.md](09-f2-governance-board-ui.md) | Component and flow tests | 100–140 |
 | F3 | Realtime and dispute UI | [10-f3-realtime-dispute-ui.md](10-f3-realtime-dispute-ui.md) | V-11 (component level) | 80–120 |
