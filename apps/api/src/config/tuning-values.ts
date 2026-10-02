@@ -34,6 +34,46 @@ export interface TuningValues {
     readonly greetingTimeoutMs: number;
     readonly socketTimeoutMs: number;
   };
+  /**
+   * Argon2id parameters for new password hashes (B1.5). System Design §8.1 asks
+   * for parameters "benchmarked against host capacity and current OWASP password
+   * guidance" and §6.2 has no row for them, so they are a tuning value. The OWASP
+   * Password Storage minimums are the floor (the hasher's unit test enforces it);
+   * the benchmark behind this set is in the B1.5 handoff. Each stored hash carries
+   * its own parameters (ERD §2.1), so changing this set never breaks old hashes:
+   * `needsRehash` reports them for an upgrade at the next sign-in.
+   */
+  readonly passwordHashing: {
+    /** Bumped whenever the set below changes, for the handoff trail. */
+    readonly parameterSetVersion: number;
+    readonly memoryKiB: number;
+    readonly timeCost: number;
+    readonly parallelism: number;
+    readonly hashLengthBytes: number;
+    readonly saltLengthBytes: number;
+    /**
+     * A stored hash whose parameters exceed these is refused by `verify` without
+     * being computed, so a corrupted row cannot make one sign-in allocate
+     * gigabytes on a 2 GiB host (System Design §7.1).
+     */
+    readonly verifyCeiling: {
+      readonly memoryKiB: number;
+      readonly timeCost: number;
+      readonly parallelism: number;
+    };
+  };
+  /**
+   * Password length bounds, in Unicode code points after NFKC normalization. PRD
+   * FR-01 leaves them open; proposed in B1.5 and applied by the B1.6 request
+   * schemas. Minimum 15 because Workaholyx passwords are a single factor (OWASP
+   * Authentication Cheat Sheet / NIST SP 800-63B); maximum 128 (at least 64 for
+   * passphrases, bounded so a request cannot submit megabytes to the hasher).
+   * No composition rules, no trimming, no truncation.
+   */
+  readonly password: {
+    readonly minLength: number;
+    readonly maxLength: number;
+  };
 }
 
 export const TUNING_VALUES_V1: TuningValues = Object.freeze({
@@ -50,5 +90,19 @@ export const TUNING_VALUES_V1: TuningValues = Object.freeze({
     connectionTimeoutMs: 10 * SECOND_MS,
     greetingTimeoutMs: 10 * SECOND_MS,
     socketTimeoutMs: 60 * SECOND_MS,
+  }),
+  passwordHashing: Object.freeze({
+    parameterSetVersion: 1,
+    // 19 MiB, 3 passes, 1 lane: one pass above the OWASP "m=19456, t=2, p=1" row.
+    memoryKiB: 19456,
+    timeCost: 3,
+    parallelism: 1,
+    hashLengthBytes: 32,
+    saltLengthBytes: 16,
+    verifyCeiling: Object.freeze({ memoryKiB: 262144, timeCost: 10, parallelism: 4 }),
+  }),
+  password: Object.freeze({
+    minLength: 15,
+    maxLength: 128,
   }),
 });

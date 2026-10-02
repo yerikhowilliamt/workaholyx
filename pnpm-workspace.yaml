@@ -3,11 +3,14 @@ packages:
   - packages/*
 
 # Install scripts stay disabled; these packages ship prebuilt native binaries.
+# argon2 (B1.5) carries its linux-x64/arm64 glibc binaries inside its own package
+# (`prebuilds/`, loaded by node-gyp-build), so its compile-on-install script is not needed.
 # Prisma's install scripts download the schema-engine binary (approved in B0.4,
 # used by apps/api since B0.5).
 allowBuilds:
   '@parcel/watcher': false
   unrs-resolver: false
+  argon2: false
   '@prisma/engines': true
   prisma: true
 
