@@ -57,6 +57,8 @@ Each phase creates only the ERD objects it uses, exactly as the ERD specifies th
 
 ## Current migrations
 
-| Migration                         | Contents                                                                                                                  |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `20260925073705_harness_counters` | `harness_counters`, a B0 test-harness table (B0.5 Scope, not an ERD entity). Raw: `CHECK harness_counters_name_nonblank`. |
+| Migration                         | Contents                                                                                                                                                                                                                                                            |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `20260925073705_harness_counters` | `harness_counters`, a B0 test-harness table (B0.5 Scope, not an ERD entity). Raw: `CHECK harness_counters_name_nonblank`.                                                                                                                                           |
+| `20261002154728_identity_schema`  | ERD §2.1 identity (B1.1): enum `auth_token_purpose`; `users`, `password_credentials`, `google_identities`, `auth_tokens`, `sessions`; FKs `ON DELETE RESTRICT`. Raw: `CREATE EXTENSION citext` (first statement), `CHECK users_name_nonblank`, `users_name_length`. |
+| `20261002154936_jobs`             | ERD §2.7 jobs (B1.2): enums `job_type`, `job_status` (all values); `jobs` with UNIQUE `idempotency_key`. Raw: partial index `jobs_run_after_due_idx` (Q-14; the claim query repeats its predicate) and expression index `jobs_payload_card_id_idx` (Q-15).          |

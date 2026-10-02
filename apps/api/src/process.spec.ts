@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from '@jest/globals';
 
+import { testEnvironmentVariables } from './testing/environment.js';
+
 // Runs the built entrypoints (`pnpm test` builds first) as real processes.
 const DIST = fileURLToPath(new URL('../dist/', import.meta.url));
 const FAKE_DATABASE_URL = 'postgres://fake_user:fake_password@127.0.0.1:5432/fake_db';
@@ -23,6 +25,7 @@ const VALID_ENV = {
   DATABASE_URL: FAKE_DATABASE_URL,
   S3_BUCKET_ATTACHMENTS: FAKE_S3_BUCKET,
   WORKER_READINESS_FILE: join(tmpdir(), `workaholyx-process-spec-${String(process.pid)}.json`),
+  ...testEnvironmentVariables(),
 };
 
 function start(entry: string, env: NodeJS.ProcessEnv): Run {

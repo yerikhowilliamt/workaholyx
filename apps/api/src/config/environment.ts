@@ -20,6 +20,30 @@ export interface Environment {
   readonly storage: StorageEnvironment;
   /** File the worker keeps up to date for its container healthcheck (B0.11). */
   readonly workerReadinessFile: string;
+  /**
+   * The emailed-token derivation keys K[v] (System Design §6.2, D-21). Only the
+   * API and the worker have them; never logged (the key name contains "token",
+   * so redaction covers it) and never placed in a job payload.
+   */
+  readonly authTokenKeys: AuthTokenKeySet;
+  /** Public origin of the web app, without a trailing slash; links in emails start with it. */
+  readonly appBaseUrl: string;
+  /** Outgoing email over SMTP (Mailpit locally; the production provider is chosen in FV). */
+  readonly mail: MailEnvironment;
+}
+
+export interface AuthTokenKeySet {
+  /** The version new tokens are derived with; always present in `keys`. */
+  readonly currentVersion: number;
+  /** Every version still accepted: old versions stay until their tokens expire. */
+  readonly keys: ReadonlyMap<number, Buffer>;
+}
+
+export interface MailEnvironment {
+  readonly smtpHost: string;
+  readonly smtpPort: number;
+  /** Sender address. */
+  readonly from: string;
 }
 
 export interface StorageEnvironment {
@@ -73,6 +97,111 @@ function isHttpUrl(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** A key must carry at least the HMAC-SHA256 output size of entropy. */
+export const MIN_TOKEN_KEY_BYTES = 32;
+const MAX_TOKEN_KEY_VERSION = 32_767; // auth_tokens.token_key_version is smallint
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
+const EMAIL_ADDRESS = /^[^\s@<>",]+@[^\s@<>",]+\.[^\s@<>",]+$/;
+
+function parseKeyVersion(text: string): number | undefined {
+  if (!/^[0-9]{1,5}$/.test(text)) return undefined;
+  const version = Number(text);
+  return version >= 1 && version <= MAX_TOKEN_KEY_VERSION ? version : undefined;
+}
+
+/**
+ * AUTH_TOKEN_KEYS is `<version>:<base64url key>` entries separated by commas.
+ * Problems name the variable and the entry position or version, never key
+ * material.
+ */
+function parseTokenKeys(env: NodeJS.ProcessEnv, problems: string[]): AuthTokenKeySet | undefined {
+  const rawKeys = readOptional(env, 'AUTH_TOKEN_KEYS');
+  const rawCurrent = readOptional(env, 'AUTH_TOKEN_CURRENT_KEY_VERSION');
+  const before = problems.length;
+  const keys = new Map<number, Buffer>();
+  if (rawKeys === undefined) {
+    problems.push(
+      'AUTH_TOKEN_KEYS is required (comma-separated <version>:<base64url key> entries)',
+    );
+  } else {
+    rawKeys.split(',').forEach((entry, index) => {
+      const position = String(index + 1);
+      const separator = entry.indexOf(':');
+      const version = separator > 0 ? parseKeyVersion(entry.slice(0, separator).trim()) : undefined;
+      const encoded = separator > 0 ? entry.slice(separator + 1).trim() : '';
+      if (version === undefined) {
+        problems.push(
+          `AUTH_TOKEN_KEYS entry ${position} must start with a version from 1 to ${String(MAX_TOKEN_KEY_VERSION)} and a colon`,
+        );
+      } else if (!BASE64URL.test(encoded)) {
+        problems.push(`AUTH_TOKEN_KEYS version ${String(version)} must be base64url-encoded`);
+      } else if (Buffer.from(encoded, 'base64url').length < MIN_TOKEN_KEY_BYTES) {
+        problems.push(
+          `AUTH_TOKEN_KEYS version ${String(version)} must decode to at least ${String(MIN_TOKEN_KEY_BYTES)} bytes`,
+        );
+      } else if (keys.has(version)) {
+        problems.push(`AUTH_TOKEN_KEYS lists version ${String(version)} more than once`);
+      } else {
+        keys.set(version, Buffer.from(encoded, 'base64url'));
+      }
+    });
+  }
+  const currentVersion = rawCurrent === undefined ? undefined : parseKeyVersion(rawCurrent);
+  if (rawCurrent === undefined) {
+    problems.push('AUTH_TOKEN_CURRENT_KEY_VERSION is required (the version new tokens use)');
+  } else if (currentVersion === undefined) {
+    problems.push(
+      `AUTH_TOKEN_CURRENT_KEY_VERSION must be an integer from 1 to ${String(MAX_TOKEN_KEY_VERSION)}`,
+    );
+  } else if (rawKeys !== undefined && !keys.has(currentVersion)) {
+    problems.push(
+      `AUTH_TOKEN_CURRENT_KEY_VERSION ${String(currentVersion)} has no valid key in AUTH_TOKEN_KEYS`,
+    );
+  }
+  if (problems.length > before || currentVersion === undefined) return undefined;
+  return { currentVersion, keys };
+}
+
+function parseAppBaseUrl(env: NodeJS.ProcessEnv, problems: string[]): string | undefined {
+  const raw = readOptional(env, 'APP_BASE_URL');
+  if (raw === undefined) {
+    problems.push('APP_BASE_URL is required (the public origin used in email links)');
+    return undefined;
+  }
+  // The value itself is not echoed: a URL may carry credentials.
+  if (!isHttpUrl(raw)) {
+    problems.push('APP_BASE_URL must be an http:// or https:// URL');
+    return undefined;
+  }
+  const url = new URL(raw);
+  if (url.search !== '' || url.hash !== '' || url.username !== '' || url.password !== '') {
+    problems.push('APP_BASE_URL must not contain credentials, a query or a fragment');
+    return undefined;
+  }
+  return url.toString().replace(/\/+$/, '');
+}
+
+function parseMail(env: NodeJS.ProcessEnv, problems: string[]): MailEnvironment | undefined {
+  const before = problems.length;
+  const smtpHost = readOptional(env, 'SMTP_HOST');
+  if (smtpHost === undefined) problems.push('SMTP_HOST is required');
+  const rawPort = readOptional(env, 'SMTP_PORT');
+  const smtpPort = rawPort === undefined ? Number.NaN : Number(rawPort);
+  if (rawPort === undefined) {
+    problems.push('SMTP_PORT is required');
+  } else if (!Number.isInteger(smtpPort) || smtpPort < 1 || smtpPort > 65_535) {
+    problems.push(`SMTP_PORT must be an integer between 1 and 65535, got "${rawPort}"`);
+  }
+  const from = readOptional(env, 'MAIL_FROM');
+  if (from === undefined) {
+    problems.push('MAIL_FROM is required (the sender address)');
+  } else if (!EMAIL_ADDRESS.test(from)) {
+    problems.push('MAIL_FROM must be a plain email address');
+  }
+  if (problems.length > before || smtpHost === undefined || from === undefined) return undefined;
+  return { smtpHost, smtpPort, from };
 }
 
 function readOptional(env: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -140,13 +269,19 @@ export function loadEnvironment(env: NodeJS.ProcessEnv): Environment {
   }
 
   const workerReadinessFile = workerReadinessFileFrom(env);
+  const authTokenKeys = parseTokenKeys(env, problems);
+  const appBaseUrl = parseAppBaseUrl(env, problems);
+  const mail = parseMail(env, problems);
 
   if (
     problems.length > 0 ||
     databaseUrl === undefined ||
     bucket === undefined ||
     forcePathStyle === undefined ||
-    !isLogLevel(logLevel)
+    !isLogLevel(logLevel) ||
+    authTokenKeys === undefined ||
+    appBaseUrl === undefined ||
+    mail === undefined
   ) {
     throw new EnvironmentValidationError(problems);
   }
@@ -168,5 +303,8 @@ export function loadEnvironment(env: NodeJS.ProcessEnv): Environment {
           : { accessKeyId, secretAccessKey },
     },
     workerReadinessFile,
+    authTokenKeys,
+    appBaseUrl,
+    mail,
   };
 }

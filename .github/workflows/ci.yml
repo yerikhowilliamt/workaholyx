@@ -72,13 +72,14 @@ jobs:
         run: pnpm test
 
       # `up --wait` on all services exits 1 because the one-shot minio-init exits by
-      # design, so wait for the two long-running services and run the bootstrap after.
+      # design, so wait for the long-running services and run the bootstrap after.
+      # Mailpit is the SMTP server of the integration tests (B1.4).
       # The two settings are asserted, not only printed: the Scope requires PostgreSQL
-      # configured like Compose, and no test depends on `track_commit_timestamp` yet.
-      - name: Start PostgreSQL and MinIO
+      # configured like Compose (the commit-timestamp integration test also needs the first).
+      - name: Start PostgreSQL, MinIO and Mailpit
         run: |
           set -eu
-          docker compose up -d --wait postgres minio
+          docker compose up -d --wait postgres minio mailpit
           docker compose run --rm minio-init
           for setting in "track_commit_timestamp=on" "TimeZone=UTC"; do
             name=${setting%%=*}
@@ -162,7 +163,7 @@ jobs:
           done
 
           cp .env.example .env
-          docker compose up -d --wait postgres minio
+          docker compose up -d --wait postgres minio mailpit
           docker compose run --rm minio-init
           docker run -d --name api --network host --env-file .env.example "$IMAGE"
 

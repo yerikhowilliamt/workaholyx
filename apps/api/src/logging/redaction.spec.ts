@@ -17,6 +17,9 @@ function sensitiveObject(): Record<string, unknown> {
     session_token: `${SENTINEL}-session-token`,
     refreshToken: `${SENTINEL}-refresh-token`,
     clientSecret: `${SENTINEL}-client-secret`,
+    // The emailed-token key set (B1.4): the variable and the Environment field.
+    AUTH_TOKEN_KEYS: `1:${SENTINEL}-token-key`,
+    authTokenKeys: { currentVersion: 1, keys: [[1, `${SENTINEL}-token-key-in-config`]] },
     headers: {
       Authorization: `Bearer ${SENTINEL}-authorization`,
       'proxy-authorization': `Basic ${SENTINEL}-proxy-authorization`,
@@ -189,6 +192,8 @@ describe('log redaction', () => {
     ['reason', true],
     ['cancellationReason', true],
     ['rawHeaders', true],
+    ['AUTH_TOKEN_KEYS', true],
+    ['authTokenKeys', true],
     ['requestId', false],
     ['cardId', false],
     ['statusCode', false],

@@ -1,10 +1,15 @@
 import { describe, expect, it } from '@jest/globals';
 
+import { testEnvironmentVariables } from '../testing/environment.js';
 import { EnvironmentValidationError, loadEnvironment } from './environment.js';
 
 const FAKE_DATABASE_URL = 'postgres://fake_user:fake_password@127.0.0.1:5432/fake_db';
 // The variables every valid environment needs.
-const REQUIRED = { DATABASE_URL: FAKE_DATABASE_URL, S3_BUCKET_ATTACHMENTS: 'fake-bucket' };
+const REQUIRED = {
+  DATABASE_URL: FAKE_DATABASE_URL,
+  S3_BUCKET_ATTACHMENTS: 'fake-bucket',
+  ...testEnvironmentVariables(),
+};
 
 function problemsOf(env: NodeJS.ProcessEnv): readonly string[] {
   try {
@@ -32,6 +37,9 @@ describe('loadEnvironment', () => {
         credentials: undefined,
       },
       workerReadinessFile: expect.stringContaining('workaholyx-worker-readiness.json'),
+      authTokenKeys: { currentVersion: 1, keys: expect.any(Map) },
+      appBaseUrl: 'https://app.workaholyx.test',
+      mail: { smtpHost: '127.0.0.1', smtpPort: 1025, from: 'no-reply@workaholyx.test' },
     });
   });
 
@@ -57,7 +65,7 @@ describe('loadEnvironment', () => {
     expect(() => loadEnvironment({})).toThrow(
       /Invalid environment configuration:\n {2}- DATABASE_URL is required/,
     );
-    expect(problemsOf({ S3_BUCKET_ATTACHMENTS: 'fake-bucket', DATABASE_URL: '   ' })).toEqual([
+    expect(problemsOf({ ...REQUIRED, DATABASE_URL: '   ' })).toEqual([
       'DATABASE_URL is required (a postgres:// or postgresql:// connection URL)',
     ]);
   });
@@ -69,7 +77,7 @@ describe('loadEnvironment', () => {
   });
 
   it('reports every problem at once', () => {
-    expect(problemsOf({ S3_BUCKET_ATTACHMENTS: 'fake-bucket', API_PORT: 'abc' })).toEqual([
+    expect(problemsOf({ ...REQUIRED, DATABASE_URL: undefined, API_PORT: 'abc' })).toEqual([
       'DATABASE_URL is required (a postgres:// or postgresql:// connection URL)',
       'API_PORT must be an integer between 0 and 65535, got "abc"',
     ]);
@@ -91,7 +99,7 @@ describe('loadEnvironment', () => {
 
   describe('storage and worker readiness settings', () => {
     it('requires the attachments bucket', () => {
-      expect(problemsOf({ DATABASE_URL: FAKE_DATABASE_URL })).toEqual([
+      expect(problemsOf({ ...REQUIRED, S3_BUCKET_ATTACHMENTS: undefined })).toEqual([
         'S3_BUCKET_ATTACHMENTS is required (the attachments bucket name)',
       ]);
     });
@@ -141,6 +149,120 @@ describe('loadEnvironment', () => {
         'S3_FORCE_PATH_STYLE must be true or false, got "yes"',
       ]);
       expect(problems.join()).not.toContain('fake_secret_key');
+    });
+  });
+
+  describe('emailed-token keys (System Design §6.2, D-21)', () => {
+    const KEY_1 = 'ZmFrZS10ZXN0LW9ubHkta2V5LW5vdC1hLXNlY3JldC0x';
+    const KEY_2 = 'ZmFrZS10ZXN0LW9ubHkta2V5LW5vdC1hLXNlY3JldC0y';
+    const SHORT_KEY = 'c2hvcnQta2V5'; // "short-key", 9 bytes
+
+    it('loads every version and the current one', () => {
+      const { authTokenKeys } = loadEnvironment({
+        ...REQUIRED,
+        AUTH_TOKEN_KEYS: `1:${KEY_1}, 2:${KEY_2}`,
+        AUTH_TOKEN_CURRENT_KEY_VERSION: '2',
+      });
+
+      expect(authTokenKeys.currentVersion).toBe(2);
+      expect([...authTokenKeys.keys.keys()]).toEqual([1, 2]);
+      expect(authTokenKeys.keys.get(1)).toEqual(Buffer.from(KEY_1, 'base64url'));
+      expect(authTokenKeys.keys.get(2)).toEqual(Buffer.from(KEY_2, 'base64url'));
+    });
+
+    it('fails at startup when the key set or the current version is missing', () => {
+      expect(
+        problemsOf({
+          ...REQUIRED,
+          AUTH_TOKEN_KEYS: undefined,
+          AUTH_TOKEN_CURRENT_KEY_VERSION: undefined,
+        }),
+      ).toEqual([
+        'AUTH_TOKEN_KEYS is required (comma-separated <version>:<base64url key> entries)',
+        'AUTH_TOKEN_CURRENT_KEY_VERSION is required (the version new tokens use)',
+      ]);
+    });
+
+    it('fails at startup when the current version has no key', () => {
+      expect(problemsOf({ ...REQUIRED, AUTH_TOKEN_CURRENT_KEY_VERSION: '2' })).toEqual([
+        'AUTH_TOKEN_CURRENT_KEY_VERSION 2 has no valid key in AUTH_TOKEN_KEYS',
+      ]);
+      // The current key is present but too short: still no valid current key.
+      expect(problemsOf({ ...REQUIRED, AUTH_TOKEN_KEYS: `1:${SHORT_KEY}` })).toEqual([
+        'AUTH_TOKEN_KEYS version 1 must decode to at least 32 bytes',
+        'AUTH_TOKEN_CURRENT_KEY_VERSION 1 has no valid key in AUTH_TOKEN_KEYS',
+      ]);
+    });
+
+    it('rejects malformed entries without echoing key material', () => {
+      const problems = problemsOf({
+        ...REQUIRED,
+        AUTH_TOKEN_KEYS: `1:${KEY_1},${KEY_2},0:${KEY_2},3:not+base64url/${KEY_2},1:${KEY_2}`,
+      });
+
+      expect(problems).toEqual([
+        'AUTH_TOKEN_KEYS entry 2 must start with a version from 1 to 32767 and a colon',
+        'AUTH_TOKEN_KEYS entry 3 must start with a version from 1 to 32767 and a colon',
+        'AUTH_TOKEN_KEYS version 3 must be base64url-encoded',
+        'AUTH_TOKEN_KEYS lists version 1 more than once',
+      ]);
+      for (const secret of [KEY_1, KEY_2, 'not+base64url']) {
+        expect(problems.join()).not.toContain(secret);
+      }
+    });
+
+    it('rejects a current version outside the smallint range of token_key_version', () => {
+      expect(problemsOf({ ...REQUIRED, AUTH_TOKEN_CURRENT_KEY_VERSION: '40000' })).toEqual([
+        'AUTH_TOKEN_CURRENT_KEY_VERSION must be an integer from 1 to 32767',
+      ]);
+    });
+  });
+
+  describe('link origin and mail settings', () => {
+    it('drops a trailing slash from APP_BASE_URL', () => {
+      expect(
+        loadEnvironment({ ...REQUIRED, APP_BASE_URL: 'https://app.workaholyx.test/' }).appBaseUrl,
+      ).toBe('https://app.workaholyx.test');
+    });
+
+    it('rejects an APP_BASE_URL that is not a plain http(s) origin, without echoing it', () => {
+      expect(problemsOf({ ...REQUIRED, APP_BASE_URL: 'mailto:someone@example.test' })).toEqual([
+        'APP_BASE_URL must be an http:// or https:// URL',
+      ]);
+      const problems = problemsOf({
+        ...REQUIRED,
+        APP_BASE_URL: 'https://user:fake_secret@app.workaholyx.test/?x=1',
+      });
+      expect(problems).toEqual([
+        'APP_BASE_URL must not contain credentials, a query or a fragment',
+      ]);
+      expect(problems.join()).not.toContain('fake_secret');
+    });
+
+    it('requires the SMTP host, port and sender', () => {
+      expect(
+        problemsOf({
+          ...REQUIRED,
+          APP_BASE_URL: undefined,
+          SMTP_HOST: undefined,
+          SMTP_PORT: undefined,
+          MAIL_FROM: undefined,
+        }),
+      ).toEqual([
+        'APP_BASE_URL is required (the public origin used in email links)',
+        'SMTP_HOST is required',
+        'SMTP_PORT is required',
+        'MAIL_FROM is required (the sender address)',
+      ]);
+    });
+
+    it('rejects a bad SMTP port and a sender that is not a plain address', () => {
+      expect(
+        problemsOf({ ...REQUIRED, SMTP_PORT: '0', MAIL_FROM: 'Workaholyx <no-reply@x.test>' }),
+      ).toEqual([
+        'SMTP_PORT must be an integer between 1 and 65535, got "0"',
+        'MAIL_FROM must be a plain email address',
+      ]);
     });
   });
 });

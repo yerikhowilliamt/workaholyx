@@ -20,6 +20,7 @@ Add every new entry as the **first row** below the header.
 
 | ID | Date | Severity | Task | Entry | Lesson (one line) |
 | --- | --- | --- | --- | --- | --- |
+| ERR-016 | 2026-10-02 | Minor | B1.4 | [ERR-016-log-field-silently-redacted-by-suffix.md](ERR-016-log-field-silently-redacted-by-suffix.md) | The redaction list matches name patterns (`…reason`, `…title`, `*token*` …); a diagnostic log field with such a name is silently `[Redacted]`, so check new field names against `isRedactedKey` and assert logged values in tests |
 | ERR-015 | 2026-09-29 | Minor | B0.12 | [ERR-015-prod-install-still-pulls-prisma-cli.md](ERR-015-prod-install-still-pulls-prisma-cli.md) | `--prod` keeps what a production dependency pulls through an optional peer (`@prisma/client` → `prisma`, Studio, react); install with `--no-optional` and check the built image's contents |
 | ERR-014 | 2026-09-29 | Minor | B0.12 | [ERR-014-fresh-clone-lint-needs-generated-prisma-client.md](ERR-014-fresh-clone-lint-needs-generated-prisma-client.md) | Type-aware lint and typecheck need the git-ignored Prisma client; run `prisma:generate` after install on a fresh clone, and replay pipelines on a clean copy |
 | ERR-013 | 2026-09-29 | Major | B0.11 | [ERR-013-pg-pool-hung-connect-blocks-disconnect.md](ERR-013-pg-pool-hung-connect-blocks-disconnect.md) | `pg` waits forever to connect by default; set `connectionTimeoutMillis` or `$disconnect()` blocks shutdown on a server that accepts TCP and stays silent |

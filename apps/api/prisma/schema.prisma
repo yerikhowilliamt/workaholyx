@@ -23,3 +23,146 @@ model HarnessCounter {
 
   @@map("harness_counters")
 }
+
+// ---------------------------------------------------------------------------
+// Identity (ERD §2.1, B1.1). Every FK to users is ON DELETE RESTRICT (ERD
+// §5.1); ON UPDATE is left at PostgreSQL's NO ACTION because the ERD specifies
+// none and IDs never change.
+// Raw SQL (migration *_identity_schema): CREATE EXTENSION citext (Prisma emits
+// no extension for @db.Citext); CHECK users_name_nonblank, users_name_length.
+
+enum AuthTokenPurpose {
+  EMAIL_VERIFICATION
+  PASSWORD_RESET
+  GOOGLE_LINK
+
+  @@map("auth_token_purpose")
+}
+
+model User {
+  id              String    @id @db.Uuid
+  /// Normalized (trimmed by the application); citext makes it case-insensitive.
+  email           String    @unique(map: "users_email_key") @db.Citext
+  name            String
+  emailVerifiedAt DateTime? @map("email_verified_at") @db.Timestamptz
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  /// current (ERD §1.1).
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  passwordCredential PasswordCredential?
+  googleIdentity     GoogleIdentity?
+  authTokens         AuthToken[]
+  sessions           Session[]
+
+  @@map("users")
+}
+
+model PasswordCredential {
+  userId        String   @id @map("user_id") @db.Uuid
+  passwordHash  String   @map("password_hash")
+  requiresReset Boolean  @default(false) @map("requires_reset")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+  /// current (ERD §1.1).
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "password_credentials_user_id_fkey")
+
+  @@map("password_credentials")
+}
+
+model GoogleIdentity {
+  id              String   @id @db.Uuid
+  userId          String   @unique(map: "google_identities_user_id_key") @map("user_id") @db.Uuid
+  providerSubject String   @unique(map: "google_identities_provider_subject_key") @map("provider_subject")
+  emailAtLink     String?  @map("email_at_link") @db.Citext
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "google_identities_user_id_fkey")
+
+  @@map("google_identities")
+}
+
+model AuthToken {
+  id              String           @id @db.Uuid
+  userId          String           @map("user_id") @db.Uuid
+  purpose         AuthTokenPurpose
+  /// SHA-256 of the token; emailed tokens are derived from the key and this row's ID (D-21).
+  tokenVerifier   Bytes            @unique(map: "auth_tokens_token_verifier_key") @map("token_verifier") @db.ByteA
+  tokenKeyVersion Int              @map("token_key_version") @db.SmallInt
+  expiresAt       DateTime         @map("expires_at") @db.Timestamptz
+  consumedAt      DateTime?        @map("consumed_at") @db.Timestamptz
+  createdAt       DateTime         @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "auth_tokens_user_id_fkey")
+
+  @@map("auth_tokens")
+}
+
+model Session {
+  id            String    @id @db.Uuid
+  userId        String    @map("user_id") @db.Uuid
+  tokenVerifier Bytes     @unique(map: "sessions_token_verifier_key") @map("token_verifier") @db.ByteA
+  /// Absolute expiry.
+  expiresAt     DateTime  @map("expires_at") @db.Timestamptz
+  /// current (ERD §1.1); idle expiry. Written explicitly (throttled), not @updatedAt.
+  lastSeenAt    DateTime  @map("last_seen_at") @db.Timestamptz
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "sessions_user_id_fkey")
+
+  @@map("sessions")
+}
+
+// ---------------------------------------------------------------------------
+// Durable jobs (ERD §2.7, System Design §4.7, §4.8.3 "Jobs"; B1.2). Every enum
+// value exists from the first migration (plannings README §7).
+// Raw SQL (migration *_jobs), not declared here because Prisma cannot express
+// them: jobs_run_after_due_idx (Q-14, partial) and jobs_payload_card_id_idx
+// (Q-15, expression).
+
+enum JobType {
+  SEND_EMAIL
+  VERIFY_CHANGE_ANCHOR
+  FINALIZE_CHANGE_WINDOW
+  CLEAN_RETAINED_FILE
+  CLEAN_UPLOAD_ATTEMPT
+  PURGE_CARD
+  RELEASE_HANDLER
+  CHECK_DELETION_JOURNAL
+
+  @@map("job_type")
+}
+
+enum JobStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  FAILED_RETRYABLE
+  DEAD
+
+  @@map("job_status")
+}
+
+model Job {
+  id              String    @id @db.Uuid
+  type            JobType
+  /// Identifiers only; card-related jobs include `cardId`.
+  payload         Json      @db.JsonB
+  /// current (ERD §1.1).
+  status          JobStatus
+  idempotencyKey  String    @unique(map: "jobs_idempotency_key_key") @map("idempotency_key")
+  runAfter        DateTime  @map("run_after") @db.Timestamptz
+  attempts        Int       @default(0)
+  maxAttempts     Int       @map("max_attempts")
+  leaseOwner      String?   @map("lease_owner")
+  /// Effects are recorded only WHERE lease_generation = <claimed>.
+  leaseGeneration BigInt    @default(0) @map("lease_generation")
+  leaseExpiresAt  DateTime? @map("lease_expires_at") @db.Timestamptz
+  /// Sanitized: an error name and code, never a message, payload or stack.
+  lastError       String?   @map("last_error")
+  completedAt     DateTime? @map("completed_at") @db.Timestamptz
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("jobs")
+}

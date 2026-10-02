@@ -66,7 +66,14 @@ async function expectMigratedSchema(): Promise<void> {
       SELECT migration_name FROM _prisma_migrations
       WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL
       ORDER BY migration_name`;
-    expect(migrations.map((m) => m.migration_name)).toEqual(['20260925073705_harness_counters']);
+    // Every committed migration, in order. A phase adds its migrations here
+    // (ERD §2, plannings README §7); their own objects are tested next to the
+    // module that uses them (for example identity/identity-schema.int-spec.ts).
+    expect(migrations.map((m) => m.migration_name)).toEqual([
+      '20260925073705_harness_counters',
+      '20261002154728_identity_schema',
+      '20261002154936_jobs',
+    ]);
 
     // PostgreSQL 18 also stores NOT NULL as constraints (contype 'n'); those
     // are column attributes, not the objects checked here.

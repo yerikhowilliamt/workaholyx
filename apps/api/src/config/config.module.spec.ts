@@ -6,6 +6,7 @@ import { Test } from '@nestjs/testing';
 import { CONFIGURED_VALUES, ConfigModule, ENVIRONMENT } from './config.module.js';
 import { CONFIGURED_VALUES_V1, type ConfiguredValues } from './configured-values.js';
 import type { Environment } from './environment.js';
+import { testEnvironmentVariables } from '../testing/environment.js';
 
 const FAKE_DATABASE_URL = 'postgres://fake_user:fake_password@127.0.0.1:5432/fake_db';
 
@@ -31,6 +32,7 @@ describe('ConfigModule', () => {
       ...originalEnv,
       DATABASE_URL: FAKE_DATABASE_URL,
       S3_BUCKET_ATTACHMENTS: 'fake-bucket',
+      ...testEnvironmentVariables(),
     };
   });
 
@@ -56,6 +58,9 @@ describe('ConfigModule', () => {
         credentials: undefined,
       },
       workerReadinessFile: expect.stringContaining('workaholyx-worker-readiness.json'),
+      authTokenKeys: { currentVersion: 1, keys: expect.any(Map) },
+      appBaseUrl: 'https://app.workaholyx.test',
+      mail: { smtpHost: '127.0.0.1', smtpPort: 1025, from: 'no-reply@workaholyx.test' },
     });
   });
 

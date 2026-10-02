@@ -114,6 +114,9 @@ There are two kinds of configuration, and they must not be mixed.
 | `S3_ENDPOINT`, `S3_REGION`, `S3_FORCE_PATH_STYLE`          | Empty endpoint means AWS S3. Locally these point at the Compose MinIO (`S3_FORCE_PATH_STYLE=true`). Region defaults to `us-east-1`.                                 |
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`                 | Set both or neither. Neither means the SDK's default credential chain (an instance role, System Design §8.2).                                                       |
 | `WORKER_READINESS_FILE`                                    | File the worker rewrites for its healthcheck. Default: a file in the system temp folder.                                                                             |
+| `AUTH_TOKEN_KEYS`, `AUTH_TOKEN_CURRENT_KEY_VERSION`        | **Required.** Emailed-token derivation keys K[v] (System Design §6.2, D-21): `<version>:<base64url key>` entries, comma-separated, each at least 32 bytes; startup fails without a key for the current version. Rotation adds a version and keeps old ones until their tokens expire. Never logged, never in a job payload. |
+| `APP_BASE_URL`                                             | **Required.** Public origin of the web app (no path, query or credentials); links in emails start with it.                                                         |
+| `SMTP_HOST`, `SMTP_PORT`, `MAIL_FROM`                      | **Required.** Outgoing email. Locally the Compose Mailpit (`SMTP_PORT` equal to `MAILPIT_SMTP_PORT`); no authentication, no required TLS. The production provider is chosen in FV. |
 | `POSTGRES_*`, `MINIO_*`, `MAILPIT_*`, `S3_BUCKET_ATTACHMENTS` | Read by `docker-compose.yml` only.                                                                                                                              |
 
 Values in `.env.example` are fake development values. Never put a real secret in `.env.example`, `.env`, Compose, CI or a log.
@@ -130,6 +133,8 @@ const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
   .useValue(shortened)
   .compile();
 ```
+
+**Tuning values** are engineering constants that are *not* §6.2 rows, because the design leaves them open: the job runner's claim batch size, lease, poll interval, backoff and attempts, its shutdown wait, and the SMTP timeouts (`apps/api/src/config/tuning-values.ts`, injection token `TUNING_VALUES`). Each was chosen in the task that needed it and is listed in that task's handoff; changing one is an engineering decision recorded in a handoff, not a design revision. Tests replace the `TUNING_VALUES` provider the same way as `CONFIGURED_VALUES`.
 
 A test that builds an app from the real modules also overrides `ENVIRONMENT`, usually with `testEnvironment()` (`src/testing/environment.ts`, fake values). `config.module.spec.ts` shows both overrides and proves that environment variables cannot change a §6.2 value.
 
@@ -293,11 +298,11 @@ The global `SchemaValidationPipe` finds the schema from the parameter's type, va
 
 ## 12. CI and the API image
 
-**CI has not yet run on GitHub.** The workflow (`.github/workflows/ci.yml`) was written and checked locally: actionlint is clean, every `run:` step was replayed in order on a clean copy, and three negative controls stopped the chain. That is not a green run on GitHub, and this guide does not claim one. The first real run needs a push, which needs the user's instruction; the handoff for B0.12 lists what is still unproven (the run itself, a deliberately failing test turning it red, the ARM build under QEMU, and `--network host` in the smoke test on Linux).
+**CI runs on GitHub.** The first green runs were on 2026-09-29 (B0.12's branch) and on `dev` after B0.13: every step passed, including the smoke test with `--network host` on Linux and the `linux/arm64` build under QEMU ([B0 phase close](logs/tasks/2026-10-02-B0-phase-close.md)). A deliberately failing test turning a GitHub run red was shown only locally; the user accepted that evidence. A change to the workflow is checked locally the way B0.12 did it (actionlint, then a replay of the changed `run:` steps); it counts as proven on GitHub only after its first run there, which the handoff of that change says.
 
 What the workflow does, on every push and pull request:
 
-1. `verify` job: install (`--frozen-lockfile`), `prisma:generate`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, `pnpm test`; then PostgreSQL and MinIO from `docker-compose.yml` (`up -d --wait postgres minio`, then `run --rm minio-init`), an assertion that PostgreSQL has `track_commit_timestamp=on` and `TimeZone=UTC`, `cp .env.example .env`, the integration tests, and the migration drift check (it creates `<database>_shadow` first).
+1. `verify` job: install (`--frozen-lockfile`), `prisma:generate`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, `pnpm test`; then PostgreSQL, MinIO and Mailpit from `docker-compose.yml` (`up -d --wait postgres minio mailpit`, then `run --rm minio-init`; Mailpit is the SMTP server of the integration tests), an assertion that PostgreSQL has `track_commit_timestamp=on` and `TimeZone=UTC`, `cp .env.example .env`, the integration tests, and the migration drift check (it creates `<database>_shadow` first).
 2. `image` job (after `verify`): build the image for `linux/amd64`, check its contents, run a smoke test (both processes refuse to start without `DATABASE_URL`; `/health/live` and `/health/ready` return 200 against Compose; the worker healthcheck exits 0; SIGTERM ends each process with exit code 0), then build `linux/amd64` and `linux/arm64` with the tag `workaholyx-api:sha-<commit>`. **Nothing is pushed**; the registry push belongs to the deployment track.
 
 The workflow uses no secret. Third-party actions are pinned to a commit SHA, with the version in a comment.

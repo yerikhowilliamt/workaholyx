@@ -1,27 +1,25 @@
-import { Injectable, Logger, type OnApplicationShutdown } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 
-// Keeps the worker process alive until shutdown. The job claim loop replaces
-// this placeholder when typed jobs arrive; shutdown must then stop claiming and
-// drain in-flight work (System Design §6.1).
-const IDLE_INTERVAL_MS = 60_000;
+import { JobRunner } from '../jobs/job-runner.js';
 
+/**
+ * The worker's work: the durable job loop (B1.3). Its pending timers keep the
+ * process alive until shutdown, and it drains in-flight jobs before the
+ * database disconnects (JobRunner.beforeApplicationShutdown).
+ */
 @Injectable()
-export class WorkerRunner implements OnApplicationShutdown {
+export class WorkerRunner {
   private readonly logger = new Logger(WorkerRunner.name);
-  private timer: NodeJS.Timeout | undefined;
+
+  constructor(private readonly jobs: JobRunner) {}
 
   /**
    * Called by worker.ts after the shutdown hooks are enabled. Not a bootstrap
    * hook: createApplicationContext runs those before enableShutdownHooks, so a
-   * SIGTERM in between would skip the shutdown hooks.
+   * SIGTERM in between would skip the shutdown hooks (ERR-003).
    */
   start(): void {
-    this.timer = setInterval(() => undefined, IDLE_INTERVAL_MS);
+    this.jobs.start();
     this.logger.log('Worker started');
-  }
-
-  onApplicationShutdown(): void {
-    clearInterval(this.timer);
-    this.timer = undefined;
   }
 }

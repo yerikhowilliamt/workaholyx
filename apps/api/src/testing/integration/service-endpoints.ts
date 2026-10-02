@@ -37,3 +37,12 @@ export function minioStorageThrough(port: number, bucket?: string): StorageEnvir
     },
   };
 }
+
+/** The Compose Mailpit: SMTP port and the HTTP API/UI port, from the root .env or the defaults. */
+export function mailpitPorts(): { smtp: number; http: number } {
+  withDatabase(workerDatabaseName()); // loads the root .env
+  return {
+    smtp: Number(process.env.MAILPIT_SMTP_PORT ?? '1025'),
+    http: Number(process.env.MAILPIT_UI_PORT ?? '8025'),
+  };
+}

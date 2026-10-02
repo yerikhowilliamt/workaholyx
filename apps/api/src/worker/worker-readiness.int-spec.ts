@@ -13,7 +13,7 @@ import { CONNECTION_TIMEOUT_MS, DatabaseModule } from '../database/database.modu
 import { ReadinessModule } from '../health/readiness.module.js';
 import { HEALTH_OPTIONS } from '../health/readiness.service.js';
 import { StorageModule } from '../storage/storage.module.js';
-import { testEnvironment } from '../testing/environment.js';
+import { testEnvironment, testEnvironmentVariables } from '../testing/environment.js';
 import {
   databaseUrlThrough,
   minioStorageThrough,
@@ -153,6 +153,7 @@ describe('dist/worker.js as a real process', () => {
           S3_FORCE_PATH_STYLE: 'true',
           S3_ACCESS_KEY_ID: storage.credentials?.accessKeyId ?? '',
           S3_SECRET_ACCESS_KEY: storage.credentials?.secretAccessKey ?? '',
+          ...testEnvironmentVariables(),
           ...(viaEnvFile === undefined ? { WORKER_READINESS_FILE: file } : {}),
         },
         stdio: ['ignore', 'pipe', 'pipe'],
