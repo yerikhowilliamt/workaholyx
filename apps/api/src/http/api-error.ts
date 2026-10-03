@@ -1,0 +1,37 @@
+import type { ErrorCode } from '@workaholyx/contracts';
+
+interface BusinessError {
+  readonly status: number;
+  /** Fixed per code: a message never carries a value from the request or the database. */
+  readonly message: string;
+}
+
+/** The business error codes, each with its HTTP status and fixed message. */
+export const BUSINESS_ERRORS = {
+  UNAUTHENTICATED: { status: 401, message: 'Sign-in is required.' },
+  INVALID_CREDENTIALS: { status: 401, message: 'The email address or password is incorrect.' },
+  EMAIL_NOT_VERIFIED: { status: 403, message: 'The email address has not been verified yet.' },
+  PASSWORD_RESET_REQUIRED: {
+    status: 403,
+    message: 'The password must be reset before signing in with it.',
+  },
+  INVALID_TOKEN: { status: 400, message: 'The link is invalid, expired or already used.' },
+} as const satisfies Partial<Record<ErrorCode, BusinessError>>;
+
+export type BusinessErrorCode = keyof typeof BUSINESS_ERRORS;
+
+/**
+ * An expected outcome a route reports to the client, turned into the error
+ * envelope by `ErrorEnvelopeFilter` with the status and message of its code.
+ */
+export class ApiError extends Error {
+  override readonly name = 'ApiError';
+
+  constructor(readonly code: BusinessErrorCode) {
+    super(code);
+  }
+
+  get status(): number {
+    return BUSINESS_ERRORS[this.code].status;
+  }
+}

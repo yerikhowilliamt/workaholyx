@@ -65,7 +65,8 @@ describe('users', () => {
   it('accepts 100 code points and rejects 101', async () => {
     await createUser(db, { name: 'a'.repeat(100) });
     // 100 astral characters are 200 UTF-16 units: the limit counts code points.
-    await createUser(db, { name: '🙂'.repeat(100) });
+    // U+1D400 MATHEMATICAL BOLD CAPITAL A, an astral character that is not an emoji.
+    await createUser(db, { name: '\u{1D400}'.repeat(100) });
 
     expect(await rejectionState(createUser(db, { name: 'a'.repeat(101) }))).toBe(
       SqlState.checkViolation,

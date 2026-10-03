@@ -26,6 +26,22 @@ export const errorCodeSchema = z.enum([
    * generic by design.
    */
   'INTERNAL_ERROR',
+  /** 401: the route needs a signed-in session and the request has none that is valid. */
+  'UNAUTHENTICATED',
+  /**
+   * 401: sign-in failed. One code for an unknown email, an account without a
+   * password and a wrong password, so the response does not reveal which.
+   */
+  'INVALID_CREDENTIALS',
+  /** 403: the password was right, but the email address is not verified yet (FR-01). */
+  'EMAIL_NOT_VERIFIED',
+  /**
+   * 403: the password was right, but password sign-in is refused until the
+   * password is reset (restore reconciliation, System Design §5.4.4).
+   */
+  'PASSWORD_RESET_REQUIRED',
+  /** 400: the emailed token is unknown, expired or already used (one code for all three). */
+  'INVALID_TOKEN',
 ]);
 export type ErrorCode = z.infer<typeof errorCodeSchema>;
 

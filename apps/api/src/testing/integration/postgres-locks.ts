@@ -81,3 +81,38 @@ export async function canLockRow(
 }
 
 class ProbeRollback extends Error {}
+
+/**
+ * Resolves with the PID of a backend that PostgreSQL reports waiting on a lock
+ * held by `holderPid` (pg_stat_activity and pg_blocking_pids). For a waiter
+ * whose own PID cannot be read because it is already blocked inside a service
+ * call. Polls until `timeoutMs`; the proof is the catalog state.
+ */
+export async function waitForBackendBlockedBy(
+  observer: Queryable,
+  holderPid: number,
+  timeoutMs = 10_000,
+): Promise<number> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const rows = await observer.$queryRaw<{ pid: number }[]>`
+      SELECT pid FROM pg_stat_activity
+      WHERE wait_event_type = 'Lock' AND ${holderPid}::int = ANY (pg_blocking_pids(pid))`;
+    const waiter = rows[0];
+    if (waiter !== undefined) return waiter.pid;
+    if (Date.now() > deadline) {
+      throw new Error(`no backend ever waited on ${String(holderPid)}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+/** The lock requests of backend `pid` that pg_locks shows as not granted. */
+export async function ungrantedLocks(
+  observer: Queryable,
+  pid: number,
+): Promise<{ locktype: string; relation: string | null }[]> {
+  return observer.$queryRaw<{ locktype: string; relation: string | null }[]>`
+    SELECT locktype, relation::regclass::text AS relation
+    FROM pg_locks WHERE pid = ${pid} AND NOT granted`;
+}

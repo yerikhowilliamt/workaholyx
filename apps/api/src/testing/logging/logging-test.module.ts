@@ -4,9 +4,12 @@ import { Body, Controller, Logger, Module, Post } from '@nestjs/common';
 import { z } from 'zod';
 
 import { schemaDto } from '../../http/schema-dto.js';
+import { Public } from '../../auth/public.decorator.js';
 
 class AnyBody extends schemaDto(z.looseObject({})) {}
 
+// Public: these tests exercise validation and logging, not the B1.8 guard.
+@Public()
 @Controller('__test/logging')
 export class LoggingTestController {
   private readonly logger = new Logger(LoggingTestController.name);

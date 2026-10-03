@@ -1,0 +1,118 @@
+// Account access (PRD FR-01; B1.6 registration and email verification, B1.8
+// login, logout and the current user). The length bounds are not constants of
+// this package: the API owns them (System Design §6.2 for the user name, its
+// tuning values for the email and password bounds) and builds the request
+// schemas with them, so the frontend gets the same numbers through the API
+// contract fixed at the Backend Gate instead of a second copy here.
+import { z } from 'zod';
+
+/** The bounds the account request schemas apply. */
+export interface AccountLimits {
+  /** User name, Unicode code points after trimming (System Design §6.2). */
+  readonly nameMaxLength: number;
+  /** Email address, characters after trimming (ASCII only, see `email` below). */
+  readonly emailMaxLength: number;
+  /** Password, Unicode code points after NFKC normalization. */
+  readonly passwordMinLength: number;
+  readonly passwordMaxLength: number;
+}
+
+/** A lone UTF-16 surrogate: not a character, and UTF-8 would turn it into U+FFFD. */
+const UNPAIRED_SURROGATE = /\p{Cs}/u;
+
+/** Length in Unicode code points (what PostgreSQL's `char_length` counts), not UTF-16 units. */
+export function codePointLength(value: string): number {
+  return Array.from(value).length;
+}
+
+function nameSchema(limits: AccountLimits) {
+  return z
+    .string()
+    .trim()
+    .min(1, 'The name must not be blank.')
+    .refine((value) => codePointLength(value) <= limits.nameMaxLength, {
+      message: `The name must be at most ${String(limits.nameMaxLength)} characters.`,
+    });
+}
+
+/**
+ * Trimmed, bounded, and a plain ASCII address (Zod's email format). Case is not
+ * changed: `users.email` is citext, so uniqueness and lookups ignore case.
+ */
+function emailSchema(limits: AccountLimits) {
+  return z.string().trim().max(limits.emailMaxLength).pipe(z.email());
+}
+
+/**
+ * Checked, never transformed: the hasher applies NFKC itself. No composition
+ * rules, no trimming, no truncation (B1.5 handoff). Messages never quote the value.
+ */
+function passwordSchema(minLength: number, maxLength: number) {
+  return z.string().superRefine((value, context) => {
+    if (UNPAIRED_SURROGATE.test(value)) {
+      context.addIssue({ code: 'custom', message: 'The password contains an invalid character.' });
+      return;
+    }
+    const length = codePointLength(value.normalize('NFKC'));
+    if (length < minLength) {
+      context.addIssue({
+        code: 'custom',
+        message: `The password must be at least ${String(minLength)} characters.`,
+      });
+    } else if (length > maxLength) {
+      context.addIssue({
+        code: 'custom',
+        message: `The password must be at most ${String(maxLength)} characters.`,
+      });
+    }
+  });
+}
+
+/** `POST /auth/register` body. */
+export function createRegisterRequestSchema(limits: AccountLimits) {
+  return z.object({
+    name: nameSchema(limits),
+    email: emailSchema(limits),
+    password: passwordSchema(limits.passwordMinLength, limits.passwordMaxLength),
+  });
+}
+export type RegisterRequest = z.output<ReturnType<typeof createRegisterRequestSchema>>;
+
+/**
+ * `POST /auth/register` response (202). The same for a new address and for one
+ * that already has an account, so the response does not reveal which.
+ */
+export const registerResponseSchema = z.object({ status: z.literal('accepted') });
+export type RegisterResponse = z.infer<typeof registerResponseSchema>;
+
+/**
+ * `POST /auth/verify-email` body: the token from the emailed link's fragment.
+ * Any string that is not a live verification token gets the one generic
+ * `INVALID_TOKEN` error, so the bound is loose on purpose.
+ */
+export const verifyEmailRequestSchema = z.object({ token: z.string().min(1).max(256) });
+export type VerifyEmailRequest = z.infer<typeof verifyEmailRequestSchema>;
+
+/** `POST /auth/verify-email` response (200). */
+export const verifyEmailResponseSchema = z.object({ status: z.literal('verified') });
+export type VerifyEmailResponse = z.infer<typeof verifyEmailResponseSchema>;
+
+/**
+ * `POST /auth/login` body. The password only has to be non-empty and within the
+ * maximum: a stored password may predate a change of the minimum.
+ */
+export function createLoginRequestSchema(limits: AccountLimits) {
+  return z.object({
+    email: emailSchema(limits),
+    password: passwordSchema(1, limits.passwordMaxLength),
+  });
+}
+export type LoginRequest = z.output<ReturnType<typeof createLoginRequestSchema>>;
+
+/** `GET /me` response (200), also the body of a successful `POST /auth/login`. */
+export const currentUserSchema = z.object({
+  userId: z.uuid(),
+  name: z.string(),
+  email: z.string(),
+});
+export type CurrentUser = z.infer<typeof currentUserSchema>;

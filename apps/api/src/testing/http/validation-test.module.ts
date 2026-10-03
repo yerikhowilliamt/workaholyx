@@ -16,6 +16,7 @@ import { fieldIssueSchema } from '@workaholyx/contracts';
 import { z } from 'zod';
 
 import { schemaDto } from '../../http/schema-dto.js';
+import { Public } from '../../auth/public.decorator.js';
 
 /** Example schema: what a real command schema in `@workaholyx/contracts` looks like. */
 export const exampleBodySchema = z.object({
@@ -45,6 +46,8 @@ export const EXCEPTION_MESSAGE = 'secret exception detail at 10.0.0.9';
 /** Counts handler calls, so a test can prove a rejected request never reached one. */
 export const handlerCalls = { count: 0 };
 
+// Public: these tests exercise validation and logging, not the B1.8 guard.
+@Public()
 @Controller('__test/examples')
 export class ValidationTestController {
   @Post(':exampleId')

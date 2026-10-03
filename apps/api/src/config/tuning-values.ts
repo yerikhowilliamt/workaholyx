@@ -64,8 +64,9 @@ export interface TuningValues {
   };
   /**
    * Password length bounds, in Unicode code points after NFKC normalization. PRD
-   * FR-01 leaves them open; proposed in B1.5 and applied by the B1.6 request
-   * schemas. Minimum 15 because Workaholyx passwords are a single factor (OWASP
+   * FR-01 leaves them open; proposed in B1.5, decided by the user at the B1.5
+   * stop point (2026-10-03, unchanged, no breached-password check) and applied
+   * by the B1.6 request schemas. Minimum 15 because Workaholyx passwords are a single factor (OWASP
    * Authentication Cheat Sheet / NIST SP 800-63B); maximum 128 (at least 64 for
    * passphrases, bounded so a request cannot submit megabytes to the hasher).
    * No composition rules, no trimming, no truncation.
@@ -73,6 +74,24 @@ export interface TuningValues {
   readonly password: {
     readonly minLength: number;
     readonly maxLength: number;
+  };
+  /**
+   * Email address bound for registration and login (B1.6). System Design §6.2
+   * gives no email limit, and citext handles case only. 254 characters is the
+   * longest address an SMTP path can carry (RFC 5321: 256 including the angle
+   * brackets); only ASCII addresses are accepted, so characters are bytes.
+   */
+  readonly account: {
+    readonly emailMaxLength: number;
+  };
+  readonly sessions: {
+    /**
+     * `sessions.last_seen_at` is rewritten only when it is older than this
+     * (B1.8; ERD §2.1 "Updates are throttled", without a number). The idle
+     * expiry of §6.2 (7 days) is therefore enforced to within this interval,
+     * and an active session costs at most one write per interval.
+     */
+    readonly lastSeenThrottleMs: number;
   };
 }
 
@@ -104,5 +123,11 @@ export const TUNING_VALUES_V1: TuningValues = Object.freeze({
   password: Object.freeze({
     minLength: 15,
     maxLength: 128,
+  }),
+  account: Object.freeze({
+    emailMaxLength: 254,
+  }),
+  sessions: Object.freeze({
+    lastSeenThrottleMs: 5 * MINUTE_MS,
   }),
 });

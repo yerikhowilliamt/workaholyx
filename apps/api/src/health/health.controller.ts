@@ -1,5 +1,6 @@
 import { Controller, Get, Res } from '@nestjs/common';
 
+import { Public } from '../auth/public.decorator.js';
 import type { ReadinessReport } from './readiness.js';
 import { ReadinessService } from './readiness.service.js';
 
@@ -11,9 +12,10 @@ interface HttpResponse {
 
 /**
  * Probe endpoints for the reverse proxy, the container healthcheck and
- * monitoring (System Design §7.4). Unauthenticated and outside the v1 API
+ * monitoring (System Design §7.4). Unauthenticated (`@Public()`) and outside the v1 API
  * contract; the bodies expose dependency states only (§8.2).
  */
+@Public()
 @Controller('health')
 export class HealthController {
   constructor(private readonly readiness: ReadinessService) {}

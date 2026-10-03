@@ -10,6 +10,7 @@ import { HttpAdapterHost } from '@nestjs/core';
 import type { ErrorCode, ErrorEnvelope, FieldIssue } from '@workaholyx/contracts';
 import type { Logger as PinoLogger } from 'pino';
 
+import { ApiError, BUSINESS_ERRORS } from './api-error.js';
 import { requestIdOf } from './request-id.js';
 import { recordErrorCode } from './request-outcome.js';
 import { RequestValidationError } from './request-validation.error.js';
@@ -57,6 +58,10 @@ export class ErrorEnvelopeFilter implements ExceptionFilter {
 }
 
 function map(exception: unknown): Mapped {
+  if (exception instanceof ApiError) {
+    const { status, message } = BUSINESS_ERRORS[exception.code];
+    return { status, code: exception.code, message, details: [] };
+  }
   if (exception instanceof RequestValidationError) {
     return {
       status: HttpStatus.BAD_REQUEST,
