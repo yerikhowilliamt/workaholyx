@@ -1,6 +1,9 @@
 import {
   type AccountLimits,
   createLoginRequestSchema,
+  createPasswordChangeRequestSchema,
+  createPasswordResetConfirmSchema,
+  createPasswordResetRequestSchema,
   createRegisterRequestSchema,
   verifyEmailRequestSchema,
 } from '@workaholyx/contracts';
@@ -26,3 +29,12 @@ export const ACCOUNT_LIMITS: AccountLimits = Object.freeze({
 export class RegisterBody extends schemaDto(createRegisterRequestSchema(ACCOUNT_LIMITS)) {}
 export class VerifyEmailBody extends schemaDto(verifyEmailRequestSchema) {}
 export class LoginBody extends schemaDto(createLoginRequestSchema(ACCOUNT_LIMITS)) {}
+export class PasswordResetRequestBody extends schemaDto(
+  createPasswordResetRequestSchema(ACCOUNT_LIMITS),
+) {}
+export class PasswordResetConfirmBody extends schemaDto(
+  createPasswordResetConfirmSchema(ACCOUNT_LIMITS),
+) {}
+export class PasswordChangeBody extends schemaDto(
+  createPasswordChangeRequestSchema(ACCOUNT_LIMITS),
+) {}

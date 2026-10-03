@@ -11,6 +11,13 @@
 
 const SECOND_MS = 1000;
 const MINUTE_MS = 60 * SECOND_MS;
+const HOUR_MS = 60 * MINUTE_MS;
+
+/** At most `limit` requests per fixed window of `windowMs` (B1.10). */
+export interface RateLimitRule {
+  readonly limit: number;
+  readonly windowMs: number;
+}
 
 export interface TuningValues {
   readonly jobRunner: {
@@ -93,6 +100,37 @@ export interface TuningValues {
      */
     readonly lastSeenThrottleMs: number;
   };
+  /**
+   * Request rate limits (B1.10). System Design §7.1 asks for limits per account
+   * and route where authenticated and IP-based controls for unauthenticated
+   * traffic, with values "measured, not invented"; §6.2 has no row for them, so
+   * these are initial values chosen against the documented workload (15 active
+   * users, PRD NFR-01, V-13) and reported in the B1.9–B1.11 handoff with their
+   * arithmetic; V-13 confirms they do not throttle it. Counters are in memory:
+   * they reset on restart and are not shared between processes (§7.1).
+   */
+  readonly rateLimits: {
+    readonly rules: {
+      /** Per client IP. Also bounds Argon2id work: one verification per attempt. */
+      readonly login: RateLimitRule;
+      /** Per client IP. Each new address costs a hash and sends an email. */
+      readonly register: RateLimitRule;
+      /** Per client IP. Tokens are 256-bit, so this bounds cost, not guessing. */
+      readonly verifyEmail: RateLimitRule;
+      /** Per client IP. Sends an email: kept low against mailbox flooding. */
+      readonly passwordResetRequest: RateLimitRule;
+      /** Per client IP. Costs a hash per attempt. */
+      readonly passwordResetConfirm: RateLimitRule;
+      /** Per account. Verifies the current password: bounds guessing with a stolen session. */
+      readonly passwordChange: RateLimitRule;
+      /** Per account and route, for every authenticated route without its own rule. */
+      readonly authenticatedDefault: RateLimitRule;
+    };
+    /** Live counters kept at most; past it the oldest are evicted (memory bound). */
+    readonly maxBuckets: number;
+    /** Expired counters are swept at most this often. */
+    readonly sweepIntervalMs: number;
+  };
 }
 
 export const TUNING_VALUES_V1: TuningValues = Object.freeze({
@@ -129,5 +167,20 @@ export const TUNING_VALUES_V1: TuningValues = Object.freeze({
   }),
   sessions: Object.freeze({
     lastSeenThrottleMs: 5 * MINUTE_MS,
+  }),
+  // Arithmetic against the workload (15 users, possibly behind one NAT or one
+  // load generator in V-13) is in the B1.9–B1.11 handoff, section 3.
+  rateLimits: Object.freeze({
+    rules: Object.freeze({
+      login: Object.freeze({ limit: 60, windowMs: 15 * MINUTE_MS }),
+      register: Object.freeze({ limit: 20, windowMs: HOUR_MS }),
+      verifyEmail: Object.freeze({ limit: 60, windowMs: HOUR_MS }),
+      passwordResetRequest: Object.freeze({ limit: 10, windowMs: HOUR_MS }),
+      passwordResetConfirm: Object.freeze({ limit: 30, windowMs: HOUR_MS }),
+      passwordChange: Object.freeze({ limit: 10, windowMs: 15 * MINUTE_MS }),
+      authenticatedDefault: Object.freeze({ limit: 300, windowMs: MINUTE_MS }),
+    }),
+    maxBuckets: 10_000,
+    sweepIntervalMs: MINUTE_MS,
   }),
 });

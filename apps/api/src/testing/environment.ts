@@ -9,8 +9,12 @@ export const FAKE_TOKEN_KEY_V2 = 'ZmFrZS10ZXN0LW9ubHkta2V5LW5vdC1hLXNlY3JldC0y';
 
 export const FAKE_APP_BASE_URL = 'https://app.workaholyx.test';
 
+/** The one origin the test environment allows (B1.9): the fake web app's own origin. */
+export const TEST_ALLOWED_ORIGIN = FAKE_APP_BASE_URL;
+
 /**
- * The B1.4 variables (token keys, link origin, SMTP) with fake values, for
+ * The B1.4 variables (token keys, link origin, SMTP) and B1.9's allowed origins
+ * with fake values, for
  * tests that pass a raw environment to `loadEnvironment` or to a spawned
  * process. SMTP points at the Compose Mailpit defaults.
  */
@@ -22,6 +26,7 @@ export function testEnvironmentVariables(): Record<string, string> {
     SMTP_HOST: '127.0.0.1',
     SMTP_PORT: '1025',
     MAIL_FROM: 'no-reply@workaholyx.test',
+    ALLOWED_ORIGINS: TEST_ALLOWED_ORIGIN,
   };
 }
 
@@ -47,6 +52,7 @@ export function testEnvironment(overrides: Partial<Environment> = {}): Environme
     authTokenKeys: testTokenKeys(),
     appBaseUrl: FAKE_APP_BASE_URL,
     mail: { smtpHost: '127.0.0.1', smtpPort: 1025, from: 'no-reply@workaholyx.test' },
+    allowedOrigins: [TEST_ALLOWED_ORIGIN],
     ...overrides,
   };
 }

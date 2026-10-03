@@ -61,6 +61,7 @@ describe('ConfigModule', () => {
       authTokenKeys: { currentVersion: 1, keys: expect.any(Map) },
       appBaseUrl: 'https://app.workaholyx.test',
       mail: { smtpHost: '127.0.0.1', smtpPort: 1025, from: 'no-reply@workaholyx.test' },
+      allowedOrigins: ['https://app.workaholyx.test'],
     });
   });
 

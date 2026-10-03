@@ -30,6 +30,11 @@ export interface Environment {
   readonly appBaseUrl: string;
   /** Outgoing email over SMTP (Mailpit locally; the production provider is chosen in FV). */
   readonly mail: MailEnvironment;
+  /**
+   * Origins whose state-changing requests the API accepts (B1.9, System Design
+   * §8.1), each serialized as `scheme://host[:port]`. Never empty.
+   */
+  readonly allowedOrigins: readonly string[];
 }
 
 export interface AuthTokenKeySet {
@@ -204,6 +209,46 @@ function parseMail(env: NodeJS.ProcessEnv, problems: string[]): MailEnvironment 
   return { smtpHost, smtpPort, from };
 }
 
+/**
+ * ALLOWED_ORIGINS is a comma-separated list of http(s) origins: no path, query,
+ * fragment, credentials or wildcard, and never `null`. Each is stored in the
+ * serialized form browsers send in `Origin` (lowercase, default port omitted).
+ */
+function parseAllowedOrigins(env: NodeJS.ProcessEnv, problems: string[]): string[] | undefined {
+  const raw = readOptional(env, 'ALLOWED_ORIGINS');
+  if (raw === undefined) {
+    problems.push('ALLOWED_ORIGINS is required (comma-separated origins of the web app)');
+    return undefined;
+  }
+  const before = problems.length;
+  const origins: string[] = [];
+  raw.split(',').forEach((entry, index) => {
+    const position = String(index + 1);
+    const value = entry.trim();
+    if (value.includes('*') || !isHttpUrl(value)) {
+      problems.push(`ALLOWED_ORIGINS entry ${position} must be an http:// or https:// origin`);
+      return;
+    }
+    const url = new URL(value);
+    if (
+      url.pathname !== '/' ||
+      url.search !== '' ||
+      url.hash !== '' ||
+      url.username !== '' ||
+      url.password !== '' ||
+      value.endsWith('?') ||
+      value.endsWith('#')
+    ) {
+      problems.push(
+        `ALLOWED_ORIGINS entry ${position} must be an origin only (no path, query, fragment or credentials)`,
+      );
+      return;
+    }
+    if (!origins.includes(url.origin)) origins.push(url.origin);
+  });
+  return problems.length > before ? undefined : origins;
+}
+
 function readOptional(env: NodeJS.ProcessEnv, name: string): string | undefined {
   const value = env[name]?.trim();
   return value === undefined || value === '' ? undefined : value;
@@ -272,6 +317,7 @@ export function loadEnvironment(env: NodeJS.ProcessEnv): Environment {
   const authTokenKeys = parseTokenKeys(env, problems);
   const appBaseUrl = parseAppBaseUrl(env, problems);
   const mail = parseMail(env, problems);
+  const allowedOrigins = parseAllowedOrigins(env, problems);
 
   if (
     problems.length > 0 ||
@@ -281,7 +327,8 @@ export function loadEnvironment(env: NodeJS.ProcessEnv): Environment {
     !isLogLevel(logLevel) ||
     authTokenKeys === undefined ||
     appBaseUrl === undefined ||
-    mail === undefined
+    mail === undefined ||
+    allowedOrigins === undefined
   ) {
     throw new EnvironmentValidationError(problems);
   }
@@ -306,5 +353,6 @@ export function loadEnvironment(env: NodeJS.ProcessEnv): Environment {
     authTokenKeys,
     appBaseUrl,
     mail,
+    allowedOrigins,
   };
 }

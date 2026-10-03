@@ -40,6 +40,7 @@ describe('loadEnvironment', () => {
       authTokenKeys: { currentVersion: 1, keys: expect.any(Map) },
       appBaseUrl: 'https://app.workaholyx.test',
       mail: { smtpHost: '127.0.0.1', smtpPort: 1025, from: 'no-reply@workaholyx.test' },
+      allowedOrigins: ['https://app.workaholyx.test'],
     });
   });
 
@@ -263,6 +264,62 @@ describe('loadEnvironment', () => {
         'SMTP_PORT must be an integer between 1 and 65535, got "0"',
         'MAIL_FROM must be a plain email address',
       ]);
+    });
+  });
+
+  describe('allowed origins (B1.9, System Design §8.1)', () => {
+    it('is required', () => {
+      expect(problemsOf({ ...REQUIRED, ALLOWED_ORIGINS: ' ' })).toEqual([
+        'ALLOWED_ORIGINS is required (comma-separated origins of the web app)',
+      ]);
+    });
+
+    it('stores each origin the way a browser serializes it, once', () => {
+      expect(
+        loadEnvironment({
+          ...REQUIRED,
+          ALLOWED_ORIGINS:
+            ' HTTPS://App.Workaholyx.test:443 , http://localhost:3001/,https://app.workaholyx.test',
+        }).allowedOrigins,
+      ).toEqual(['https://app.workaholyx.test', 'http://localhost:3001']);
+    });
+
+    it.each([
+      ['a wildcard', '*'],
+      ['a wildcard host', 'https://*.workaholyx.test'],
+      ['the null origin', 'null'],
+      ['another scheme', 'ftp://files.workaholyx.test'],
+      ['an empty entry', 'https://app.workaholyx.test,,'],
+    ])('rejects %s', (_name, value) => {
+      const problems = problemsOf({ ...REQUIRED, ALLOWED_ORIGINS: value });
+      expect(problems.length).toBeGreaterThan(0);
+      for (const problem of problems) {
+        expect(problem).toMatch(
+          /^ALLOWED_ORIGINS entry \d+ must be an http:\/\/ or https:\/\/ origin$/,
+        );
+      }
+    });
+
+    it.each([
+      ['a path', 'https://app.workaholyx.test/app'],
+      ['a query', 'https://app.workaholyx.test/?x=1'],
+      ['an empty query', 'https://app.workaholyx.test/?'],
+      ['a fragment', 'https://app.workaholyx.test/#x'],
+    ])('rejects an entry with %s', (_name, value) => {
+      expect(problemsOf({ ...REQUIRED, ALLOWED_ORIGINS: value })).toEqual([
+        'ALLOWED_ORIGINS entry 1 must be an origin only (no path, query, fragment or credentials)',
+      ]);
+    });
+
+    it('rejects credentials without echoing them', () => {
+      const problems = problemsOf({
+        ...REQUIRED,
+        ALLOWED_ORIGINS: 'http://localhost:3001,https://user:fake_secret@app.workaholyx.test',
+      });
+      expect(problems).toEqual([
+        'ALLOWED_ORIGINS entry 2 must be an origin only (no path, query, fragment or credentials)',
+      ]);
+      expect(problems.join()).not.toContain('fake_secret');
     });
   });
 });

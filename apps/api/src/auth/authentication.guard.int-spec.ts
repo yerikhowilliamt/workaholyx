@@ -2,14 +2,16 @@
 // Express router itself (so a route added later is covered without editing
 // this test) and called without a session. Only the routes marked @Public()
 // answer anything but 401 UNAUTHENTICATED, and that list is exactly the one
-// the micro-task names: health, registration, verification and login.
+// the micro-tasks name: health, registration, verification, login (B1.8) and
+// the two password-reset routes (B1.11).
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 
-import { type AuthTestApp, call, startAuthApp } from '../testing/http/auth-test-app.js';
-
-interface RouterLayer {
-  route?: { path: string; methods: Record<string, boolean> };
-}
+import {
+  type AuthTestApp,
+  call,
+  registeredRoutes,
+  startAuthApp,
+} from '../testing/http/auth-test-app.js';
 
 let auth: AuthTestApp;
 
@@ -21,44 +23,32 @@ afterAll(async () => {
   await auth.close();
 });
 
-/**
- * Nest's catch-all that answers 404 for every method; it is not an
- * application route (the 404 test below covers it).
- */
-const NOT_FOUND_HANDLER_PATH = '{/*splat}';
-
-/** `METHOD /path` for every application route in the Express router. */
-function registeredRoutes(): string[] {
-  const express = auth.app.getHttpAdapter().getInstance() as { router: { stack: RouterLayer[] } };
-  const routes: string[] = [];
-  for (const layer of express.router.stack) {
-    if (layer.route === undefined || layer.route.path === NOT_FOUND_HANDLER_PATH) continue;
-    for (const [method, enabled] of Object.entries(layer.route.methods)) {
-      if (enabled && method !== '_all') routes.push(`${method.toUpperCase()} ${layer.route.path}`);
-    }
-  }
-  return routes.sort();
-}
-
 const PUBLIC_ROUTES = [
   'GET /health/live',
   'GET /health/ready',
   'POST /auth/login',
+  'POST /auth/password-reset/confirm',
+  'POST /auth/password-reset/request',
   'POST /auth/register',
   'POST /auth/verify-email',
 ].sort();
 
 describe('the global authentication guard', () => {
   it('lists every route of the app, including the authenticated ones', () => {
-    const routes = registeredRoutes();
+    const routes = registeredRoutes(auth.app);
     expect(routes).toEqual(
-      expect.arrayContaining([...PUBLIC_ROUTES, 'GET /me', 'POST /auth/logout']),
+      expect.arrayContaining([
+        ...PUBLIC_ROUTES,
+        'GET /me',
+        'POST /auth/logout',
+        'POST /account/password/change',
+      ]),
     );
   });
 
   it('rejects an anonymous request on every route not marked public', async () => {
     const answeredAnonymously: string[] = [];
-    for (const route of registeredRoutes()) {
+    for (const route of registeredRoutes(auth.app)) {
       const [method, path] = route.split(' ') as ['GET' | 'POST', string];
       expect(path).not.toContain(':'); // no parameterized route yet; extend this test when one appears
       const response = await call(

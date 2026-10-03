@@ -106,7 +106,13 @@ describe('POST /auth/login and GET /me', () => {
 
     const response = await login('  GRACE@example.test ', TEST_PASSWORD);
     expect(response.status).toBe(200);
-    const user = { userId: account.userId, name: 'Grace Hopper', email: 'grace@example.test' };
+    // B1.9 adds the session's CSRF token to both bodies (csrf.int-spec.ts checks its value).
+    const user = {
+      userId: account.userId,
+      name: 'Grace Hopper',
+      email: 'grace@example.test',
+      csrfToken: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+    };
     expect(response.body).toEqual(user);
     expect(response.headers.get('cache-control')).toBe('no-store');
 

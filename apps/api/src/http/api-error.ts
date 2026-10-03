@@ -16,6 +16,9 @@ export const BUSINESS_ERRORS = {
     message: 'The password must be reset before signing in with it.',
   },
   INVALID_TOKEN: { status: 400, message: 'The link is invalid, expired or already used.' },
+  ORIGIN_NOT_ALLOWED: { status: 403, message: 'The request did not come from an allowed origin.' },
+  CSRF_TOKEN_INVALID: { status: 403, message: 'The request does not carry a valid CSRF token.' },
+  RATE_LIMITED: { status: 429, message: 'Too many requests. Try again later.' },
 } as const satisfies Partial<Record<ErrorCode, BusinessError>>;
 
 export type BusinessErrorCode = keyof typeof BUSINESS_ERRORS;

@@ -77,6 +77,31 @@ export class SessionService {
    * a missing, malformed, unknown, revoked or expired secret.
    */
   async authenticate(secret: string | undefined): Promise<SessionContext | undefined> {
+    const row = await this.liveRow(secret);
+    if (row === undefined) return undefined;
+    if (row.stale) {
+      // One conditional statement: concurrent requests write at most once per interval.
+      await this.db.$executeRaw`
+        UPDATE sessions SET last_seen_at = now()
+        WHERE id = ${row.id}::uuid AND revoked_at IS NULL
+          AND last_seen_at <= now() - ${interval(this.tuning.sessions.lastSeenThrottleMs)}::interval`;
+    }
+    return { sessionId: row.id, userId: row.user_id };
+  }
+
+  /**
+   * The session the cookie secret belongs to, if it is valid now, without
+   * refreshing `last_seen_at`: for a public route that only checks the session
+   * it carries (the CSRF guard on login, B1.9).
+   */
+  async findLive(secret: string | undefined): Promise<SessionContext | undefined> {
+    const row = await this.liveRow(secret);
+    return row === undefined ? undefined : { sessionId: row.id, userId: row.user_id };
+  }
+
+  private async liveRow(
+    secret: string | undefined,
+  ): Promise<{ id: string; user_id: string; stale: boolean } | undefined> {
     const verifier = sessionVerifierOf(secret);
     if (verifier === undefined) return undefined;
     const rows = await this.db.$queryRaw<{ id: string; user_id: string; stale: boolean }[]>`
@@ -88,16 +113,7 @@ export class SessionService {
         AND revoked_at IS NULL
         AND expires_at > now()
         AND last_seen_at > now() - ${interval(this.configured.sessions.idleExpiryMs)}::interval`;
-    const row = rows[0];
-    if (row === undefined) return undefined;
-    if (row.stale) {
-      // One conditional statement: concurrent requests write at most once per interval.
-      await this.db.$executeRaw`
-        UPDATE sessions SET last_seen_at = now()
-        WHERE id = ${row.id}::uuid AND revoked_at IS NULL
-          AND last_seen_at <= now() - ${interval(this.tuning.sessions.lastSeenThrottleMs)}::interval`;
-    }
-    return { sessionId: row.id, userId: row.user_id };
+    return rows[0];
   }
 
   /**

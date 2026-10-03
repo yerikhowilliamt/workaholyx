@@ -42,6 +42,18 @@ export const errorCodeSchema = z.enum([
   'PASSWORD_RESET_REQUIRED',
   /** 400: the emailed token is unknown, expired or already used (one code for all three). */
   'INVALID_TOKEN',
+  /**
+   * 403: a state-changing request whose `Origin` (or, without it, `Referer`) is
+   * missing, `null` or not an allowed origin (B1.9).
+   */
+  'ORIGIN_NOT_ALLOWED',
+  /**
+   * 403: a state-changing request of a signed-in session without the session's
+   * CSRF token in the `X-CSRF-Token` header (B1.9). `GET /me` returns the token.
+   */
+  'CSRF_TOKEN_INVALID',
+  /** 429: too many requests; the `Retry-After` header gives the seconds to wait (B1.10). */
+  'RATE_LIMITED',
 ]);
 export type ErrorCode = z.infer<typeof errorCodeSchema>;
 

@@ -7,7 +7,7 @@ import {
 import { Reflector } from '@nestjs/core';
 
 import { ApiError } from '../http/api-error.js';
-import { IS_PUBLIC } from './public.decorator.js';
+import { isPublicRoute } from './public.decorator.js';
 import { readSessionCookie } from './session-cookie.js';
 import { type SessionContext, SessionService } from './session.service.js';
 
@@ -36,11 +36,7 @@ export class AuthenticationGuard implements CanActivate {
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
-    const isPublic = this.reflector.getAllAndOverride<boolean | undefined>(IS_PUBLIC, [
-      context.getHandler(),
-      context.getClass(),
-    ]);
-    if (isPublic === true) return true;
+    if (isPublicRoute(this.reflector, context)) return true;
 
     const http = context.switchToHttp();
     const request = http.getRequest<HttpRequest>();
@@ -52,6 +48,15 @@ export class AuthenticationGuard implements CanActivate {
     http.getResponse<HttpResponse>().setHeader('cache-control', 'no-store');
     return true;
   }
+}
+
+/**
+ * The session the guard authenticated for `request`; `undefined` on a public
+ * route or before the guard ran. For the guards that run after it (CSRF, rate
+ * limits).
+ */
+export function sessionOf(request: object): SessionContext | undefined {
+  return sessions.get(request);
 }
 
 /** The session of the current request; only on routes the guard authenticated. */

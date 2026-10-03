@@ -6,7 +6,7 @@ import { type ErrorEnvelope, errorEnvelopeSchema } from '@workaholyx/contracts';
 import { AppModule } from '../app.module.js';
 import { ENVIRONMENT } from '../config/config.module.js';
 import type { Environment } from '../config/environment.js';
-import { testEnvironment } from '../testing/environment.js';
+import { TEST_ALLOWED_ORIGIN, testEnvironment } from '../testing/environment.js';
 import {
   EXCEPTION_MESSAGE,
   handlerCalls,
@@ -47,7 +47,15 @@ interface Reply {
 }
 
 async function send(path: string, init: RequestInit = {}): Promise<Reply> {
-  const response = await fetch(`${baseUrl}${path}`, init);
+  const response = await fetch(`${baseUrl}${path}`, {
+    ...init,
+    // Sent from the allowed origin, as the web app does (B1.9): these tests are
+    // about validation and logging, not the origin check.
+    headers: {
+      origin: TEST_ALLOWED_ORIGIN,
+      ...(init.headers as Record<string, string> | undefined),
+    },
+  });
   const text = await response.text();
   let json: unknown;
   try {

@@ -1,5 +1,6 @@
 // Account access (PRD FR-01; B1.6 registration and email verification, B1.8
-// login, logout and the current user). The length bounds are not constants of
+// login, logout and the current user, B1.9 the CSRF token, B1.11 password
+// reset and change). The length bounds are not constants of
 // this package: the API owns them (System Design §6.2 for the user name, its
 // tuning values for the email and password bounds) and builds the request
 // schemas with them, so the frontend gets the same numbers through the API
@@ -109,10 +110,71 @@ export function createLoginRequestSchema(limits: AccountLimits) {
 }
 export type LoginRequest = z.output<ReturnType<typeof createLoginRequestSchema>>;
 
-/** `GET /me` response (200), also the body of a successful `POST /auth/login`. */
+/** The signed-in user's identity. */
 export const currentUserSchema = z.object({
   userId: z.uuid(),
   name: z.string(),
   email: z.string(),
 });
 export type CurrentUser = z.infer<typeof currentUserSchema>;
+
+/**
+ * Request header that carries the session's CSRF token on every state-changing
+ * request of a signed-in session (B1.9). Header names are case-insensitive.
+ */
+export const CSRF_HEADER = 'x-csrf-token';
+
+/**
+ * `GET /me` response (200), also the body of a successful `POST /auth/login`:
+ * the user plus the CSRF token of the current session, to send back in the
+ * `X-CSRF-Token` header (B1.9). A new session (sign-in, password change) has a
+ * new token; read it again from `GET /me` after a `CSRF_TOKEN_INVALID` error.
+ */
+export const sessionUserSchema = currentUserSchema.extend({ csrfToken: z.string().min(1) });
+export type SessionUser = z.infer<typeof sessionUserSchema>;
+
+/**
+ * `POST /auth/password-reset/request` body (B1.11). The answer is the same
+ * whether or not the address has an account with a password.
+ */
+export function createPasswordResetRequestSchema(limits: AccountLimits) {
+  return z.object({ email: emailSchema(limits) });
+}
+export type PasswordResetRequest = z.output<ReturnType<typeof createPasswordResetRequestSchema>>;
+
+/** `POST /auth/password-reset/request` response (202), whatever the address. */
+export const passwordResetRequestResponseSchema = z.object({ status: z.literal('accepted') });
+export type PasswordResetRequestResponse = z.infer<typeof passwordResetRequestResponseSchema>;
+
+/**
+ * `POST /auth/password-reset/confirm` body (B1.11): the token from the emailed
+ * link's fragment and the new password. Any string that is not a live reset
+ * token gets the one generic `INVALID_TOKEN` error.
+ */
+export function createPasswordResetConfirmSchema(limits: AccountLimits) {
+  return z.object({
+    token: z.string().min(1).max(256),
+    newPassword: passwordSchema(limits.passwordMinLength, limits.passwordMaxLength),
+  });
+}
+export type PasswordResetConfirm = z.output<ReturnType<typeof createPasswordResetConfirmSchema>>;
+
+/**
+ * `POST /auth/password-reset/confirm` response (200). Every session of the
+ * account has been revoked; the user signs in with the new password.
+ */
+export const passwordResetConfirmResponseSchema = z.object({ status: z.literal('reset') });
+export type PasswordResetConfirmResponse = z.infer<typeof passwordResetConfirmResponseSchema>;
+
+/**
+ * `POST /account/password/change` body (B1.11). The current password only has
+ * to be non-empty and within the maximum, as at sign-in. The response is a
+ * `SessionUser`: the session is rotated, so its CSRF token is new.
+ */
+export function createPasswordChangeRequestSchema(limits: AccountLimits) {
+  return z.object({
+    currentPassword: passwordSchema(1, limits.passwordMaxLength),
+    newPassword: passwordSchema(limits.passwordMinLength, limits.passwordMaxLength),
+  });
+}
+export type PasswordChangeRequest = z.output<ReturnType<typeof createPasswordChangeRequestSchema>>;

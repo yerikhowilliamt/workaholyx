@@ -1,6 +1,5 @@
-import { isIP } from 'node:net';
-
 import { uuidv7 } from '../database/uuidv7.js';
+import { isTrustedPeer } from './client-address.js';
 
 /** Header a trusted reverse proxy sets, and the response echoes. */
 export const REQUEST_ID_HEADER = 'x-request-id';
@@ -48,12 +47,4 @@ export function requestIdOf(request: object): string {
     requestIds.set(request, id);
   }
   return id;
-}
-
-function isTrustedPeer(address: string | undefined, trusted: readonly string[]): boolean {
-  if (address === undefined) return false;
-  // An IPv4 peer on a dual-stack socket appears as ::ffff:a.b.c.d.
-  const peer =
-    address.startsWith('::ffff:') && isIP(address.slice(7)) === 4 ? address.slice(7) : address;
-  return trusted.includes(peer);
 }
