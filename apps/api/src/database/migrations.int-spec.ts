@@ -73,6 +73,7 @@ async function expectMigratedSchema(): Promise<void> {
       '20260925073705_harness_counters',
       '20261002154728_identity_schema',
       '20261002154936_jobs',
+      '20261004121156_governance_schema',
     ]);
 
     // PostgreSQL 18 also stores NOT NULL as constraints (contype 'n'); those

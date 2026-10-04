@@ -254,6 +254,46 @@ describe('runInTransaction: lockRows', () => {
       runInTransaction(db, (tx) => tx.lockRows('card', TABLE, ['1 OR 1=1'], 'update')),
     ).rejects.toThrow(TypeError);
   });
+
+  it('throws when the table is not the table of the level, in both directions (TD-001)', async () => {
+    const id = uuidv7();
+    // An upper level that names another table.
+    await expect(
+      runInTransaction(db, (tx) => tx.lockRows('organization', 'workspaces', [id], 'update')),
+    ).rejects.toThrow(
+      new LockOrderError(
+        'Lock level mismatch: workspaces requested at the organization level ' +
+          '(workspaces is the workspace level)',
+      ),
+    );
+    await expect(
+      runInTransaction(db, (tx) => tx.lockRows('workspace', 'users', [id], 'share')),
+    ).rejects.toThrow(
+      new LockOrderError(
+        'Lock level mismatch: users requested at the workspace level ' +
+          '(entity rows are locked at the entity level)',
+      ),
+    );
+    // The entity level that names an upper table: the gap TD-001 recorded, an
+    // organization declared as an entity row after a workspace.
+    await expect(
+      runInTransaction(db, async (tx) => {
+        await tx.lockRows('workspace', 'workspaces', [id], 'share');
+        await tx.lockRows('entity', 'organizations', [id], 'update');
+      }),
+    ).rejects.toThrow(
+      new LockOrderError(
+        'Lock level mismatch: organizations requested at the entity level ' +
+          '(organizations is the organization level)',
+      ),
+    );
+    // Each upper table at its own level, and any other table at entity, pass.
+    await runInTransaction(db, async (tx) => {
+      await tx.lockRows('organization', 'organizations', [id], 'share');
+      await tx.lockRows('workspace', 'workspaces', [id], 'update');
+      await tx.lockRows('entity', 'users', [id], 'update');
+    });
+  });
 });
 
 describe('runInTransaction: post-commit callbacks and errors', () => {

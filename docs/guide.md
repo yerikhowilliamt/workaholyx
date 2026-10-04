@@ -228,7 +228,8 @@ Domain code that writes takes its locks through `runInTransaction(db, work)` (`s
 - It runs at READ COMMITTED and locks explicitly (ADR-0002). `tx.lockRows(level, table, ids, mode)` locks in ascending ID order and rejects, before any SQL runs, a request that goes up the hierarchy (`organization`, `workspace`, `board`, `card`, `entity`) or upgrades `share` to `update`. IDs are also sorted across requests within a level.
 - A deadlock abort (`40P01`) is logged as an error and `work` runs once more. Any other error is rethrown unchanged.
 - `tx.afterCommit(callback)` runs only after the commit. `work` must let SQL errors propagate: a caught SQL error would leave an aborted transaction, and the helper then throws `TransactionAbortedError` (ERR-009).
-- [TD-001](logs/tech-debts/TD-001-lock-level-not-tied-to-table.md) records that a lock level is not yet tied to a table.
+- Each upper level is tied to its table (`LEVEL_TABLES`: `organizations`, `workspaces`, `boards`, `cards`); a request that names another table at those levels, or one of them at `entity`, throws a `LockOrderError`. Only the B0 harness table `harness_counters` may be locked at any level ([TD-001](logs/tech-debts/TD-001-lock-level-not-tied-to-table.md), paid in B1.15).
+- The governance chains of §4.8.3 (protected-write guard, membership cascade, invitation, workspace settings) are declared and run by `src/governance/lock-chains.ts`; use its helpers rather than calling `lockRows` for those levels directly.
 
 ## 8. Logging
 

@@ -23,7 +23,7 @@ Add every new entry as the **first row** below the header. When a debt is paid, 
 
 | ID | Date | Priority | Status | Task | Entry | Summary |
 | --- | --- | --- | --- | --- | --- | --- |
-| TD-001 | 2026-09-26 | Medium | Open | B0.7 | [TD-001-lock-level-not-tied-to-table.md](TD-001-lock-level-not-tied-to-table.md) | `lockRows` checks the order on the caller-declared level; tie the four upper levels to their tables once B1/B2 add them |
+| TD-001 | 2026-09-26 | Medium | Paid | B0.7 | [TD-001-lock-level-not-tied-to-table.md](TD-001-lock-level-not-tied-to-table.md) | `lockRows` checks the order on the caller-declared level; tie the four upper levels to their tables once B1/B2 add them |
 
 *Priority* (impact × likelihood): `High` (risk to correctness, security or data, or blocks a phase gate), `Medium` (real cost that grows over time), `Low` (acceptable for the MVP).
 *Status:* `Open`, `Scheduled` (a task ID is assigned to fix it), `Paid` (fixed; entry links the fixing task), `Won't fix` (entry explains why).

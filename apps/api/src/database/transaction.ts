@@ -4,7 +4,8 @@
 // - explicit row locks taken top-down (organization → workspace → board →
 //   card → entity rows), sorted by ID within a level (per table); a request
 //   that goes back up the hierarchy, goes back down the IDs of a level, or
-//   upgrades SHARE to UPDATE at a level, throws;
+//   upgrades SHARE to UPDATE at a level, throws; the four upper levels are
+//   tied to their tables, so a row cannot be declared at another level;
 // - a deadlock abort is logged as an error and the whole transaction is run
 //   again once, so every business condition is rechecked;
 // - post-commit callbacks (realtime publishing plugs in here in B3) run only
@@ -22,6 +23,25 @@ import { SqlState, sqlState } from './sql-state.js';
 /** Lock levels, top of the hierarchy first. */
 export const LOCK_LEVELS = ['organization', 'workspace', 'board', 'card', 'entity'] as const;
 export type LockLevel = (typeof LOCK_LEVELS)[number];
+
+/**
+ * The table of each upper level (ERD names; TD-001). A request at one of these
+ * levels must name its table, and `entity` may name none of them, so a caller
+ * cannot declare a row at another level and slip past the order check.
+ */
+export const LEVEL_TABLES = {
+  organization: 'organizations',
+  workspace: 'workspaces',
+  board: 'boards',
+  card: 'cards',
+} as const satisfies Record<Exclude<LockLevel, 'entity'>, string>;
+
+/**
+ * The B0 test-harness table (B0.5; not an ERD entity), allowed at every level
+ * so that the helper's own tests can exercise each level, including board and
+ * card before B2 creates those tables. No production path locks it.
+ */
+export const HARNESS_TABLE = 'harness_counters';
 
 /** `update` is `FOR UPDATE`, `share` is `FOR SHARE`. */
 export type LockMode = 'update' | 'share';
@@ -45,7 +65,8 @@ export interface Transaction {
   /**
    * Locks the rows of `table` whose `id` is in `ids`, in ascending ID order,
    * and returns the IDs of the rows found. Throws a LockOrderError, before any
-   * SQL runs, when `level` is above a level this transaction already locked,
+   * SQL runs, when `table` is not the table of `level` (LEVEL_TABLES), when
+   * `level` is above a level this transaction already locked,
    * when `mode` is `update` at a level already locked in `share` mode, or when
    * an ID not yet locked is not above every ID already requested for `table`
    * at `level` (IDs are sorted within a level, not only within a request).
@@ -205,6 +226,7 @@ class TransactionScope implements Transaction {
     this.assertOpen();
     const request: LockRequest = { level, table, ids: normalizeIds(ids), mode };
     if (!TABLE_NAME.test(table)) throw new TypeError(`Invalid table name for lockRows: ${table}`);
+    checkLevelTable(level, table);
     this.checkOrder(level, table, request.ids, mode);
 
     await this.hooks?.beforeLock?.(this, request);
@@ -273,6 +295,17 @@ class TransactionScope implements Transaction {
 
   private assertOpen(): void {
     if (!this.open) throw new Error('The transaction has already ended');
+  }
+}
+
+function checkLevelTable(level: LockLevel, table: string): void {
+  if (table === HARNESS_TABLE) return;
+  const upper = Object.entries(LEVEL_TABLES).find(([, name]) => name === table)?.[0];
+  if (level === 'entity' ? upper !== undefined : LEVEL_TABLES[level] !== table) {
+    throw new LockOrderError(
+      `Lock level mismatch: ${table} requested at the ${level} level ` +
+        `(${upper === undefined ? 'entity rows are locked at the entity level' : `${table} is the ${upper} level`})`,
+    );
   }
 }
 

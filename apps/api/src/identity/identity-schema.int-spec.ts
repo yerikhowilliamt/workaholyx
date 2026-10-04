@@ -155,11 +155,20 @@ describe('foreign keys to users', () => {
       WHERE contype = 'f' AND confrelid = 'users'::regclass
       ORDER BY 1`;
 
+    // Identity (§2.1), then the governance references to users (§2.2, §3.2,
+    // §3.7: creators, members, inviter and acceptor, event actor; B1.14).
     expect(rows).toEqual([
       { table: 'auth_tokens', on_delete: 'r' },
       { table: 'google_identities', on_delete: 'r' },
+      { table: 'invitations', on_delete: 'r' },
+      { table: 'invitations', on_delete: 'r' },
+      { table: 'membership_events', on_delete: 'r' },
+      { table: 'organization_memberships', on_delete: 'r' },
+      { table: 'organizations', on_delete: 'r' },
       { table: 'password_credentials', on_delete: 'r' },
       { table: 'sessions', on_delete: 'r' },
+      { table: 'workspace_memberships', on_delete: 'r' },
+      { table: 'workspaces', on_delete: 'r' },
     ]);
   });
 });

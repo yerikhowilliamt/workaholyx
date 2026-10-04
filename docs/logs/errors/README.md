@@ -20,6 +20,7 @@ Add every new entry as the **first row** below the header.
 
 | ID | Date | Severity | Task | Entry | Lesson (one line) |
 | --- | --- | --- | --- | --- | --- |
+| ERR-019 | 2026-10-04 | Minor | B1.14 | [ERR-019-adapter-drops-trigger-constraint-name.md](ERR-019-adapter-drops-trigger-constraint-name.md) | `@prisma/adapter-pg` passes on only the SQLSTATE and message, so a trigger's `RAISE … USING CONSTRAINT` name never reaches the application; recognise triggers by SQLSTATE and message |
 | ERR-018 | 2026-10-03 | Minor | B1.8 | [ERR-018-nest-not-found-catch-all-in-express-router.md](ERR-018-nest-not-found-catch-all-in-express-router.md) | Nest registers its 404 handler as a `{/*splat}` route on every method, so the Express router stack is not a list of application routes; a route-enumerating test must exclude it explicitly and keep a 404 test |
 | ERR-017 | 2026-10-03 | Minor | B1.5 | [ERR-017-argon2-package-phc-parameter-order.md](ERR-017-argon2-package-phc-parameter-order.md) | `argon2@0.45` encodes PHC parameters as `m,p,t`, which the reference libargon2 decoder rejects; write the stored hash in the reference `m,t,p` order and check encodings against the reference decoder |
 | ERR-016 | 2026-10-02 | Minor | B1.4 | [ERR-016-log-field-silently-redacted-by-suffix.md](ERR-016-log-field-silently-redacted-by-suffix.md) | The redaction list matches name patterns (`…reason`, `…title`, `*token*` …); a diagnostic log field with such a name is silently `[Redacted]`, so check new field names against `isRedactedKey` and assert logged values in tests |

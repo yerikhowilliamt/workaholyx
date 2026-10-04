@@ -54,6 +54,14 @@ model User {
   authTokens         AuthToken[]
   sessions           Session[]
 
+  createdOrganizations    Organization[]           @relation("OrganizationCreatedBy")
+  organizationMemberships OrganizationMembership[]
+  createdWorkspaces       Workspace[]              @relation("WorkspaceCreatedBy")
+  workspaceMemberships    WorkspaceMembership[]
+  membershipEventsActed   MembershipEvent[]
+  invitationsSent         Invitation[]             @relation("InvitationInviter")
+  invitationsAccepted     Invitation[]             @relation("InvitationAcceptedBy")
+
   @@map("users")
 }
 
@@ -165,4 +173,287 @@ model Job {
   createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
   @@map("jobs")
+}
+
+// ---------------------------------------------------------------------------
+// Governance (ERD §2.2, B1.14). Every enum is created with all its ERD values
+// (ERD §2.8, plannings README §7); CardStatus exists here because the status
+// labels name the card statuses, and B2's cards table reuses the type. Every
+// FK is ON DELETE RESTRICT: ERD §5.1 requires it for users, organizations and
+// workspaces, and the governance rows the other FKs point at are kept
+// indefinitely (ERD §5.5), so no deletion may silently detach history
+// (approved 2026-10-04). ON UPDATE is NO ACTION, as for identity.
+// Raw SQL (migration *_governance_schema), not declared here because Prisma
+// cannot express it: the partial UNIQUEs on current episodes and on pending
+// invitations (COALESCE over workspace_id), every CHECK, the triggers
+// workspaces_review_required_locked and *_role_promotion_only, and the partial
+// indexes Q-01, Q-02, Q-16 and Q-18 (ERD §5.2, §5.4).
+
+enum Role {
+  OWNER
+  MEMBER
+
+  @@map("role")
+}
+
+enum MembershipStatus {
+  ACTIVE
+  DEACTIVATED
+  ENDED
+
+  @@map("membership_status")
+}
+
+/// ORGANIZATION_ENDED is for workspace episodes only (CHECK on organization_memberships).
+enum MembershipEndReason {
+  REMOVED
+  LEFT
+  ORGANIZATION_ENDED
+
+  @@map("membership_end_reason")
+}
+
+enum MembershipEventType {
+  JOINED
+  PROMOTED_TO_OWNER
+  DEACTIVATED
+  REACTIVATED
+  REMOVED
+  LEFT
+  ENDED_BY_ORGANIZATION
+  REVIEWER_GRANTED
+  REVIEWER_REVOKED
+
+  @@map("membership_event_type")
+}
+
+enum InvitationStatus {
+  PENDING
+  ACCEPTED
+  CANCELLED
+  SUPERSEDED
+  INVALIDATED
+  EXPIRED
+
+  @@map("invitation_status")
+}
+
+enum WorkspaceStatus {
+  PENDING_ACTIVATION
+  ACTIVE
+
+  @@map("workspace_status")
+}
+
+enum CardStatus {
+  TO_DO
+  IN_PROGRESS
+  AWAITING_REVIEW
+  IN_REVIEW
+  DONE
+  CANCELLED
+
+  @@map("card_status")
+}
+
+/// Its row is the organization access guard at the top of the lock order (System Design §4.8.3).
+model Organization {
+  id              String   @id @db.Uuid
+  /// current; nonblank, at most 100 code points (CHECK).
+  name            String
+  /// current; at most 1,000 code points (CHECK).
+  description     String?
+  createdByUserId String   @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+  /// current (ERD §1.1).
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  createdBy   User                     @relation("OrganizationCreatedBy", fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "organizations_created_by_user_id_fkey")
+  memberships OrganizationMembership[]
+  workspaces  Workspace[]
+  invitations Invitation[]
+
+  @@map("organizations")
+}
+
+/// One row per membership episode; at most one non-ENDED episode per user and organization (partial UNIQUE).
+model OrganizationMembership {
+  id                   String               @id @db.Uuid
+  organizationId       String               @map("organization_id") @db.Uuid
+  userId               String               @map("user_id") @db.Uuid
+  /// current; only MEMBER → OWNER (trigger, D-20).
+  role                 Role
+  /// current.
+  status               MembershipStatus
+  /// Set iff ENDED; REMOVED or LEFT only (CHECK).
+  endReason            MembershipEndReason? @map("end_reason")
+  /// NULL for the organization creator.
+  acceptedInvitationId String?              @unique(map: "organization_memberships_accepted_invitation_id_key") @map("accepted_invitation_id") @db.Uuid
+  joinedAt             DateTime             @map("joined_at") @db.Timestamptz
+  /// current; cleared on reactivation.
+  deactivatedAt        DateTime?            @map("deactivated_at") @db.Timestamptz
+  /// Set iff ENDED (CHECK).
+  endedAt              DateTime?            @map("ended_at") @db.Timestamptz
+  createdAt            DateTime             @default(now()) @map("created_at") @db.Timestamptz
+
+  organization         Organization          @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "organization_memberships_organization_id_fkey")
+  user                 User                  @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "organization_memberships_user_id_fkey")
+  acceptedInvitation   Invitation?           @relation("OrganizationMembershipInvitation", fields: [acceptedInvitationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "organization_memberships_accepted_invitation_id_fkey")
+  workspaceMemberships WorkspaceMembership[]
+  events               MembershipEvent[]
+
+  /// Target of the workspace episodes' composite FK (ERD §5.2).
+  @@unique([id, organizationId, userId], map: "organization_memberships_id_organization_id_user_id_key")
+  @@map("organization_memberships")
+}
+
+model Workspace {
+  id                 String          @id @db.Uuid
+  organizationId     String          @map("organization_id") @db.Uuid
+  /// current; nonblank, at most 100 code points (CHECK).
+  name               String
+  /// current; at most 1,000 code points (CHECK).
+  description        String?
+  /// current; PENDING_ACTIVATION → ACTIVE, never back.
+  status             WorkspaceStatus
+  /// Set iff ACTIVE (CHECK).
+  activatedAt        DateTime?       @map("activated_at") @db.Timestamptz
+  /// current until firstCardCreatedAt is set (trigger).
+  reviewRequired     Boolean         @map("review_required")
+  /// Durable first-use marker, written by B2; cannot change once set (trigger).
+  firstCardCreatedAt DateTime?       @map("first_card_created_at") @db.Timestamptz
+  /// IANA name.
+  timezone           String
+  createdByUserId    String          @map("created_by_user_id") @db.Uuid
+  createdAt          DateTime        @default(now()) @map("created_at") @db.Timestamptz
+  /// current (ERD §1.1).
+  updatedAt          DateTime        @updatedAt @map("updated_at") @db.Timestamptz
+
+  organization Organization           @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "workspaces_organization_id_fkey")
+  createdBy    User                   @relation("WorkspaceCreatedBy", fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "workspaces_created_by_user_id_fkey")
+  statusLabels WorkspaceStatusLabel[]
+  memberships  WorkspaceMembership[]
+  invitations  Invitation[]
+
+  /// Target of the composite FKs from workspace episodes and invitations (ERD §2.2).
+  @@unique([id, organizationId], map: "workspaces_id_organization_id_key")
+  /// FK index: the organization's workspaces (cascade, listings); the UNIQUE above leads with id.
+  @@index([organizationId], map: "workspaces_organization_id_idx")
+  @@map("workspaces")
+}
+
+/// Display names only; six rows per workspace.
+model WorkspaceStatusLabel {
+  workspaceId String     @map("workspace_id") @db.Uuid
+  status      CardStatus
+  /// current; nonblank, at most 40 code points (CHECK).
+  displayName String     @map("display_name")
+  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "workspace_status_labels_workspace_id_fkey")
+
+  @@id([workspaceId, status], map: "workspace_status_labels_pkey")
+  @@map("workspace_status_labels")
+}
+
+/// One row per workspace membership episode; at most one non-ENDED episode per user and workspace (partial UNIQUE).
+model WorkspaceMembership {
+  id                       String               @id @db.Uuid
+  workspaceId              String               @map("workspace_id") @db.Uuid
+  /// Denormalized (ERD §1.2); part of both composite FKs.
+  organizationId           String               @map("organization_id") @db.Uuid
+  userId                   String               @map("user_id") @db.Uuid
+  organizationMembershipId String               @map("organization_membership_id") @db.Uuid
+  /// current; only MEMBER → OWNER (trigger, D-20).
+  role                     Role
+  /// current; never restored implicitly on re-entry.
+  reviewerEligible         Boolean              @default(false) @map("reviewer_eligible")
+  /// current.
+  status                   MembershipStatus
+  /// Set iff ENDED (CHECK).
+  endReason                MembershipEndReason? @map("end_reason")
+  acceptedInvitationId     String               @unique(map: "workspace_memberships_accepted_invitation_id_key") @map("accepted_invitation_id") @db.Uuid
+  joinedAt                 DateTime             @map("joined_at") @db.Timestamptz
+  /// current.
+  deactivatedAt            DateTime?            @map("deactivated_at") @db.Timestamptz
+  /// Set iff ENDED (CHECK).
+  endedAt                  DateTime?            @map("ended_at") @db.Timestamptz
+  createdAt                DateTime             @default(now()) @map("created_at") @db.Timestamptz
+  /// current (ERD §1.1).
+  updatedAt                DateTime             @updatedAt @map("updated_at") @db.Timestamptz
+
+  workspace              Workspace              @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: NoAction, map: "workspace_memberships_workspace_fkey")
+  user                   User                   @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "workspace_memberships_user_id_fkey")
+  /// The same user's episode in the same organization (ERD §5.2).
+  organizationMembership OrganizationMembership @relation(fields: [organizationMembershipId, organizationId, userId], references: [id, organizationId, userId], onDelete: Restrict, onUpdate: NoAction, map: "workspace_memberships_organization_membership_fkey")
+  acceptedInvitation     Invitation             @relation("WorkspaceMembershipInvitation", fields: [acceptedInvitationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "workspace_memberships_accepted_invitation_id_fkey")
+  events                 MembershipEvent[]
+
+  /// FK index: the organization cascade ends the workspace episodes of one organization episode.
+  @@index([organizationMembershipId], map: "workspace_memberships_organization_membership_id_idx")
+  @@map("workspace_memberships")
+}
+
+/// Append-only governance history; exactly one episode key is set (CHECK).
+model MembershipEvent {
+  id                       String              @id @db.Uuid
+  organizationMembershipId String?             @map("organization_membership_id") @db.Uuid
+  workspaceMembershipId    String?             @map("workspace_membership_id") @db.Uuid
+  actorUserId              String              @map("actor_user_id") @db.Uuid
+  eventType                MembershipEventType @map("event_type")
+  /// Set iff PROMOTED_TO_OWNER (CHECK).
+  invitationId             String?             @unique(map: "membership_events_invitation_id_key") @map("invitation_id") @db.Uuid
+  occurredAt               DateTime            @map("occurred_at") @db.Timestamptz
+  createdAt                DateTime            @default(now()) @map("created_at") @db.Timestamptz
+
+  organizationMembership OrganizationMembership? @relation(fields: [organizationMembershipId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "membership_events_organization_membership_id_fkey")
+  workspaceMembership    WorkspaceMembership?    @relation(fields: [workspaceMembershipId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "membership_events_workspace_membership_id_fkey")
+  actor                  User                    @relation(fields: [actorUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "membership_events_actor_user_id_fkey")
+  invitation             Invitation?             @relation("MembershipEventInvitation", fields: [invitationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "membership_events_invitation_id_fkey")
+
+  /// FK indexes: the history of one episode.
+  @@index([organizationMembershipId], map: "membership_events_organization_membership_id_idx")
+  @@index([workspaceMembershipId], map: "membership_events_workspace_membership_id_idx")
+  @@map("membership_events")
+}
+
+/// At most one PENDING invitation per organization, workspace (or none), email and role (partial UNIQUE).
+model Invitation {
+  id                   String           @id @db.Uuid
+  organizationId       String           @map("organization_id") @db.Uuid
+  /// NULL for an organization invitation.
+  workspaceId          String?          @map("workspace_id") @db.Uuid
+  email                String           @db.Citext
+  role                 Role
+  inviterUserId        String           @map("inviter_user_id") @db.Uuid
+  /// Derived token (D-21), as for AuthToken.
+  tokenVerifier        Bytes            @unique(map: "invitations_token_verifier_key") @map("token_verifier") @db.ByteA
+  tokenKeyVersion      Int              @map("token_key_version") @db.SmallInt
+  /// current.
+  status               InvitationStatus
+  /// createdAt + 7 days; never extended.
+  expiresAt            DateTime         @map("expires_at") @db.Timestamptz
+  replacesInvitationId String?          @unique(map: "invitations_replaces_invitation_id_key") @map("replaces_invitation_id") @db.Uuid
+  /// Set together with acceptedAt (CHECK).
+  acceptedByUserId     String?          @map("accepted_by_user_id") @db.Uuid
+  acceptedAt           DateTime?        @map("accepted_at") @db.Timestamptz
+  closedAt             DateTime?        @map("closed_at") @db.Timestamptz
+  createdAt            DateTime         @default(now()) @map("created_at") @db.Timestamptz
+
+  organization           Organization            @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "invitations_organization_id_fkey")
+  workspace              Workspace?              @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict, onUpdate: NoAction, map: "invitations_workspace_fkey")
+  inviter                User                    @relation("InvitationInviter", fields: [inviterUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "invitations_inviter_user_id_fkey")
+  acceptedBy             User?                   @relation("InvitationAcceptedBy", fields: [acceptedByUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "invitations_accepted_by_user_id_fkey")
+  replacesInvitation     Invitation?             @relation("InvitationReplaces", fields: [replacesInvitationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "invitations_replaces_invitation_id_fkey")
+  replacedBy             Invitation?             @relation("InvitationReplaces")
+  organizationMembership OrganizationMembership? @relation("OrganizationMembershipInvitation")
+  workspaceMembership    WorkspaceMembership?    @relation("WorkspaceMembershipInvitation")
+  promotionEvent         MembershipEvent?        @relation("MembershipEventInvitation")
+
+  /// FK indexes: a workspace's invitations (the pending UNIQUE indexes an expression
+  /// over workspace_id) and an inviter's invitations (invalidated when the inviter
+  /// loses the authority to grant the role, PRD FR-02).
+  @@index([workspaceId], map: "invitations_workspace_id_idx")
+  @@index([inviterUserId], map: "invitations_inviter_user_id_idx")
+  @@map("invitations")
 }

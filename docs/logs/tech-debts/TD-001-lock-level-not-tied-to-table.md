@@ -3,7 +3,7 @@
 **Date:** 2026-09-26
 **Context:** Phase B0, task B0.7 (transaction helper), `apps/api/src/database/transaction.ts`
 **Priority:** Medium
-**Status:** Open
+**Status:** Paid
 
 ## 1. What Was Deferred
 
@@ -36,3 +36,5 @@ S (about 1–2 hours, including tests), once the tables exist.
 ## 7. Related Task/PR
 
 Taken in B0.7 (revision of 2026-09-26, [handoff](../tasks/2026-09-25-B0.7-transaction-helper.md)). Pay down with the first B1 task that adds a business lock path, and before any B2 path locks boards or cards. Accepted by the user on 2026-09-26 ("yaa tulis sebagai td").
+
+**Resolution:** Paid in B1.15 (2026-10-04, option A approved by the user: "TD-001: A, OK"). `lockRows` checks `LEVEL_TABLES` (`organization` → `organizations`, `workspace` → `workspaces`, `board` → `boards`, `card` → `cards`) before any SQL: an upper level naming another table, or `entity` naming one of the four, throws a `LockOrderError`. The B0 harness table `harness_counters` stays allowed at every level (`HARNESS_TABLE`), so the B0.7 and B0.8 tests run unchanged. New test "throws when the table is not the table of the level, in both directions (TD-001)" in `transaction.int-spec.ts`; it fails when the check is removed. See the [B1.14–B1.15 handoff](../tasks/2026-10-04-B1.14-B1.15-governance-foundation.md).
