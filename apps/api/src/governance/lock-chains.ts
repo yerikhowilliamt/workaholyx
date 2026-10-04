@@ -15,6 +15,7 @@
 // B2 extends GOVERNANCE_LOCK_CHAINS with its board and card chains, which
 // start with PROTECTED_WRITE_GUARD's step, and runs them with acquireLockChain.
 import {
+  assertLockIds,
   LEVEL_TABLES,
   type LockLevel,
   type LockMode,
@@ -198,6 +199,8 @@ async function lockScope(
   workspaceIds: readonly string[],
 ): Promise<LockedScope> {
   checkChainIds(chain, [[organizationId], workspaceIds]);
+  // The workspace IDs reach SQL in the read below, before lockRows checks them.
+  assertLockIds([organizationId, ...workspaceIds]);
   const [organizationStep, workspaceStep] = chain.steps;
   if (organizationStep === undefined || workspaceStep === undefined) {
     throw new LockChainUsageError(

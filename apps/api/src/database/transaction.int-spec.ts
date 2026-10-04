@@ -459,6 +459,11 @@ describe('runInTransaction: deadlock retry', () => {
    * The helper's work: lock `victimRow` and add 1 to it, then add 10 to the
    * attempt's partner row. When the attempt has a partner, it first waits until
    * PostgreSQL shows the partner blocked on this attempt.
+   *
+   * A retry first waits until the previous attempt's partner has committed
+   * (ERR-020). After the abort, `victimRow` still carries the aborted attempt's
+   * xmax, which a new locker takes without queueing, so the retry could lock it
+   * before the woken partner does and close a second, unintended deadlock.
    */
   function victimWork(
     victimRow: string,
@@ -467,6 +472,7 @@ describe('runInTransaction: deadlock retry', () => {
     callbacks: number[],
   ) {
     return async (tx: Transaction): Promise<number> => {
+      await partners[tx.attempt - 2]?.done;
       await tx.db.$executeRawUnsafe(`SET LOCAL deadlock_timeout = '100ms'`);
       await tx.lockRows('card', TABLE, [victimRow], 'update');
       tx.afterCommit(() => {

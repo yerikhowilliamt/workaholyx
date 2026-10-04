@@ -309,11 +309,20 @@ function checkLevelTable(level: LockLevel, table: string): void {
   }
 }
 
+/**
+ * Throws the TypeError lockRows throws for a non-UUID ID. For a caller that
+ * runs SQL with the IDs before it locks them, so a bad ID fails the same way
+ * and before any SQL.
+ */
+export function assertLockIds(ids: readonly string[]): void {
+  for (const id of ids) {
+    if (!UUID.test(id.toLowerCase())) throw new TypeError('lockRows accepts UUIDs only');
+  }
+}
+
 function normalizeIds(ids: readonly string[]): string[] {
   const normalized = [...new Set(ids.map((id) => id.toLowerCase()))];
-  for (const id of normalized) {
-    if (!UUID.test(id)) throw new TypeError('lockRows accepts UUIDs only');
-  }
+  assertLockIds(normalized);
   // Lowercase hex strings sort like PostgreSQL's uuid ordering (byte order).
   return normalized.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }

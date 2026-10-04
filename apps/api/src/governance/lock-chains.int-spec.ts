@@ -480,6 +480,27 @@ describe('governance lock chains: order', () => {
     TIMEOUT_MS,
   );
 
+  it('rejects a non-UUID workspace ID before any SQL, with the lockRows error', async () => {
+    const { organization } = await governanceFixture();
+    const requested: string[] = [];
+    const attempt = runInTransaction(
+      db,
+      (tx) => lockMembershipCascade(tx, organization.id, ['not-a-uuid']),
+      {
+        hooks: {
+          beforeLock: (_tx, request) => {
+            requested.push(request.level);
+          },
+        },
+      },
+    );
+
+    // A TypeError, not PostgreSQL's 22P02: the membership read never ran.
+    await expect(attempt).rejects.toBeInstanceOf(TypeError);
+    await expect(attempt).rejects.toThrow('lockRows accepts UUIDs only');
+    expect(requested).toEqual([]);
+  });
+
   it('rejects an organization lock requested after a workspace lock, before any SQL', async () => {
     const { organization, workspaceA } = await governanceFixture();
     const requested: string[] = [];

@@ -201,6 +201,19 @@ describe('governance lock helpers', () => {
     ]);
   });
 
+  it('rejects a non-UUID ID with the lockRows error before locking anything', async () => {
+    const { tx, calls } = recordingTransaction();
+    const misuses = [
+      () => lockMembershipCascade(tx, ORG, [WS_A, 'not-a-uuid']),
+      () => lockInvitationScope(tx, ORG, 'not-a-uuid'),
+      () => lockWorkspaceSettings(tx, 'not-a-uuid', WS_A),
+    ];
+    for (const misuse of misuses) {
+      await expect(misuse()).rejects.toThrow(new TypeError('lockRows accepts UUIDs only'));
+    }
+    expect(calls).toEqual([]);
+  });
+
   it('rejects IDs that do not fit the declaration before locking anything', async () => {
     const { tx, calls } = recordingTransaction();
     await expect(acquireLockChain(tx, INVITATION_CHAIN, [[ORG]])).rejects.toThrow(
