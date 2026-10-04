@@ -41,6 +41,7 @@ describe('loadEnvironment', () => {
       appBaseUrl: 'https://app.workaholyx.test',
       mail: { smtpHost: '127.0.0.1', smtpPort: 1025, from: 'no-reply@workaholyx.test' },
       allowedOrigins: ['https://app.workaholyx.test'],
+      googleClientId: 'fake-client-id-for-local-development.apps.googleusercontent.com',
     });
   });
 
@@ -320,6 +321,27 @@ describe('loadEnvironment', () => {
         'ALLOWED_ORIGINS entry 2 must be an origin only (no path, query, fragment or credentials)',
       ]);
       expect(problems.join()).not.toContain('fake_secret');
+    });
+  });
+
+  describe('Google client ID (B1.12, System Design §8.1)', () => {
+    it('is required', () => {
+      for (const value of [undefined, '  ']) {
+        const env: NodeJS.ProcessEnv = { ...REQUIRED, GOOGLE_CLIENT_ID: value };
+        expect(problemsOf(env)).toEqual([
+          'GOOGLE_CLIENT_ID is required (the OAuth client ID of the web app)',
+        ]);
+      }
+    });
+
+    it('is read trimmed, and rejected with whitespace inside without being echoed', () => {
+      expect(
+        loadEnvironment({ ...REQUIRED, GOOGLE_CLIENT_ID: ' fake-id.apps.googleusercontent.com ' })
+          .googleClientId,
+      ).toBe('fake-id.apps.googleusercontent.com');
+      const problems = problemsOf({ ...REQUIRED, GOOGLE_CLIENT_ID: 'fake id-with-space' });
+      expect(problems).toEqual(['GOOGLE_CLIENT_ID must not contain whitespace']);
+      expect(problems.join()).not.toContain('fake id');
     });
   });
 });

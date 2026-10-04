@@ -1,6 +1,8 @@
 import { Body, Controller, Get, HttpCode, Inject, Post, Req, Res } from '@nestjs/common';
 import type {
   CurrentUser,
+  GoogleLinkStartResponse,
+  PasswordAddResponse,
   PasswordResetConfirmResponse,
   PasswordResetRequestResponse,
   RegisterResponse,
@@ -13,7 +15,10 @@ import type { PrismaClient } from '../database/prisma-client.js';
 import { CsrfTokens } from '../csrf/csrf-token.js';
 import { RateLimit } from '../rate-limit/rate-limit.decorator.js';
 import {
+  GoogleLinkCompleteBody,
+  GoogleSignInBody,
   LoginBody,
+  PasswordAddBody,
   PasswordChangeBody,
   PasswordResetConfirmBody,
   PasswordResetRequestBody,
@@ -22,7 +27,10 @@ import {
 } from './account-limits.js';
 import { CurrentSession } from './authentication.guard.js';
 import { EmailVerificationService } from './email-verification.service.js';
+import { GoogleLinkService } from './google-link.service.js';
+import { GoogleSignInService } from './google-sign-in.service.js';
 import { LoginService } from './login.service.js';
+import { PasswordAddService } from './password-add.service.js';
 import { PasswordChangeService } from './password-change.service.js';
 import { PasswordResetService } from './password-reset.service.js';
 import { ActsOnPresentedSession } from './presented-session.decorator.js';
@@ -58,6 +66,7 @@ export class AuthController {
     private readonly sessions: SessionService,
     private readonly csrfTokens: CsrfTokens,
     private readonly passwordReset: PasswordResetService,
+    private readonly googleSignIn: GoogleSignInService,
   ) {}
 
   /** 202 with the same body whether or not the address already had an account. */
@@ -99,6 +108,32 @@ export class AuthController {
   ): Promise<SessionUser> {
     noStore(response);
     const signedIn = await this.loginService.login(body, readSessionCookie(request.headers.cookie));
+    setSessionCookie(response, signedIn.secret, this.sessions.cookieMaxAgeMs);
+    return { ...signedIn.user, csrfToken: this.csrfTokens.tokenFor(signedIn.sessionId) };
+  }
+
+  /**
+   * Google sign-in (B1.12): signs in the account linked to the Google subject,
+   * or creates one when no account uses the address. An address that belongs
+   * to an unlinked account gets GOOGLE_ACCOUNT_LINK_REQUIRED (no merge, AC-31).
+   * Like login it replaces the session the request carried (rotation), so a
+   * live session's cookie needs its CSRF token here too.
+   */
+  @Public()
+  @ActsOnPresentedSession()
+  @RateLimit('googleSignIn')
+  @Post('google')
+  @HttpCode(200)
+  async google(
+    @Body() body: GoogleSignInBody,
+    @Req() request: HttpRequest,
+    @Res({ passthrough: true }) response: CookieResponse,
+  ): Promise<SessionUser> {
+    noStore(response);
+    const signedIn = await this.googleSignIn.signIn(
+      body.idToken,
+      readSessionCookie(request.headers.cookie),
+    );
     setSessionCookie(response, signedIn.secret, this.sessions.cookieMaxAgeMs);
     return { ...signedIn.user, csrfToken: this.csrfTokens.tokenFor(signedIn.sessionId) };
   }
@@ -176,7 +211,7 @@ async function readCurrentUser(db: PrismaClient, userId: string): Promise<Curren
   return user;
 }
 
-/** The signed-in user's own account (B1.11). */
+/** The signed-in user's own account (B1.11 password change, B1.13 password and Google link). */
 @Controller('account')
 export class AccountController {
   constructor(
@@ -184,6 +219,8 @@ export class AccountController {
     private readonly passwordChange: PasswordChangeService,
     private readonly sessions: SessionService,
     private readonly csrfTokens: CsrfTokens,
+    private readonly passwordAdd: PasswordAddService,
+    private readonly googleLink: GoogleLinkService,
   ) {}
 
   /**
@@ -199,6 +236,55 @@ export class AccountController {
     @Res({ passthrough: true }) response: CookieResponse,
   ): Promise<SessionUser> {
     const created = await this.passwordChange.change(session, body);
+    setSessionCookie(response, created.secret, this.sessions.cookieMaxAgeMs);
+    const user = await readCurrentUser(this.db, session.userId);
+    return { ...user, csrfToken: this.csrfTokens.tokenFor(created.sessionId) };
+  }
+
+  /**
+   * Adds a password to an account without one (a Google-first account). The
+   * session is kept; an account with a password gets PASSWORD_ALREADY_SET.
+   */
+  @RateLimit('passwordAdd')
+  @Post('password')
+  @HttpCode(200)
+  async addPassword(
+    @CurrentSession() session: SessionContext,
+    @Body() body: PasswordAddBody,
+    @Res({ passthrough: true }) response: CookieResponse,
+  ): Promise<PasswordAddResponse> {
+    noStore(response);
+    await this.passwordAdd.add(session, body);
+    return { status: 'added' };
+  }
+
+  /** Starts linking Google: a single-use link token (10 minutes) and its nonce. */
+  @RateLimit('googleLinkStart')
+  @Post('google-link/start')
+  @HttpCode(200)
+  async startGoogleLink(
+    @CurrentSession() session: SessionContext,
+    @Res({ passthrough: true }) response: CookieResponse,
+  ): Promise<GoogleLinkStartResponse> {
+    noStore(response);
+    const started = await this.googleLink.start(session);
+    return { ...started, expiresAt: started.expiresAt.toISOString() };
+  }
+
+  /**
+   * Links the Google account of the ID token and replaces this session: the
+   * response sets a new session cookie and carries the new CSRF token.
+   */
+  @RateLimit('googleLinkComplete')
+  @Post('google-link/complete')
+  @HttpCode(200)
+  async completeGoogleLink(
+    @CurrentSession() session: SessionContext,
+    @Body() body: GoogleLinkCompleteBody,
+    @Res({ passthrough: true }) response: CookieResponse,
+  ): Promise<SessionUser> {
+    noStore(response);
+    const created = await this.googleLink.complete(session, body);
     setSessionCookie(response, created.secret, this.sessions.cookieMaxAgeMs);
     const user = await readCurrentUser(this.db, session.userId);
     return { ...user, csrfToken: this.csrfTokens.tokenFor(created.sessionId) };

@@ -103,3 +103,21 @@ export function createAuthToken(db: FactoryDb, overrides: AuthTokenOverrides) {
 export function randomVerifier(): Uint8Array<ArrayBuffer> {
   return new Uint8Array(randomBytes(32));
 }
+
+export interface GoogleIdentityOverrides {
+  userId: string;
+  id?: string;
+  providerSubject?: string;
+  emailAtLink?: string | null;
+}
+
+export function createGoogleIdentity(db: FactoryDb, overrides: GoogleIdentityOverrides) {
+  return db.googleIdentity.create({
+    data: {
+      id: overrides.id ?? uuidv7(),
+      userId: overrides.userId,
+      providerSubject: overrides.providerSubject ?? `fake-google-subject-${uuidv7()}`,
+      emailAtLink: overrides.emailAtLink ?? null,
+    },
+  });
+}

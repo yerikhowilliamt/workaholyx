@@ -1,6 +1,7 @@
 // Account access (PRD FR-01; B1.6 registration and email verification, B1.8
 // login, logout and the current user, B1.9 the CSRF token, B1.11 password
-// reset and change). The length bounds are not constants of
+// reset and change, B1.12 Google sign-in, B1.13 adding a password and linking
+// Google). The length bounds are not constants of
 // this package: the API owns them (System Design §6.2 for the user name, its
 // tuning values for the email and password bounds) and builds the request
 // schemas with them, so the frontend gets the same numbers through the API
@@ -42,6 +43,14 @@ function nameSchema(limits: AccountLimits) {
  */
 function emailSchema(limits: AccountLimits) {
   return z.string().trim().max(limits.emailMaxLength).pipe(z.email());
+}
+
+/**
+ * The email rule of the account requests, for an address that does not come
+ * from a request body (the `email` claim of a Google ID token, B1.12).
+ */
+export function createEmailSchema(limits: AccountLimits) {
+  return emailSchema(limits);
 }
 
 /**
@@ -178,3 +187,62 @@ export function createPasswordChangeRequestSchema(limits: AccountLimits) {
   });
 }
 export type PasswordChangeRequest = z.output<ReturnType<typeof createPasswordChangeRequestSchema>>;
+
+/**
+ * A Google ID token as the Google Identity Services library hands it to the
+ * web app (a JWT of a few hundred to about two thousand characters). The API
+ * verifies it; the bound only stops oversized input before verification.
+ */
+const googleIdTokenSchema = z.string().min(1).max(4096);
+
+/**
+ * `POST /auth/google` body (B1.12). The response is a `SessionUser` (200),
+ * like `POST /auth/login`, whether the account already existed or was created
+ * by this sign-in. An address that already belongs to another account is
+ * refused with `GOOGLE_ACCOUNT_LINK_REQUIRED`: the user signs in to that
+ * account and links Google from it (`POST /account/google-link/start`).
+ */
+export const googleSignInRequestSchema = z.object({ idToken: googleIdTokenSchema });
+export type GoogleSignInRequest = z.infer<typeof googleSignInRequestSchema>;
+
+/**
+ * `POST /account/password` body (B1.13): adds a password to an account that
+ * has none (a Google-first account). The password follows the same bounds as
+ * at registration. An account that already has a password is refused with
+ * `PASSWORD_ALREADY_SET` (use `POST /account/password/change`).
+ */
+export function createPasswordAddRequestSchema(limits: AccountLimits) {
+  return z.object({
+    password: passwordSchema(limits.passwordMinLength, limits.passwordMaxLength),
+  });
+}
+export type PasswordAddRequest = z.output<ReturnType<typeof createPasswordAddRequestSchema>>;
+
+/** `POST /account/password` response (200). The session is unchanged. */
+export const passwordAddResponseSchema = z.object({ status: z.literal('added') });
+export type PasswordAddResponse = z.infer<typeof passwordAddResponseSchema>;
+
+/**
+ * `POST /account/google-link/start` response (200, B1.13). `linkToken` is the
+ * single-use state of this linking flow, valid until `expiresAt` (10 minutes,
+ * System Design §6.2), for the signed-in account only. `nonce` is
+ * base64url(SHA-256(linkToken)): the web app passes it as the `nonce` of the
+ * Google sign-in it starts, so the ID token it gets back is bound to this flow.
+ */
+export const googleLinkStartResponseSchema = z.object({
+  linkToken: z.string().min(1),
+  nonce: z.string().min(1),
+  expiresAt: z.iso.datetime(),
+});
+export type GoogleLinkStartResponse = z.infer<typeof googleLinkStartResponseSchema>;
+
+/**
+ * `POST /account/google-link/complete` body (B1.13): the link token from
+ * `start` and the ID token of the Google sign-in started with its nonce. The
+ * response is a `SessionUser`: the session is rotated, so its CSRF token is new.
+ */
+export const googleLinkCompleteRequestSchema = z.object({
+  linkToken: z.string().min(1).max(256),
+  idToken: googleIdTokenSchema,
+});
+export type GoogleLinkCompleteRequest = z.infer<typeof googleLinkCompleteRequestSchema>;

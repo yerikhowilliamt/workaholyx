@@ -61,6 +61,10 @@ const SMALL_RULES: TuningValues = {
       passwordResetRequest: rule(PUBLIC_LIMIT),
       passwordResetConfirm: rule(PUBLIC_LIMIT),
       passwordChange: rule(ACCOUNT_LIMIT),
+      googleSignIn: rule(PUBLIC_LIMIT),
+      passwordAdd: rule(ACCOUNT_LIMIT),
+      googleLinkStart: rule(ACCOUNT_LIMIT),
+      googleLinkComplete: rule(ACCOUNT_LIMIT),
       authenticatedDefault: rule(ACCOUNT_LIMIT),
     },
   },
@@ -240,6 +244,7 @@ describe('the rules on the application routes', () => {
     expect(unlimitedRoutes).toEqual([]);
     expect(limitedRoutes).toEqual(
       expect.arrayContaining([
+        'POST /auth/google',
         'POST /auth/login',
         'POST /auth/password-reset/confirm',
         'POST /auth/password-reset/request',

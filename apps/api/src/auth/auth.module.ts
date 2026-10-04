@@ -4,6 +4,10 @@ import { APP_GUARD } from '@nestjs/core';
 import { CsrfGuard } from '../csrf/csrf.guard.js';
 import { CsrfTokens } from '../csrf/csrf-token.js';
 import { OriginGuard } from '../csrf/origin.guard.js';
+import { ENVIRONMENT } from '../config/config.module.js';
+import type { Environment } from '../config/environment.js';
+import { GoogleAuthIdTokenVerifier } from '../identity/google-auth-id-token-verifier.js';
+import { GoogleIdTokenVerifier } from '../identity/google-id-token-verifier.js';
 import { IdentityModule } from '../identity/identity.module.js';
 import { RateLimitGuard } from '../rate-limit/rate-limit.guard.js';
 import { RateLimitModule } from '../rate-limit/rate-limit.module.js';
@@ -12,7 +16,10 @@ import { AccountController, AuthController, MeController } from './auth.controll
 import { AuthenticationGuard } from './authentication.guard.js';
 import { DummyPasswordHash } from './dummy-password-hash.js';
 import { EmailVerificationService } from './email-verification.service.js';
+import { GoogleLinkService } from './google-link.service.js';
+import { GoogleSignInService } from './google-sign-in.service.js';
 import { LoginService } from './login.service.js';
+import { PasswordAddService } from './password-add.service.js';
 import { PasswordChangeService } from './password-change.service.js';
 import { PasswordResetService } from './password-reset.service.js';
 import { RegistrationService } from './registration.service.js';
@@ -22,7 +29,8 @@ import { SessionService } from './session.service.js';
  * Registration and email verification (B1.6), sessions, login, logout, the
  * current user and the global default-deny authentication guard (B1.8), the
  * origin and CSRF guards (B1.9), the rate-limit guard (B1.10), password reset
- * and change (B1.11). HTTP process only; the worker uses `IdentityModule`
+ * and change (B1.11), Google sign-in (B1.12), adding a password and linking
+ * Google (B1.13). HTTP process only; the worker uses `IdentityModule`
  * directly.
  *
  * The global guards run in the order of the APP_GUARD providers below, which
@@ -43,6 +51,15 @@ import { SessionService } from './session.service.js';
     LoginService,
     PasswordResetService,
     PasswordChangeService,
+    GoogleSignInService,
+    PasswordAddService,
+    GoogleLinkService,
+    {
+      provide: GoogleIdTokenVerifier,
+      inject: [ENVIRONMENT],
+      useFactory: (environment: Environment) =>
+        new GoogleAuthIdTokenVerifier(environment.googleClientId),
+    },
     CsrfTokens,
     { provide: APP_GUARD, useClass: OriginGuard },
     { provide: APP_GUARD, useClass: AuthenticationGuard },

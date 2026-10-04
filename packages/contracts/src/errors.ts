@@ -54,6 +54,24 @@ export const errorCodeSchema = z.enum([
   'CSRF_TOKEN_INVALID',
   /** 429: too many requests; the `Retry-After` header gives the seconds to wait (B1.10). */
   'RATE_LIMITED',
+  /**
+   * 401: the Google ID token could not be verified (signature, issuer,
+   * audience, expiry, required claims) or, when linking, is not bound to the
+   * linking flow (nonce) (B1.12, B1.13).
+   */
+  'GOOGLE_TOKEN_INVALID',
+  /**
+   * 409: Google sign-in for a Google account that is not linked yet, whose
+   * email address already belongs to an account. Accounts are never merged by
+   * email (PRD AC-31): sign in to that account and link Google from it (B1.12).
+   */
+  'GOOGLE_ACCOUNT_LINK_REQUIRED',
+  /** 409: the account already has a password; change it instead of adding one (B1.13). */
+  'PASSWORD_ALREADY_SET',
+  /** 409: the account is already linked to a Google account; there is no second link (B1.13). */
+  'GOOGLE_ALREADY_LINKED',
+  /** 409: the Google account is already linked to another account (B1.13). */
+  'GOOGLE_IDENTITY_TAKEN',
 ]);
 export type ErrorCode = z.infer<typeof errorCodeSchema>;
 

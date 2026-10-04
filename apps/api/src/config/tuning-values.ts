@@ -123,6 +123,18 @@ export interface TuningValues {
       readonly passwordResetConfirm: RateLimitRule;
       /** Per account. Verifies the current password: bounds guessing with a stolen session. */
       readonly passwordChange: RateLimitRule;
+      /**
+       * Per client IP (B1.12). Like `login`: one ID-token verification per
+       * attempt; a first sign-in with an address Google does not vouch for
+       * also sends an email.
+       */
+      readonly googleSignIn: RateLimitRule;
+      /** Per account (B1.13). Each attempt costs one Argon2id hash. */
+      readonly passwordAdd: RateLimitRule;
+      /** Per account (B1.13). Each request writes one GOOGLE_LINK token row. */
+      readonly googleLinkStart: RateLimitRule;
+      /** Per account (B1.13). Each attempt verifies one ID token. */
+      readonly googleLinkComplete: RateLimitRule;
       /** Per account and route, for every authenticated route without its own rule. */
       readonly authenticatedDefault: RateLimitRule;
     };
@@ -178,6 +190,10 @@ export const TUNING_VALUES_V1: TuningValues = Object.freeze({
       passwordResetRequest: Object.freeze({ limit: 10, windowMs: HOUR_MS }),
       passwordResetConfirm: Object.freeze({ limit: 30, windowMs: HOUR_MS }),
       passwordChange: Object.freeze({ limit: 10, windowMs: 15 * MINUTE_MS }),
+      googleSignIn: Object.freeze({ limit: 60, windowMs: 15 * MINUTE_MS }),
+      passwordAdd: Object.freeze({ limit: 10, windowMs: 15 * MINUTE_MS }),
+      googleLinkStart: Object.freeze({ limit: 10, windowMs: 15 * MINUTE_MS }),
+      googleLinkComplete: Object.freeze({ limit: 10, windowMs: 15 * MINUTE_MS }),
       authenticatedDefault: Object.freeze({ limit: 300, windowMs: MINUTE_MS }),
     }),
     maxBuckets: 10_000,

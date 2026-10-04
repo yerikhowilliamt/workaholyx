@@ -1,10 +1,13 @@
 import {
   type AccountLimits,
   createLoginRequestSchema,
+  createPasswordAddRequestSchema,
   createPasswordChangeRequestSchema,
   createPasswordResetConfirmSchema,
   createPasswordResetRequestSchema,
   createRegisterRequestSchema,
+  googleLinkCompleteRequestSchema,
+  googleSignInRequestSchema,
   verifyEmailRequestSchema,
 } from '@workaholyx/contracts';
 
@@ -38,3 +41,6 @@ export class PasswordResetConfirmBody extends schemaDto(
 export class PasswordChangeBody extends schemaDto(
   createPasswordChangeRequestSchema(ACCOUNT_LIMITS),
 ) {}
+export class GoogleSignInBody extends schemaDto(googleSignInRequestSchema) {}
+export class PasswordAddBody extends schemaDto(createPasswordAddRequestSchema(ACCOUNT_LIMITS)) {}
+export class GoogleLinkCompleteBody extends schemaDto(googleLinkCompleteRequestSchema) {}

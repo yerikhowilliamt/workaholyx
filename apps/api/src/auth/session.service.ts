@@ -153,6 +153,21 @@ export class SessionService {
   }
 
   /**
+   * In `tx`, revokes the session `sessionId` if it is still unrevoked and
+   * returns whether it did: a command that replaces the current session
+   * (linking Google, B1.13; System Design §6.2) rolls back when the session was
+   * signed out meanwhile. Published as SESSION_REVOKED after commit.
+   */
+  async revokeCurrent(tx: Transaction, sessionId: string): Promise<boolean> {
+    const rows = await tx.db.$queryRaw<RevokedRow[]>`
+      UPDATE sessions SET revoked_at = now()
+      WHERE id = ${sessionId}::uuid AND revoked_at IS NULL
+      RETURNING id::text AS id, user_id::text AS user_id, revoked_at`;
+    this.publishRevoked(tx, rows);
+    return rows.length > 0;
+  }
+
+  /**
    * In `tx`, revokes every unrevoked session of `userId` except `keepSessionId`
    * (password change and reset, B1.11; System Design §6.2). Returns the revoked
    * session IDs, published as one SESSION_REVOKED event after commit.

@@ -2,8 +2,8 @@
 // Express router itself (so a route added later is covered without editing
 // this test) and called without a session. Only the routes marked @Public()
 // answer anything but 401 UNAUTHENTICATED, and that list is exactly the one
-// the micro-tasks name: health, registration, verification, login (B1.8) and
-// the two password-reset routes (B1.11).
+// the micro-tasks name: health, registration, verification, login (B1.8),
+// the two password-reset routes (B1.11) and Google sign-in (B1.12).
 import { afterAll, beforeAll, describe, expect, it } from '@jest/globals';
 
 import {
@@ -26,6 +26,7 @@ afterAll(async () => {
 const PUBLIC_ROUTES = [
   'GET /health/live',
   'GET /health/ready',
+  'POST /auth/google',
   'POST /auth/login',
   'POST /auth/password-reset/confirm',
   'POST /auth/password-reset/request',
@@ -42,6 +43,9 @@ describe('the global authentication guard', () => {
         'GET /me',
         'POST /auth/logout',
         'POST /account/password/change',
+        'POST /account/password',
+        'POST /account/google-link/start',
+        'POST /account/google-link/complete',
       ]),
     );
   });

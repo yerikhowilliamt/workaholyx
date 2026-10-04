@@ -19,6 +19,24 @@ export const BUSINESS_ERRORS = {
   ORIGIN_NOT_ALLOWED: { status: 403, message: 'The request did not come from an allowed origin.' },
   CSRF_TOKEN_INVALID: { status: 403, message: 'The request does not carry a valid CSRF token.' },
   RATE_LIMITED: { status: 429, message: 'Too many requests. Try again later.' },
+  GOOGLE_TOKEN_INVALID: { status: 401, message: 'The Google sign-in could not be verified.' },
+  GOOGLE_ACCOUNT_LINK_REQUIRED: {
+    status: 409,
+    message:
+      'An account with this email address already exists. Sign in to that account and link Google from its settings.',
+  },
+  PASSWORD_ALREADY_SET: {
+    status: 409,
+    message: 'This account already has a password. Use the password change instead.',
+  },
+  GOOGLE_ALREADY_LINKED: {
+    status: 409,
+    message: 'This account is already linked to a Google account.',
+  },
+  GOOGLE_IDENTITY_TAKEN: {
+    status: 409,
+    message: 'This Google account is already linked to another account.',
+  },
 } as const satisfies Partial<Record<ErrorCode, BusinessError>>;
 
 export type BusinessErrorCode = keyof typeof BUSINESS_ERRORS;

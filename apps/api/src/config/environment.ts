@@ -35,6 +35,13 @@ export interface Environment {
    * §8.1), each serialized as `scheme://host[:port]`. Never empty.
    */
   readonly allowedOrigins: readonly string[];
+  /**
+   * The OAuth client ID of the web app (B1.12): the only audience a Google ID
+   * token may carry (System Design §8.1). Not a secret, but never echoed in a
+   * validation message either. Locally an obviously fake value; the real one
+   * comes from the user's Google Cloud project.
+   */
+  readonly googleClientId: string;
 }
 
 export interface AuthTokenKeySet {
@@ -249,6 +256,23 @@ function parseAllowedOrigins(env: NodeJS.ProcessEnv, problems: string[]): string
   return problems.length > before ? undefined : origins;
 }
 
+/**
+ * GOOGLE_CLIENT_ID is required: without it no Google sign-in could ever be
+ * verified, and failing at startup is clearer than refusing every attempt.
+ */
+function parseGoogleClientId(env: NodeJS.ProcessEnv, problems: string[]): string | undefined {
+  const value = readOptional(env, 'GOOGLE_CLIENT_ID');
+  if (value === undefined) {
+    problems.push('GOOGLE_CLIENT_ID is required (the OAuth client ID of the web app)');
+    return undefined;
+  }
+  if (/\s/.test(value)) {
+    problems.push('GOOGLE_CLIENT_ID must not contain whitespace');
+    return undefined;
+  }
+  return value;
+}
+
 function readOptional(env: NodeJS.ProcessEnv, name: string): string | undefined {
   const value = env[name]?.trim();
   return value === undefined || value === '' ? undefined : value;
@@ -318,6 +342,7 @@ export function loadEnvironment(env: NodeJS.ProcessEnv): Environment {
   const appBaseUrl = parseAppBaseUrl(env, problems);
   const mail = parseMail(env, problems);
   const allowedOrigins = parseAllowedOrigins(env, problems);
+  const googleClientId = parseGoogleClientId(env, problems);
 
   if (
     problems.length > 0 ||
@@ -328,7 +353,8 @@ export function loadEnvironment(env: NodeJS.ProcessEnv): Environment {
     authTokenKeys === undefined ||
     appBaseUrl === undefined ||
     mail === undefined ||
-    allowedOrigins === undefined
+    allowedOrigins === undefined ||
+    googleClientId === undefined
   ) {
     throw new EnvironmentValidationError(problems);
   }
@@ -354,5 +380,6 @@ export function loadEnvironment(env: NodeJS.ProcessEnv): Environment {
     appBaseUrl,
     mail,
     allowedOrigins,
+    googleClientId,
   };
 }

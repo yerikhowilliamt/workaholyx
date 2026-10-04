@@ -9,7 +9,8 @@ export const ACTS_ON_PRESENTED_SESSION = 'workaholyx:actsOnPresentedSession';
  * revokes it (rotation, B1.8). When the cookie belongs to a live session, the
  * CSRF guard requires that session's token, because the request carries a
  * session (B1.9 Scope; decided 2026-10-04 after a blind-spot audit). Without a
- * live session the route gets the origin check only. Public today: login.
+ * live session the route gets the origin check only. Public today: login and
+ * Google sign-in (B1.12).
  */
 export const ActsOnPresentedSession = (): MethodDecorator & ClassDecorator =>
   SetMetadata(ACTS_ON_PRESENTED_SESSION, true);

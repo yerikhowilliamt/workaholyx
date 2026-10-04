@@ -12,9 +12,13 @@ export const FAKE_APP_BASE_URL = 'https://app.workaholyx.test';
 /** The one origin the test environment allows (B1.9): the fake web app's own origin. */
 export const TEST_ALLOWED_ORIGIN = FAKE_APP_BASE_URL;
 
+/** An obviously fake OAuth client ID: the audience test ID tokens carry (B1.12). */
+export const FAKE_GOOGLE_CLIENT_ID =
+  'fake-client-id-for-local-development.apps.googleusercontent.com';
+
 /**
- * The B1.4 variables (token keys, link origin, SMTP) and B1.9's allowed origins
- * with fake values, for
+ * The B1.4 variables (token keys, link origin, SMTP), B1.9's allowed origins
+ * and B1.12's Google client ID with fake values, for
  * tests that pass a raw environment to `loadEnvironment` or to a spawned
  * process. SMTP points at the Compose Mailpit defaults.
  */
@@ -27,6 +31,7 @@ export function testEnvironmentVariables(): Record<string, string> {
     SMTP_PORT: '1025',
     MAIL_FROM: 'no-reply@workaholyx.test',
     ALLOWED_ORIGINS: TEST_ALLOWED_ORIGIN,
+    GOOGLE_CLIENT_ID: FAKE_GOOGLE_CLIENT_ID,
   };
 }
 
@@ -53,6 +58,7 @@ export function testEnvironment(overrides: Partial<Environment> = {}): Environme
     appBaseUrl: FAKE_APP_BASE_URL,
     mail: { smtpHost: '127.0.0.1', smtpPort: 1025, from: 'no-reply@workaholyx.test' },
     allowedOrigins: [TEST_ALLOWED_ORIGIN],
+    googleClientId: FAKE_GOOGLE_CLIENT_ID,
     ...overrides,
   };
 }

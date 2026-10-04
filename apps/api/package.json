@@ -23,6 +23,7 @@
     "@prisma/client": "7.10.0",
     "@workaholyx/contracts": "workspace:*",
     "argon2": "0.45.1",
+    "google-auth-library": "11.1.0",
     "nestjs-pino": "5.2.1",
     "nodemailer": "10.0.13",
     "pino": "10.3.1",
