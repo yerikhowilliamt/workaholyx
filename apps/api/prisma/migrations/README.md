@@ -1,6 +1,6 @@
 # Migrations
 
-Every schema change is a Prisma migration in this folder, applied with `pnpm --filter @workaholyx/api migrate` (`prisma migrate deploy`). A migration is the SQL Prisma generates from `../schema.prisma`, followed by hand-written SQL for what Prisma's schema language cannot express ([ERD §1.1](../../../../docs/erd.md#11-conventions)). The rules below come from the B0.9 spike ([handoff](../../../../docs/logs/tasks/2026-10-05-B0.9-prisma-spike.md), capability 7 and probes P1–P3).
+Every schema change is a Prisma migration in this folder, applied with `pnpm --filter @workaholyx/api migrate` (`prisma migrate deploy`). A migration is the SQL Prisma generates from `../schema.prisma`, followed by hand-written SQL for what Prisma's schema language cannot express ([ERD §1.1](../../../../docs/erd.md#11-conventions)). The rules below come from the B0.9 Prisma spike, capability 7 and probes P1–P3.
 
 ## What is raw SQL
 
