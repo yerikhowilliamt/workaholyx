@@ -2,8 +2,8 @@ import { Global, Module } from '@nestjs/common';
 import { z } from 'zod';
 import { CONFIGURED_VALUES, type ConfiguredValues } from './configured-values';
 
-// Deployment-specific settings only. A System Design §6.2 value never belongs here
-// (AGENTS.md, approval gate 4); those live in configured-values.ts.
+// Deployment-specific settings only. A System Design §6.2 value never belongs here, because
+// changing one needs the project owner's approval; those live in configured-values.ts.
 const environmentSchema = z
   .object({
     PORT: z.coerce.number().int().min(1).max(65_535).default(3000),
