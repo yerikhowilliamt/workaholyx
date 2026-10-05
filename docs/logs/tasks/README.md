@@ -9,8 +9,8 @@ Update this block every time an entry is added. It is the first thing the next a
 | Item | Value |
 | --- | --- |
 | Current phase | B0 — Foundation ([plan](../../plannings/b0-foundation.md); roadmap rewritten 2026-10-05, see [plannings README](../../plannings/README.md)) |
-| Last finished task | — (none yet) |
-| Next task | B0.1 — Workspace root ([micro-tasks](../../plannings/micro-tasks/b0-micro-tasks.md)) |
+| Last finished task | B0.1 — Workspace root ([handoff](2026-10-05-B0.1-workspace-root.md)) |
+| Next task | B0.2 — Contracts package shell ([micro-tasks](../../plannings/micro-tasks/b0-micro-tasks.md)) |
 | Blocked on | — |
 | Last updated | 2026-10-05 |
 
@@ -30,7 +30,7 @@ Add every new entry as the **first row** below the header. Do not reorder older 
 
 | Date | Task | Entry | Status | Summary |
 | --- | --- | --- | --- | --- |
-| | | | | *No entries yet. The first entry will be for B0.1.* |
+| 2026-10-05 | B0.1 | [2026-10-05-B0.1-workspace-root.md](2026-10-05-B0.1-workspace-root.md) | Done | pnpm workspace root, Node 24.21.0 and pnpm 11.21.0 pinned, strict base tsconfig, root `typecheck`, TypeScript 6.0.3 |
 
 *Status values:* `Done` (acceptance criteria verified), `Partial` (some criteria unverified; the entry says which), `Blocked` (needs a decision; the entry says which), `Phase closed` (gate passed), `Gate failed`.
 

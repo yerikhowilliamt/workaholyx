@@ -11,7 +11,7 @@ Workaholyx is a real-time Kanban app: a NestJS API and worker on PostgreSQL, bui
 5. Only the PRD / System Design / ERD / ADR sections a task references — never the whole documents.
 6. `docs/guide.md` for setup and conventions, once B0.25 has written it.
 
-For a question or a request outside the plan, read only what it needs. Prompt templates for starting and reviewing tasks: `docs/plannings/prompt-template.md`.
+For a question or a request outside the plan, read only what it needs. Prompt templates for starting and reviewing tasks: `docs/plannings/prompt-template.md`; plan and report formats: `docs/plannings/templates/plan-and-report-format.md`.
 
 ## Precedence
 
@@ -75,12 +75,12 @@ This is the canonical list; `docs/plannings/README.md` §8 and the phase plans p
 
 ## Workflow
 
-1. Reply with a short plan (files grouped into review batches of at most 5, tests, and every approval-gate item, with the exact package list where relevant). Then wait for the user's OK, unless the prompt explicitly says not to wait. Not waiting never covers an approval-gate item.
+1. Reply with a plan in the **Plan** format of `docs/plannings/templates/plan-and-report-format.md` (files grouped into review batches of at most 5, tests, and every approval-gate item, with the exact package list where relevant). Then wait for the user's OK, unless the prompt explicitly says not to wait. Not waiting never covers an approval-gate item.
 2. Implement one batch → `lint` → `typecheck` → relevant tests → full suite for regressions → stop for review.
 3. Check each acceptance criterion one by one; confirm every changed file is in Scope or an allowed incidental edit; write the logs above.
 4. **No git write operations (add, commit, push, pull request, branch create/switch, anything destructive) unless the user directly tells you to.** At a handoff point, say in the report whether the work is ready to commit and propose a commit message.
-5. Report back in **Indonesian**: status, acceptance criteria pass/fail with evidence, files changed, real test output (paste failures; never call a failure a success), out-of-scope observations, ERR/TD IDs created and shortcuts proposed as tech debt, approvals needed, next task.
+5. Report back in **Indonesian** in the **Report** format of the same file (phase closes and phase plans use its own formats there): status, acceptance criteria pass/fail with evidence, files changed, real test output (paste failures; never call a failure a success), out-of-scope observations, ERR/TD IDs created and shortcuts proposed as tech debt, approvals needed, next task.
 
 ## Commands
 
-The root `package.json` scripts and `docker-compose.yml` are the source of truth; check them before running anything. Planned: `pnpm install`, `pnpm typecheck` (B0.1); `pnpm lint`, `pnpm format`, `pnpm format:check` (B0.3); `pnpm test` (B0.6); `docker compose up -d` with PostgreSQL (`track_commit_timestamp=on`), MinIO and Mailpit on localhost-only ports (B0.5). A task that adds or changes a root script or a setup step updates this section.
+The root `package.json` scripts and `docker-compose.yml` are the source of truth; check them before running anything. Available: `pnpm install`, `pnpm typecheck` (B0.1; Node pinned in `.nvmrc`, pnpm pinned by `packageManager` in `package.json`). Planned: `pnpm lint`, `pnpm format`, `pnpm format:check` (B0.3); `pnpm test` (B0.6); `docker compose up -d` with PostgreSQL (`track_commit_timestamp=on`), MinIO and Mailpit on localhost-only ports (B0.5). A task that adds or changes a root script or a setup step updates this section.
