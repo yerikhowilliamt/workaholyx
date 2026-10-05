@@ -9,8 +9,8 @@ Update this block every time an entry is added. It is the first thing the next a
 | Item | Value |
 | --- | --- |
 | Current phase | B0 — Foundation ([plan](../../plannings/b0-foundation.md); roadmap rewritten 2026-10-05, see [plannings README](../../plannings/README.md)) |
-| Last finished task | B0.4 — Pre-commit hook ([handoff](2026-10-05-B0.4-pre-commit-hook.md)) |
-| Next task | B0.5 — Local infrastructure with Docker Compose ([micro-tasks](../../plannings/micro-tasks/b0-micro-tasks.md)) |
+| Last finished task | B0.5 — Local infrastructure with Docker Compose ([handoff](2026-10-05-B0.5-local-infrastructure.md)) |
+| Next task | B0.6 — API skeleton and unit test runner ([micro-tasks](../../plannings/micro-tasks/b0-micro-tasks.md)) |
 | Blocked on | — |
 | Last updated | 2026-10-05 |
 
@@ -30,6 +30,7 @@ Add every new entry as the **first row** below the header. Do not reorder older 
 
 | Date | Task | Entry | Status | Summary |
 | --- | --- | --- | --- | --- |
+| 2026-10-05 | B0.5 | [2026-10-05-B0.5-local-infrastructure.md](2026-10-05-B0.5-local-infrastructure.md) | Done | Compose stack: PostgreSQL 18.6 (`track_commit_timestamp=on`, UTC, port 55432), MinIO (Chainguard image pinned by digest) with private `workaholyx-attachments` bucket, Mailpit; all healthy, localhost-only ports; `.env.example` with fake values |
 | 2026-10-05 | B0.4 | [2026-10-05-B0.4-pre-commit-hook.md](2026-10-05-B0.4-pre-commit-hook.md) | Done | husky pre-commit hook installed by `prepare` (`core.hooksPath=.husky/_`), lint-staged runs `prettier --check` and ESLint on staged files; husky 9.1.7, lint-staged 17.6.0 |
 | 2026-10-05 | B0.3 | [2026-10-05-B0.3-lint-and-format.md](2026-10-05-B0.3-lint-and-format.md) | Done | Root ESLint (strict type-aware) and Prettier configs, `lint`/`format`/`format:check` scripts; ESLint 10.12.0, @eslint/js 10.0.1, typescript-eslint 8.71.0, Prettier 3.9.9 |
 | 2026-10-05 | B0.2 | [2026-10-05-B0.2-contracts-package-shell.md](2026-10-05-B0.2-contracts-package-shell.md) | Done | Empty `@workaholyx/contracts` package with its own `typecheck`, root `.editorconfig`, no new packages |

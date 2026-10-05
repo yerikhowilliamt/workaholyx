@@ -1,0 +1,82 @@
+# Local development infrastructure (B0.5). Not used for any deployed environment.
+# Every port is bound to 127.0.0.1. Defaults match .env.example; a local .env overrides them.
+# Redis arrives with B9, Object Lock buckets with B11.
+name: workaholyx
+
+services:
+  postgres:
+    image: postgres:18.6-trixie
+    command:
+      - postgres
+      - -c
+      - track_commit_timestamp=on
+      - -c
+      - timezone=UTC
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-workaholyx}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-workaholyx_dev_password_not_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-workaholyx}
+    ports:
+      - 127.0.0.1:${POSTGRES_PORT:-55432}:5432
+    volumes:
+      # PostgreSQL 18+ images keep the data directory under /var/lib/postgresql/<major>/docker.
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  minio:
+    # The official minio/minio image is no longer published; Chainguard's build is pinned by digest
+    # (MinIO RELEASE.2026-09-22T19-25-18Z).
+    image: cgr.dev/chainguard/minio@sha256:4cf4831a2bbcf13ddca09c1cbcc9faff716dd3c4247e0babc32864b8ee8e0034
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-dev-minio-user}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-dev-minio-password-not-secret}
+    ports:
+      - 127.0.0.1:${MINIO_API_PORT:-9000}:9000
+      - 127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'MC_HOST_local="http://$${MINIO_ROOT_USER}:$${MINIO_ROOT_PASSWORD}@localhost:9000" mc ready local',
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # One-shot bootstrap: creates the private attachments bucket (no versioning, no Object Lock), then exits 0.
+  minio-init:
+    image: cgr.dev/chainguard/minio@sha256:4cf4831a2bbcf13ddca09c1cbcc9faff716dd3c4247e0babc32864b8ee8e0034
+    entrypoint: ["/bin/sh", "-c"]
+    command: ['mc mb --ignore-existing "local/$${S3_BUCKET_ATTACHMENTS}"']
+    environment:
+      MC_HOST_local: http://${MINIO_ROOT_USER:-dev-minio-user}:${MINIO_ROOT_PASSWORD:-dev-minio-password-not-secret}@minio:9000
+      S3_BUCKET_ATTACHMENTS: ${S3_BUCKET_ATTACHMENTS:-workaholyx-attachments}
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+
+  mailpit:
+    image: axllent/mailpit:v1.31.4
+    ports:
+      - 127.0.0.1:${MAILPIT_SMTP_PORT:-1025}:1025
+      - 127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  postgres-data:
+  minio-data:
