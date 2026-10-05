@@ -5,8 +5,9 @@
 
 generator client {
   provider     = "prisma-client"
-  // Inside node_modules so the generated client is never committed or linted.
-  output       = "../node_modules/.prisma-workaholyx/client"
+  // Generated TypeScript, so it must sit under src for tsc to compile it into dist. Ignored
+  // by git, Prettier (via .gitignore) and ESLint; never edit or commit it.
+  output       = "../src/generated/prisma"
   moduleFormat = "cjs"
 }
 

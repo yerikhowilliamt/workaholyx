@@ -9,9 +9,9 @@ Update this block every time an entry is added. It is the first thing the next a
 | Item | Value |
 | --- | --- |
 | Current phase | B0 — Foundation ([plan](../../plannings/b0-foundation.md); roadmap rewritten 2026-10-05, see [plannings README](../../plannings/README.md)) |
-| Last finished task | B0.10 — Prisma schema and migration convention ([handoff](2026-10-05-B0.10-prisma-schema-and-migration-convention.md)) |
-| Next task | B0.11 — Database module ([micro-tasks](../../plannings/micro-tasks/b0-micro-tasks.md)), after the user reviews B0.10 batch 2 |
-| Blocked on | User review of B0.10 batch 2; still open: keep or delete the B0.9 spike folder (B0.10 handoff section 5) |
+| Last finished task | B0.11 — Database module ([handoff](2026-10-05-B0.11-database-module.md)) |
+| Next task | B0.12 — UUIDv7 utility ([micro-tasks](../../plannings/micro-tasks/b0-micro-tasks.md)), after the user reviews B0.11 batch 2 |
+| Blocked on | User review of B0.11 batch 2; still open: keep or delete the B0.9 spike folder (B0.10 handoff section 5) |
 | Last updated | 2026-10-05 |
 
 ## Closed phases
@@ -30,6 +30,7 @@ Add every new entry as the **first row** below the header. Do not reorder older 
 
 | Date | Task | Entry | Status | Summary |
 | --- | --- | --- | --- | --- |
+| 2026-10-05 | B0.11 | [2026-10-05-B0.11-database-module.md](2026-10-05-B0.11-database-module.md) | Done | Global `DatabaseModule` with `PrismaService` (`PrismaPg`, URL from `AppConfig`) imported by API and worker; init runs `SELECT 1` because `$connect()` opens no connection; unreachable database exits 1 with `Cannot connect to the database: <reason>`; Prisma client moved to `apps/api/src/generated/prisma` so the build can run it; 10 files in two batches |
 | 2026-10-05 | B0.10 | [2026-10-05-B0.10-prisma-schema-and-migration-convention.md](2026-10-05-B0.10-prisma-schema-and-migration-convention.md) | Done | `apps/api/prisma/schema.prisma` with the `harness_counters` table only; migration `20261005082230_harness` = Prisma DDL + raw `CHECK`; `migrate` script (`prisma migrate deploy`, `prisma.config.ts` loads root `.env`); migrations README with the raw SQL rules from B0.9; spike kept, `postinstall` generates both clients |
 | 2026-10-05 | B0.9 | [2026-10-05-B0.9-prisma-spike.md](2026-10-05-B0.9-prisma-spike.md) | Done | Prisma 7.10.0 + `@prisma/adapter-pg` pass all 10 capabilities on real PostgreSQL (23 tests, scratch databases dropped); generated migrations leave raw objects alone if every unique, FK and column type stays declared in the schema; deferrability is invisible to Prisma; the transaction timeout does not cancel a running statement; ERR-001 |
 | 2026-10-05 | B0.8 | [2026-10-05-B0.8-worker-entrypoint.md](2026-10-05-B0.8-worker-entrypoint.md) | Done | `worker.ts`: NestJS application context with `ConfigModule`, no HTTP adapter or listener (tested), idle timer until B2's job runner, SIGTERM exit 0; `start:worker` loads root `.env`; no new packages |
@@ -39,7 +40,6 @@ Add every new entry as the **first row** below the header. Do not reorder older 
 | 2026-10-05 | B0.4 | [2026-10-05-B0.4-pre-commit-hook.md](2026-10-05-B0.4-pre-commit-hook.md) | Done | husky pre-commit hook installed by `prepare` (`core.hooksPath=.husky/_`), lint-staged runs `prettier --check` and ESLint on staged files; husky 9.1.7, lint-staged 17.6.0 |
 | 2026-10-05 | B0.3 | [2026-10-05-B0.3-lint-and-format.md](2026-10-05-B0.3-lint-and-format.md) | Done | Root ESLint (strict type-aware) and Prettier configs, `lint`/`format`/`format:check` scripts; ESLint 10.12.0, @eslint/js 10.0.1, typescript-eslint 8.71.0, Prettier 3.9.9 |
 | 2026-10-05 | B0.2 | [2026-10-05-B0.2-contracts-package-shell.md](2026-10-05-B0.2-contracts-package-shell.md) | Done | Empty `@workaholyx/contracts` package with its own `typecheck`, root `.editorconfig`, no new packages |
-| 2026-10-05 | B0.1 | [2026-10-05-B0.1-workspace-root.md](2026-10-05-B0.1-workspace-root.md) | Done | pnpm workspace root, Node 24.21.0 and pnpm 11.21.0 pinned, strict base tsconfig, root `typecheck`, TypeScript 6.0.3 |
 
 *Status values:* `Done` (acceptance criteria verified), `Partial` (some criteria unverified; the entry says which), `Blocked` (needs a decision; the entry says which), `Phase closed` (gate passed), `Gate failed`.
 

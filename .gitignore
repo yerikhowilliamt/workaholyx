@@ -1,7 +1,14 @@
 docs/plannings
 
+# Local agent instruction files, never committed
+AGENTS.md
+CLAUDE.md
+
 # Dependencies
 node_modules/
+
+# Generated Prisma client (prisma generate, run by the apps/api postinstall)
+apps/api/src/generated/
 
 # Build output
 dist/

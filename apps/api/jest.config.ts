@@ -11,6 +11,8 @@ const config: Config = {
       testMatch: ['<rootDir>/src/**/*.spec.ts'],
       transform: { '^.+\\.ts$': ['ts-jest', {}] },
       setupFiles: ['reflect-metadata'],
+      // The generated Prisma client imports its own .ts files with .js extensions (nodenext).
+      moduleNameMapper: { '^(\\.{1,2}/.*)\\.js$': '$1' },
     },
   ],
 };

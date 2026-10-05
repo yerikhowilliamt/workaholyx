@@ -5,7 +5,15 @@ import tseslint from 'typescript-eslint';
 
 export default defineConfig(
   {
-    ignores: ['**/node_modules/', '**/dist/', '**/build/', '**/coverage/', 'docs/'],
+    ignores: [
+      '**/node_modules/',
+      '**/dist/',
+      '**/build/',
+      '**/coverage/',
+      'docs/',
+      // Generated Prisma client (apps/api/prisma/schema.prisma, generator output).
+      'apps/api/src/generated/',
+    ],
   },
   eslint.configs.recommended,
   tseslint.configs.strictTypeChecked,
