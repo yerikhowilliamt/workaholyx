@@ -8,15 +8,25 @@ Update this block every time an entry is added. It is the first thing the next a
 
 | Item | Value |
 | --- | --- |
-| Current phase | B0 — Backend Foundation ([plan](../../plannings/01-b0-backend-foundation.md)) |
+| Current phase | B0 — Foundation ([plan](../../plannings/b0-foundation.md); roadmap rewritten 2026-10-05, see [plannings README](../../plannings/README.md)) |
 | Last finished task | — (none yet) |
-| Next task | B0.1 — Workspace and tooling ([micro-tasks](../../plannings/01-b0-micro-tasks.md)) |
+| Next task | B0.1 — Workspace root ([micro-tasks](../../plannings/micro-tasks/b0-micro-tasks.md)) |
 | Blocked on | — |
-| Last updated | 2026-09-24 |
+| Last updated | 2026-10-05 |
+
+## Closed phases
+
+One row per phase-close entry, newest first. Rows here are never removed by rotation, so a phase's result and actual hours survive after its entry file is deleted.
+
+| Phase | Closed on | Status | Actual hours | Summary |
+| --- | --- | --- | --- | --- |
+| | | | | *No phase closed yet.* |
 
 ## Index (newest first)
 
 Add every new entry as the **first row** below the header. Do not reorder older rows.
+
+**Rotation.** This folder holds at most 11 files: this README and 10 entries (agreed with the user on 2026-10-05). When 10 entries exist, delete the oldest entry file (the bottom row) and its row before adding the new one. If that entry is a phase close, its row is already in **Closed phases** (step 4 below). Deleted entries remain readable in git history only if they were committed.
 
 | Date | Task | Entry | Status | Summary |
 | --- | --- | --- | --- | --- |
@@ -29,15 +39,16 @@ Add every new entry as the **first row** below the header. Do not reorder older 
 **File name:** `YYYY-MM-DD-<task-id>-<short-slug>.md`
 
 - A single task: `2026-09-25-B0.1-workspace-tooling.md`
-- A handoff group: `2026-09-27-B0.5-B0.8-persistence-test-harness.md`
 - A phase close: `2026-10-08-B0-phase-close.md`
 
 **Steps:**
 
-1. Write the entry file using the structure below.
-2. Add its row at the **top** of the index.
-3. Update the **Current status** block.
-4. If the task created error or tech-debt entries, list their IDs in section 8 of the handoff.
+1. If 10 entries already exist, apply the rotation above.
+2. Write the entry file using the structure below.
+3. Add its row at the **top** of the index.
+4. For a phase close, also add a row at the top of **Closed phases**.
+5. Update the **Current status** block.
+6. If the task created error or tech-debt entries, list their IDs in section 8 of the handoff.
 
 **Rules:**
 
