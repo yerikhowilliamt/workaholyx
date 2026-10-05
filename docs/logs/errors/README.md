@@ -20,7 +20,7 @@ Add every new entry as the **first row** below the header.
 
 | ID | Date | Severity | Task | Entry | Lesson (one line) |
 | --- | --- | --- | --- | --- | --- |
-| | | | | | *No entries yet.* |
+| ERR-001 | 2026-10-05 | Minor | B0.9 | [ERR-001-prisma7-jest-dynamic-import.md](ERR-001-prisma7-jest-dynamic-import.md) | Prisma 7 loads its query compiler by dynamic `import()`, so any Jest project running Prisma queries needs `--experimental-vm-modules` |
 
 *Severity is impact-based:* `Critical` (would break a design guarantee or lose/expose data), `Major` (wrong behavior or blocked progress), `Minor` (limited impact, useful lesson).
 
