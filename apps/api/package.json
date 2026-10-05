@@ -7,12 +7,16 @@
     "start": "node --env-file-if-exists=../../.env dist/main.js",
     "start:worker": "node --env-file-if-exists=../../.env dist/worker.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "NODE_OPTIONS=--experimental-vm-modules jest"
+    "test": "NODE_OPTIONS=--experimental-vm-modules jest",
+    "spike:prisma": "prisma generate --config spikes/prisma/prisma.config.ts && NODE_OPTIONS=--experimental-vm-modules jest --config '{\"rootDir\":\"spikes/prisma\",\"testEnvironment\":\"node\",\"testMatch\":[\"<rootDir>/*.int-spec.ts\"],\"transform\":{\"^.+\\\\.ts$\":\"ts-jest\"},\"transformIgnorePatterns\":[\"/node_modules/(?!\\\\.prisma-spike/)\"],\"moduleNameMapper\":{\"^(\\\\.{1,2}/.*)\\\\.js$\":\"$1\"}}'",
+    "postinstall": "prisma generate --config spikes/prisma/prisma.config.ts"
   },
   "dependencies": {
     "@nestjs/common": "12.1.2",
     "@nestjs/core": "12.1.2",
     "@nestjs/platform-express": "12.1.2",
+    "@prisma/adapter-pg": "7.10.0",
+    "@prisma/client": "7.10.0",
     "reflect-metadata": "0.2.2",
     "rxjs": "7.8.2",
     "zod": "4.6.5"
@@ -22,6 +26,7 @@
     "@types/jest": "30.0.0",
     "@types/node": "24.19.1",
     "jest": "30.5.2",
+    "prisma": "7.10.0",
     "ts-jest": "29.4.14"
   }
 }

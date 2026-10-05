@@ -9,9 +9,9 @@ Update this block every time an entry is added. It is the first thing the next a
 | Item | Value |
 | --- | --- |
 | Current phase | B0 — Foundation ([plan](../../plannings/b0-foundation.md); roadmap rewritten 2026-10-05, see [plannings README](../../plannings/README.md)) |
-| Last finished task | B0.8 — Worker entrypoint ([handoff](2026-10-05-B0.8-worker-entrypoint.md)) |
-| Next task | B0.9 — Persistence spike: prove Prisma, stop point ([micro-tasks](../../plannings/micro-tasks/b0-micro-tasks.md)) |
-| Blocked on | — |
+| Last finished task | B0.9 — Persistence spike: prove Prisma, stop point ([handoff](2026-10-05-B0.9-prisma-spike.md)); all 10 capabilities pass |
+| Next task | B0.10 — Prisma schema and migration convention ([micro-tasks](../../plannings/micro-tasks/b0-micro-tasks.md)), after the user reviews the B0.9 stop point |
+| Blocked on | User review of the B0.9 stop point and its open questions (handoff section 5) |
 | Last updated | 2026-10-05 |
 
 ## Closed phases
@@ -30,6 +30,7 @@ Add every new entry as the **first row** below the header. Do not reorder older 
 
 | Date | Task | Entry | Status | Summary |
 | --- | --- | --- | --- | --- |
+| 2026-10-05 | B0.9 | [2026-10-05-B0.9-prisma-spike.md](2026-10-05-B0.9-prisma-spike.md) | Done | Prisma 7.10.0 + `@prisma/adapter-pg` pass all 10 capabilities on real PostgreSQL (23 tests, scratch databases dropped); generated migrations leave raw objects alone if every unique, FK and column type stays declared in the schema; deferrability is invisible to Prisma; the transaction timeout does not cancel a running statement; ERR-001 |
 | 2026-10-05 | B0.8 | [2026-10-05-B0.8-worker-entrypoint.md](2026-10-05-B0.8-worker-entrypoint.md) | Done | `worker.ts`: NestJS application context with `ConfigModule`, no HTTP adapter or listener (tested), idle timer until B2's job runner, SIGTERM exit 0; `start:worker` loads root `.env`; no new packages |
 | 2026-10-05 | B0.7 | [2026-10-05-B0.7-configuration-module.md](2026-10-05-B0.7-configuration-module.md) | Done | §6.2 values as deep-frozen typed constants; Zod env validation (`PORT` default 3000, `DATABASE_URL` required) in a global `AppConfig` provider; startup exits 1 naming the variable; provider override changes values, env vars cannot; zod 4.6.5; `start` loads root `.env` |
 | 2026-10-05 | B0.6 | [2026-10-05-B0.6-api-skeleton-and-unit-test-runner.md](2026-10-05-B0.6-api-skeleton-and-unit-test-runner.md) | Done | `apps/api` on NestJS 12.1.2 (ESM-only, loaded from CommonJS via `require(esm)`), shutdown hooks exit 0 on SIGTERM; Jest 30.5.2 + ts-jest 29.4.14 `unit` project run with `--experimental-vm-modules`; root `pnpm test`; `allowBuilds` denies two Jest install scripts |

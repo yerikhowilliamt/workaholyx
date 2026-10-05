@@ -1,0 +1,143 @@
+// B0.9 persistence spike only (not the real schema, which arrives in B0.10).
+// Tables mirror the shapes of ERD §5.1 and §5.2 without being ERD entities. Objects Prisma
+// cannot express are hand-written in migrations/0001_raw_objects/migration.sql.
+
+generator client {
+  provider     = "prisma-client"
+  // Inside node_modules so the generated client is never committed or linted.
+  output       = "../../node_modules/.prisma-spike/client"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum SpikeCardStatus {
+  TO_DO
+  IN_PROGRESS
+  DONE
+  CANCELLED
+
+  @@map("spike_card_status")
+}
+
+enum SpikeMembershipStatus {
+  ACTIVE
+  ENDED
+
+  @@map("spike_membership_status")
+}
+
+enum SpikeInvitationStatus {
+  PENDING
+  ACCEPTED
+  EXPIRED
+
+  @@map("spike_invitation_status")
+}
+
+enum SpikeRole {
+  OWNER
+  MEMBER
+
+  @@map("spike_role")
+}
+
+/// Capabilities 1, 2, 4, 5, 6 and 9.
+model SpikeCounter {
+  id        Int      @id
+  value     Int
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("spike_counters")
+}
+
+/// Capability 3: CHECK (nonblank name) and a trigger (review_required frozen once a card exists).
+model SpikeWorkspace {
+  id                 String            @id @db.Uuid
+  name               String
+  reviewRequired     Boolean           @map("review_required")
+  firstCardCreatedAt DateTime?         @map("first_card_created_at") @db.Timestamptz
+  // Capability 7: added after 0001.
+  archivedAt         DateTime?         @map("archived_at") @db.Timestamptz
+  memberships        SpikeMembership[]
+  cards              SpikeCard[]
+
+  @@map("spike_workspaces")
+}
+
+/// Capability 3: partial UNIQUE (workspace_id, user_id) WHERE status <> 'ENDED'.
+model SpikeMembership {
+  id          String                @id @db.Uuid
+  workspaceId String                @map("workspace_id") @db.Uuid
+  userId      String                @map("user_id") @db.Uuid
+  status      SpikeMembershipStatus
+  // Capability 7: added after 0001.
+  role        SpikeRole             @default(MEMBER)
+  workspace   SpikeWorkspace        @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+
+  @@index([workspaceId])
+  @@map("spike_memberships")
+}
+
+/// Capability 3: UNIQUE (board_id, status, column_position) DEFERRABLE INITIALLY DEFERRED.
+/// Capability 8: the outcome_change_id <-> card_id foreign-key cycle (ERD §5.1).
+model SpikeCard {
+  id              String            @id @db.Uuid
+  boardId         String            @map("board_id") @db.Uuid
+  status          SpikeCardStatus
+  columnPosition  Int               @map("column_position")
+  outcomeChangeId String?           @unique @map("outcome_change_id") @db.Uuid
+  // Capability 7: added after 0001.
+  title           String?
+  board           SpikeWorkspace    @relation(fields: [boardId], references: [id], onDelete: Restrict)
+  outcomeChange   SpikeCardChange?  @relation("SpikeCardOutcome", fields: [outcomeChangeId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  changes         SpikeCardChange[] @relation("SpikeCardChanges")
+  comments        SpikeComment[]
+
+  // Made DEFERRABLE INITIALLY DEFERRED by the raw migration (same name).
+  @@unique([boardId, status, columnPosition], map: "spike_cards_board_status_position_key")
+  // Capability 7: added after 0001.
+  @@index([boardId, status])
+  @@map("spike_cards")
+}
+
+model SpikeCardChange {
+  id        String     @id @db.Uuid
+  cardId    String     @map("card_id") @db.Uuid
+  // Capability 7: changed from TEXT to VARCHAR(50) after 0001.
+  kind      String     @db.VarChar(50)
+  card      SpikeCard  @relation("SpikeCardChanges", fields: [cardId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  outcomeOf SpikeCard? @relation("SpikeCardOutcome")
+
+  @@index([cardId])
+  @@map("spike_card_changes")
+}
+
+/// Capability 10: partial UNIQUE over COALESCE, a citext column and an expression index on JSON.
+model SpikeInvitation {
+  id             String                @id @db.Uuid
+  organizationId String                @map("organization_id") @db.Uuid
+  workspaceId    String?               @map("workspace_id") @db.Uuid
+  email          String                @db.Citext
+  role           SpikeRole
+  status         SpikeInvitationStatus
+  meta           Json                  @db.JsonB
+  // Capability 7: added after 0001.
+  expiresAt      DateTime?             @map("expires_at") @db.Timestamptz
+
+  @@index([organizationId])
+  @@map("spike_invitations")
+}
+
+/// Capability 7: a model added after 0001, cascading from the card like the ERD card subtree.
+model SpikeComment {
+  id     String    @id @db.Uuid
+  cardId String    @map("card_id") @db.Uuid
+  body   String
+  card   SpikeCard @relation(fields: [cardId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([cardId])
+  @@map("spike_comments")
+}

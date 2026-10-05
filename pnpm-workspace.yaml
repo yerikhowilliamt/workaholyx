@@ -7,3 +7,7 @@ packages:
 allowBuilds:
   "@parcel/watcher": false
   unrs-resolver: false
+  # Prisma (B0.9): the engines postinstall downloads the schema engine binary that migrate
+  # needs; the prisma preinstall only checks the Node version, so it stays disabled.
+  "@prisma/engines": true
+  prisma: false
