@@ -66,6 +66,7 @@ Add every new entry as the **first row** below the header. Do not reorder older 
 - Scope the entry to its task. Link to plans and design documents instead of restating them.
 - Include actual hours spent when known; phase-close entries must include them, because the plan is re-estimated from them.
 - Paste real failing test output in short form when something is not done; never describe a failure as a success.
+- Never name or link the local agent instruction files (they are git-ignored and not in the repository). Refer to their content as "the agent rules" or state the rule itself, for example "needs the project owner's approval".
 
 ## Entry structure (mirrors `tasks-writer`)
 

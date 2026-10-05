@@ -19,8 +19,8 @@ Every schema change is a Prisma migration in this folder, applied with `pnpm --f
 1. **Declare in the schema everything Prisma can express.** Every table, column and column type, primary key, unique constraint, foreign key and plain index stays in `schema.prisma`. Raw SQL only *adds* what the schema cannot say. If a unique, FK or column type is missing from the schema, the next generated migration drops or changes it (P1: removing a `@@unique` generates `DROP INDEX`; P2: `String` instead of `@db.Citext` generates `SET DATA TYPE TEXT`).
 2. **Prisma does not see deferrability.** Editing a deferrable relation (for example its `onUpdate`) makes Prisma drop and re-add the FK as NOT DEFERRABLE, and no drift is reported afterwards (P3). Every new FK into the card subtree also starts non-deferrable. Any migration that creates or recreates such an FK must end with the `ALTER CONSTRAINT … DEFERRABLE INITIALLY DEFERRED` for it. B1 adds a catalog test that checks deferrability.
 3. **One migration file, two parts.** Part 1 is Prisma's output verbatim; Part 2 is the raw SQL, each object with a comment naming its ERD section. A raw object that must exist before Prisma's DDL (an extension) goes in a Part 0 at the top. Never edit Prisma's part by hand.
-4. **Never edit a committed migration.** Add a new one (AGENTS.md gate 2).
-5. **Any schema object the ERD does not specify needs approval** (AGENTS.md gate 2). Name every raw object explicitly; never rely on PostgreSQL's generated names.
+4. **Never edit a committed migration.** Add a new one; changing a committed migration needs the project owner's approval.
+5. **Any schema object the ERD does not specify, or that differs from it, needs the project owner's approval.** Name every raw object explicitly; never rely on PostgreSQL's generated names.
 
 ## Writing a migration
 

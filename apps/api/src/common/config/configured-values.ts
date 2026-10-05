@@ -1,7 +1,7 @@
 // System Design §6.2 "Configured values (R-08)": docs/system-design.md#62-configured-values-r-08
 //
-// These values are versioned with the code and are never read from the environment
-// (AGENTS.md, approval gate 4). Changing one is a documented design revision of §6.2.
+// These values are versioned with the code and are never read from the environment.
+// Changing one needs the project owner's approval and is a documented design revision of §6.2.
 // Tests that need other values replace the AppConfig provider (config.module.ts).
 //
 // §6.2 rows that are behavior rules without a tunable value are implemented by their
