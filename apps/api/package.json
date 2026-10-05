@@ -9,7 +9,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "NODE_OPTIONS=--experimental-vm-modules jest",
     "spike:prisma": "prisma generate --config spikes/prisma/prisma.config.ts && NODE_OPTIONS=--experimental-vm-modules jest --config '{\"rootDir\":\"spikes/prisma\",\"testEnvironment\":\"node\",\"testMatch\":[\"<rootDir>/*.int-spec.ts\"],\"transform\":{\"^.+\\\\.ts$\":\"ts-jest\"},\"transformIgnorePatterns\":[\"/node_modules/(?!\\\\.prisma-spike/)\"],\"moduleNameMapper\":{\"^(\\\\.{1,2}/.*)\\\\.js$\":\"$1\"}}'",
-    "postinstall": "prisma generate --config spikes/prisma/prisma.config.ts"
+    "migrate": "prisma migrate deploy",
+    "postinstall": "prisma generate && prisma generate --config spikes/prisma/prisma.config.ts"
   },
   "dependencies": {
     "@nestjs/common": "12.1.2",

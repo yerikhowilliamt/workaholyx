@@ -1,0 +1,26 @@
+// Workaholyx database schema. Conventions: ERD §1.1 (PascalCase models mapped to snake_case
+// plural tables with @@map, camelCase fields mapped to snake_case columns with @map).
+// Objects Prisma's schema language cannot express are hand-written SQL in the migrations;
+// see migrations/README.md before changing anything here.
+
+generator client {
+  provider     = "prisma-client"
+  // Inside node_modules so the generated client is never committed or linted.
+  output       = "../node_modules/.prisma-workaholyx/client"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// B0 test harness only (B0.13–B0.15); not an ERD entity. B1 decides whether to drop it.
+/// Raw SQL: CHECK harness_counters_name_nonblank.
+model HarnessCounter {
+  id        String   @id @db.Uuid
+  name      String
+  value     Int      @default(0)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("harness_counters")
+}
