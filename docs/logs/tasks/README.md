@@ -9,8 +9,8 @@ Update this block every time an entry is added. It is the first thing the next a
 | Item | Value |
 | --- | --- |
 | Current phase | B0 — Foundation ([plan](../../plannings/b0-foundation.md); roadmap rewritten 2026-10-05, see [plannings README](../../plannings/README.md)) |
-| Last finished task | B0.7 — Configuration module ([handoff](2026-10-05-B0.7-configuration-module.md)) |
-| Next task | B0.8 — Worker entrypoint ([micro-tasks](../../plannings/micro-tasks/b0-micro-tasks.md)) |
+| Last finished task | B0.8 — Worker entrypoint ([handoff](2026-10-05-B0.8-worker-entrypoint.md)) |
+| Next task | B0.9 — Persistence spike: prove Prisma, stop point ([micro-tasks](../../plannings/micro-tasks/b0-micro-tasks.md)) |
 | Blocked on | — |
 | Last updated | 2026-10-05 |
 
@@ -30,6 +30,7 @@ Add every new entry as the **first row** below the header. Do not reorder older 
 
 | Date | Task | Entry | Status | Summary |
 | --- | --- | --- | --- | --- |
+| 2026-10-05 | B0.8 | [2026-10-05-B0.8-worker-entrypoint.md](2026-10-05-B0.8-worker-entrypoint.md) | Done | `worker.ts`: NestJS application context with `ConfigModule`, no HTTP adapter or listener (tested), idle timer until B2's job runner, SIGTERM exit 0; `start:worker` loads root `.env`; no new packages |
 | 2026-10-05 | B0.7 | [2026-10-05-B0.7-configuration-module.md](2026-10-05-B0.7-configuration-module.md) | Done | §6.2 values as deep-frozen typed constants; Zod env validation (`PORT` default 3000, `DATABASE_URL` required) in a global `AppConfig` provider; startup exits 1 naming the variable; provider override changes values, env vars cannot; zod 4.6.5; `start` loads root `.env` |
 | 2026-10-05 | B0.6 | [2026-10-05-B0.6-api-skeleton-and-unit-test-runner.md](2026-10-05-B0.6-api-skeleton-and-unit-test-runner.md) | Done | `apps/api` on NestJS 12.1.2 (ESM-only, loaded from CommonJS via `require(esm)`), shutdown hooks exit 0 on SIGTERM; Jest 30.5.2 + ts-jest 29.4.14 `unit` project run with `--experimental-vm-modules`; root `pnpm test`; `allowBuilds` denies two Jest install scripts |
 | 2026-10-05 | B0.5 | [2026-10-05-B0.5-local-infrastructure.md](2026-10-05-B0.5-local-infrastructure.md) | Done | Compose stack: PostgreSQL 18.6 (`track_commit_timestamp=on`, UTC, port 55432), MinIO (Chainguard image pinned by digest) with private `workaholyx-attachments` bucket, Mailpit; all healthy, localhost-only ports; `.env.example` with fake values |
