@@ -9,9 +9,9 @@ Update this block every time an entry is added. It is the first thing the next a
 | Item | Value |
 | --- | --- |
 | Current phase | B0 — Foundation ([plan](../../plannings/b0-foundation.md); roadmap rewritten 2026-10-05, see [plannings README](../../plannings/README.md)) |
-| Last finished task | B0.11 — Database module ([handoff](2026-10-05-B0.11-database-module.md)) |
-| Next task | B0.12 — UUIDv7 utility ([micro-tasks](../../plannings/micro-tasks/b0-micro-tasks.md)), after the user reviews B0.11 batch 2 |
-| Blocked on | User review of B0.11 batch 2; still open: keep or delete the B0.9 spike folder (B0.10 handoff section 5) |
+| Last finished task | B0.12 — UUIDv7 utility ([handoff](2026-10-05-B0.12-uuidv7-utility.md)) |
+| Next task | B0.13 — Integration test databases ([micro-tasks](../../plannings/micro-tasks/b0-micro-tasks.md)), after the user reviews B0.12 |
+| Blocked on | User review of B0.12; still open: keep or delete the B0.9 spike folder (B0.10 handoff section 5), Prisma `cause` on startup failure (B0.11 handoff section 5) |
 | Last updated | 2026-10-05 |
 
 ## Closed phases
@@ -30,6 +30,7 @@ Add every new entry as the **first row** below the header. Do not reorder older 
 
 | Date | Task | Entry | Status | Summary |
 | --- | --- | --- | --- | --- |
+| 2026-10-05 | B0.12 | [2026-10-05-B0.12-uuidv7-utility.md](2026-10-05-B0.12-uuidv7-utility.md) | Done | In-repo RFC 9562 UUIDv7 (`common/ids/uuidv7.ts`, no package): 12-bit counter in `rand_a` keeps IDs from one process strictly ordered within a millisecond and when the clock moves backwards, 62 random bits in `rand_b`; `uuidv7Timestamp` rejects anything but lowercase canonical v7; 26 unit tests, cross-checked with PostgreSQL 18 `uuid_extract_timestamp` |
 | 2026-10-05 | B0.11 | [2026-10-05-B0.11-database-module.md](2026-10-05-B0.11-database-module.md) | Done | Global `DatabaseModule` with `PrismaService` (`PrismaPg`, URL from `AppConfig`) imported by API and worker; init runs `SELECT 1` because `$connect()` opens no connection; unreachable database exits 1 with `Cannot connect to the database: <reason>`; Prisma client moved to `apps/api/src/generated/prisma` so the build can run it; 10 files in two batches |
 | 2026-10-05 | B0.10 | [2026-10-05-B0.10-prisma-schema-and-migration-convention.md](2026-10-05-B0.10-prisma-schema-and-migration-convention.md) | Done | `apps/api/prisma/schema.prisma` with the `harness_counters` table only; migration `20261005082230_harness` = Prisma DDL + raw `CHECK`; `migrate` script (`prisma migrate deploy`, `prisma.config.ts` loads root `.env`); migrations README with the raw SQL rules from B0.9; spike kept, `postinstall` generates both clients |
 | 2026-10-05 | B0.9 | [2026-10-05-B0.9-prisma-spike.md](2026-10-05-B0.9-prisma-spike.md) | Done | Prisma 7.10.0 + `@prisma/adapter-pg` pass all 10 capabilities on real PostgreSQL (23 tests, scratch databases dropped); generated migrations leave raw objects alone if every unique, FK and column type stays declared in the schema; deferrability is invisible to Prisma; the transaction timeout does not cancel a running statement; ERR-001 |
@@ -39,7 +40,6 @@ Add every new entry as the **first row** below the header. Do not reorder older 
 | 2026-10-05 | B0.5 | [2026-10-05-B0.5-local-infrastructure.md](2026-10-05-B0.5-local-infrastructure.md) | Done | Compose stack: PostgreSQL 18.6 (`track_commit_timestamp=on`, UTC, port 55432), MinIO (Chainguard image pinned by digest) with private `workaholyx-attachments` bucket, Mailpit; all healthy, localhost-only ports; `.env.example` with fake values |
 | 2026-10-05 | B0.4 | [2026-10-05-B0.4-pre-commit-hook.md](2026-10-05-B0.4-pre-commit-hook.md) | Done | husky pre-commit hook installed by `prepare` (`core.hooksPath=.husky/_`), lint-staged runs `prettier --check` and ESLint on staged files; husky 9.1.7, lint-staged 17.6.0 |
 | 2026-10-05 | B0.3 | [2026-10-05-B0.3-lint-and-format.md](2026-10-05-B0.3-lint-and-format.md) | Done | Root ESLint (strict type-aware) and Prettier configs, `lint`/`format`/`format:check` scripts; ESLint 10.12.0, @eslint/js 10.0.1, typescript-eslint 8.71.0, Prettier 3.9.9 |
-| 2026-10-05 | B0.2 | [2026-10-05-B0.2-contracts-package-shell.md](2026-10-05-B0.2-contracts-package-shell.md) | Done | Empty `@workaholyx/contracts` package with its own `typecheck`, root `.editorconfig`, no new packages |
 
 *Status values:* `Done` (acceptance criteria verified), `Partial` (some criteria unverified; the entry says which), `Blocked` (needs a decision; the entry says which), `Phase closed` (gate passed), `Gate failed`.
 
