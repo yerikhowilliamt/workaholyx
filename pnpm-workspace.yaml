@@ -1,3 +1,9 @@
 packages:
   - "apps/*"
   - "packages/*"
+
+# Install scripts of these Jest dependencies stay disabled: both ship prebuilt binaries
+# as optional dependencies, so their scripts are only a build-from-source fallback.
+allowBuilds:
+  "@parcel/watcher": false
+  unrs-resolver: false
