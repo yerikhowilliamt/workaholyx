@@ -1,6 +1,7 @@
 import { type INestApplicationContext, Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { ConfigModule } from './common/config/config.module';
+import { DatabaseModule } from './common/database/database.module';
 
 // Nest 12 exports this options type only from '@nestjs/common/internal', so it is taken
 // from the public factory signature instead.
@@ -9,7 +10,7 @@ type WorkerContextOptions = Parameters<typeof NestFactory.createApplicationConte
 // The worker's root module. It shares domain code with the API but has no HTTP or
 // Socket.IO layer (System Design §3, ADR-0001). The durable job runner arrives in B2.
 @Module({
-  imports: [ConfigModule],
+  imports: [ConfigModule, DatabaseModule],
 })
 export class WorkerModule {}
 
