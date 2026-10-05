@@ -1,0 +1,42 @@
+# Migrations
+
+Every schema change is a Prisma migration in this folder, applied with `pnpm --filter @workaholyx/api migrate` (`prisma migrate deploy`). A migration is the SQL Prisma generates from `../schema.prisma`, followed by hand-written SQL for what Prisma's schema language cannot express ([ERD §1.1](../../../../docs/erd.md#11-conventions)). The rules below come from the B0.9 spike ([handoff](../../../../docs/logs/tasks/2026-10-05-B0.9-prisma-spike.md), capability 7 and probes P1–P3).
+
+## What is raw SQL
+
+| Object | Source | How |
+| --- | --- | --- |
+| Extensions (`citext`) | ERD §1.1 | `CREATE EXTENSION IF NOT EXISTS` at the top of the first migration that needs it, before Prisma's DDL uses the type. The column itself is declared in the schema as `@db.Citext`. |
+| `CHECK` constraints | ERD §1.1, §2 per entity, §5.2 | `ALTER TABLE … ADD CONSTRAINT <table>_<column>_<rule> CHECK (…)`, for example `harness_counters_name_nonblank`. Prisma ignores them. |
+| Partial unique indexes, including over expressions (`COALESCE`) | ERD §5.2 | `CREATE UNIQUE INDEX … WHERE …`. Not declared in the schema. |
+| Expression indexes (for example on a JSON field) | ERD §5.4 | `CREATE INDEX … ((expr))`. Not declared in the schema. |
+| `DEFERRABLE INITIALLY DEFERRED` unique constraints (`Card (boardId, status, columnPosition)`) | ERD §5.2 | The unique stays declared in the schema (`@@unique`); raw SQL turns Prisma's unique index into a constraint of the same name: `ADD CONSTRAINT <name> UNIQUE USING INDEX <name> DEFERRABLE INITIALLY DEFERRED`. |
+| `DEFERRABLE INITIALLY DEFERRED` foreign keys (card subtree) | ERD §5.1 | The relation stays declared in the schema; raw SQL runs `ALTER TABLE … ALTER CONSTRAINT <fk> DEFERRABLE INITIALLY DEFERRED`. |
+| Triggers and their functions (`Workspace.reviewRequired` freeze, membership role change) | ERD §5.2 | `CREATE FUNCTION` and `CREATE TRIGGER`. |
+
+## Rules
+
+1. **Declare in the schema everything Prisma can express.** Every table, column and column type, primary key, unique constraint, foreign key and plain index stays in `schema.prisma`. Raw SQL only *adds* what the schema cannot say. If a unique, FK or column type is missing from the schema, the next generated migration drops or changes it (P1: removing a `@@unique` generates `DROP INDEX`; P2: `String` instead of `@db.Citext` generates `SET DATA TYPE TEXT`).
+2. **Prisma does not see deferrability.** Editing a deferrable relation (for example its `onUpdate`) makes Prisma drop and re-add the FK as NOT DEFERRABLE, and no drift is reported afterwards (P3). Every new FK into the card subtree also starts non-deferrable. Any migration that creates or recreates such an FK must end with the `ALTER CONSTRAINT … DEFERRABLE INITIALLY DEFERRED` for it. B1 adds a catalog test that checks deferrability.
+3. **One migration file, two parts.** Part 1 is Prisma's output verbatim; Part 2 is the raw SQL, each object with a comment naming its ERD section. A raw object that must exist before Prisma's DDL (an extension) goes in a Part 0 at the top. Never edit Prisma's part by hand.
+4. **Never edit a committed migration.** Add a new one (AGENTS.md gate 2).
+5. **Any schema object the ERD does not specify needs approval** (AGENTS.md gate 2). Name every raw object explicitly; never rely on PostgreSQL's generated names.
+
+## Writing a migration
+
+Run from `apps/api` against your local database (`DATABASE_URL`, from the root `.env` or the environment):
+
+1. `pnpm migrate` so the database holds every existing migration.
+2. Change `schema.prisma`.
+3. `pnpm exec prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --script` prints Part 1. Read it: a `DROP` or `ALTER` of an object listed above means rule 1 or 2 was broken.
+4. Create `migrations/<YYYYMMDDHHMMSS>_<name>/migration.sql` (UTC timestamp) with the header comment, Part 1 and Part 2.
+5. `pnpm migrate`, then check that the schema and the database agree:
+   `pnpm exec prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code` must print `No difference detected.` and exit 0. Prisma ignores `CHECK` constraints, triggers, partial and expression indexes and deferrability, so this check does not prove they exist; query the catalog (`pg_constraint`, `pg_indexes`, `pg_trigger`) or let the B1 catalog tests do it.
+
+`migration_lock.toml` is written by Prisma; do not edit it.
+
+## Current raw objects
+
+| Migration | Object | Why |
+| --- | --- | --- |
+| `20261005082230_harness` | `CHECK harness_counters_name_nonblank` | Proves the raw SQL path (B0.10). `harness_counters` is a B0 test table, not an ERD entity; B1 decides whether to drop it. |
