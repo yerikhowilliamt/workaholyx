@@ -9,8 +9,8 @@ Update this block every time an entry is added. It is the first thing the next a
 | Item | Value |
 | --- | --- |
 | Current phase | B0 — Foundation ([plan](../../plannings/b0-foundation.md); roadmap rewritten 2026-10-05, see [plannings README](../../plannings/README.md)) |
-| Last finished task | B0.2 — Contracts package shell ([handoff](2026-10-05-B0.2-contracts-package-shell.md)) |
-| Next task | B0.3 — Lint and format ([micro-tasks](../../plannings/micro-tasks/b0-micro-tasks.md)) |
+| Last finished task | B0.3 — Lint and format ([handoff](2026-10-05-B0.3-lint-and-format.md)) |
+| Next task | B0.4 — Pre-commit hook ([micro-tasks](../../plannings/micro-tasks/b0-micro-tasks.md)) |
 | Blocked on | — |
 | Last updated | 2026-10-05 |
 
@@ -30,6 +30,7 @@ Add every new entry as the **first row** below the header. Do not reorder older 
 
 | Date | Task | Entry | Status | Summary |
 | --- | --- | --- | --- | --- |
+| 2026-10-05 | B0.3 | [2026-10-05-B0.3-lint-and-format.md](2026-10-05-B0.3-lint-and-format.md) | Done | Root ESLint (strict type-aware) and Prettier configs, `lint`/`format`/`format:check` scripts; ESLint 10.12.0, @eslint/js 10.0.1, typescript-eslint 8.71.0, Prettier 3.9.9 |
 | 2026-10-05 | B0.2 | [2026-10-05-B0.2-contracts-package-shell.md](2026-10-05-B0.2-contracts-package-shell.md) | Done | Empty `@workaholyx/contracts` package with its own `typecheck`, root `.editorconfig`, no new packages |
 | 2026-10-05 | B0.1 | [2026-10-05-B0.1-workspace-root.md](2026-10-05-B0.1-workspace-root.md) | Done | pnpm workspace root, Node 24.21.0 and pnpm 11.21.0 pinned, strict base tsconfig, root `typecheck`, TypeScript 6.0.3 |
 
