@@ -11,5 +11,5 @@
     "noEmit": true
   },
   // Covers everything lint and typecheck must see; tsconfig.build.json narrows it for emit.
-  "include": ["src", "jest.config.ts", "prisma.config.ts", "spikes"]
+  "include": ["src", "test", "jest.config.ts", "prisma.config.ts", "spikes"]
 }

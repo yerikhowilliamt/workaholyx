@@ -14,6 +14,18 @@ const config: Config = {
       // The generated Prisma client imports its own .ts files with .js extensions (nodenext).
       moduleNameMapper: { '^(\\.{1,2}/.*)\\.js$': '$1' },
     },
+    {
+      // Real PostgreSQL (Compose stack up, DATABASE_URL set). Global setup migrates a template
+      // database once; each worker clones its own from it; global teardown drops them all.
+      displayName: 'integration',
+      testEnvironment: 'node',
+      testMatch: ['<rootDir>/test/integration/**/*.int-spec.ts', '<rootDir>/src/**/*.int-spec.ts'],
+      transform: { '^.+\\.ts$': ['ts-jest', {}] },
+      setupFiles: ['reflect-metadata'],
+      moduleNameMapper: { '^(\\.{1,2}/.*)\\.js$': '$1' },
+      globalSetup: '<rootDir>/test/integration/global-setup.ts',
+      globalTeardown: '<rootDir>/test/integration/global-teardown.ts',
+    },
   ],
 };
 
