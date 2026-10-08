@@ -61,6 +61,10 @@ model User {
   cardChanges      CardChange[]
   boardPreferences UserBoardPreference[]
 
+  assignmentsPrevious CardAssignmentChange[] @relation("AssignmentPreviousUser")
+  assignmentsNew      CardAssignmentChange[] @relation("AssignmentNewUser")
+  commentsAuthored    Comment[]
+
   @@map("users")
 }
 
@@ -381,7 +385,7 @@ enum InvitationStatus {
 // Every FK to a user, workspace or board is ON DELETE RESTRICT (ERD §5.1); no optional relation
 // uses SET NULL. The three FKs inside the card subtree (CardChange.cardId, Card.outcomeChangeId,
 // CardChange.supersededByChangeId) are CASCADE here and DEFERRABLE INITIALLY DEFERRED in raw SQL.
-// CardChange has no decisionId, commentId or commentVersionId yet (B1.6 and B1.8 add them).
+// CardChange gets commentId and commentVersionId in B1.6 and decisionId in B1.8.
 // Raw SQL: the deferrable unique on cards, the deferrable FKs and the CHECKs (see the migration).
 
 /// ERD §2.3 Board. UNIQUE (id, workspaceId) is the target of the Card composite FK.
@@ -437,6 +441,7 @@ model Card {
   createdBy     User         @relation("CardCreatedBy", fields: [createdByUserId], references: [id], onDelete: Restrict)
   outcomeChange CardChange?  @relation("CardOutcome", fields: [outcomeChangeId], references: [id], onDelete: Cascade)
   changes       CardChange[] @relation("CardChanges")
+  comments      Comment[]
 
   // Raw SQL turns this unique into a DEFERRABLE INITIALLY DEFERRED constraint (ERD §5.2).
   @@unique([boardId, status, columnPosition])
@@ -450,6 +455,8 @@ model CardChange {
   sequence             BigInt
   changeType           CardChangeType @map("change_type")
   actorUserId          String         @map("actor_user_id") @db.Uuid
+  commentId            String?        @map("comment_id") @db.Uuid
+  commentVersionId     String?        @unique @map("comment_version_id") @db.Uuid
   fromStatus           CardStatus?    @map("from_status")
   toStatus             CardStatus?    @map("to_status")
   workSummary          String?        @map("work_summary")
@@ -469,6 +476,12 @@ model CardChange {
   supersededBy CardChange?  @relation("CardChangeSupersession", fields: [supersededByChangeId], references: [id], onDelete: Cascade)
   supersedes   CardChange[] @relation("CardChangeSupersession")
   outcomeOf    Card?        @relation("CardOutcome")
+
+  // ERD §2.3, §5.1: both comment links are card-subtree FKs, so CASCADE (made deferrable in raw SQL).
+  comment           Comment?               @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  commentVersion    CommentVersion?        @relation(fields: [commentVersionId], references: [id], onDelete: Cascade)
+  fieldChanges      CardFieldChange[]
+  assignmentChanges CardAssignmentChange[]
 
   @@unique([cardId, sequence])
   @@map("card_changes")
@@ -546,4 +559,96 @@ enum ChangeFinality {
   NOT_APPLICABLE
 
   @@map("change_finality")
+}
+
+/// ERD §2.3 CardFieldChange. Before/after values of a metadata edit; one row per changed field.
+model CardFieldChange {
+  changeId    String    @map("change_id") @db.Uuid
+  field       CardField
+  beforeValue Json?     @map("before_value")
+  afterValue  Json?     @map("after_value")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  change CardChange @relation(fields: [changeId], references: [id], onDelete: Cascade)
+
+  @@id([changeId, field])
+  @@map("card_field_changes")
+}
+
+/// ERD §2.3 CardAssignmentChange. Initial assignments and replacements. duringCaseId is B1.8.
+model CardAssignmentChange {
+  changeId       String            @map("change_id") @db.Uuid
+  role           AssignmentRole
+  previousUserId String?           @map("previous_user_id") @db.Uuid
+  newUserId      String            @map("new_user_id") @db.Uuid
+  reason         ReplacementReason
+  createdAt      DateTime          @default(now()) @map("created_at") @db.Timestamptz
+
+  change       CardChange @relation(fields: [changeId], references: [id], onDelete: Cascade)
+  previousUser User?      @relation("AssignmentPreviousUser", fields: [previousUserId], references: [id], onDelete: Restrict)
+  newUser      User       @relation("AssignmentNewUser", fields: [newUserId], references: [id], onDelete: Restrict)
+
+  @@id([changeId, role])
+  @@map("card_assignment_changes")
+}
+
+/// ERD §2.4 Comment. Current state only; the text is in CommentVersion.
+model Comment {
+  id               String    @id @db.Uuid
+  cardId           String    @map("card_id") @db.Uuid
+  authorUserId     String    @map("author_user_id") @db.Uuid
+  currentVersionNo Int       @map("current_version_no")
+  deletedAt        DateTime? @map("deleted_at") @db.Timestamptz
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  card     Card             @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  author   User             @relation(fields: [authorUserId], references: [id], onDelete: Restrict)
+  versions CommentVersion[]
+  changes  CardChange[]
+
+  @@map("comments")
+}
+
+/// ERD §2.4 CommentVersion. Immutable text; the unit cited as evidence.
+model CommentVersion {
+  id        String   @id @db.Uuid
+  commentId String   @map("comment_id") @db.Uuid
+  versionNo Int      @map("version_no")
+  body      String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  comment Comment     @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  change  CardChange?
+
+  @@unique([commentId, versionNo])
+  @@map("comment_versions")
+}
+
+/// ERD §2.8 CardField.
+enum CardField {
+  TITLE
+  DESCRIPTION
+  DUE_AT
+  PRIORITY
+
+  @@map("card_field")
+}
+
+/// ERD §2.8 AssignmentRole.
+enum AssignmentRole {
+  ASSIGNEE
+  REVIEWER
+
+  @@map("assignment_role")
+}
+
+/// ERD §2.8 ReplacementReason. Vacation is intentionally not a value (FR-20).
+enum ReplacementReason {
+  INITIAL
+  MEMBER_LEFT
+  MEMBER_REMOVED
+  MEMBER_DEACTIVATED
+  REVIEWER_ELIGIBILITY_REVOKED
+
+  @@map("replacement_reason")
 }

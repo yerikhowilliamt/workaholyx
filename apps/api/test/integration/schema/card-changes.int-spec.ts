@@ -3,8 +3,9 @@
 // and one it must accept; each rejected statement breaks exactly one constraint, because PostgreSQL
 // does not say which of two it reports. The catalog tests prove what a write cannot: the three
 // card-subtree foreign keys are ON DELETE CASCADE, DEFERRABLE and INITIALLY DEFERRED, every other
-// foreign key is RESTRICT, and the columns of later tasks (decisionId, commentId, commentVersionId)
-// do not exist yet. Boards and cards are in cards.int-spec.ts.
+// foreign key is RESTRICT, and the column of a later task (decisionId, B1.8) does not exist yet. B1.6
+// added commentId and commentVersionId with their two foreign keys and two checks (ERD §2.3, §5.1).
+// Boards and cards are in cards.int-spec.ts.
 import { uuidv7 } from '../../../src/common/ids/uuidv7';
 import { insertCard, insertCardChange, insertUser } from '../../support/fixtures';
 import { openSchemaSession, type SchemaSession } from '../../support/schema';
@@ -267,11 +268,14 @@ describe.each([
   });
 });
 
-describe('Card subtree foreign keys (ERD §5.1, §3.3 items 22, 25, 26)', () => {
+describe('Card subtree foreign keys (ERD §5.1, §3.3 items 22, 25, 26, 36, 37)', () => {
   const CASCADING = [
     ['card_changes', 'card_changes_card_id_fkey', 'cards'],
     ['card_changes', 'card_changes_superseded_by_change_id_fkey', 'card_changes'],
     ['cards', 'cards_outcome_change_id_fkey', 'card_changes'],
+    // B1.6: CardChange to Comment and CommentVersion are subtree foreign keys too (ERD §5.1).
+    ['card_changes', 'card_changes_comment_id_fkey', 'comments'],
+    ['card_changes', 'card_changes_comment_version_id_fkey', 'comment_versions'],
   ] as const;
 
   it.each(CASCADING)(
@@ -376,7 +380,7 @@ describe('Card subtree foreign keys (ERD §5.1, §3.3 items 22, 25, 26)', () => 
 });
 
 describe('Shape of card_changes (ERD §2.3, §2.8)', () => {
-  it('leaves out the columns of later tasks: decisionId (B1.8), commentId and commentVersionId (B1.6)', async () => {
+  it('has the columns of ERD §2.3 up to B1.6 and leaves out decisionId (B1.8)', async () => {
     const names = (await schema.columns('card_changes')).map((column) => column.name);
     expect(names).toEqual(
       expect.arrayContaining([
@@ -398,19 +402,21 @@ describe('Shape of card_changes (ERD §2.3, §2.8)', () => {
         'finalized_at',
         'superseded_by_change_id',
         'created_at',
+        'comment_id',
+        'comment_version_id',
       ]),
     );
-    expect(names).toHaveLength(18);
-    for (const later of ['decision_id', 'comment_id', 'comment_version_id']) {
-      expect(names).not.toContain(later);
-    }
+    expect(names).toHaveLength(20);
+    expect(names).not.toContain('decision_id');
   });
 
-  it('has exactly the nine card_changes checks of this task, and no check for the comment columns', async () => {
+  it('has exactly the eleven card_changes checks of ERD §2.3 (nine of B1.5, two comment checks of B1.6)', async () => {
     const checks = (await schema.constraints('card_changes'))
       .filter((constraint) => constraint.contype === 'c')
       .map((constraint) => constraint.name);
     expect(checks).toEqual([
+      'card_changes_comment_id_required_for_comment_changes',
+      'card_changes_comment_version_id_required_for_edit',
       'card_changes_final_requires_anchor_verified',
       'card_changes_reason_iff_revision_or_cancel',
       'card_changes_reason_max_length',

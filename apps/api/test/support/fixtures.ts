@@ -575,3 +575,179 @@ export async function insertCard(
   });
   return { cardId: id, changeId };
 }
+
+export type CardField = 'TITLE' | 'DESCRIPTION' | 'DUE_AT' | 'PRIORITY';
+export type AssignmentRole = 'ASSIGNEE' | 'REVIEWER';
+export type ReplacementReason =
+  | 'INITIAL'
+  | 'MEMBER_LEFT'
+  | 'MEMBER_REMOVED'
+  | 'MEMBER_DEACTIVATED'
+  | 'REVIEWER_ELIGIBILITY_REVOKED';
+
+export interface CardFieldChangeOverrides {
+  /** The change the row belongs to. When absent, a card is inserted and its `CREATED` change used. */
+  changeId?: string;
+  field?: CardField;
+  /** A JSON text (`'"old"'`), `null` for SQL NULL; the fixture casts it to `jsonb`. */
+  beforeValue?: string | null;
+  afterValue?: string | null;
+}
+
+/** Inserts a `card_field_changes` row (`TITLE` by default) and returns its change ID and field. */
+export async function insertCardFieldChange(
+  client: Queryable,
+  overrides: CardFieldChangeOverrides = {},
+): Promise<{ changeId: string; field: CardField }> {
+  const changeId = overrides.changeId ?? (await insertCard(client)).changeId;
+  const field = overrides.field ?? 'TITLE';
+  await client.query(
+    `INSERT INTO card_field_changes (change_id, field, before_value, after_value)
+     VALUES ($1, $2, $3::jsonb, $4::jsonb)`,
+    [changeId, field, overrides.beforeValue ?? '"before"', overrides.afterValue ?? '"after"'],
+  );
+  return { changeId, field };
+}
+
+export interface CardAssignmentChangeOverrides {
+  /** The change the row belongs to. When absent, a card is inserted and its `CREATED` change used. */
+  changeId?: string;
+  role?: AssignmentRole;
+  /** NULL for `INITIAL`; the fixture does not fill it in. */
+  previousUserId?: string | null;
+  /** When absent, a user is inserted with `insertUser`. */
+  newUserId?: string;
+  reason?: ReplacementReason;
+}
+
+/** Inserts a `card_assignment_changes` row (an `INITIAL` `ASSIGNEE` by default) and returns its key. */
+export async function insertCardAssignmentChange(
+  client: Queryable,
+  overrides: CardAssignmentChangeOverrides = {},
+): Promise<{ changeId: string; role: AssignmentRole }> {
+  const changeId = overrides.changeId ?? (await insertCard(client)).changeId;
+  const role = overrides.role ?? 'ASSIGNEE';
+  const newUserId = overrides.newUserId ?? (await insertUser(client));
+  await client.query(
+    `INSERT INTO card_assignment_changes (change_id, role, previous_user_id, new_user_id, reason)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [changeId, role, overrides.previousUserId ?? null, newUserId, overrides.reason ?? 'INITIAL'],
+  );
+  return { changeId, role };
+}
+
+export interface CommentOverrides {
+  /** When absent, a card is inserted with `insertCard`. */
+  cardId?: string;
+  /** When absent, a user is inserted with `insertUser`. */
+  authorUserId?: string;
+  /** The text of version 1. */
+  body?: string;
+  deletedAt?: Date | null;
+}
+
+/**
+ * Inserts a `comments` row with `current_version_no` 1 and its version 1, comment first and version
+ * second (autocommit-safe), and returns both IDs. Creating a comment records no card change (ERD §2.3).
+ */
+export async function insertComment(
+  client: Queryable,
+  overrides: CommentOverrides = {},
+): Promise<{ commentId: string; versionId: string; cardId: string; authorUserId: string }> {
+  const commentId = uuidv7();
+  const cardId = overrides.cardId ?? (await insertCard(client)).cardId;
+  const authorUserId = overrides.authorUserId ?? (await insertUser(client));
+  await client.query(
+    `INSERT INTO comments (id, card_id, author_user_id, current_version_no, deleted_at)
+     VALUES ($1, $2, $3, 1, $4)`,
+    [commentId, cardId, authorUserId, overrides.deletedAt ?? null],
+  );
+  const versionId = await insertCommentVersion(client, {
+    commentId,
+    versionNo: 1,
+    body: overrides.body,
+  });
+  return { commentId, versionId, cardId, authorUserId };
+}
+
+export interface CommentVersionOverrides {
+  /** When absent, a comment is inserted with `insertComment`. */
+  commentId?: string;
+  /** When absent, one after the highest version of the comment. */
+  versionNo?: number;
+  body?: string;
+}
+
+/** Inserts a `comment_versions` row and returns its ID. It does not touch `comments.current_version_no`. */
+export async function insertCommentVersion(
+  client: Queryable,
+  overrides: CommentVersionOverrides = {},
+): Promise<string> {
+  const id = uuidv7();
+  const commentId = overrides.commentId ?? (await insertComment(client)).commentId;
+  let versionNo = overrides.versionNo;
+  if (versionNo === undefined) {
+    const next = await client.query<{ next: number }>(
+      'SELECT COALESCE(MAX(version_no), 0) + 1 AS next FROM comment_versions WHERE comment_id = $1',
+      [commentId],
+    );
+    versionNo = next.rows[0]?.next ?? 1;
+  }
+  await client.query(
+    'INSERT INTO comment_versions (id, comment_id, version_no, body) VALUES ($1, $2, $3, $4)',
+    [id, commentId, versionNo, overrides.body ?? 'Test comment'],
+  );
+  return id;
+}
+
+export interface CommentChangeOverrides {
+  /** The card the change belongs to; it must be the comment's card for a consistent history. */
+  cardId: string;
+  commentId: string;
+  /** Required for `COMMENT_EDITED`; the fixture does not fill it in. */
+  commentVersionId?: string | null;
+  changeType?: 'COMMENT_EDITED' | 'COMMENT_DELETED';
+  /** When absent, the next free sequence of the card. */
+  sequence?: number;
+  /** When absent, a user is inserted with `insertUser`. */
+  actorUserId?: string;
+}
+
+/**
+ * Inserts a `COMMENT_EDITED` (default) or `COMMENT_DELETED` change with an open window and returns
+ * its ID. `insertCardChange` stays as in B1.5 and has no comment columns.
+ */
+export async function insertCommentChange(
+  client: Queryable,
+  overrides: CommentChangeOverrides,
+): Promise<string> {
+  const id = uuidv7();
+  const actorUserId = overrides.actorUserId ?? (await insertUser(client));
+  let sequence = overrides.sequence;
+  if (sequence === undefined) {
+    const next = await client.query<{ next: string }>(
+      'SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM card_changes WHERE card_id = $1',
+      [overrides.cardId],
+    );
+    sequence = Number(next.rows[0]?.next ?? 1);
+  }
+  const persistedAt = new Date();
+  await client.query(
+    `INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, comment_id,
+       comment_version_id, base_card_version, resulting_card_version, persisted_at,
+       dispute_closes_at, finality)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, $8, $9, 'OPEN')`,
+    [
+      id,
+      overrides.cardId,
+      sequence,
+      overrides.changeType ?? 'COMMENT_EDITED',
+      actorUserId,
+      overrides.commentId,
+      overrides.commentVersionId ?? null,
+      persistedAt,
+      new Date(persistedAt.getTime() + DISPUTE_WINDOW_MS),
+    ],
+  );
+  return id;
+}
