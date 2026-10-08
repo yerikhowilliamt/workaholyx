@@ -64,6 +64,7 @@ model User {
   assignmentsPrevious CardAssignmentChange[] @relation("AssignmentPreviousUser")
   assignmentsNew      CardAssignmentChange[] @relation("AssignmentNewUser")
   commentsAuthored    Comment[]
+  uploadAttempts      UploadAttempt[]
 
   @@map("users")
 }
@@ -435,13 +436,15 @@ model Card {
   createdAt            DateTime     @default(now()) @map("created_at") @db.Timestamptz
   updatedAt            DateTime     @updatedAt @map("updated_at") @db.Timestamptz
 
-  board         Board        @relation(fields: [boardId, workspaceId], references: [id, workspaceId], onDelete: Restrict)
-  assignee      User         @relation("CardAssignee", fields: [assigneeUserId], references: [id], onDelete: Restrict)
-  reviewer      User?        @relation("CardReviewer", fields: [reviewerUserId], references: [id], onDelete: Restrict)
-  createdBy     User         @relation("CardCreatedBy", fields: [createdByUserId], references: [id], onDelete: Restrict)
-  outcomeChange CardChange?  @relation("CardOutcome", fields: [outcomeChangeId], references: [id], onDelete: Cascade)
-  changes       CardChange[] @relation("CardChanges")
-  comments      Comment[]
+  board          Board           @relation(fields: [boardId, workspaceId], references: [id, workspaceId], onDelete: Restrict)
+  assignee       User            @relation("CardAssignee", fields: [assigneeUserId], references: [id], onDelete: Restrict)
+  reviewer       User?           @relation("CardReviewer", fields: [reviewerUserId], references: [id], onDelete: Restrict)
+  createdBy      User            @relation("CardCreatedBy", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  outcomeChange  CardChange?     @relation("CardOutcome", fields: [outcomeChangeId], references: [id], onDelete: Cascade)
+  changes        CardChange[]    @relation("CardChanges")
+  comments       Comment[]
+  uploadAttempts UploadAttempt[]
+  attachments    Attachment[]
 
   // Raw SQL turns this unique into a DEFERRABLE INITIALLY DEFERRED constraint (ERD §5.2).
   @@unique([boardId, status, columnPosition])
@@ -478,10 +481,12 @@ model CardChange {
   outcomeOf    Card?        @relation("CardOutcome")
 
   // ERD §2.3, §5.1: both comment links are card-subtree FKs, so CASCADE (made deferrable in raw SQL).
-  comment           Comment?               @relation(fields: [commentId], references: [id], onDelete: Cascade)
-  commentVersion    CommentVersion?        @relation(fields: [commentVersionId], references: [id], onDelete: Cascade)
-  fieldChanges      CardFieldChange[]
-  assignmentChanges CardAssignmentChange[]
+  comment            Comment?               @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  commentVersion     CommentVersion?        @relation(fields: [commentVersionId], references: [id], onDelete: Cascade)
+  fieldChanges       CardFieldChange[]
+  assignmentChanges  CardAssignmentChange[]
+  attachmentsAdded   Attachment[]           @relation("AttachmentAddedChange")
+  attachmentsRemoved Attachment[]           @relation("AttachmentRemovedChange")
 
   @@unique([cardId, sequence])
   @@map("card_changes")
@@ -651,4 +656,73 @@ enum ReplacementReason {
   REVIEWER_ELIGIBILITY_REVOKED
 
   @@map("replacement_reason")
+}
+
+// ===== Uploads and attachments (B1.7, ERD §2.4, §3.4 items 31-35) =====
+// Every FK to User is ON DELETE RESTRICT (ERD §5.1). Every FK to a card-subtree row (Card,
+// UploadAttempt, CardChange) is CASCADE here and DEFERRABLE INITIALLY DEFERRED in raw SQL; the
+// optional removedChange relation declares onDelete too, so SET NULL never appears.
+// Raw SQL: the five deferrable FKs and CHECK attachments_content_type_allowed,
+// attachments_size_bytes_range and attachments_removed_change_id_iff_not_active (see the migration).
+// The five-active-files rule is an application rule (ERD §5.3, B7), not a constraint.
+
+/// ERD §2.4 UploadAttempt. Actor- and card-scoped temporary upload (System Design 5.2).
+model UploadAttempt {
+  id               String              @id @db.Uuid
+  cardId           String              @map("card_id") @db.Uuid
+  actorUserId      String              @map("actor_user_id") @db.Uuid
+  tempObjectKey    String              @unique @map("temp_object_key")
+  declaredFilename String              @map("declared_filename")
+  status           UploadAttemptStatus
+  expiresAt        DateTime            @map("expires_at") @db.Timestamptz
+  createdAt        DateTime            @default(now()) @map("created_at") @db.Timestamptz
+
+  card       Card        @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  actor      User        @relation(fields: [actorUserId], references: [id], onDelete: Restrict)
+  attachment Attachment?
+
+  @@map("upload_attempts")
+}
+
+/// ERD §2.4 Attachment. contentType and sizeBytes are checked in raw SQL (FR-22, D-16).
+model Attachment {
+  id               String          @id @db.Uuid
+  cardId           String          @map("card_id") @db.Uuid
+  uploadAttemptId  String          @unique @map("upload_attempt_id") @db.Uuid
+  originalFilename String          @map("original_filename")
+  contentType      String          @map("content_type")
+  sizeBytes        BigInt          @map("size_bytes")
+  objectKey        String          @unique @map("object_key")
+  state            AttachmentState
+  addedChangeId    String          @map("added_change_id") @db.Uuid
+  removedChangeId  String?         @map("removed_change_id") @db.Uuid
+  purgedAt         DateTime?       @map("purged_at") @db.Timestamptz
+  createdAt        DateTime        @default(now()) @map("created_at") @db.Timestamptz
+
+  card          Card          @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  uploadAttempt UploadAttempt @relation(fields: [uploadAttemptId], references: [id], onDelete: Cascade)
+  addedChange   CardChange    @relation("AttachmentAddedChange", fields: [addedChangeId], references: [id], onDelete: Cascade)
+  removedChange CardChange?   @relation("AttachmentRemovedChange", fields: [removedChangeId], references: [id], onDelete: Cascade)
+
+  @@map("attachments")
+}
+
+/// ERD §2.8 UploadAttemptStatus.
+enum UploadAttemptStatus {
+  ISSUED
+  STORED
+  FINALIZED
+  REJECTED
+  EXPIRED
+
+  @@map("upload_attempt_status")
+}
+
+/// ERD §2.8 AttachmentState.
+enum AttachmentState {
+  ACTIVE
+  REMOVED
+  PURGED
+
+  @@map("attachment_state")
 }

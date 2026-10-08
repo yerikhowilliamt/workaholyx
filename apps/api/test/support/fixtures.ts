@@ -751,3 +751,106 @@ export async function insertCommentChange(
   );
   return id;
 }
+
+export type UploadAttemptStatus = 'ISSUED' | 'STORED' | 'FINALIZED' | 'REJECTED' | 'EXPIRED';
+export type AttachmentState = 'ACTIVE' | 'REMOVED' | 'PURGED';
+
+export interface UploadAttemptOverrides {
+  /** The row's own ID, for a test that points another row at it. */
+  id?: string;
+  /** When absent, a card is inserted with `insertCard`. */
+  cardId?: string;
+  /** When absent, a user is inserted with `insertUser`. */
+  actorUserId?: string;
+  /** The default is `uploads/cards/{cardId}/{attemptId}` (ERD §2.4). */
+  tempObjectKey?: string;
+  declaredFilename?: string;
+  status?: UploadAttemptStatus;
+  /** The default is 15 minutes from now (ERD §2.4). */
+  expiresAt?: Date;
+}
+
+/** Inserts an `upload_attempts` row (`ISSUED` by default) and returns its ID and card ID. */
+export async function insertUploadAttempt(
+  client: Queryable,
+  overrides: UploadAttemptOverrides = {},
+): Promise<{ uploadAttemptId: string; cardId: string }> {
+  const id = overrides.id ?? uuidv7();
+  const cardId = overrides.cardId ?? (await insertCard(client)).cardId;
+  const actorUserId = overrides.actorUserId ?? (await insertUser(client));
+  await client.query(
+    `INSERT INTO upload_attempts (id, card_id, actor_user_id, temp_object_key, declared_filename,
+       status, expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [
+      id,
+      cardId,
+      actorUserId,
+      overrides.tempObjectKey ?? `uploads/cards/${cardId}/${id}`,
+      overrides.declaredFilename ?? 'notes.txt',
+      overrides.status ?? 'ISSUED',
+      overrides.expiresAt ?? new Date(Date.now() + 15 * 60 * 1000),
+    ],
+  );
+  return { uploadAttemptId: id, cardId };
+}
+
+export interface AttachmentOverrides {
+  /** The row's own ID, for a test that points another row at it. */
+  id?: string;
+  /** When absent: the card of `uploadAttemptId` or `addedChangeId` if given, otherwise a new card. */
+  cardId?: string;
+  /** When absent, a `FINALIZED` upload attempt is inserted for the card. */
+  uploadAttemptId?: string;
+  originalFilename?: string;
+  /** Must be one of the nine allowlisted types (ERD §2.4); the default is `text/plain`. */
+  contentType?: string;
+  sizeBytes?: number;
+  /** The default is `attachments/cards/{cardId}/{attachmentId}` (ERD §2.4). */
+  objectKey?: string;
+  state?: AttachmentState;
+  /** When absent, an `ATTACHMENT_ADDED` change is inserted for the card. */
+  addedChangeId?: string;
+  /** Required exactly when `state` is not `ACTIVE`; the fixture does not fill it in. */
+  removedChangeId?: string | null;
+  purgedAt?: Date | null;
+}
+
+/** Inserts an `attachments` row (`ACTIVE` by default) and returns its IDs. */
+export async function insertAttachment(
+  client: Queryable,
+  overrides: AttachmentOverrides = {},
+): Promise<{
+  attachmentId: string;
+  cardId: string;
+  uploadAttemptId: string;
+  addedChangeId: string;
+}> {
+  const id = overrides.id ?? uuidv7();
+  const cardId = overrides.cardId ?? (await insertCard(client)).cardId;
+  const uploadAttemptId =
+    overrides.uploadAttemptId ??
+    (await insertUploadAttempt(client, { cardId, status: 'FINALIZED' })).uploadAttemptId;
+  const addedChangeId =
+    overrides.addedChangeId ??
+    (await insertCardChange(client, { cardId, changeType: 'ATTACHMENT_ADDED' }));
+  await client.query(
+    `INSERT INTO attachments (id, card_id, upload_attempt_id, original_filename, content_type,
+       size_bytes, object_key, state, added_change_id, removed_change_id, purged_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+    [
+      id,
+      cardId,
+      uploadAttemptId,
+      overrides.originalFilename ?? 'notes.txt',
+      overrides.contentType ?? 'text/plain',
+      overrides.sizeBytes ?? 1024,
+      overrides.objectKey ?? `attachments/cards/${cardId}/${id}`,
+      overrides.state ?? 'ACTIVE',
+      addedChangeId,
+      overrides.removedChangeId ?? null,
+      overrides.purgedAt ?? null,
+    ],
+  );
+  return { attachmentId: id, cardId, uploadAttemptId, addedChangeId };
+}
