@@ -39,6 +39,18 @@ Run from `apps/api` against your local database (`DATABASE_URL`, from the root `
 
 | Migration | Object | Why |
 | --- | --- | --- |
+| `20261008142150_memberships_invitations` | Partial UNIQUE `organization_memberships_current_episode_key` | `(organization_id, user_id) WHERE status <> 'ENDED'`: one current organization episode per user (ERD §5.2, §3.2 item 6). |
+| `20261008142150_memberships_invitations` | Partial UNIQUE `workspace_memberships_current_episode_key` | `(workspace_id, user_id) WHERE status <> 'ENDED'`: one current workspace episode per user (ERD §5.2, §3.2 item 10). |
+| `20261008142150_memberships_invitations` | Partial UNIQUE `invitations_pending_scope_email_role_key` | `(organization_id, COALESCE(workspace_id, nil UUID), email, role) WHERE status = 'PENDING'`: one pending invitation per email, scope and role; `email` is `citext` (ERD §5.2, D-19). |
+| `20261008142150_memberships_invitations` | `CHECK organization_memberships_end_reason_iff_ended` | `OrganizationMembership.endReason` is set if and only if the status is `ENDED` (ERD §2.2). |
+| `20261008142150_memberships_invitations` | `CHECK organization_memberships_end_reason_values` | `OrganizationMembership.endReason` is `REMOVED` or `LEFT` only; NULL passes (ERD §2.2). |
+| `20261008142150_memberships_invitations` | `CHECK organization_memberships_ended_at_iff_ended` | `OrganizationMembership.endedAt` is set if and only if the status is `ENDED` (ERD §2.2). |
+| `20261008142150_memberships_invitations` | `CHECK workspace_memberships_end_reason_iff_ended` | `WorkspaceMembership.endReason` is set if and only if the status is `ENDED`; all three reasons allowed (ERD §2.2). |
+| `20261008142150_memberships_invitations` | `CHECK workspace_memberships_ended_at_iff_ended` | `WorkspaceMembership.endedAt` is set if and only if the status is `ENDED` (ERD §2.2). |
+| `20261008142150_memberships_invitations` | `CHECK invitations_accepted_by_user_id_with_accepted_at` | `Invitation.acceptedByUserId` is set together with `acceptedAt` (ERD §2.2). |
+| `20261008142150_memberships_invitations` | `CHECK membership_events_exactly_one_episode` | `num_nonnulls(organization_membership_id, workspace_membership_id) = 1` (ERD §2.2). |
+| `20261008142150_memberships_invitations` | `CHECK membership_events_invitation_iff_promoted` | `MembershipEvent.invitationId` is set if and only if `eventType = 'PROMOTED_TO_OWNER'` (ERD §2.2, D-20). |
+| `20261008142150_memberships_invitations` | Function `membership_role_promotion_only()` and triggers `organization_memberships_role_promotion_only_trg` and `workspace_memberships_role_promotion_only_trg` (`BEFORE UPDATE OF role`, per row) | Rejects a `role` change other than `MEMBER` to `OWNER` on both episode tables, with SQLSTATE `55000` and the message `<table>.role can only change from MEMBER to OWNER` (ERD §5.2, §2.2; D-20). |
 | `20261008132931_organizations_workspaces` | `CHECK organizations_name_nonblank` | `Organization.name` nonblank (ERD §2.2, §1.1). |
 | `20261008132931_organizations_workspaces` | `CHECK organizations_name_max_length` | `Organization.name` at most 100 characters, counted in code points (ERD §2.2, §1.1). |
 | `20261008132931_organizations_workspaces` | `CHECK organizations_description_max_length` | `Organization.description` at most 1,000 characters; NULL passes (ERD §2.2). |
