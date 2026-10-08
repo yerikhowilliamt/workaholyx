@@ -1,8 +1,14 @@
 import { type INestApplicationContext } from '@nestjs/common';
-import { HttpAdapterHost } from '@nestjs/core';
+import { HttpAdapterHost, NestFactory } from '@nestjs/core';
 import { AppConfig } from './common/config/config.module';
 import { PrismaService } from './common/database/prisma.service';
-import { createWorkerContext } from './worker.module';
+import {
+  ApiLogger,
+  createJsonLogger,
+  WORKER_SERVICE,
+  workerLogger,
+} from './common/logging/logger.module';
+import { createWorkerContext, WorkerModule } from './worker.module';
 
 // Obviously fake; no real database is contacted by these tests. PrismaService's connection
 // check is stubbed below; connecting for real is verified against PostgreSQL, not here.
@@ -56,5 +62,48 @@ describe('worker context', () => {
     await expect(createWorkerContext({ logger: false, abortOnError: false })).rejects.toThrow(
       'Invalid environment: DATABASE_URL (missing)',
     );
+  });
+});
+
+describe('worker logging', () => {
+  it('uses the shared worker logger unless the caller supplies another', async () => {
+    const context = {} as INestApplicationContext;
+    const create = jest.spyOn(NestFactory, 'createApplicationContext').mockResolvedValue(context);
+
+    await createWorkerContext();
+    await createWorkerContext({ logger: false });
+
+    expect(create).toHaveBeenNthCalledWith(1, WorkerModule, { logger: workerLogger });
+    expect(create).toHaveBeenNthCalledWith(2, WorkerModule, { logger: false });
+    expect(workerLogger).toBeInstanceOf(ApiLogger);
+  });
+
+  it('writes JSON with the worker label and the shared redaction', () => {
+    const output: string[] = [];
+    const logger = new ApiLogger(
+      createJsonLogger({ write: (line: string) => output.push(line) }, WORKER_SERVICE),
+    );
+
+    logger.write('info', { event: 'worker.test', token: 'fake-token-value' }, 'Worker line');
+
+    expect(output).toHaveLength(1);
+    expect(JSON.parse(output[0] ?? '')).toMatchObject({
+      level: 30,
+      service: 'workaholyx-worker',
+      event: 'worker.test',
+      token: '[REDACTED]',
+      msg: 'Worker line',
+    });
+    expect(output[0]).not.toContain('fake-token-value');
+  });
+
+  it('keeps the API label for the API logger', () => {
+    const output: string[] = [];
+    new ApiLogger(createJsonLogger({ write: (line: string) => output.push(line) })).write(
+      'info',
+      {},
+      'Api line',
+    );
+    expect(JSON.parse(output[0] ?? '')).toMatchObject({ service: 'workaholyx-api' });
   });
 });

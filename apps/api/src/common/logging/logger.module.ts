@@ -1,12 +1,26 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Global, HttpException, type LoggerService, Module } from '@nestjs/common';
 import pino, { type DestinationStream, type Logger } from 'pino';
 import { REDACTED, redactLogLine } from './redaction';
 
-export function createJsonLogger(destination: DestinationStream = process.stdout): Logger {
+/** The request being served. Set by the request ID middleware, read by every ApiLogger line. */
+export interface RequestContext {
+  readonly requestId: string;
+}
+
+export const requestContext = new AsyncLocalStorage<RequestContext>();
+
+export const API_SERVICE = 'workaholyx-api';
+export const WORKER_SERVICE = 'workaholyx-worker';
+
+export function createJsonLogger(
+  destination: DestinationStream = process.stdout,
+  service: string = API_SERVICE,
+): Logger {
   return pino(
     {
       level: 'info',
-      base: { service: 'workaholyx-api', pid: process.pid },
+      base: { service, pid: process.pid },
       timestamp: pino.stdTimeFunctions.isoTime,
       serializers: { err: exceptionDetails },
       hooks: {
@@ -72,7 +86,15 @@ export class ApiLogger implements LoggerService {
     fields: Record<string, unknown>,
     event: string,
   ): void {
-    this.output[level](fields, event);
+    // Inside a request every line carries its ID, including lines from the exception
+    // filter and from code that has no access to the request object.
+    const requestId = requestContext.getStore()?.requestId;
+    this.output[level](requestId === undefined ? fields : { requestId, ...fields }, event);
+  }
+
+  /** A child of the underlying logger (same level, serializers and final-record redaction). */
+  child(bindings: Record<string, unknown>): Logger {
+    return this.output.child(bindings);
   }
 
   log(message: unknown, ...params: unknown[]): void {
@@ -125,6 +147,9 @@ const destination: DestinationStream =
 // Bootstrap and DI share the same instance, so even application-creation failures
 // use JSON. Importing this module does not override the worker's framework logger.
 export const apiLogger = new ApiLogger(createJsonLogger(destination));
+
+// The worker reuses the same policy (level, JSON format, redaction) with its own label.
+export const workerLogger = new ApiLogger(createJsonLogger(destination, WORKER_SERVICE));
 
 @Global()
 @Module({
