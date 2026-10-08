@@ -13,6 +13,7 @@
     "postinstall": "prisma generate && prisma generate --config spikes/prisma/prisma.config.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "3.1147.0",
     "@nestjs/common": "12.1.2",
     "@nestjs/core": "12.1.2",
     "@nestjs/platform-express": "12.1.2",

@@ -8,8 +8,51 @@ const environmentSchema = z
   .object({
     PORT: z.coerce.number().int().min(1).max(65_535).default(3000),
     DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
+    S3_REGION: z.string().min(1),
+    S3_BUCKET_ATTACHMENTS: z.string().min(1),
+    // Absent in deployed environments, which use the provider's default endpoint.
+    S3_ENDPOINT: z.url({ protocol: /^https?$/ }).optional(),
+    S3_FORCE_PATH_STYLE: z
+      .enum(['true', 'false'])
+      .default('false')
+      .transform((value) => value === 'true'),
+    // Locally the MinIO credentials; deployed environments use role credentials and set neither.
+    S3_ACCESS_KEY_ID: z.string().min(1).optional(),
+    S3_SECRET_ACCESS_KEY: z.string().min(1).optional(),
   })
-  .transform((env) => ({ port: env.PORT, databaseUrl: env.DATABASE_URL }));
+  .superRefine((env, context) => {
+    if (env.S3_ACCESS_KEY_ID !== undefined && env.S3_SECRET_ACCESS_KEY === undefined) {
+      context.addIssue({
+        code: 'custom',
+        path: ['S3_SECRET_ACCESS_KEY'],
+        message: 'must be set together with S3_ACCESS_KEY_ID',
+      });
+    }
+    if (env.S3_SECRET_ACCESS_KEY !== undefined && env.S3_ACCESS_KEY_ID === undefined) {
+      context.addIssue({
+        code: 'custom',
+        path: ['S3_ACCESS_KEY_ID'],
+        message: 'must be set together with S3_SECRET_ACCESS_KEY',
+      });
+    }
+  })
+  .transform((env) => ({
+    port: env.PORT,
+    databaseUrl: env.DATABASE_URL,
+    s3: Object.freeze({
+      region: env.S3_REGION,
+      bucket: env.S3_BUCKET_ATTACHMENTS,
+      endpoint: env.S3_ENDPOINT,
+      forcePathStyle: env.S3_FORCE_PATH_STYLE,
+      credentials:
+        env.S3_ACCESS_KEY_ID !== undefined && env.S3_SECRET_ACCESS_KEY !== undefined
+          ? Object.freeze({
+              accessKeyId: env.S3_ACCESS_KEY_ID,
+              secretAccessKey: env.S3_SECRET_ACCESS_KEY,
+            })
+          : undefined,
+    }),
+  }));
 
 export type Environment = Readonly<z.output<typeof environmentSchema>>;
 
