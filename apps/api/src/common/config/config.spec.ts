@@ -5,6 +5,10 @@ import { CONFIGURED_VALUES, type ConfiguredValues } from './configured-values';
 
 // Obviously fake; no real database is contacted by these tests.
 const FAKE_DATABASE_URL = 'postgresql://test-user:fake-password-not-secret@127.0.0.1:55432/test';
+const FAKE_S3_ENV = {
+  S3_REGION: 'us-east-1',
+  S3_BUCKET_ATTACHMENTS: 'fake-attachments-bucket',
+};
 
 @Injectable()
 class GraceConsumer {
@@ -37,7 +41,7 @@ let savedEnv: NodeJS.ProcessEnv;
 
 beforeEach(() => {
   savedEnv = process.env;
-  process.env = { ...savedEnv, DATABASE_URL: FAKE_DATABASE_URL };
+  process.env = { ...savedEnv, DATABASE_URL: FAKE_DATABASE_URL, ...FAKE_S3_ENV };
   delete process.env.PORT;
 });
 
@@ -123,11 +127,22 @@ describe('configured values (System Design §6.2)', () => {
 
 describe('environment validation', () => {
   it('parses a valid environment and defaults PORT to 3000', () => {
-    expect(parseEnvironment({ DATABASE_URL: FAKE_DATABASE_URL })).toEqual({
+    const minimal = parseEnvironment({ DATABASE_URL: FAKE_DATABASE_URL, ...FAKE_S3_ENV });
+
+    expect(minimal).toEqual({
       port: 3000,
       databaseUrl: FAKE_DATABASE_URL,
+      s3: {
+        region: 'us-east-1',
+        bucket: 'fake-attachments-bucket',
+        endpoint: undefined,
+        forcePathStyle: false,
+        credentials: undefined,
+      },
     });
-    expect(parseEnvironment({ DATABASE_URL: FAKE_DATABASE_URL, PORT: '4100' }).port).toBe(4100);
+    expect(
+      parseEnvironment({ DATABASE_URL: FAKE_DATABASE_URL, ...FAKE_S3_ENV, PORT: '4100' }).port,
+    ).toBe(4100);
   });
 
   it('fails module startup with a message naming a missing required variable', async () => {
@@ -139,6 +154,7 @@ describe('environment validation', () => {
   it('names an invalid variable without printing its value', () => {
     const run = (): Environment =>
       parseEnvironment({
+        ...FAKE_S3_ENV,
         DATABASE_URL: 'mysql://user:fake-secret-value@127.0.0.1/db',
         PORT: '70000',
       });
@@ -146,6 +162,60 @@ describe('environment validation', () => {
     expect(run).toThrow(/DATABASE_URL \(invalid: [^)]+\)/);
     expect(run).toThrow(/PORT \(invalid: [^)]+\)/);
     expect(run).not.toThrow(/fake-secret-value|70000/);
+  });
+});
+
+describe('S3 settings', () => {
+  const base = { DATABASE_URL: FAKE_DATABASE_URL, ...FAKE_S3_ENV };
+
+  it('reads an endpoint, path-style flag and credential pair', () => {
+    const { s3 } = parseEnvironment({
+      ...base,
+      S3_ENDPOINT: 'http://127.0.0.1:9000',
+      S3_FORCE_PATH_STYLE: 'true',
+      S3_ACCESS_KEY_ID: 'fake-access-key-id',
+      S3_SECRET_ACCESS_KEY: 'fake-secret-access-key',
+    });
+
+    expect(s3).toEqual({
+      region: 'us-east-1',
+      bucket: 'fake-attachments-bucket',
+      endpoint: 'http://127.0.0.1:9000',
+      forcePathStyle: true,
+      credentials: { accessKeyId: 'fake-access-key-id', secretAccessKey: 'fake-secret-access-key' },
+    });
+  });
+
+  it('names a missing region and bucket', () => {
+    const run = (): Environment => parseEnvironment({ DATABASE_URL: FAKE_DATABASE_URL });
+
+    expect(run).toThrow(/S3_REGION \(missing\)/);
+    expect(run).toThrow(/S3_BUCKET_ATTACHMENTS \(missing\)/);
+  });
+
+  it('requires the credential pair together and never prints a value', () => {
+    const idOnly = (): Environment =>
+      parseEnvironment({ ...base, S3_ACCESS_KEY_ID: 'fake-access-key-id' });
+    const secretOnly = (): Environment =>
+      parseEnvironment({ ...base, S3_SECRET_ACCESS_KEY: 'fake-secret-access-key' });
+
+    expect(idOnly).toThrow(/S3_SECRET_ACCESS_KEY \(missing\)/);
+    expect(secretOnly).toThrow(/S3_ACCESS_KEY_ID \(missing\)/);
+    expect(idOnly).not.toThrow(/fake-access-key-id/);
+    expect(secretOnly).not.toThrow(/fake-secret-access-key/);
+  });
+
+  it('rejects an invalid endpoint and path-style flag without printing them', () => {
+    const run = (): Environment =>
+      parseEnvironment({
+        ...base,
+        S3_ENDPOINT: 'ftp://fake-host-value.invalid',
+        S3_FORCE_PATH_STYLE: 'fake-flag-value',
+      });
+
+    expect(run).toThrow(/S3_ENDPOINT \(invalid: [^)]+\)/);
+    expect(run).toThrow(/S3_FORCE_PATH_STYLE \(invalid: [^)]+\)/);
+    expect(run).not.toThrow(/fake-host-value|fake-flag-value/);
   });
 });
 

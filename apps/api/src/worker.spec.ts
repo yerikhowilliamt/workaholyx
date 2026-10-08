@@ -13,6 +13,8 @@ import { createWorkerContext, WorkerModule } from './worker.module';
 // Obviously fake; no real database is contacted by these tests. PrismaService's connection
 // check is stubbed below; connecting for real is verified against PostgreSQL, not here.
 const FAKE_DATABASE_URL = 'postgresql://test-user:fake-password-not-secret@127.0.0.1:55432/test';
+// Required by the validated environment; no storage is contacted by these tests.
+const FAKE_S3_ENV = { S3_REGION: 'us-east-1', S3_BUCKET_ATTACHMENTS: 'fake-attachments-bucket' };
 
 /** Open TCP servers (listening sockets) in this process. */
 function tcpServerCount(): number {
@@ -24,7 +26,7 @@ let prismaInit: jest.SpiedFunction<PrismaService['onModuleInit']>;
 
 beforeEach(() => {
   savedEnv = process.env;
-  process.env = { ...savedEnv, DATABASE_URL: FAKE_DATABASE_URL };
+  process.env = { ...savedEnv, DATABASE_URL: FAKE_DATABASE_URL, ...FAKE_S3_ENV };
   prismaInit = jest.spyOn(PrismaService.prototype, 'onModuleInit').mockResolvedValue(undefined);
 });
 
