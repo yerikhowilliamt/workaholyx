@@ -39,4 +39,7 @@ Run from `apps/api` against your local database (`DATABASE_URL`, from the root `
 
 | Migration | Object | Why |
 | --- | --- | --- |
+| `20261008131431_identity` | Extension `citext` (Part 0) | `User.email` and `GoogleIdentity.emailAtLink` are `citext` (ERD §1.1, §2.1). |
+| `20261008131431_identity` | `CHECK users_name_nonblank` | `User.name` nonblank (ERD §2.1, §1.1). |
+| `20261008131431_identity` | `CHECK users_name_max_length` | `User.name` at most 100 characters, counted in code points (ERD §2.1, §1.1). |
 | `20261005082230_harness` | `CHECK harness_counters_name_nonblank` | Proves the raw SQL path (B0.10). `harness_counters` is a B0 test table, not an ERD entity; B1 decides whether to drop it. |

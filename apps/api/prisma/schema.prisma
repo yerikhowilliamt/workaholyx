@@ -25,3 +25,90 @@ model HarnessCounter {
 
   @@map("harness_counters")
 }
+
+// ===== Identity (B1.2, ERD §2.1, §3.1) =====
+// Every FK to User is ON DELETE RESTRICT (ERD §5.1): users are never physically deleted.
+// Raw SQL: CHECK users_name_nonblank, CHECK users_name_max_length; extension citext.
+
+/// ERD §2.1 User. The email is citext (case-insensitive unique).
+model User {
+  id              String    @id @db.Uuid
+  email           String    @unique @db.Citext
+  name            String
+  emailVerifiedAt DateTime? @map("email_verified_at") @db.Timestamptz
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  passwordCredential PasswordCredential?
+  googleIdentity     GoogleIdentity?
+  authTokens         AuthToken[]
+  sessions           Session[]
+
+  @@map("users")
+}
+
+/// ERD §2.1 PasswordCredential. One password per account; absence means Google-only sign-in.
+model PasswordCredential {
+  userId        String   @id @map("user_id") @db.Uuid
+  passwordHash  String   @map("password_hash")
+  requiresReset Boolean  @default(false) @map("requires_reset")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@map("password_credentials")
+}
+
+/// ERD §2.1 GoogleIdentity. One linked Google account per user and per Google subject.
+model GoogleIdentity {
+  id              String   @id @db.Uuid
+  userId          String   @unique @map("user_id") @db.Uuid
+  providerSubject String   @unique @map("provider_subject")
+  emailAtLink     String?  @map("email_at_link") @db.Citext
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@map("google_identities")
+}
+
+/// ERD §2.1 AuthToken. Purpose-bound, single-use token; only a verifier of it is stored.
+model AuthToken {
+  id              String           @id @db.Uuid
+  userId          String           @map("user_id") @db.Uuid
+  purpose         AuthTokenPurpose
+  tokenVerifier   Bytes            @unique @map("token_verifier")
+  tokenKeyVersion Int              @map("token_key_version") @db.SmallInt
+  expiresAt       DateTime         @map("expires_at") @db.Timestamptz
+  consumedAt      DateTime?        @map("consumed_at") @db.Timestamptz
+  createdAt       DateTime         @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@map("auth_tokens")
+}
+
+/// ERD §2.1 Session. Opaque server-side session; only a verifier of the token is stored.
+model Session {
+  id            String    @id @db.Uuid
+  userId        String    @map("user_id") @db.Uuid
+  tokenVerifier Bytes     @unique @map("token_verifier")
+  expiresAt     DateTime  @map("expires_at") @db.Timestamptz
+  lastSeenAt    DateTime  @map("last_seen_at") @db.Timestamptz
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@map("sessions")
+}
+
+/// ERD §2.8 AuthTokenPurpose.
+enum AuthTokenPurpose {
+  EMAIL_VERIFICATION
+  PASSWORD_RESET
+  GOOGLE_LINK
+
+  @@map("auth_token_purpose")
+}
