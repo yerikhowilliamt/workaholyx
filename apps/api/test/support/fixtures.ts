@@ -347,3 +347,231 @@ export async function insertMembershipEvent(
   );
   return id;
 }
+
+export type BoardStatus = 'ACTIVE' | 'ARCHIVED';
+export type CardStatus =
+  'TO_DO' | 'IN_PROGRESS' | 'AWAITING_REVIEW' | 'IN_REVIEW' | 'DONE' | 'CANCELLED';
+export type CardChangeType =
+  | 'CREATED'
+  | 'STARTED'
+  | 'SUBMITTED'
+  | 'COMPLETED'
+  | 'REVIEW_STARTED'
+  | 'REVISION_REQUESTED'
+  | 'APPROVED'
+  | 'CANCELLED'
+  | 'METADATA_EDITED'
+  | 'ASSIGNMENT_REPLACED'
+  | 'ATTACHMENT_ADDED'
+  | 'ATTACHMENT_REMOVED'
+  | 'COMMENT_EDITED'
+  | 'COMMENT_DELETED'
+  | 'DELETION_REQUESTED'
+  | 'RESOLUTION_APPLIED';
+export type ChangeFinality =
+  'OPEN' | 'UNDER_CASE' | 'FINAL' | 'RESOLVED' | 'SUPERSEDED' | 'NOT_APPLICABLE';
+
+export interface BoardOverrides {
+  /** When absent, a workspace is inserted with `insertWorkspace`. */
+  workspaceId?: string;
+  /** When absent, a user is inserted with `insertUser`. */
+  createdByUserId?: string;
+  name?: string;
+  description?: string | null;
+  status?: BoardStatus;
+  /** Must be set together with `archivedByUserId`; the fixture does not fill it in. */
+  archivedAt?: Date | null;
+  archivedByUserId?: string | null;
+}
+
+/** Inserts a `boards` row (`ACTIVE` by default) and returns its ID. */
+export async function insertBoard(
+  client: Queryable,
+  overrides: BoardOverrides = {},
+): Promise<string> {
+  const id = uuidv7();
+  const createdByUserId = overrides.createdByUserId ?? (await insertUser(client));
+  const workspaceId = overrides.workspaceId ?? (await insertWorkspace(client, { createdByUserId }));
+  await client.query(
+    `INSERT INTO boards (id, workspace_id, name, description, status, archived_at,
+       archived_by_user_id, created_by_user_id, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())`,
+    [
+      id,
+      workspaceId,
+      overrides.name ?? 'Test Board',
+      overrides.description ?? null,
+      overrides.status ?? 'ACTIVE',
+      overrides.archivedAt ?? null,
+      overrides.archivedByUserId ?? null,
+      createdByUserId,
+    ],
+  );
+  return id;
+}
+
+const DISPUTE_WINDOW_MS = (168 * 60 * 60 + 60) * 1000;
+
+export interface CardChangeOverrides {
+  /** The card the change belongs to. When absent, a card is inserted with `insertCard`. */
+  cardId?: string;
+  /** The row's own ID, for a test that points another row at it. */
+  id?: string;
+  /** When absent, the next free sequence of the card (1 for a new card). */
+  sequence?: number;
+  changeType?: CardChangeType;
+  /** When absent, a user is inserted with `insertUser`. */
+  actorUserId?: string;
+  fromStatus?: CardStatus | null;
+  toStatus?: CardStatus | null;
+  /** Required exactly for `SUBMITTED` and `COMPLETED`; the fixture does not fill it in. */
+  workSummary?: string | null;
+  /** Required exactly for `REVISION_REQUESTED` and `CANCELLED`; the fixture does not fill it in. */
+  reason?: string | null;
+  baseCardVersion?: number;
+  resultingCardVersion?: number;
+  persistedAt?: Date;
+  /** NULL exactly for `RESOLUTION_APPLIED`; the default is `persistedAt` plus 168 h and 60 s. */
+  disputeClosesAt?: Date | null;
+  anchorVerified?: boolean;
+  /** `NOT_APPLICABLE` exactly for `RESOLUTION_APPLIED`; the default is `OPEN`. */
+  finality?: ChangeFinality;
+  finalizedAt?: Date | null;
+  supersededByChangeId?: string | null;
+}
+
+/**
+ * Inserts a `card_changes` row and returns its ID. The defaults give a `CREATED` change with an
+ * open window; the checks tie several columns to `changeType`, so a test that changes the type
+ * passes the matching columns too.
+ */
+export async function insertCardChange(
+  client: Queryable,
+  overrides: CardChangeOverrides = {},
+): Promise<string> {
+  const id = overrides.id ?? uuidv7();
+  const cardId = overrides.cardId ?? (await insertCard(client)).cardId;
+  const actorUserId = overrides.actorUserId ?? (await insertUser(client));
+  let sequence = overrides.sequence;
+  if (sequence === undefined) {
+    const next = await client.query<{ next: string }>(
+      'SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM card_changes WHERE card_id = $1',
+      [cardId],
+    );
+    sequence = Number(next.rows[0]?.next ?? 1);
+  }
+  const persistedAt = overrides.persistedAt ?? new Date();
+  const disputeClosesAt =
+    overrides.disputeClosesAt === undefined
+      ? new Date(persistedAt.getTime() + DISPUTE_WINDOW_MS)
+      : overrides.disputeClosesAt;
+  await client.query(
+    `INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, from_status,
+       to_status, work_summary, reason, base_card_version, resulting_card_version, persisted_at,
+       dispute_closes_at, anchor_verified, finality, finalized_at, superseded_by_change_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+    [
+      id,
+      cardId,
+      sequence,
+      overrides.changeType ?? 'CREATED',
+      actorUserId,
+      overrides.fromStatus ?? null,
+      overrides.toStatus ?? null,
+      overrides.workSummary ?? null,
+      overrides.reason ?? null,
+      overrides.baseCardVersion ?? 0,
+      overrides.resultingCardVersion ?? 0,
+      persistedAt,
+      disputeClosesAt,
+      overrides.anchorVerified ?? false,
+      overrides.finality ?? 'OPEN',
+      overrides.finalizedAt ?? null,
+      overrides.supersededByChangeId ?? null,
+    ],
+  );
+  return id;
+}
+
+export interface CardOverrides {
+  /** When absent, a board is inserted with `insertBoard`. */
+  boardId?: string;
+  /** When absent: the workspace of `boardId` if that is given, otherwise the new board's. */
+  workspaceId?: string;
+  title?: string;
+  description?: string | null;
+  status?: CardStatus;
+  revisionRequested?: boolean;
+  /** When absent, one after the highest position of the same board and status. */
+  columnPosition?: number;
+  /** Must be set when `status` is `DONE`; the fixture does not fill it in. */
+  effectiveCompletedAt?: Date | null;
+  /** When absent, a user is inserted with `insertUser`. */
+  assigneeUserId?: string;
+  reviewerUserId?: string | null;
+  /** The creating user, who is also the actor of the `CREATED` change. */
+  createdByUserId?: string;
+}
+
+/**
+ * Inserts a `cards` row and its `CREATED` change (sequence 1), card first and change second, and
+ * returns both IDs. A `TO_DO` card needs no outcome change; a test that needs a `DONE` or
+ * `CANCELLED` card writes its own SQL, because the outcome change and the card must be inserted
+ * in one transaction.
+ */
+export async function insertCard(
+  client: Queryable,
+  overrides: CardOverrides = {},
+): Promise<{ cardId: string; changeId: string }> {
+  const id = uuidv7();
+  const createdByUserId = overrides.createdByUserId ?? (await insertUser(client));
+  const boardId = overrides.boardId ?? (await insertBoard(client, { createdByUserId }));
+  let workspaceId = overrides.workspaceId;
+  if (workspaceId === undefined) {
+    const board = await client.query<{ workspace_id: string }>(
+      'SELECT workspace_id FROM boards WHERE id = $1',
+      [boardId],
+    );
+    const row = board.rows[0];
+    if (!row) throw new Error('fixture: board not found');
+    workspaceId = row.workspace_id;
+  }
+  const status = overrides.status ?? 'TO_DO';
+  let columnPosition = overrides.columnPosition;
+  if (columnPosition === undefined) {
+    const next = await client.query<{ next: number }>(
+      `SELECT COALESCE(MAX(column_position), 0) + 1 AS next
+         FROM cards WHERE board_id = $1 AND status = $2`,
+      [boardId, status],
+    );
+    columnPosition = next.rows[0]?.next ?? 1;
+  }
+  const assigneeUserId = overrides.assigneeUserId ?? (await insertUser(client));
+  await client.query(
+    `INSERT INTO cards (id, board_id, workspace_id, title, description, status,
+       revision_requested, column_position, effective_completed_at, assignee_user_id,
+       reviewer_user_id, created_by_user_id, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())`,
+    [
+      id,
+      boardId,
+      workspaceId,
+      overrides.title ?? 'Test Card',
+      overrides.description ?? null,
+      status,
+      overrides.revisionRequested ?? false,
+      columnPosition,
+      overrides.effectiveCompletedAt ?? null,
+      assigneeUserId,
+      overrides.reviewerUserId ?? null,
+      createdByUserId,
+    ],
+  );
+  const changeId = await insertCardChange(client, {
+    cardId: id,
+    sequence: 1,
+    changeType: 'CREATED',
+    actorUserId: createdByUserId,
+  });
+  return { cardId: id, changeId };
+}

@@ -53,6 +53,14 @@ model User {
   invitationsSent         Invitation[]             @relation("InvitationInviter")
   invitationsAccepted     Invitation[]             @relation("InvitationAcceptedBy")
 
+  boardsCreated    Board[]               @relation("BoardCreatedBy")
+  boardsArchived   Board[]               @relation("BoardArchivedBy")
+  cardsCreated     Card[]                @relation("CardCreatedBy")
+  cardsAssigned    Card[]                @relation("CardAssignee")
+  cardsReviewing   Card[]                @relation("CardReviewer")
+  cardChanges      CardChange[]
+  boardPreferences UserBoardPreference[]
+
   @@map("users")
 }
 
@@ -165,6 +173,7 @@ model Workspace {
   statusLabels WorkspaceStatusLabel[]
   memberships  WorkspaceMembership[]
   invitations  Invitation[]
+  boards       Board[]
 
   @@unique([id, organizationId])
   @@map("workspaces")
@@ -366,4 +375,175 @@ enum InvitationStatus {
   EXPIRED
 
   @@map("invitation_status")
+}
+
+// ===== Boards, cards and card changes (B1.5, ERD §2.3, §3.3 items 20-22 and 25-28, §3.7) =====
+// Every FK to a user, workspace or board is ON DELETE RESTRICT (ERD §5.1); no optional relation
+// uses SET NULL. The three FKs inside the card subtree (CardChange.cardId, Card.outcomeChangeId,
+// CardChange.supersededByChangeId) are CASCADE here and DEFERRABLE INITIALLY DEFERRED in raw SQL.
+// CardChange has no decisionId, commentId or commentVersionId yet (B1.6 and B1.8 add them).
+// Raw SQL: the deferrable unique on cards, the deferrable FKs and the CHECKs (see the migration).
+
+/// ERD §2.3 Board. UNIQUE (id, workspaceId) is the target of the Card composite FK.
+model Board {
+  id               String      @id @db.Uuid
+  workspaceId      String      @map("workspace_id") @db.Uuid
+  name             String
+  description      String?
+  status           BoardStatus
+  archivedAt       DateTime?   @map("archived_at") @db.Timestamptz
+  archivedByUserId String?     @map("archived_by_user_id") @db.Uuid
+  boardRevision    BigInt      @default(0) @map("board_revision")
+  createdByUserId  String      @map("created_by_user_id") @db.Uuid
+  createdAt        DateTime    @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime    @updatedAt @map("updated_at") @db.Timestamptz
+
+  workspace   Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  archivedBy  User?                 @relation("BoardArchivedBy", fields: [archivedByUserId], references: [id], onDelete: Restrict)
+  createdBy   User                  @relation("BoardCreatedBy", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  cards       Card[]
+  preferences UserBoardPreference[]
+
+  @@unique([id, workspaceId])
+  @@map("boards")
+}
+
+/// ERD §2.3 Card. workspaceId is denormalized (ERD §1.2) and has no FK of its own: the composite
+/// FK (boardId, workspaceId) keeps it equal to the workspace of the board.
+model Card {
+  id                   String       @id @db.Uuid
+  boardId              String       @map("board_id") @db.Uuid
+  workspaceId          String       @map("workspace_id") @db.Uuid
+  title                String
+  description          String?
+  status               CardStatus   @default(TO_DO)
+  priority             CardPriority @default(NORMAL)
+  dueAt                DateTime?    @map("due_at") @db.Timestamptz
+  assigneeUserId       String       @map("assignee_user_id") @db.Uuid
+  reviewerUserId       String?      @map("reviewer_user_id") @db.Uuid
+  revisionRequested    Boolean      @default(false) @map("revision_requested")
+  columnPosition       Int          @map("column_position")
+  version              BigInt       @default(0)
+  firstStartedAt       DateTime?    @map("first_started_at") @db.Timestamptz
+  effectiveCompletedAt DateTime?    @map("effective_completed_at") @db.Timestamptz
+  outcomeChangeId      String?      @unique @map("outcome_change_id") @db.Uuid
+  createdByUserId      String       @map("created_by_user_id") @db.Uuid
+  createdAt            DateTime     @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt            DateTime     @updatedAt @map("updated_at") @db.Timestamptz
+
+  board         Board        @relation(fields: [boardId, workspaceId], references: [id, workspaceId], onDelete: Restrict)
+  assignee      User         @relation("CardAssignee", fields: [assigneeUserId], references: [id], onDelete: Restrict)
+  reviewer      User?        @relation("CardReviewer", fields: [reviewerUserId], references: [id], onDelete: Restrict)
+  createdBy     User         @relation("CardCreatedBy", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  outcomeChange CardChange?  @relation("CardOutcome", fields: [outcomeChangeId], references: [id], onDelete: Cascade)
+  changes       CardChange[] @relation("CardChanges")
+
+  // Raw SQL turns this unique into a DEFERRABLE INITIALLY DEFERRED constraint (ERD §5.2).
+  @@unique([boardId, status, columnPosition])
+  @@map("cards")
+}
+
+/// ERD §2.3 CardChange. Append-only history; each row except a resolution is a disputable matter.
+model CardChange {
+  id                   String         @id @db.Uuid
+  cardId               String         @map("card_id") @db.Uuid
+  sequence             BigInt
+  changeType           CardChangeType @map("change_type")
+  actorUserId          String         @map("actor_user_id") @db.Uuid
+  fromStatus           CardStatus?    @map("from_status")
+  toStatus             CardStatus?    @map("to_status")
+  workSummary          String?        @map("work_summary")
+  reason               String?
+  baseCardVersion      BigInt         @map("base_card_version")
+  resultingCardVersion BigInt         @map("resulting_card_version")
+  persistedAt          DateTime       @map("persisted_at") @db.Timestamptz
+  disputeClosesAt      DateTime?      @map("dispute_closes_at") @db.Timestamptz
+  anchorVerified       Boolean        @default(false) @map("anchor_verified")
+  finality             ChangeFinality
+  finalizedAt          DateTime?      @map("finalized_at") @db.Timestamptz
+  supersededByChangeId String?        @map("superseded_by_change_id") @db.Uuid
+  createdAt            DateTime       @default(now()) @map("created_at") @db.Timestamptz
+
+  card         Card         @relation("CardChanges", fields: [cardId], references: [id], onDelete: Cascade)
+  actor        User         @relation(fields: [actorUserId], references: [id], onDelete: Restrict)
+  supersededBy CardChange?  @relation("CardChangeSupersession", fields: [supersededByChangeId], references: [id], onDelete: Cascade)
+  supersedes   CardChange[] @relation("CardChangeSupersession")
+  outcomeOf    Card?        @relation("CardOutcome")
+
+  @@unique([cardId, sequence])
+  @@map("card_changes")
+}
+
+/// ERD §2.3 UserBoardPreference. Personal sort mode per board; absence means MANUAL.
+model UserBoardPreference {
+  userId    String        @map("user_id") @db.Uuid
+  boardId   String        @map("board_id") @db.Uuid
+  sortMode  BoardSortMode @map("sort_mode")
+  createdAt DateTime      @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime      @updatedAt @map("updated_at") @db.Timestamptz
+
+  user  User  @relation(fields: [userId], references: [id], onDelete: Restrict)
+  board Board @relation(fields: [boardId], references: [id], onDelete: Restrict)
+
+  @@id([userId, boardId])
+  @@map("user_board_preferences")
+}
+
+/// ERD §2.8 BoardStatus.
+enum BoardStatus {
+  ACTIVE
+  ARCHIVED
+
+  @@map("board_status")
+}
+
+/// ERD §2.8 BoardSortMode.
+enum BoardSortMode {
+  MANUAL
+  AUTOMATIC
+
+  @@map("board_sort_mode")
+}
+
+/// ERD §2.8 CardPriority.
+enum CardPriority {
+  LOW
+  NORMAL
+  HIGH
+
+  @@map("card_priority")
+}
+
+/// ERD §2.8 CardChangeType. All 16 values, so later tasks never alter the enum.
+enum CardChangeType {
+  CREATED
+  STARTED
+  SUBMITTED
+  COMPLETED
+  REVIEW_STARTED
+  REVISION_REQUESTED
+  APPROVED
+  CANCELLED
+  METADATA_EDITED
+  ASSIGNMENT_REPLACED
+  ATTACHMENT_ADDED
+  ATTACHMENT_REMOVED
+  COMMENT_EDITED
+  COMMENT_DELETED
+  DELETION_REQUESTED
+  RESOLUTION_APPLIED
+
+  @@map("card_change_type")
+}
+
+/// ERD §2.8 ChangeFinality.
+enum ChangeFinality {
+  OPEN
+  UNDER_CASE
+  FINAL
+  RESOLVED
+  SUPERSEDED
+  NOT_APPLICABLE
+
+  @@map("change_finality")
 }

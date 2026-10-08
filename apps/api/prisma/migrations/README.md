@@ -39,6 +39,21 @@ Run from `apps/api` against your local database (`DATABASE_URL`, from the root `
 
 | Migration | Object | Why |
 | --- | --- | --- |
+| `20261008144743_boards_cards` | Deferrable UNIQUE constraint `cards_board_id_status_column_position_key` | `Card (boardId, status, columnPosition)` `DEFERRABLE INITIALLY DEFERRED`: dense shared order, a reorder shifts several rows in one transaction. Prisma's unique index turned into a constraint of the same name with `ADD CONSTRAINT … UNIQUE USING INDEX` (ERD §5.2, §5.4 Q-03). |
+| `20261008144743_boards_cards` | Deferrable FKs `card_changes_card_id_fkey`, `cards_outcome_change_id_fkey`, `card_changes_superseded_by_change_id_fkey` | `ON DELETE CASCADE` (Part 1) made `DEFERRABLE INITIALLY DEFERRED` with `ALTER CONSTRAINT`: the card subtree and its cycles are deleted in one transaction, and a `DONE` card is inserted together with its outcome change (ERD §5.1). |
+| `20261008144743_boards_cards` | `CHECK boards_name_nonblank`, `boards_name_max_length` | `Board.name` nonblank and at most 100 characters, counted in code points (ERD §2.3, §1.1). |
+| `20261008144743_boards_cards` | `CHECK boards_description_max_length` | `Board.description` at most 1,000 characters; NULL passes (ERD §2.3). |
+| `20261008144743_boards_cards` | `CHECK boards_archived_by_user_id_with_archived_at` | `Board.archivedByUserId` is set together with `archivedAt` (ERD §2.3). |
+| `20261008144743_boards_cards` | `CHECK cards_title_nonblank`, `cards_title_max_length` | `Card.title` nonblank and at most 200 characters, counted in code points (ERD §2.3). |
+| `20261008144743_boards_cards` | `CHECK cards_description_max_length` | `Card.description` at most 10,000 characters; NULL passes (ERD §2.3). |
+| `20261008144743_boards_cards` | `CHECK cards_revision_requested_in_progress` | `NOT revisionRequested OR status = 'IN_PROGRESS'` (ERD §2.3, FR-19). |
+| `20261008144743_boards_cards` | `CHECK cards_done_effective_completed_at` | `status <> 'DONE' OR effectiveCompletedAt IS NOT NULL` (ERD §2.3, FR-38). |
+| `20261008144743_boards_cards` | `CHECK cards_outcome_change_iff_done_or_cancelled` | `(status IN ('DONE','CANCELLED')) = (outcomeChangeId IS NOT NULL)` (ERD §2.3). |
+| `20261008144743_boards_cards` | `CHECK card_changes_resolution_iff_no_dispute_closes_at` | `(changeType = 'RESOLUTION_APPLIED') = (disputeClosesAt IS NULL)` (ERD §2.3 Constraints). |
+| `20261008144743_boards_cards` | `CHECK card_changes_resolution_iff_not_applicable` | `(changeType = 'RESOLUTION_APPLIED') = (finality = 'NOT_APPLICABLE')` (ERD §2.3 Constraints). |
+| `20261008144743_boards_cards` | `CHECK card_changes_final_requires_anchor_verified` | `finality <> 'FINAL' OR anchorVerified` (ERD §2.3 Constraints). |
+| `20261008144743_boards_cards` | `CHECK card_changes_work_summary_iff_submitted_completed`, `card_changes_work_summary_nonblank`, `card_changes_work_summary_max_length` | `CardChange.workSummary` is set if and only if `changeType` is `SUBMITTED` or `COMPLETED`; nonblank and at most 5,000 characters (ERD §2.3). |
+| `20261008144743_boards_cards` | `CHECK card_changes_reason_iff_revision_or_cancel`, `card_changes_reason_nonblank`, `card_changes_reason_max_length` | `CardChange.reason` is set if and only if `changeType` is `REVISION_REQUESTED` or `CANCELLED`; nonblank and at most 5,000 characters (ERD §2.3). |
 | `20261008142150_memberships_invitations` | Partial UNIQUE `organization_memberships_current_episode_key` | `(organization_id, user_id) WHERE status <> 'ENDED'`: one current organization episode per user (ERD §5.2, §3.2 item 6). |
 | `20261008142150_memberships_invitations` | Partial UNIQUE `workspace_memberships_current_episode_key` | `(workspace_id, user_id) WHERE status <> 'ENDED'`: one current workspace episode per user (ERD §5.2, §3.2 item 10). |
 | `20261008142150_memberships_invitations` | Partial UNIQUE `invitations_pending_scope_email_role_key` | `(organization_id, COALESCE(workspace_id, nil UUID), email, role) WHERE status = 'PENDING'`: one pending invitation per email, scope and role; `email` is `citext` (ERD §5.2, D-19). |
