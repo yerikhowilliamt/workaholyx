@@ -44,6 +44,9 @@ model User {
   authTokens         AuthToken[]
   sessions           Session[]
 
+  organizationsCreated Organization[]
+  workspacesCreated    Workspace[]
+
   @@map("users")
 }
 
@@ -111,4 +114,81 @@ enum AuthTokenPurpose {
   GOOGLE_LINK
 
   @@map("auth_token_purpose")
+}
+
+// ===== Governance: organizations and workspaces (B1.3, ERD §2.2, §3.2 items 7-8, §3.7) =====
+// Every FK is ON DELETE RESTRICT (ERD §5.1): users, organizations and workspaces are never
+// physically deleted in the MVP. Memberships and invitations are B1.4.
+// Raw SQL: CHECKs on name, description, display_name and activated_at; the review_required
+// freeze trigger and its function (see the migration).
+
+/// ERD §2.2 Organization. Its row is also the organization access guard in the lock order.
+model Organization {
+  id              String   @id @db.Uuid
+  name            String
+  description     String?
+  createdByUserId String   @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  createdBy  User        @relation(fields: [createdByUserId], references: [id], onDelete: Restrict)
+  workspaces Workspace[]
+
+  @@map("organizations")
+}
+
+/// ERD §2.2 Workspace. UNIQUE (id, organizationId) is the target of later composite FKs.
+model Workspace {
+  id                 String          @id @db.Uuid
+  organizationId     String          @map("organization_id") @db.Uuid
+  name               String
+  description        String?
+  status             WorkspaceStatus
+  activatedAt        DateTime?       @map("activated_at") @db.Timestamptz
+  reviewRequired     Boolean         @map("review_required")
+  firstCardCreatedAt DateTime?       @map("first_card_created_at") @db.Timestamptz
+  timezone           String
+  createdByUserId    String          @map("created_by_user_id") @db.Uuid
+  createdAt          DateTime        @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime        @updatedAt @map("updated_at") @db.Timestamptz
+
+  organization Organization           @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  createdBy    User                   @relation(fields: [createdByUserId], references: [id], onDelete: Restrict)
+  statusLabels WorkspaceStatusLabel[]
+
+  @@unique([id, organizationId])
+  @@map("workspaces")
+}
+
+/// ERD §2.2 WorkspaceStatusLabel. Display names only; workflow semantics stay canonical (FR-11).
+model WorkspaceStatusLabel {
+  workspaceId String     @map("workspace_id") @db.Uuid
+  status      CardStatus
+  displayName String     @map("display_name")
+  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+
+  @@id([workspaceId, status])
+  @@map("workspace_status_labels")
+}
+
+/// ERD §2.8 WorkspaceStatus.
+enum WorkspaceStatus {
+  PENDING_ACTIVATION
+  ACTIVE
+
+  @@map("workspace_status")
+}
+
+/// ERD §2.8 CardStatus. Also used by Card (B1.5) and the six workspace labels.
+enum CardStatus {
+  TO_DO
+  IN_PROGRESS
+  AWAITING_REVIEW
+  IN_REVIEW
+  DONE
+  CANCELLED
+
+  @@map("card_status")
 }

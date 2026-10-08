@@ -39,6 +39,16 @@ Run from `apps/api` against your local database (`DATABASE_URL`, from the root `
 
 | Migration | Object | Why |
 | --- | --- | --- |
+| `20261008132931_organizations_workspaces` | `CHECK organizations_name_nonblank` | `Organization.name` nonblank (ERD §2.2, §1.1). |
+| `20261008132931_organizations_workspaces` | `CHECK organizations_name_max_length` | `Organization.name` at most 100 characters, counted in code points (ERD §2.2, §1.1). |
+| `20261008132931_organizations_workspaces` | `CHECK organizations_description_max_length` | `Organization.description` at most 1,000 characters; NULL passes (ERD §2.2). |
+| `20261008132931_organizations_workspaces` | `CHECK workspaces_name_nonblank` | `Workspace.name` nonblank (ERD §2.2, §1.1). |
+| `20261008132931_organizations_workspaces` | `CHECK workspaces_name_max_length` | `Workspace.name` at most 100 characters, counted in code points (ERD §2.2, §1.1). |
+| `20261008132931_organizations_workspaces` | `CHECK workspaces_description_max_length` | `Workspace.description` at most 1,000 characters; NULL passes (ERD §2.2). |
+| `20261008132931_organizations_workspaces` | `CHECK workspaces_activated_at_iff_active` | `Workspace.activatedAt` is set if and only if the status is `ACTIVE` (ERD §2.2). |
+| `20261008132931_organizations_workspaces` | `CHECK workspace_status_labels_display_name_nonblank` | `WorkspaceStatusLabel.displayName` nonblank (ERD §2.2, §1.1). |
+| `20261008132931_organizations_workspaces` | `CHECK workspace_status_labels_display_name_max_length` | `WorkspaceStatusLabel.displayName` at most 40 characters, counted in code points (ERD §2.2). |
+| `20261008132931_organizations_workspaces` | Function `workspaces_review_required_freeze()` and trigger `workspaces_review_required_freeze_trg` (`BEFORE UPDATE OF review_required`, per row) | Rejects a change to `Workspace.reviewRequired` once `firstCardCreatedAt` is set, with SQLSTATE `55000` (ERD §5.2, §2.2; FR-11). |
 | `20261008131431_identity` | Extension `citext` (Part 0) | `User.email` and `GoogleIdentity.emailAtLink` are `citext` (ERD §1.1, §2.1). |
 | `20261008131431_identity` | `CHECK users_name_nonblank` | `User.name` nonblank (ERD §2.1, §1.1). |
 | `20261008131431_identity` | `CHECK users_name_max_length` | `User.name` at most 100 characters, counted in code points (ERD §2.1, §1.1). |
