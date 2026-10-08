@@ -2,6 +2,7 @@ import { type INestApplicationContext } from '@nestjs/common';
 import { HttpAdapterHost, NestFactory } from '@nestjs/core';
 import { AppConfig } from './common/config/config.module';
 import { PrismaService } from './common/database/prisma.service';
+import { WorkerReadiness } from './common/health/worker-readiness';
 import {
   ApiLogger,
   createJsonLogger,
@@ -23,11 +24,17 @@ function tcpServerCount(): number {
 
 let savedEnv: NodeJS.ProcessEnv;
 let prismaInit: jest.SpiedFunction<PrismaService['onModuleInit']>;
+let readinessBootstrap: jest.SpiedFunction<WorkerReadiness['onApplicationBootstrap']>;
 
 beforeEach(() => {
   savedEnv = process.env;
   process.env = { ...savedEnv, DATABASE_URL: FAKE_DATABASE_URL, ...FAKE_S3_ENV };
   prismaInit = jest.spyOn(PrismaService.prototype, 'onModuleInit').mockResolvedValue(undefined);
+  // The readiness checks reach the database and storage; they are verified against the real
+  // services in worker-readiness.int-spec.ts, so no dependency is contacted here.
+  readinessBootstrap = jest
+    .spyOn(WorkerReadiness.prototype, 'onApplicationBootstrap')
+    .mockResolvedValue(undefined);
 });
 
 afterEach(() => {
@@ -53,6 +60,9 @@ describe('worker context', () => {
     // instanceof is false even for a real PrismaService; compare the constructor instead.
     expect(worker.get(PrismaService).constructor).toBe(PrismaService);
     expect(prismaInit).toHaveBeenCalledTimes(1);
+    // WorkerReadiness is registered and started with the context.
+    expect(worker.get(WorkerReadiness).constructor).toBe(WorkerReadiness);
+    expect(readinessBootstrap).toHaveBeenCalledTimes(1);
 
     await expect(worker.close()).resolves.toBeUndefined();
     expect(tcpServerCount()).toBe(serversBefore);
