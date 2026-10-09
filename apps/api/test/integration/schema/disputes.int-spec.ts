@@ -677,7 +677,7 @@ describe('CardAssignmentChange.duringCaseId (ERD §2.3, §3.5 item 51)', () => {
     await accepts([INSERT_ASSIGNMENT, [first, 'ASSIGNEE', newUserId, caseId]]);
     await accepts([INSERT_ASSIGNMENT, [second, 'ASSIGNEE', newUserId, caseId]]);
     const indexes = await schema.indexes('card_assignment_changes');
-    expect(indexes.filter((i) => i.keys.includes('during_case_id'))).toEqual([]);
+    expect(indexes.filter((i) => i.unique && i.keys.includes('during_case_id'))).toEqual([]);
   });
 
   it('rejects, at COMMIT, a case that does not exist', async () => {

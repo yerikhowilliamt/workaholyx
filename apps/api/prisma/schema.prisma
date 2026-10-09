@@ -466,6 +466,9 @@ model Card {
 
   // Raw SQL turns this unique into a DEFERRABLE INITIALLY DEFERRED constraint (ERD §5.2).
   @@unique([boardId, status, columnPosition])
+  // ERD §5.4 Q-05: assignment-hold check.
+  @@index([assigneeUserId])
+  @@index([reviewerUserId])
   @@map("cards")
 }
 
@@ -517,6 +520,10 @@ model CardChange {
   notifications   Notification[]
 
   @@unique([cardId, sequence])
+  // FK indexes for the card-subtree CASCADE keys no unique leads with (ERD §5.4 rule).
+  @@index([commentId])
+  @@index([decisionId])
+  @@index([supersededByChangeId])
   @@map("card_changes")
 }
 
@@ -625,6 +632,8 @@ model CardAssignmentChange {
   duringCase   DisputeCase? @relation(fields: [duringCaseId], references: [id], onDelete: Cascade)
 
   @@id([changeId, role])
+  // FK index (ERD §5.4 rule).
+  @@index([duringCaseId])
   @@map("card_assignment_changes")
 }
 
@@ -642,6 +651,8 @@ model Comment {
   versions CommentVersion[]
   changes  CardChange[]
 
+  // ERD §5.4 Q-08: comment page (cursor); it also leads with the card_id FK.
+  @@index([cardId, createdAt, id])
   @@map("comments")
 }
 
@@ -713,6 +724,8 @@ model UploadAttempt {
   actor      User        @relation(fields: [actorUserId], references: [id], onDelete: Restrict)
   attachment Attachment?
 
+  // FK index (ERD §5.4 rule).
+  @@index([cardId])
   @@map("upload_attempts")
 }
 
@@ -737,6 +750,11 @@ model Attachment {
   removedChange CardChange?       @relation("AttachmentRemovedChange", fields: [removedChangeId], references: [id], onDelete: Cascade)
   evidence      DisputeEvidence[]
 
+  // FK indexes (ERD §5.4 rule). The partial Q-12 and Q-13 indexes cannot serve a cascade
+  // over every state, so card_id and removed_change_id also get a full index.
+  @@index([addedChangeId])
+  @@index([cardId])
+  @@index([removedChangeId])
   @@map("attachments")
 }
 
@@ -789,6 +807,8 @@ model DisputeCase {
   assignmentChanges CardAssignmentChange[]
   notifications     Notification[]
 
+  // FK index: the partial unique (status = 'OPEN') cannot serve a cascade over closed cases.
+  @@index([cardId])
   @@map("dispute_cases")
 }
 
@@ -809,6 +829,8 @@ model DisputeHandlerEvent {
   toUser    User?       @relation("HandlerEventTo", fields: [toUserId], references: [id], onDelete: Restrict)
   actorUser User?       @relation("HandlerEventActor", fields: [actorUserId], references: [id], onDelete: Restrict)
 
+  // FK index (ERD §5.4 rule).
+  @@index([caseId])
   @@map("dispute_handler_events")
 }
 
@@ -833,6 +855,9 @@ model DisputeObjection {
   evidence     DisputeEvidence[]
   outcome      DisputeObjectionOutcome?
 
+  // FK indexes (ERD §5.4 rule).
+  @@index([caseId])
+  @@index([targetChangeId])
   @@map("dispute_objections")
 }
 
@@ -850,6 +875,11 @@ model DisputeEvidence {
   attachment     Attachment?      @relation(fields: [attachmentId], references: [id], onDelete: Cascade)
   cardChange     CardChange?      @relation("EvidenceCardChange", fields: [cardChangeId], references: [id], onDelete: Cascade)
 
+  // FK indexes (ERD §5.4 rule).
+  @@index([attachmentId])
+  @@index([cardChangeId])
+  @@index([commentVersionId])
+  @@index([objectionId])
   @@map("dispute_evidence")
 }
 
@@ -884,6 +914,9 @@ model DisputeObjectionOutcome {
   decision        DisputeDecision  @relation(fields: [decisionId], references: [id], onDelete: Cascade)
   resultingChange CardChange?      @relation("OutcomeResultingChange", fields: [resultingChangeId], references: [id], onDelete: Cascade)
 
+  // FK indexes (ERD §5.4 rule).
+  @@index([decisionId])
+  @@index([resultingChangeId])
   @@map("dispute_objection_outcomes")
 }
 
@@ -970,6 +1003,9 @@ model CardDeletionRequest {
   change             CardChange       @relation("DeletionRequestChange", fields: [changeId], references: [id], onDelete: Cascade)
   rejectedByDecision DisputeDecision? @relation(fields: [rejectedByDecisionId], references: [id], onDelete: Cascade)
 
+  // FK indexes: the partial unique (active statuses) cannot serve a cascade over rejected requests.
+  @@index([cardId])
+  @@index([rejectedByDecisionId])
   @@map("card_deletion_requests")
 }
 
@@ -984,6 +1020,8 @@ model CardDeletionRecord {
   workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
   deletedBy User      @relation(fields: [deletedByUserId], references: [id], onDelete: Restrict)
 
+  // ERD §5.4 Q-17: deletion records visible to owners.
+  @@index([workspaceId, deletedAt])
   @@map("card_deletion_records")
 }
 
@@ -1007,6 +1045,11 @@ model Notification {
   disputeCase DisputeCase? @relation(fields: [disputeCaseId], references: [id], onDelete: Cascade)
 
   @@unique([recipientUserId, dedupeKey])
+  // ERD §5.4 Q-09: inbox (cursor). The unread partial index is raw SQL. The other three are FK indexes.
+  @@index([recipientUserId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([cardId])
+  @@index([cardChangeId])
+  @@index([disputeCaseId])
   @@map("notifications")
 }
 
@@ -1026,6 +1069,9 @@ model OperationReceipt {
 
   actor User @relation(fields: [actorUserId], references: [id], onDelete: Restrict)
 
+  // ERD §5.4 Q-15: purge and retention cleanup. cardId has no FK; the index is for the explicit purge delete.
+  @@index([cardId])
+  @@index([createdAt])
   @@map("operation_receipts")
 }
 

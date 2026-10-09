@@ -411,7 +411,7 @@ describe('CardChange.decisionId is set iff RESOLUTION_APPLIED (ERD §2.3, §3.5 
       await scalar('SELECT count(*) FROM card_changes WHERE decision_id = $1', [r.decisionId]),
     ).toBe('2');
     const indexes = await schema.indexes('card_changes');
-    expect(indexes.filter((i) => i.keys.includes('decision_id'))).toEqual([]);
+    expect(indexes.filter((i) => i.unique && i.keys.includes('decision_id'))).toEqual([]);
   });
 
   it('rejects, at COMMIT, a decision that does not exist', async () => {
