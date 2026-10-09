@@ -196,13 +196,19 @@ To write one, run these from `apps/api` against your local database:
 2. Change `schema.prisma`, then regenerate the client with `pnpm run postinstall`.
 3. `pnpm exec prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --script` prints Part 1. A `DROP` or `ALTER` of a raw object means rule 1 or 2 was broken.
 4. Create `migrations/<YYYYMMDDHHMMSS>_<name>/migration.sql` (UTC timestamp) with Part 1 and Part 2.
-5. `pnpm migrate`, then `pnpm exec prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code` must print `No difference detected.` Prisma ignores checks, triggers, partial and expression indexes and deferrability, so that output does not prove they exist: query the catalog or write a catalog test.
+5. `pnpm migrate`, then `pnpm exec prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code` must print `No difference detected.` Prisma ignores checks, triggers, partial and expression indexes and deferrability, so that output does not prove they exist: the schema tests in section 6 do.
+
+### The schema must match the ERD
+
+`apps/api/test/integration/schema/erd-manifest.ts` lists every table, column (type, nullability, default), enum (values in order), primary key, unique, foreign key (columns, delete action, deferrability), check, index, trigger, function and extension that the ERD asks for, each with the ERD section it comes from. It is written from the ERD, never from the database or from `prisma migrate diff`. `erd-schema.int-spec.ts` compares the migrated catalog with it in both directions and names every object that is missing, extra or different. The only tables allowed beyond the ERD are `harness_counters` (the test harness table, kept by decision of the project owner and revisited at the Backend Gate) and `_prisma_migrations`.
+
+When a migration adds or changes an object, update the manifest from the ERD in the same change. If the ERD does not specify the object, it needs the project owner's approval and a documented ERD revision first (section 13). Never edit the manifest to make a failing test pass; a difference between the database and the ERD is fixed by a new migration. The same test checks that every raw object of the manifest is named in the "Current raw objects" table of the migrations README.
 
 Prisma 7 does not load `.env` itself. `apps/api/prisma.config.ts` loads the root `.env` (variables already in the environment win), and `DATABASE_URL` is read there so that `prisma generate` works without a database.
 
 The runtime image carries no Prisma schema engine and is not meant to run `migrate`; migrations run from a checkout or a dedicated step. Integration tests need no separate migrate step: the Jest global setup migrates a template database once per run.
 
-**Source:** `apps/api/prisma/migrations/README.md`, `apps/api/prisma.config.ts`, `apps/api/prisma/schema.prisma`, `erd.md` §1.1, §5.1, §5.2.
+**Source:** `apps/api/prisma/migrations/README.md`, `apps/api/prisma.config.ts`, `apps/api/prisma/schema.prisma`, `apps/api/test/integration/schema/erd-manifest.ts`, `erd.md` §1.1, §5.1, §5.2, §5.4.
 
 ## 6. Tests
 
@@ -223,6 +229,18 @@ The integration and e2e projects read `DATABASE_URL` and the `S3_*` variables fr
 - **Each Jest worker** clones its own database (`..._w<JEST_WORKER_ID>`) from the template on first use. `connectTestDatabase()` in `test/integration/database.ts` returns a Prisma client, a `reset()` that empties every table except Prisma's migration history, and `disconnect()`. Connecting resets the database, so no test file sees rows left by an earlier one.
 - **Global teardown** drops every database of the run and fails if any remain. Every name the harness creates or drops must match `workaholyx_test_<8 hex>_...`, so it cannot touch another database.
 
+### Schema tests and fixtures
+
+The database schema has its own integration specs in `apps/api/test/integration/schema/`, one per domain (identity, workspaces, memberships, invitations, cards, card changes, card history, comments, attachments, disputes, deletion and notifications, receipts and jobs), plus `card-subtree.int-spec.ts` (the purge of a card and its subtree), `indexes.int-spec.ts` (every index by name) and `erd-schema.int-spec.ts` (the schema against the ERD manifest, section 5). They run in the `integration` project:
+
+```sh
+pnpm --filter @workaholyx/api test --selectProjects integration --testPathPatterns schema
+```
+
+- **Raw SQL, not Prisma.** A schema test inserts rows with SQL through a raw `pg` connection, because with Prisma's driver adapter the SQLSTATE is nested and the constraint name is not reliable. `test/support/schema.ts` gives `openSchemaSession(db)`: `expectViolation(sql, params, { code, constraint })` (or `message` for a trigger) fails unless PostgreSQL rejects the statement with exactly that SQLSTATE and constraint or message, and catalog readers (`columns`, `constraints`, `indexes`, `triggers`, `enumValues`) return plain objects. Each constraint has one write PostgreSQL rejects and one it accepts; a deferrable object is also checked in the catalog.
+- **Fixtures.** `test/support/fixtures.ts` has one `insert<Entity>` function per ERD entity (`insertUser`, `insertOrganization`, `insertWorkspace`, `insertCard`, `insertCardChange`, `insertAttachment`, `insertDisputeCase`, `insertNotification`, `insertJob`, and so on). Each fills only what the schema needs, generates its UUIDv7 key with the application's generator, accepts overrides, takes any `pg` client (`schema.client`, or a client inside a transaction) and returns the ID. `insertCardSubtree` builds a whole card with one row in every table of its subtree.
+- **Services.** The schema specs need the Compose stack like every integration spec. Each Jest worker has its own database, and `db.reset()` empties it between tests.
+
 ### Evidence rules
 
 What a test may claim depends on what it ran against:
@@ -234,7 +252,7 @@ What a test may claim depends on what it ran against:
 
 Test files that exercise a failing dependency do it without stopping a Compose service: PostgreSQL loss is simulated with `ALTER DATABASE ... ALLOW_CONNECTIONS false` plus `pg_terminate_backend`, then restored.
 
-**Source:** `apps/api/jest.config.ts`, `apps/api/test/integration/global-setup.ts`, `global-teardown.ts`, `database.ts`, `system-design.md` §9.2.
+**Source:** `apps/api/jest.config.ts`, `apps/api/test/integration/global-setup.ts`, `global-teardown.ts`, `database.ts`, `apps/api/test/support/schema.ts`, `fixtures.ts`, `apps/api/test/integration/schema/`, `system-design.md` §9.2.
 
 ## 7. The barrier helper
 

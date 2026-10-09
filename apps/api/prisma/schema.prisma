@@ -15,7 +15,9 @@ datasource db {
   provider = "postgresql"
 }
 
-/// B0 test harness only (B0.13–B0.15); not an ERD entity. B1 decides whether to drop it.
+/// B0 test harness only (B0.13–B0.15); not an ERD entity. Kept by decision of the project owner
+/// (2026-10-08) because the B0 interleaving, transaction, isolation and reset tests use it; the
+/// schema test lists it as the one allowed extra table. Revisited at the Backend Gate.
 /// Raw SQL: CHECK harness_counters_name_nonblank.
 model HarnessCounter {
   id        String   @id @db.Uuid

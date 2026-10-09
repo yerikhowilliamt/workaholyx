@@ -17,7 +17,7 @@ Every schema change is a Prisma migration in this folder, applied with `pnpm --f
 ## Rules
 
 1. **Declare in the schema everything Prisma can express.** Every table, column and column type, primary key, unique constraint, foreign key and plain index stays in `schema.prisma`. Raw SQL only *adds* what the schema cannot say. If a unique, FK or column type is missing from the schema, the next generated migration drops or changes it (P1: removing a `@@unique` generates `DROP INDEX`; P2: `String` instead of `@db.Citext` generates `SET DATA TYPE TEXT`).
-2. **Prisma does not see deferrability.** Editing a deferrable relation (for example its `onUpdate`) makes Prisma drop and re-add the FK as NOT DEFERRABLE, and no drift is reported afterwards (P3). Every new FK into the card subtree also starts non-deferrable. Any migration that creates or recreates such an FK must end with the `ALTER CONSTRAINT … DEFERRABLE INITIALLY DEFERRED` for it. B1 adds a catalog test that checks deferrability.
+2. **Prisma does not see deferrability.** Editing a deferrable relation (for example its `onUpdate`) makes Prisma drop and re-add the FK as NOT DEFERRABLE, and no drift is reported afterwards (P3). Every new FK into the card subtree also starts non-deferrable. Any migration that creates or recreates such an FK must end with the `ALTER CONSTRAINT … DEFERRABLE INITIALLY DEFERRED` for it. `erd-schema.int-spec.ts` checks the deferrability of every foreign key and unique in the catalog.
 3. **One migration file, two parts.** Part 1 is Prisma's output verbatim; Part 2 is the raw SQL, each object with a comment naming its ERD section. A raw object that must exist before Prisma's DDL (an extension) goes in a Part 0 at the top. Never edit Prisma's part by hand.
 4. **Never edit a committed migration.** Add a new one; changing a committed migration needs the project owner's approval.
 5. **Any schema object the ERD does not specify, or that differs from it, needs the project owner's approval.** Name every raw object explicitly; never rely on PostgreSQL's generated names.
@@ -31,11 +31,13 @@ Run from `apps/api` against your local database (`DATABASE_URL`, from the root `
 3. `pnpm exec prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --script` prints Part 1. Read it: a `DROP` or `ALTER` of an object listed above means rule 1 or 2 was broken.
 4. Create `migrations/<YYYYMMDDHHMMSS>_<name>/migration.sql` (UTC timestamp) with the header comment, Part 1 and Part 2.
 5. `pnpm migrate`, then check that the schema and the database agree:
-   `pnpm exec prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code` must print `No difference detected.` and exit 0. Prisma ignores `CHECK` constraints, triggers, partial and expression indexes and deferrability, so this check does not prove they exist; query the catalog (`pg_constraint`, `pg_indexes`, `pg_trigger`) or let the B1 catalog tests do it.
+   `pnpm exec prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code` must print `No difference detected.` and exit 0. Prisma ignores `CHECK` constraints, triggers, partial and expression indexes and deferrability, so this check does not prove they exist; `erd-schema.int-spec.ts` does: it compares the migrated catalog with `test/integration/schema/erd-manifest.ts`, which is written from the ERD, in both directions (nothing missing, nothing extra).
 
 `migration_lock.toml` is written by Prisma; do not edit it.
 
 ## Current raw objects
+
+Every raw object of the schema is in this table, by migration, with its full name. `erd-schema.int-spec.ts` fails if an object of the manifest is not named here or if a migration folder is missing from it. A new raw object also needs its entry in `erd-manifest.ts`, taken from the ERD; an object the ERD does not specify needs the project owner's approval (rule 5) and is a documented ERD revision.
 
 | Migration | Object | Why |
 | --- | --- | --- |
@@ -59,7 +61,7 @@ Run from `apps/api` against your local database (`DATABASE_URL`, from the root `
 | `20261009015101_disputes` | `CHECK dispute_cases_closed_at_iff_closed` | `(status = 'CLOSED') = (closedAt IS NOT NULL)` (ERD §2.5). |
 | `20261009015101_disputes` | `CHECK dispute_handler_events_release_reason_iff_released` | `(eventType = 'RELEASED') = (releaseReason IS NOT NULL)` (ERD §2.5). The "NULL for ..." notes on `fromUserId`, `toUserId` and `actorUserId` are not checks. |
 | `20261009015101_disputes` | `CHECK dispute_objections_manual_fields_required`, `dispute_objections_conflict_fields_required` | A `MANUAL_OBJECTION` has `reason` and `expectedOutcome`; a `CONFLICT_PROPOSAL` has `proposedCommand` and `observedContextRef`. "Required for", so the fields are not forbidden on the other kind (ERD §2.5). `MANUAL_OBJECTION` on a comment change is a command rule, not a check. |
-| `20261009015101_disputes` | `CHECK dispute_objections_reason_nonblank`, `_max_length`, `dispute_objections_expected_outcome_nonblank`, `_max_length` | Both texts nonblank and at most 5,000 characters, counted in code points; NULL passes (ERD §2.5, §1.1). |
+| `20261009015101_disputes` | `CHECK dispute_objections_reason_nonblank`, `dispute_objections_reason_max_length`, `dispute_objections_expected_outcome_nonblank`, `dispute_objections_expected_outcome_max_length` | Both texts nonblank and at most 5,000 characters, counted in code points; NULL passes (ERD §2.5, §1.1). |
 | `20261009015101_disputes` | `CHECK dispute_evidence_exactly_one_source` | `num_nonnulls(commentVersionId, attachmentId, cardChangeId) = 1` (ERD §2.5). That the cited item belongs to the same card is a command rule (ERD §5.3). |
 | `20261009015101_disputes` | `CHECK dispute_decisions_reason_nonblank`, `dispute_decisions_reason_max_length` | `DisputeDecision.reason` nonblank and at most 5,000 characters, counted in code points (ERD §2.5, §1.1). |
 | `20261009015101_disputes` | `CHECK dispute_objection_outcomes_resulting_change_unless_preserved` | `outcome = 'PRESERVE_SAVED' OR resultingChangeId IS NOT NULL` (ERD §2.5). |
@@ -112,4 +114,4 @@ Run from `apps/api` against your local database (`DATABASE_URL`, from the root `
 | `20261008131431_identity` | Extension `citext` (Part 0) | `User.email` and `GoogleIdentity.emailAtLink` are `citext` (ERD §1.1, §2.1). |
 | `20261008131431_identity` | `CHECK users_name_nonblank` | `User.name` nonblank (ERD §2.1, §1.1). |
 | `20261008131431_identity` | `CHECK users_name_max_length` | `User.name` at most 100 characters, counted in code points (ERD §2.1, §1.1). |
-| `20261005082230_harness` | `CHECK harness_counters_name_nonblank` | Proves the raw SQL path (B0.10). `harness_counters` is a B0 test table, not an ERD entity; B1 decides whether to drop it. |
+| `20261005082230_harness` | `CHECK harness_counters_name_nonblank` | Proves the raw SQL path (B0.10). `harness_counters` is a test-harness table, not an ERD entity; the project owner decided on 2026-10-08 to keep it, and the schema test lists it as the one allowed extra table (`allowedExtraTables`). It is revisited at the Backend Gate. |
