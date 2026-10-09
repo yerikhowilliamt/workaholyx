@@ -1277,3 +1277,190 @@ export async function insertJob(client: Queryable, overrides: JobOverrides = {})
   );
   return id;
 }
+
+export interface CardSubtreeFixture {
+  organizationId: string;
+  workspaceId: string;
+  boardId: string;
+  cardId: string;
+  /** Creator of the card, the board and the workspace; also the actor of the `CREATED` change. */
+  creatorUserId: string;
+  /** Referenced by `cards.assignee_user_id` and by no other row. */
+  assigneeUserId: string;
+  /** The eight changes of the card, by type; `sequence` follows the order of this list. */
+  changeIds: {
+    created: string;
+    metadataEdited: string;
+    assignmentReplaced: string;
+    commentEdited: string;
+    attachmentAdded: string;
+    deletionRequested: string;
+    resolutionApplied: string;
+    cancelled: string;
+  };
+  caseId: string;
+  objectionId: string;
+  decisionId: string;
+  receiptId: string;
+  jobId: string;
+}
+
+/**
+ * Builds one `CANCELLED` card with a row in every card-subtree table of ERD §5.1 (eight in
+ * `card_changes`, one in each of the other fourteen) and, outside the subtree, a user per role, an
+ * organization, a workspace, a board, an operation receipt and a job that name the card, and a
+ * deletion record with the card's ID (receipts, jobs and records have no foreign key).
+ *
+ * The subtree rows are inserted in one transaction that this fixture opens and commits, so the
+ * client must not be inside a transaction. Three cycles are closed in that transaction, each by
+ * inserting a row before the row it points to, which the deferred foreign keys allow until COMMIT:
+ *   1. `cards.outcome_change_id` points to the `CANCELLED` change, which is inserted last.
+ *   2. The `RESOLUTION_APPLIED` change carries `decision_id` of a decision inserted after it.
+ *   3. The `METADATA_EDITED` change carries `superseded_by_change_id` of that resolution change,
+ *      inserted after it.
+ * `card_assignment_changes.during_case_id` points to the case, which is inserted after it.
+ * The fixture rolls back and rethrows when any statement or the COMMIT fails.
+ */
+export async function insertCardSubtree(client: Queryable): Promise<CardSubtreeFixture> {
+  const creatorUserId = await insertUser(client);
+  const assigneeUserId = await insertUser(client);
+  const organizationId = await insertOrganization(client, { createdByUserId: creatorUserId });
+  const workspaceId = await insertWorkspace(client, {
+    organizationId,
+    createdByUserId: creatorUserId,
+  });
+  const boardId = await insertBoard(client, { workspaceId, createdByUserId: creatorUserId });
+  const cardId = uuidv7();
+  const caseId = uuidv7();
+  const decisionId = uuidv7();
+  const resolutionChangeId = uuidv7();
+  const cancelledChangeId = uuidv7();
+
+  const receipt = await insertOperationReceipt(client, {
+    cardId,
+    targetType: 'CARD',
+    targetId: cardId,
+  });
+  const jobId = await insertJob(client, {
+    type: 'PURGE_CARD',
+    payload: JSON.stringify({ cardId }),
+  });
+  await insertCardDeletionRecord(client, {
+    cardId,
+    workspaceId,
+    deletedByUserId: creatorUserId,
+  });
+
+  await client.query('BEGIN');
+  try {
+    // Cycle 1: the card names an outcome change that does not exist yet.
+    await client.query(
+      `INSERT INTO cards (id, board_id, workspace_id, title, status, column_position,
+         assignee_user_id, created_by_user_id, outcome_change_id, updated_at)
+       VALUES ($1, $2, $3, 'Subtree Card', 'CANCELLED', 1, $4, $5, $6, now())`,
+      [cardId, boardId, workspaceId, assigneeUserId, creatorUserId, cancelledChangeId],
+    );
+    const created = await insertCardChange(client, {
+      cardId,
+      changeType: 'CREATED',
+      actorUserId: creatorUserId,
+    });
+    // Cycle 3: superseded by the resolution change, which is inserted below.
+    const metadataEdited = await insertCardChange(client, {
+      cardId,
+      changeType: 'METADATA_EDITED',
+      finality: 'SUPERSEDED',
+      supersededByChangeId: resolutionChangeId,
+    });
+    await insertCardFieldChange(client, { changeId: metadataEdited });
+    const assignmentReplaced = await insertCardChange(client, {
+      cardId,
+      changeType: 'ASSIGNMENT_REPLACED',
+    });
+    await insertCardAssignmentChange(client, { changeId: assignmentReplaced });
+    // The case does not exist yet.
+    await client.query(
+      'UPDATE card_assignment_changes SET during_case_id = $1 WHERE change_id = $2',
+      [caseId, assignmentReplaced],
+    );
+    const comment = await insertComment(client, { cardId });
+    const commentEdited = await insertCommentChange(client, {
+      cardId,
+      commentId: comment.commentId,
+      commentVersionId: comment.versionId,
+    });
+    const attachment = await insertAttachment(client, { cardId });
+    const deletion = await insertCardDeletionRequest(client, { cardId });
+    await insertDisputeCase(client, { id: caseId, cardId, status: 'CLOSED', closedAt: new Date() });
+    await client.query(
+      `INSERT INTO dispute_handler_events (id, case_id, event_type, to_user_id, actor_user_id,
+         occurred_at)
+       VALUES ($1, $2, 'CLAIMED', $3, $3, now())`,
+      [uuidv7(), caseId, await insertUser(client)],
+    );
+    const objection = await insertDisputeObjection(client, {
+      caseId,
+      targetChangeId: metadataEdited,
+    });
+    await insertDisputeEvidence(client, {
+      objectionId: objection.objectionId,
+      attachmentId: attachment.attachmentId,
+    });
+    // Cycle 2: the resolution change names a decision that is inserted right after it.
+    await client.query(
+      `INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, decision_id,
+         base_card_version, resulting_card_version, persisted_at, dispute_closes_at, finality)
+       VALUES ($1, $2,
+         (SELECT COALESCE(MAX(sequence), 0) + 1 FROM card_changes WHERE card_id = $2),
+         'RESOLUTION_APPLIED', $3, $4, 0, 0, now(), NULL, 'NOT_APPLICABLE')`,
+      [resolutionChangeId, cardId, await insertUser(client), decisionId],
+    );
+    await insertDisputeDecision(client, { id: decisionId, caseId });
+    await client.query(
+      `INSERT INTO dispute_objection_outcomes (objection_id, decision_id, outcome,
+         resulting_change_id)
+       VALUES ($1, $2, 'GRANT_CORRECTION', $3)`,
+      [objection.objectionId, decisionId, resolutionChangeId],
+    );
+    await insertCardChange(client, {
+      id: cancelledChangeId,
+      cardId,
+      changeType: 'CANCELLED',
+      reason: 'Cancelled for the subtree fixture.',
+      fromStatus: 'TO_DO',
+      toStatus: 'CANCELLED',
+    });
+    await insertNotification(client, {
+      cardId,
+      cardChangeId: created,
+      disputeCaseId: caseId,
+    });
+    await client.query('COMMIT');
+    return {
+      organizationId,
+      workspaceId,
+      boardId,
+      cardId,
+      creatorUserId,
+      assigneeUserId,
+      changeIds: {
+        created,
+        metadataEdited,
+        assignmentReplaced,
+        commentEdited,
+        attachmentAdded: attachment.addedChangeId,
+        deletionRequested: deletion.changeId,
+        resolutionApplied: resolutionChangeId,
+        cancelled: cancelledChangeId,
+      },
+      caseId,
+      objectionId: objection.objectionId,
+      decisionId,
+      receiptId: receipt.receiptId,
+      jobId,
+    };
+  } catch (error: unknown) {
+    await client.query('ROLLBACK');
+    throw error;
+  }
+}
