@@ -226,7 +226,8 @@ The integration and e2e projects read `DATABASE_URL` and the `S3_*` variables fr
 ### How the test databases work
 
 - **Global setup** creates a template database named `workaholyx_test_<8 hex>_template`, applies every migration to it once, and forbids connections to it.
-- **Each Jest worker** clones its own database (`..._w<JEST_WORKER_ID>`) from the template on first use. `connectTestDatabase()` in `test/integration/database.ts` returns a Prisma client, a `reset()` that empties every table except Prisma's migration history, and `disconnect()`. Connecting resets the database, so no test file sees rows left by an earlier one.
+- **Each Jest worker** clones its own database (`..._w<JEST_WORKER_ID>`) from the template on first use. `connectTestDatabase()` in `test/integration/database.ts` returns a Prisma client, a `reset()` that empties every table except Prisma's migration history, and `disconnect()`. Connecting resets the database, so no test file sees rows left by an earlier one; a database cloned just now is already empty and is not reset (no migration inserts rows, so the template holds none).
+- **Time limit.** The `integration` and `e2e` projects give every test and hook 30 s (`testTimeout` in `apps/api/jest.config.ts`); `unit` keeps Jest's 5 s default. During full parallel runs one clone took up to 3.4 s and one `TRUNCATE` of every table up to 4.9 s, so a setup that does both could pass the 5 s default. A migration that inserts rows into the template would make a fresh clone non-empty: reset fresh clones again if one ever does.
 - **Global teardown** drops every database of the run and fails if any remain. Every name the harness creates or drops must match `workaholyx_test_<8 hex>_...`, so it cannot touch another database.
 
 ### Schema tests and fixtures
@@ -455,6 +456,7 @@ Two more rules apply to all changes:
 | Port already in use on `docker compose up` | Something else holds 55432, 9000, 9001, 1025 or 8025. Stop it, or override the port in `.env`. |
 | Jest `ExperimentalWarning` about VM Modules | Expected (see [section 3](#3-commands)). |
 | Test databases left behind after an interrupted run | Ctrl-C skips the global teardown. With no test run active, list them with `SELECT datname FROM pg_database WHERE datname LIKE 'workaholyx\_test\_%';` and drop each one with `DROP DATABASE "<name>" WITH (FORCE);`. |
+| `Exceeded timeout of 30000 ms` in an integration or e2e test | More than 30 s is not a slow setup (clone up to 3.4 s, `TRUNCATE` up to 4.9 s as measured): look for a hang, such as a lock never released or a promise never settled. Do not raise the limit to get green. |
 | Two stacks, one host | Compose names the project `workaholyx`, so a second checkout reuses the first one's containers and volumes. Stop the first with `docker compose down`, or set `COMPOSE_PROJECT_NAME` and different ports. |
 
 **Source:** the error messages in `apps/api/src/common/config`, `apps/api/src/common/database/prisma.service.ts` and `apps/api/test/integration/global-setup.ts`; `docker-compose.yml`.
