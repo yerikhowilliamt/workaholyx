@@ -73,6 +73,11 @@ model User {
   objectionsSubmitted DisputeObjection[]    @relation("ObjectionSubmittedBy")
   decisionsMade       DisputeDecision[]     @relation("DecisionDecidedBy")
 
+  deletionRecords       CardDeletionRecord[]
+  notificationsReceived Notification[]       @relation("NotificationRecipient")
+  notificationsCaused   Notification[]       @relation("NotificationActor")
+  operationReceipts     OperationReceipt[]
+
   @@map("users")
 }
 
@@ -186,6 +191,8 @@ model Workspace {
   memberships  WorkspaceMembership[]
   invitations  Invitation[]
   boards       Board[]
+
+  deletionRecords CardDeletionRecord[]
 
   @@unique([id, organizationId])
   @@map("workspaces")
@@ -454,6 +461,9 @@ model Card {
   attachments    Attachment[]
   disputeCases   DisputeCase[]
 
+  deletionRequests CardDeletionRequest[]
+  notifications    Notification[]
+
   // Raw SQL turns this unique into a DEFERRABLE INITIALLY DEFERRED constraint (ERD §5.2).
   @@unique([boardId, status, columnPosition])
   @@map("cards")
@@ -502,6 +512,9 @@ model CardChange {
   objectionsTargeted DisputeObjection[]        @relation("ObjectionTarget")
   evidenceCited      DisputeEvidence[]         @relation("EvidenceCardChange")
   outcomesResulting  DisputeObjectionOutcome[] @relation("OutcomeResultingChange")
+
+  deletionRequest CardDeletionRequest? @relation("DeletionRequestChange")
+  notifications   Notification[]
 
   @@unique([cardId, sequence])
   @@map("card_changes")
@@ -774,6 +787,7 @@ model DisputeCase {
   objections        DisputeObjection[]
   decision          DisputeDecision?
   assignmentChanges CardAssignmentChange[]
+  notifications     Notification[]
 
   @@map("dispute_cases")
 }
@@ -853,6 +867,7 @@ model DisputeDecision {
   decidedBy         User                      @relation("DecisionDecidedBy", fields: [decidedByUserId], references: [id], onDelete: Restrict)
   outcomes          DisputeObjectionOutcome[]
   resolutionChanges CardChange[]              @relation("ChangeDecision")
+  rejectedDeletions CardDeletionRequest[]
 
   @@map("dispute_decisions")
 }
@@ -929,4 +944,167 @@ enum ObjectionOutcome {
   GRANT_CORRECTION
 
   @@map("objection_outcome")
+}
+
+// ===== Deletion, notifications, receipts and jobs (B1.9, ERD §2.6, §2.7, §3.5 items 52-55, §3.6, §3.7) =====
+// Every FK to User and Workspace is ON DELETE RESTRICT (ERD §5.1). CardDeletionRequest and Notification are
+// card-subtree members: their FKs to Card, CardChange, DisputeDecision and DisputeCase are CASCADE here and
+// DEFERRABLE INITIALLY DEFERRED in raw SQL; optional relations declare onDelete too, so SET NULL never
+// appears. OperationReceipt.cardId, OperationReceipt.targetId and CardDeletionRecord.cardId have no FK on
+// purpose (ERD §5.1): the receipt and the record outlive the card, and the purge deletes receipts and jobs by
+// cardId explicitly. Job payloads reference nothing.
+// Raw SQL: the partial unique card_deletion_requests_card_id_active_key, the 6 deferrable FKs and 2 CHECKs
+// (see the migration). This task completes the ERD: after it every entity of ERD §2 exists.
+
+/// ERD §2.6 CardDeletionRequest. At most one active (PENDING or PURGE_AUTHORIZED) request per card (partial unique in raw SQL).
+model CardDeletionRequest {
+  id                   String                @id @db.Uuid
+  cardId               String                @map("card_id") @db.Uuid
+  changeId             String                @unique @map("change_id") @db.Uuid
+  status               DeletionRequestStatus
+  rejectedByDecisionId String?               @map("rejected_by_decision_id") @db.Uuid
+  purgeAuthorizedAt    DateTime?             @map("purge_authorized_at") @db.Timestamptz
+  createdAt            DateTime              @default(now()) @map("created_at") @db.Timestamptz
+
+  card               Card             @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  change             CardChange       @relation("DeletionRequestChange", fields: [changeId], references: [id], onDelete: Cascade)
+  rejectedByDecision DisputeDecision? @relation(fields: [rejectedByDecisionId], references: [id], onDelete: Cascade)
+
+  @@map("card_deletion_requests")
+}
+
+/// ERD §2.6 CardDeletionRecord. The only data that survives permanent deletion; cardId has no FK because the card is gone.
+model CardDeletionRecord {
+  cardId          String   @id @map("card_id") @db.Uuid
+  workspaceId     String   @map("workspace_id") @db.Uuid
+  deletedByUserId String   @map("deleted_by_user_id") @db.Uuid
+  deletedAt       DateTime @map("deleted_at") @db.Timestamptz
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  deletedBy User      @relation(fields: [deletedByUserId], references: [id], onDelete: Restrict)
+
+  @@map("card_deletion_records")
+}
+
+/// ERD §2.7 Notification. References only; one notification per event and recipient (UNIQUE recipient + dedupeKey).
+model Notification {
+  id              String            @id @db.Uuid
+  recipientUserId String            @map("recipient_user_id") @db.Uuid
+  actorUserId     String?           @map("actor_user_id") @db.Uuid
+  eventType       NotificationEvent @map("event_type")
+  cardId          String            @map("card_id") @db.Uuid
+  cardChangeId    String?           @map("card_change_id") @db.Uuid
+  disputeCaseId   String?           @map("dispute_case_id") @db.Uuid
+  dedupeKey       String            @map("dedupe_key")
+  readAt          DateTime?         @map("read_at") @db.Timestamptz
+  createdAt       DateTime          @default(now()) @map("created_at") @db.Timestamptz
+
+  recipient   User         @relation("NotificationRecipient", fields: [recipientUserId], references: [id], onDelete: Restrict)
+  actor       User?        @relation("NotificationActor", fields: [actorUserId], references: [id], onDelete: Restrict)
+  card        Card         @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  cardChange  CardChange?  @relation(fields: [cardChangeId], references: [id], onDelete: Cascade)
+  disputeCase DisputeCase? @relation(fields: [disputeCaseId], references: [id], onDelete: Cascade)
+
+  @@unique([recipientUserId, dedupeKey])
+  @@map("notifications")
+}
+
+/// ERD §2.7 OperationReceipt. id is the client's operationId; cardId and targetId have no FK (ERD §5.1).
+model OperationReceipt {
+  id          String          @id @db.Uuid
+  actorUserId String          @map("actor_user_id") @db.Uuid
+  commandType String          @map("command_type")
+  payloadHash Bytes           @map("payload_hash")
+  targetType  String?         @map("target_type")
+  targetId    String?         @map("target_id") @db.Uuid
+  cardId      String?         @map("card_id") @db.Uuid
+  status      OperationStatus
+  outcomeCode String?         @map("outcome_code")
+  resultRef   Json?           @map("result_ref")
+  createdAt   DateTime        @default(now()) @map("created_at") @db.Timestamptz
+
+  actor User @relation(fields: [actorUserId], references: [id], onDelete: Restrict)
+
+  @@map("operation_receipts")
+}
+
+/// ERD §2.7 Job. PostgreSQL-backed durable job; the payload holds identifiers only and has no FK.
+model Job {
+  id              String    @id @db.Uuid
+  type            JobType
+  payload         Json
+  status          JobStatus
+  idempotencyKey  String    @unique @map("idempotency_key")
+  runAfter        DateTime  @map("run_after") @db.Timestamptz
+  attempts        Int       @default(0)
+  maxAttempts     Int       @map("max_attempts")
+  leaseOwner      String?   @map("lease_owner")
+  leaseGeneration BigInt    @default(0) @map("lease_generation")
+  leaseExpiresAt  DateTime? @map("lease_expires_at") @db.Timestamptz
+  lastError       String?   @map("last_error")
+  completedAt     DateTime? @map("completed_at") @db.Timestamptz
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("jobs")
+}
+
+/// ERD §2.8 DeletionRequestStatus. Completion is not a status: the purge deletes the row with the card.
+enum DeletionRequestStatus {
+  PENDING
+  REJECTED
+  PURGE_AUTHORIZED
+
+  @@map("deletion_request_status")
+}
+
+/// ERD §2.8 NotificationEvent.
+enum NotificationEvent {
+  ASSIGNED
+  SUBMITTED_FOR_REVIEW
+  REVISION_REQUESTED
+  APPROVED
+  CARD_INFO_CHANGED
+  CARD_CANCELLED
+  CONFLICT_WARNING
+  CONFLICT_DETECTED
+  MANUAL_DISPUTE_SUBMITTED
+  DISPUTE_RESOLVED
+
+  @@map("notification_event")
+}
+
+/// ERD §2.8 OperationStatus.
+enum OperationStatus {
+  APPLIED
+  REJECTED
+  DISPUTE_RECORDED
+  NOT_APPLIED
+
+  @@map("operation_status")
+}
+
+/// ERD §2.8 JobType.
+enum JobType {
+  SEND_EMAIL
+  VERIFY_CHANGE_ANCHOR
+  FINALIZE_CHANGE_WINDOW
+  CLEAN_RETAINED_FILE
+  CLEAN_UPLOAD_ATTEMPT
+  PURGE_CARD
+  RELEASE_HANDLER
+  CHECK_DELETION_JOURNAL
+
+  @@map("job_type")
+}
+
+/// ERD §2.8 JobStatus.
+enum JobStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  FAILED_RETRYABLE
+  DEAD
+
+  @@map("job_status")
 }

@@ -1051,3 +1051,229 @@ export async function insertDisputeDecision(
   );
   return { decisionId: id, caseId, cardId };
 }
+
+export type DeletionRequestStatus = 'PENDING' | 'REJECTED' | 'PURGE_AUTHORIZED';
+export type NotificationEvent =
+  | 'ASSIGNED'
+  | 'SUBMITTED_FOR_REVIEW'
+  | 'REVISION_REQUESTED'
+  | 'APPROVED'
+  | 'CARD_INFO_CHANGED'
+  | 'CARD_CANCELLED'
+  | 'CONFLICT_WARNING'
+  | 'CONFLICT_DETECTED'
+  | 'MANUAL_DISPUTE_SUBMITTED'
+  | 'DISPUTE_RESOLVED';
+export type OperationStatus = 'APPLIED' | 'REJECTED' | 'DISPUTE_RECORDED' | 'NOT_APPLIED';
+export type JobType =
+  | 'SEND_EMAIL'
+  | 'VERIFY_CHANGE_ANCHOR'
+  | 'FINALIZE_CHANGE_WINDOW'
+  | 'CLEAN_RETAINED_FILE'
+  | 'CLEAN_UPLOAD_ATTEMPT'
+  | 'PURGE_CARD'
+  | 'RELEASE_HANDLER'
+  | 'CHECK_DELETION_JOURNAL';
+export type JobStatus = 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED_RETRYABLE' | 'DEAD';
+
+export interface CardDeletionRequestOverrides {
+  /** The row's own ID, for a test that points another row at it. */
+  id?: string;
+  /** When absent, a card is inserted with `insertCard`. */
+  cardId?: string;
+  /** When absent, a `DELETION_REQUESTED` change is inserted on the card with `insertCardChange`. */
+  changeId?: string;
+  status?: DeletionRequestStatus;
+  /** Must be set exactly when `status` is `REJECTED`; the fixture does not fill it in. */
+  rejectedByDecisionId?: string | null;
+  purgeAuthorizedAt?: Date | null;
+}
+
+/** Inserts a `card_deletion_requests` row (`PENDING` by default) and returns its ID, card ID and change ID. */
+export async function insertCardDeletionRequest(
+  client: Queryable,
+  overrides: CardDeletionRequestOverrides = {},
+): Promise<{ requestId: string; cardId: string; changeId: string }> {
+  const id = overrides.id ?? uuidv7();
+  const cardId = overrides.cardId ?? (await insertCard(client)).cardId;
+  const changeId =
+    overrides.changeId ??
+    (await insertCardChange(client, { cardId, changeType: 'DELETION_REQUESTED' }));
+  await client.query(
+    `INSERT INTO card_deletion_requests (id, card_id, change_id, status, rejected_by_decision_id,
+       purge_authorized_at)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [
+      id,
+      cardId,
+      changeId,
+      overrides.status ?? 'PENDING',
+      overrides.rejectedByDecisionId ?? null,
+      overrides.purgeAuthorizedAt ?? null,
+    ],
+  );
+  return { requestId: id, cardId, changeId };
+}
+
+export interface CardDeletionRecordOverrides {
+  /** The deleted card's ID. There is no card: the record has no foreign key. When absent, a new UUID. */
+  cardId?: string;
+  /** When absent, a workspace is inserted with `insertWorkspace`. */
+  workspaceId?: string;
+  /** When absent, a user is inserted with `insertUser`. */
+  deletedByUserId?: string;
+  deletedAt?: Date;
+}
+
+/** Inserts a `card_deletion_records` row and returns the card ID and the workspace ID. */
+export async function insertCardDeletionRecord(
+  client: Queryable,
+  overrides: CardDeletionRecordOverrides = {},
+): Promise<{ cardId: string; workspaceId: string }> {
+  const cardId = overrides.cardId ?? uuidv7();
+  const workspaceId = overrides.workspaceId ?? (await insertWorkspace(client));
+  const deletedByUserId = overrides.deletedByUserId ?? (await insertUser(client));
+  await client.query(
+    `INSERT INTO card_deletion_records (card_id, workspace_id, deleted_by_user_id, deleted_at)
+     VALUES ($1, $2, $3, $4)`,
+    [cardId, workspaceId, deletedByUserId, overrides.deletedAt ?? new Date()],
+  );
+  return { cardId, workspaceId };
+}
+
+export interface NotificationOverrides {
+  /** The row's own ID, for a test that points another row at it. */
+  id?: string;
+  /** When absent, a user is inserted with `insertUser`. */
+  recipientUserId?: string;
+  /** Absent: a new user is inserted, so the actor differs from the recipient. `null` is SQL NULL (a system event). */
+  actorUserId?: string | null;
+  eventType?: NotificationEvent;
+  /** When absent, a card is inserted with `insertCard`. */
+  cardId?: string;
+  cardChangeId?: string | null;
+  disputeCaseId?: string | null;
+  /** When absent, `<eventType>:<id>`, which is unique per notification. */
+  dedupeKey?: string;
+  readAt?: Date | null;
+}
+
+/** Inserts a `notifications` row (an `ASSIGNED` one by default) and returns its ID, recipient ID and card ID. */
+export async function insertNotification(
+  client: Queryable,
+  overrides: NotificationOverrides = {},
+): Promise<{ notificationId: string; recipientUserId: string; cardId: string }> {
+  const id = overrides.id ?? uuidv7();
+  const recipientUserId = overrides.recipientUserId ?? (await insertUser(client));
+  const actorUserId =
+    overrides.actorUserId === undefined ? await insertUser(client) : overrides.actorUserId;
+  const cardId = overrides.cardId ?? (await insertCard(client)).cardId;
+  const eventType = overrides.eventType ?? 'ASSIGNED';
+  await client.query(
+    `INSERT INTO notifications (id, recipient_user_id, actor_user_id, event_type, card_id,
+       card_change_id, dispute_case_id, dedupe_key, read_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [
+      id,
+      recipientUserId,
+      actorUserId,
+      eventType,
+      cardId,
+      overrides.cardChangeId ?? null,
+      overrides.disputeCaseId ?? null,
+      overrides.dedupeKey ?? `${eventType}:${id}`,
+      overrides.readAt ?? null,
+    ],
+  );
+  return { notificationId: id, recipientUserId, cardId };
+}
+
+export interface OperationReceiptOverrides {
+  /** The client's `operationId`. When absent, a new UUID. */
+  id?: string;
+  /** When absent, a user is inserted with `insertUser`. */
+  actorUserId?: string;
+  commandType?: string;
+  payloadHash?: Buffer;
+  targetType?: string | null;
+  /** Polymorphic, no foreign key. */
+  targetId?: string | null;
+  /** Card scope, no foreign key. */
+  cardId?: string | null;
+  status?: OperationStatus;
+  outcomeCode?: string | null;
+  /** A JSON text; the fixture casts it to `jsonb`. */
+  resultRef?: string | null;
+}
+
+/** Inserts an `operation_receipts` row (an `APPLIED` one by default) and returns its ID and actor ID. */
+export async function insertOperationReceipt(
+  client: Queryable,
+  overrides: OperationReceiptOverrides = {},
+): Promise<{ receiptId: string; actorUserId: string }> {
+  const id = overrides.id ?? uuidv7();
+  const actorUserId = overrides.actorUserId ?? (await insertUser(client));
+  await client.query(
+    `INSERT INTO operation_receipts (id, actor_user_id, command_type, payload_hash, target_type,
+       target_id, card_id, status, outcome_code, result_ref)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)`,
+    [
+      id,
+      actorUserId,
+      overrides.commandType ?? 'test.command',
+      overrides.payloadHash ?? randomBytes(32),
+      overrides.targetType ?? null,
+      overrides.targetId ?? null,
+      overrides.cardId ?? null,
+      overrides.status ?? 'APPLIED',
+      overrides.outcomeCode ?? null,
+      overrides.resultRef ?? null,
+    ],
+  );
+  return { receiptId: id, actorUserId };
+}
+
+export interface JobOverrides {
+  /** The row's own ID, for a test that points another row at it. */
+  id?: string;
+  type?: JobType;
+  /** A JSON text; the fixture casts it to `jsonb`. */
+  payload?: string;
+  status?: JobStatus;
+  /** When absent, `job-<id>`, which is unique per job. */
+  idempotencyKey?: string;
+  runAfter?: Date;
+  attempts?: number;
+  maxAttempts?: number;
+  leaseOwner?: string | null;
+  leaseGeneration?: number;
+  leaseExpiresAt?: Date | null;
+  lastError?: string | null;
+  completedAt?: Date | null;
+}
+
+/** Inserts a `jobs` row (a `PENDING` `SEND_EMAIL` job by default) and returns its ID. */
+export async function insertJob(client: Queryable, overrides: JobOverrides = {}): Promise<string> {
+  const id = overrides.id ?? uuidv7();
+  await client.query(
+    `INSERT INTO jobs (id, type, payload, status, idempotency_key, run_after, attempts,
+       max_attempts, lease_owner, lease_generation, lease_expires_at, last_error, completed_at)
+     VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+    [
+      id,
+      overrides.type ?? 'SEND_EMAIL',
+      overrides.payload ?? '{}',
+      overrides.status ?? 'PENDING',
+      overrides.idempotencyKey ?? `job-${id}`,
+      overrides.runAfter ?? new Date(),
+      overrides.attempts ?? 0,
+      overrides.maxAttempts ?? 5,
+      overrides.leaseOwner ?? null,
+      overrides.leaseGeneration ?? 0,
+      overrides.leaseExpiresAt ?? null,
+      overrides.lastError ?? null,
+      overrides.completedAt ?? null,
+    ],
+  );
+  return id;
+}
