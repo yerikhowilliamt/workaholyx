@@ -2,12 +2,19 @@
 // real PostgreSQL. Every check has one write PostgreSQL must reject (SQLSTATE plus constraint name)
 // and one it must accept; each rejected statement breaks exactly one constraint, because PostgreSQL
 // does not say which of two it reports. The catalog tests prove what a write cannot: the three
-// card-subtree foreign keys are ON DELETE CASCADE, DEFERRABLE and INITIALLY DEFERRED, every other
-// foreign key is RESTRICT, and the column of a later task (decisionId, B1.8) does not exist yet. B1.6
-// added commentId and commentVersionId with their two foreign keys and two checks (ERD §2.3, §5.1).
+// card-subtree foreign keys are ON DELETE CASCADE, DEFERRABLE and INITIALLY DEFERRED and every other
+// foreign key is RESTRICT. B1.6 added commentId and commentVersionId with their two foreign keys and
+// two checks (ERD §2.3, §5.1); B1.8 added decisionId with its foreign key and check, so a
+// RESOLUTION_APPLIED row here names a decision of a CLOSED case (ERD §2.3, §3.5 item 50).
 // Boards and cards are in cards.int-spec.ts.
 import { uuidv7 } from '../../../src/common/ids/uuidv7';
-import { insertCard, insertCardChange, insertUser } from '../../support/fixtures';
+import {
+  insertCard,
+  insertCardChange,
+  insertDisputeCase,
+  insertDisputeDecision,
+  insertUser,
+} from '../../support/fixtures';
 import { openSchemaSession, type SchemaSession } from '../../support/schema';
 import { connectTestDatabase, type TestDatabase } from '../database';
 
@@ -56,8 +63,8 @@ const WINDOW = new Date('2026-10-15T10:00:00Z');
 
 const INSERT_CHANGE = `INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id,
     work_summary, reason, base_card_version, resulting_card_version, persisted_at,
-    dispute_closes_at, anchor_verified, finality, finalized_at, superseded_by_change_id)
-  VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, now(), $8, $9, $10, $11, $12)`;
+    dispute_closes_at, anchor_verified, finality, finalized_at, superseded_by_change_id, decision_id)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, now(), $8, $9, $10, $11, $12, $13)`;
 
 interface Context {
   cardId: string;
@@ -86,6 +93,18 @@ interface ChangeRow {
   finality?: string;
   finalizedAt?: Date | null;
   supersededByChangeId?: string | null;
+  /** Required exactly for `RESOLUTION_APPLIED`; see `decisionOf`. */
+  decisionId?: string | null;
+}
+
+/** A decision of a CLOSED case on the context's card, for a `RESOLUTION_APPLIED` row (ERD §2.3). */
+async function decisionOf(c: Context): Promise<string> {
+  const { caseId } = await insertDisputeCase(schema.client, {
+    cardId: c.cardId,
+    status: 'CLOSED',
+    closedAt: new Date(),
+  });
+  return (await insertDisputeDecision(schema.client, { caseId })).decisionId;
 }
 
 /** A valid STARTED change unless the row says otherwise. */
@@ -105,6 +124,7 @@ function changeStatement(c: Context, row: ChangeRow = {}): Statement {
       row.finality ?? 'OPEN',
       row.finalizedAt ?? null,
       row.supersededByChangeId ?? null,
+      row.decisionId ?? null,
     ],
   ];
 }
@@ -134,6 +154,7 @@ describe('Resolution changes have no window and no finality (ERD §2.3 Constrain
         changeType: 'RESOLUTION_APPLIED',
         finality: 'NOT_APPLICABLE',
         disputeClosesAt: WINDOW,
+        decisionId: await decisionOf(c),
       }),
       { code: CHECK_VIOLATION, constraint: 'card_changes_resolution_iff_no_dispute_closes_at' },
     );
@@ -150,6 +171,7 @@ describe('Resolution changes have no window and no finality (ERD §2.3 Constrain
         changeType: 'RESOLUTION_APPLIED',
         finality: 'NOT_APPLICABLE',
         disputeClosesAt: null,
+        decisionId: await decisionOf(c),
       }),
     );
     await accepts(changeStatement(c, { changeType: 'STARTED' }));
@@ -162,6 +184,7 @@ describe('Resolution changes have no window and no finality (ERD §2.3 Constrain
         changeType: 'RESOLUTION_APPLIED',
         finality: 'OPEN',
         disputeClosesAt: null,
+        decisionId: await decisionOf(c),
       }),
       { code: CHECK_VIOLATION, constraint: 'card_changes_resolution_iff_not_applicable' },
     );
@@ -276,6 +299,8 @@ describe('Card subtree foreign keys (ERD §5.1, §3.3 items 22, 25, 26, 36, 37)'
     // B1.6: CardChange to Comment and CommentVersion are subtree foreign keys too (ERD §5.1).
     ['card_changes', 'card_changes_comment_id_fkey', 'comments'],
     ['card_changes', 'card_changes_comment_version_id_fkey', 'comment_versions'],
+    // B1.8: the decision a resolution change applied is a subtree foreign key too (ERD §5.1).
+    ['card_changes', 'card_changes_decision_id_fkey', 'dispute_decisions'],
   ] as const;
 
   it.each(CASCADING)(
@@ -341,6 +366,7 @@ describe('Card subtree foreign keys (ERD §5.1, §3.3 items 22, 25, 26, 36, 37)'
         changeType: 'RESOLUTION_APPLIED',
         finality: 'NOT_APPLICABLE',
         disputeClosesAt: null,
+        decisionId: await decisionOf(c),
       }),
     );
     await accepts(
@@ -358,6 +384,7 @@ describe('Card subtree foreign keys (ERD §5.1, §3.3 items 22, 25, 26, 36, 37)'
         changeType: 'RESOLUTION_APPLIED',
         finality: 'NOT_APPLICABLE',
         disputeClosesAt: null,
+        decisionId: await decisionOf(c),
       }),
     );
     await accepts(changeStatement(c, { finality: 'SUPERSEDED', supersededByChangeId: resolution }));
@@ -380,7 +407,7 @@ describe('Card subtree foreign keys (ERD §5.1, §3.3 items 22, 25, 26, 36, 37)'
 });
 
 describe('Shape of card_changes (ERD §2.3, §2.8)', () => {
-  it('has the columns of ERD §2.3 up to B1.6 and leaves out decisionId (B1.8)', async () => {
+  it('has the columns of ERD §2.3 up to B1.8, decisionId included', async () => {
     const names = (await schema.columns('card_changes')).map((column) => column.name);
     expect(names).toEqual(
       expect.arrayContaining([
@@ -404,19 +431,20 @@ describe('Shape of card_changes (ERD §2.3, §2.8)', () => {
         'created_at',
         'comment_id',
         'comment_version_id',
+        'decision_id',
       ]),
     );
-    expect(names).toHaveLength(20);
-    expect(names).not.toContain('decision_id');
+    expect(names).toHaveLength(21);
   });
 
-  it('has exactly the eleven card_changes checks of ERD §2.3 (nine of B1.5, two comment checks of B1.6)', async () => {
+  it('has exactly the twelve card_changes checks of ERD §2.3 (nine of B1.5, two comment checks of B1.6, decisionId of B1.8)', async () => {
     const checks = (await schema.constraints('card_changes'))
       .filter((constraint) => constraint.contype === 'c')
       .map((constraint) => constraint.name);
     expect(checks).toEqual([
       'card_changes_comment_id_required_for_comment_changes',
       'card_changes_comment_version_id_required_for_edit',
+      'card_changes_decision_id_iff_resolution_applied',
       'card_changes_final_requires_anchor_verified',
       'card_changes_reason_iff_revision_or_cancel',
       'card_changes_reason_max_length',

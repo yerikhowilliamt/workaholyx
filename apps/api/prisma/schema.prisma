@@ -66,6 +66,13 @@ model User {
   commentsAuthored    Comment[]
   uploadAttempts      UploadAttempt[]
 
+  disputeCasesHandled DisputeCase[]         @relation("DisputeCaseHandler")
+  handlerEventsFrom   DisputeHandlerEvent[] @relation("HandlerEventFrom")
+  handlerEventsTo     DisputeHandlerEvent[] @relation("HandlerEventTo")
+  handlerEventsActed  DisputeHandlerEvent[] @relation("HandlerEventActor")
+  objectionsSubmitted DisputeObjection[]    @relation("ObjectionSubmittedBy")
+  decisionsMade       DisputeDecision[]     @relation("DecisionDecidedBy")
+
   @@map("users")
 }
 
@@ -445,6 +452,7 @@ model Card {
   comments       Comment[]
   uploadAttempts UploadAttempt[]
   attachments    Attachment[]
+  disputeCases   DisputeCase[]
 
   // Raw SQL turns this unique into a DEFERRABLE INITIALLY DEFERRED constraint (ERD §5.2).
   @@unique([boardId, status, columnPosition])
@@ -460,6 +468,7 @@ model CardChange {
   actorUserId          String         @map("actor_user_id") @db.Uuid
   commentId            String?        @map("comment_id") @db.Uuid
   commentVersionId     String?        @unique @map("comment_version_id") @db.Uuid
+  decisionId           String?        @map("decision_id") @db.Uuid
   fromStatus           CardStatus?    @map("from_status")
   toStatus             CardStatus?    @map("to_status")
   workSummary          String?        @map("work_summary")
@@ -487,6 +496,12 @@ model CardChange {
   assignmentChanges  CardAssignmentChange[]
   attachmentsAdded   Attachment[]           @relation("AttachmentAddedChange")
   attachmentsRemoved Attachment[]           @relation("AttachmentRemovedChange")
+
+  // ERD §2.3, §5.1: the decision a resolution change applied is a subtree FK, so CASCADE.
+  decision           DisputeDecision?          @relation("ChangeDecision", fields: [decisionId], references: [id], onDelete: Cascade)
+  objectionsTargeted DisputeObjection[]        @relation("ObjectionTarget")
+  evidenceCited      DisputeEvidence[]         @relation("EvidenceCardChange")
+  outcomesResulting  DisputeObjectionOutcome[] @relation("OutcomeResultingChange")
 
   @@unique([cardId, sequence])
   @@map("card_changes")
@@ -580,18 +595,21 @@ model CardFieldChange {
   @@map("card_field_changes")
 }
 
-/// ERD §2.3 CardAssignmentChange. Initial assignments and replacements. duringCaseId is B1.8.
+/// ERD §2.3 CardAssignmentChange. Initial assignments and replacements; duringCaseId (B1.8) marks a
+/// handler-only repair made during a case (FR-37).
 model CardAssignmentChange {
   changeId       String            @map("change_id") @db.Uuid
   role           AssignmentRole
   previousUserId String?           @map("previous_user_id") @db.Uuid
   newUserId      String            @map("new_user_id") @db.Uuid
   reason         ReplacementReason
+  duringCaseId   String?           @map("during_case_id") @db.Uuid
   createdAt      DateTime          @default(now()) @map("created_at") @db.Timestamptz
 
-  change       CardChange @relation(fields: [changeId], references: [id], onDelete: Cascade)
-  previousUser User?      @relation("AssignmentPreviousUser", fields: [previousUserId], references: [id], onDelete: Restrict)
-  newUser      User       @relation("AssignmentNewUser", fields: [newUserId], references: [id], onDelete: Restrict)
+  change       CardChange   @relation(fields: [changeId], references: [id], onDelete: Cascade)
+  previousUser User?        @relation("AssignmentPreviousUser", fields: [previousUserId], references: [id], onDelete: Restrict)
+  newUser      User         @relation("AssignmentNewUser", fields: [newUserId], references: [id], onDelete: Restrict)
+  duringCase   DisputeCase? @relation(fields: [duringCaseId], references: [id], onDelete: Cascade)
 
   @@id([changeId, role])
   @@map("card_assignment_changes")
@@ -622,8 +640,9 @@ model CommentVersion {
   body      String
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
 
-  comment Comment     @relation(fields: [commentId], references: [id], onDelete: Cascade)
-  change  CardChange?
+  comment  Comment           @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  change   CardChange?
+  evidence DisputeEvidence[]
 
   @@unique([commentId, versionNo])
   @@map("comment_versions")
@@ -699,10 +718,11 @@ model Attachment {
   purgedAt         DateTime?       @map("purged_at") @db.Timestamptz
   createdAt        DateTime        @default(now()) @map("created_at") @db.Timestamptz
 
-  card          Card          @relation(fields: [cardId], references: [id], onDelete: Cascade)
-  uploadAttempt UploadAttempt @relation(fields: [uploadAttemptId], references: [id], onDelete: Cascade)
-  addedChange   CardChange    @relation("AttachmentAddedChange", fields: [addedChangeId], references: [id], onDelete: Cascade)
-  removedChange CardChange?   @relation("AttachmentRemovedChange", fields: [removedChangeId], references: [id], onDelete: Cascade)
+  card          Card              @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  uploadAttempt UploadAttempt     @relation(fields: [uploadAttemptId], references: [id], onDelete: Cascade)
+  addedChange   CardChange        @relation("AttachmentAddedChange", fields: [addedChangeId], references: [id], onDelete: Cascade)
+  removedChange CardChange?       @relation("AttachmentRemovedChange", fields: [removedChangeId], references: [id], onDelete: Cascade)
+  evidence      DisputeEvidence[]
 
   @@map("attachments")
 }
@@ -725,4 +745,188 @@ enum AttachmentState {
   PURGED
 
   @@map("attachment_state")
+}
+
+// ===== Disputes (B1.8, ERD §2.5, §3.5 items 38-51, §3.7 items 74-79) =====
+// Every FK to User is ON DELETE RESTRICT (ERD §5.1). Every FK to a card-subtree row (Card, DisputeCase,
+// DisputeObjection, DisputeDecision, CardChange, CommentVersion, Attachment) is CASCADE here and
+// DEFERRABLE INITIALLY DEFERRED in raw SQL; optional relations declare onDelete too, so SET NULL never
+// appears. CardChange.decisionId and CardAssignmentChange.duringCaseId are the two columns this task
+// adds to earlier tables.
+// Raw SQL: the partial unique dispute_cases_card_id_open_key, the 14 deferrable FKs and 13 CHECKs
+// (see the migration). MANUAL_OBJECTION on a comment change and evidence of the same card are
+// command rules (ERD §2.5, §5.3), not constraints.
+
+/// ERD §2.5 DisputeCase. At most one OPEN case per card (partial unique in raw SQL, FR-36).
+model DisputeCase {
+  id            String            @id @db.Uuid
+  cardId        String            @map("card_id") @db.Uuid
+  origin        DisputeOrigin
+  status        DisputeCaseStatus
+  handlerUserId String?           @map("handler_user_id") @db.Uuid
+  caseRevision  BigInt            @default(0) @map("case_revision")
+  closedAt      DateTime?         @map("closed_at") @db.Timestamptz
+  createdAt     DateTime          @default(now()) @map("created_at") @db.Timestamptz
+
+  card              Card                   @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  handler           User?                  @relation("DisputeCaseHandler", fields: [handlerUserId], references: [id], onDelete: Restrict)
+  handlerEvents     DisputeHandlerEvent[]
+  objections        DisputeObjection[]
+  decision          DisputeDecision?
+  assignmentChanges CardAssignmentChange[]
+
+  @@map("dispute_cases")
+}
+
+/// ERD §2.5 DisputeHandlerEvent. Claim, transfer and release history (FR-37).
+model DisputeHandlerEvent {
+  id            String                @id @db.Uuid
+  caseId        String                @map("case_id") @db.Uuid
+  eventType     HandlerEventType      @map("event_type")
+  fromUserId    String?               @map("from_user_id") @db.Uuid
+  toUserId      String?               @map("to_user_id") @db.Uuid
+  actorUserId   String?               @map("actor_user_id") @db.Uuid
+  releaseReason HandlerReleaseReason? @map("release_reason")
+  occurredAt    DateTime              @map("occurred_at") @db.Timestamptz
+  createdAt     DateTime              @default(now()) @map("created_at") @db.Timestamptz
+
+  case      DisputeCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  fromUser  User?       @relation("HandlerEventFrom", fields: [fromUserId], references: [id], onDelete: Restrict)
+  toUser    User?       @relation("HandlerEventTo", fields: [toUserId], references: [id], onDelete: Restrict)
+  actorUser User?       @relation("HandlerEventActor", fields: [actorUserId], references: [id], onDelete: Restrict)
+
+  @@map("dispute_handler_events")
+}
+
+/// ERD §2.5 DisputeObjection. One challenged matter inside a case; rows exist only for accepted objections.
+model DisputeObjection {
+  id                 String          @id @db.Uuid
+  caseId             String          @map("case_id") @db.Uuid
+  kind               ObjectionKind
+  targetChangeId     String          @map("target_change_id") @db.Uuid
+  submittedByUserId  String          @map("submitted_by_user_id") @db.Uuid
+  registeredAt       DateTime        @map("registered_at") @db.Timestamptz
+  reason             String?
+  expectedOutcome    String?         @map("expected_outcome")
+  proposedCommand    Json?           @map("proposed_command")
+  observedContextRef String?         @map("observed_context_ref")
+  status             ObjectionStatus
+  createdAt          DateTime        @default(now()) @map("created_at") @db.Timestamptz
+
+  case         DisputeCase              @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  targetChange CardChange               @relation("ObjectionTarget", fields: [targetChangeId], references: [id], onDelete: Cascade)
+  submittedBy  User                     @relation("ObjectionSubmittedBy", fields: [submittedByUserId], references: [id], onDelete: Restrict)
+  evidence     DisputeEvidence[]
+  outcome      DisputeObjectionOutcome?
+
+  @@map("dispute_objections")
+}
+
+/// ERD §2.5 DisputeEvidence. Exactly one cited item (CHECK in raw SQL); same-card membership is a command rule.
+model DisputeEvidence {
+  id               String   @id @db.Uuid
+  objectionId      String   @map("objection_id") @db.Uuid
+  commentVersionId String?  @map("comment_version_id") @db.Uuid
+  attachmentId     String?  @map("attachment_id") @db.Uuid
+  cardChangeId     String?  @map("card_change_id") @db.Uuid
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  objection      DisputeObjection @relation(fields: [objectionId], references: [id], onDelete: Cascade)
+  commentVersion CommentVersion?  @relation(fields: [commentVersionId], references: [id], onDelete: Cascade)
+  attachment     Attachment?      @relation(fields: [attachmentId], references: [id], onDelete: Cascade)
+  cardChange     CardChange?      @relation("EvidenceCardChange", fields: [cardChangeId], references: [id], onDelete: Cascade)
+
+  @@map("dispute_evidence")
+}
+
+/// ERD §2.5 DisputeDecision. The single final decision that closes a case (FR-30); createdAt is the decision time.
+model DisputeDecision {
+  id                    String   @id @db.Uuid
+  caseId                String   @unique @map("case_id") @db.Uuid
+  decidedByUserId       String   @map("decided_by_user_id") @db.Uuid
+  reason                String
+  confirmedCaseRevision BigInt   @map("confirmed_case_revision")
+  confirmedImpact       Json     @map("confirmed_impact")
+  createdAt             DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  case              DisputeCase               @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  decidedBy         User                      @relation("DecisionDecidedBy", fields: [decidedByUserId], references: [id], onDelete: Restrict)
+  outcomes          DisputeObjectionOutcome[]
+  resolutionChanges CardChange[]              @relation("ChangeDecision")
+
+  @@map("dispute_decisions")
+}
+
+/// ERD §2.5 DisputeObjectionOutcome. One outcome per objection; resultingChangeId is required unless PRESERVE_SAVED.
+model DisputeObjectionOutcome {
+  objectionId       String           @id @map("objection_id") @db.Uuid
+  decisionId        String           @map("decision_id") @db.Uuid
+  outcome           ObjectionOutcome
+  resultingChangeId String?          @map("resulting_change_id") @db.Uuid
+  createdAt         DateTime         @default(now()) @map("created_at") @db.Timestamptz
+
+  objection       DisputeObjection @relation(fields: [objectionId], references: [id], onDelete: Cascade)
+  decision        DisputeDecision  @relation(fields: [decisionId], references: [id], onDelete: Cascade)
+  resultingChange CardChange?      @relation("OutcomeResultingChange", fields: [resultingChangeId], references: [id], onDelete: Cascade)
+
+  @@map("dispute_objection_outcomes")
+}
+
+/// ERD §2.8 DisputeOrigin.
+enum DisputeOrigin {
+  AUTOMATIC_CONFLICT
+  MANUAL
+
+  @@map("dispute_origin")
+}
+
+/// ERD §2.8 DisputeCaseStatus.
+enum DisputeCaseStatus {
+  OPEN
+  CLOSED
+
+  @@map("dispute_case_status")
+}
+
+/// ERD §2.8 HandlerEventType.
+enum HandlerEventType {
+  CLAIMED
+  TRANSFERRED
+  RELEASED
+
+  @@map("handler_event_type")
+}
+
+/// ERD §2.8 HandlerReleaseReason.
+enum HandlerReleaseReason {
+  HANDLER_LEFT
+  HANDLER_REMOVED
+  HANDLER_DEACTIVATED
+
+  @@map("handler_release_reason")
+}
+
+/// ERD §2.8 ObjectionKind.
+enum ObjectionKind {
+  CONFLICT_PROPOSAL
+  MANUAL_OBJECTION
+
+  @@map("objection_kind")
+}
+
+/// ERD §2.8 ObjectionStatus.
+enum ObjectionStatus {
+  ACCEPTED
+  RESOLVED
+
+  @@map("objection_status")
+}
+
+/// ERD §2.8 ObjectionOutcome. SELECT_PROPOSAL and GRANT_CORRECTION are limited by kind in the command, not here.
+enum ObjectionOutcome {
+  PRESERVE_SAVED
+  SELECT_PROPOSAL
+  GRANT_CORRECTION
+
+  @@map("objection_outcome")
 }

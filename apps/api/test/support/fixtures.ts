@@ -854,3 +854,200 @@ export async function insertAttachment(
   );
   return { attachmentId: id, cardId, uploadAttemptId, addedChangeId };
 }
+
+export type DisputeOrigin = 'AUTOMATIC_CONFLICT' | 'MANUAL';
+export type DisputeCaseStatus = 'OPEN' | 'CLOSED';
+export type ObjectionKind = 'CONFLICT_PROPOSAL' | 'MANUAL_OBJECTION';
+export type ObjectionStatus = 'ACCEPTED' | 'RESOLVED';
+
+export interface DisputeCaseOverrides {
+  /** The row's own ID, for a test that points another row at it. */
+  id?: string;
+  /** When absent, a card is inserted with `insertCard`. */
+  cardId?: string;
+  origin?: DisputeOrigin;
+  status?: DisputeCaseStatus;
+  handlerUserId?: string | null;
+  caseRevision?: number;
+  /** Must be set exactly when `status` is `CLOSED`; the fixture does not fill it in. */
+  closedAt?: Date | null;
+}
+
+/** Inserts a `dispute_cases` row (a `MANUAL`, `OPEN` case by default) and returns its ID and card ID. */
+export async function insertDisputeCase(
+  client: Queryable,
+  overrides: DisputeCaseOverrides = {},
+): Promise<{ caseId: string; cardId: string }> {
+  const id = overrides.id ?? uuidv7();
+  const cardId = overrides.cardId ?? (await insertCard(client)).cardId;
+  await client.query(
+    `INSERT INTO dispute_cases (id, card_id, origin, status, handler_user_id, case_revision, closed_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [
+      id,
+      cardId,
+      overrides.origin ?? 'MANUAL',
+      overrides.status ?? 'OPEN',
+      overrides.handlerUserId ?? null,
+      overrides.caseRevision ?? 0,
+      overrides.closedAt ?? null,
+    ],
+  );
+  return { caseId: id, cardId };
+}
+
+export interface DisputeObjectionOverrides {
+  /** The row's own ID, for a test that points another row at it. */
+  id?: string;
+  /** When absent, an `OPEN` case is inserted with `insertDisputeCase`. */
+  caseId?: string;
+  kind?: ObjectionKind;
+  /** When absent, the `CREATED` change of the case's card. */
+  targetChangeId?: string;
+  /** When absent, a user is inserted with `insertUser`. */
+  submittedByUserId?: string;
+  registeredAt?: Date;
+  /** Absent: filled for `MANUAL_OBJECTION`, NULL otherwise. `null` is SQL NULL. */
+  reason?: string | null;
+  /** Absent: filled for `MANUAL_OBJECTION`, NULL otherwise. `null` is SQL NULL. */
+  expectedOutcome?: string | null;
+  /** A JSON text. Absent: `{}` for `CONFLICT_PROPOSAL`, NULL otherwise. `null` is SQL NULL. */
+  proposedCommand?: string | null;
+  /** Absent: filled for `CONFLICT_PROPOSAL`, NULL otherwise. `null` is SQL NULL. */
+  observedContextRef?: string | null;
+  status?: ObjectionStatus;
+}
+
+/**
+ * Inserts a `dispute_objections` row (an `ACCEPTED` `MANUAL_OBJECTION` by default, with the fields its
+ * kind requires) and returns its IDs.
+ */
+export async function insertDisputeObjection(
+  client: Queryable,
+  overrides: DisputeObjectionOverrides = {},
+): Promise<{ objectionId: string; caseId: string; targetChangeId: string }> {
+  const id = overrides.id ?? uuidv7();
+  const kind = overrides.kind ?? 'MANUAL_OBJECTION';
+  const manual = kind === 'MANUAL_OBJECTION';
+  const caseId = overrides.caseId ?? (await insertDisputeCase(client)).caseId;
+  let targetChangeId = overrides.targetChangeId;
+  if (targetChangeId === undefined) {
+    const target = await client.query<{ id: string }>(
+      `SELECT c.id FROM card_changes c JOIN dispute_cases d ON d.card_id = c.card_id
+        WHERE d.id = $1 ORDER BY c.sequence LIMIT 1`,
+      [caseId],
+    );
+    const row = target.rows[0];
+    if (!row) throw new Error('fixture: the case has no card change to challenge');
+    targetChangeId = row.id;
+  }
+  const submittedByUserId = overrides.submittedByUserId ?? (await insertUser(client));
+  await client.query(
+    `INSERT INTO dispute_objections (id, case_id, kind, target_change_id, submitted_by_user_id,
+       registered_at, reason, expected_outcome, proposed_command, observed_context_ref, status)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)`,
+    [
+      id,
+      caseId,
+      kind,
+      targetChangeId,
+      submittedByUserId,
+      overrides.registeredAt ?? new Date(),
+      overrides.reason === undefined ? (manual ? 'The change was wrong.' : null) : overrides.reason,
+      overrides.expectedOutcome === undefined
+        ? manual
+          ? 'Undo the change.'
+          : null
+        : overrides.expectedOutcome,
+      overrides.proposedCommand === undefined ? (manual ? null : '{}') : overrides.proposedCommand,
+      overrides.observedContextRef === undefined
+        ? manual
+          ? null
+          : 'context-ref-test'
+        : overrides.observedContextRef,
+      overrides.status ?? 'ACCEPTED',
+    ],
+  );
+  return { objectionId: id, caseId, targetChangeId };
+}
+
+export interface DisputeEvidenceOverrides {
+  /** When absent, an objection is inserted with `insertDisputeObjection`. */
+  objectionId?: string;
+  /**
+   * The three sources are exactly-one. When none of them is given (all `undefined`), the evidence cites
+   * the objection's target change; as soon as one is given, the others are NULL unless given too.
+   */
+  commentVersionId?: string | null;
+  attachmentId?: string | null;
+  cardChangeId?: string | null;
+}
+
+/** Inserts a `dispute_evidence` row and returns its ID. */
+export async function insertDisputeEvidence(
+  client: Queryable,
+  overrides: DisputeEvidenceOverrides = {},
+): Promise<string> {
+  const id = uuidv7();
+  const objectionId = overrides.objectionId ?? (await insertDisputeObjection(client)).objectionId;
+  const { commentVersionId, attachmentId } = overrides;
+  let { cardChangeId } = overrides;
+  if (commentVersionId === undefined && attachmentId === undefined && cardChangeId === undefined) {
+    const target = await client.query<{ target_change_id: string }>(
+      'SELECT target_change_id FROM dispute_objections WHERE id = $1',
+      [objectionId],
+    );
+    cardChangeId = target.rows[0]?.target_change_id ?? null;
+  }
+  await client.query(
+    `INSERT INTO dispute_evidence (id, objection_id, comment_version_id, attachment_id, card_change_id)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [id, objectionId, commentVersionId ?? null, attachmentId ?? null, cardChangeId ?? null],
+  );
+  return id;
+}
+
+export interface DisputeDecisionOverrides {
+  /** The row's own ID, for a test that points another row at it. */
+  id?: string;
+  /** When absent, a `CLOSED` case (with `closedAt` set) is inserted with `insertDisputeCase`. */
+  caseId?: string;
+  /** When absent, a user is inserted with `insertUser`. */
+  decidedByUserId?: string;
+  reason?: string;
+  confirmedCaseRevision?: number;
+  /** A JSON text; the fixture casts it to `jsonb`. */
+  confirmedImpact?: string;
+}
+
+/** Inserts a `dispute_decisions` row and returns its ID, case ID and the case's card ID. */
+export async function insertDisputeDecision(
+  client: Queryable,
+  overrides: DisputeDecisionOverrides = {},
+): Promise<{ decisionId: string; caseId: string; cardId: string }> {
+  const id = overrides.id ?? uuidv7();
+  const caseId =
+    overrides.caseId ??
+    (await insertDisputeCase(client, { status: 'CLOSED', closedAt: new Date() })).caseId;
+  const card = await client.query<{ card_id: string }>(
+    'SELECT card_id FROM dispute_cases WHERE id = $1',
+    [caseId],
+  );
+  const cardId = card.rows[0]?.card_id;
+  if (cardId === undefined) throw new Error('fixture: case not found');
+  const decidedByUserId = overrides.decidedByUserId ?? (await insertUser(client));
+  await client.query(
+    `INSERT INTO dispute_decisions (id, case_id, decided_by_user_id, reason, confirmed_case_revision,
+       confirmed_impact)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+    [
+      id,
+      caseId,
+      decidedByUserId,
+      overrides.reason ?? 'The handler decided.',
+      overrides.confirmedCaseRevision ?? 0,
+      overrides.confirmedImpact ?? '{}',
+    ],
+  );
+  return { decisionId: id, caseId, cardId };
+}
