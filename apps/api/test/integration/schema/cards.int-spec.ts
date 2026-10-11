@@ -201,6 +201,7 @@ interface CardRow {
   columnPosition?: number;
   effectiveCompletedAt?: Date | null;
   outcomeChangeId?: string | null;
+  createdByUserId?: string;
 }
 
 function cardStatement(s: Scope, row: CardRow = {}): Statement {
@@ -218,7 +219,7 @@ function cardStatement(s: Scope, row: CardRow = {}): Statement {
       row.effectiveCompletedAt ?? null,
       row.outcomeChangeId ?? null,
       s.userId,
-      s.userId,
+      row.createdByUserId ?? s.userId,
     ],
   ];
 }
@@ -418,6 +419,89 @@ describe('Card composite foreign key to the board (ERD §1.2, §2.3, §3.3 item 
       code: RESTRICT_VIOLATION,
       constraint: 'boards_workspace_id_fkey',
     });
+  });
+});
+
+// Each case uses a user that only the column under test references, so the constraint PostgreSQL
+// names is not ambiguous; the other user columns point at the scope's user.
+describe('Board and card foreign keys to users (ERD §3.7 items 61-63 and 65, §5.1)', () => {
+  const SET_REVIEWER = 'UPDATE cards SET reviewer_user_id = $1 WHERE id = $2';
+
+  it('rejects a board created by an unknown user, accepts a known one, and restricts deleting it', async () => {
+    const s = await scope();
+    const constraint = 'boards_created_by_user_id_fkey';
+    await schema.expectViolation(...boardStatement({ ...s, userId: uuidv7() }), {
+      code: FOREIGN_KEY_VIOLATION,
+      constraint,
+    });
+    expect(await scalar('SELECT count(*) FROM boards', [])).toBe('1');
+
+    const creatorId = await insertUser(schema.client);
+    await accepts(boardStatement({ ...s, userId: creatorId }));
+    await schema.expectViolation('DELETE FROM users WHERE id = $1', [creatorId], {
+      code: RESTRICT_VIOLATION,
+      constraint,
+    });
+    expect(await scalar('SELECT count(*) FROM users WHERE id = $1', [creatorId])).toBe('1');
+  });
+
+  it('rejects a board archived by an unknown user, accepts a known one, and restricts deleting it', async () => {
+    const s = await scope();
+    const constraint = 'boards_archived_by_user_id_fkey';
+    const archivedAt = new Date('2026-10-15T10:00:00Z');
+    await schema.expectViolation(...boardStatement(s, { archivedAt, archivedByUserId: uuidv7() }), {
+      code: FOREIGN_KEY_VIOLATION,
+      constraint,
+    });
+    expect(await scalar('SELECT count(*) FROM boards', [])).toBe('1');
+
+    const archiverId = await insertUser(schema.client);
+    await accepts(boardStatement(s, { archivedAt, archivedByUserId: archiverId }));
+    await schema.expectViolation('DELETE FROM users WHERE id = $1', [archiverId], {
+      code: RESTRICT_VIOLATION,
+      constraint,
+    });
+    expect(await scalar('SELECT count(*) FROM users WHERE id = $1', [archiverId])).toBe('1');
+  });
+
+  it('rejects a card created by an unknown user, accepts a known one, and restricts deleting it', async () => {
+    const s = await scope();
+    const constraint = 'cards_created_by_user_id_fkey';
+    await schema.expectViolation(...cardStatement(s, { createdByUserId: uuidv7() }), {
+      code: FOREIGN_KEY_VIOLATION,
+      constraint,
+    });
+    expect(await scalar('SELECT count(*) FROM cards', [])).toBe('0');
+
+    const creatorId = await insertUser(schema.client);
+    await accepts(cardStatement(s, { createdByUserId: creatorId }));
+    await schema.expectViolation('DELETE FROM users WHERE id = $1', [creatorId], {
+      code: RESTRICT_VIOLATION,
+      constraint,
+    });
+    expect(await scalar('SELECT count(*) FROM users WHERE id = $1', [creatorId])).toBe('1');
+  });
+
+  it('rejects an unknown reviewer, accepts a known one, and restricts deleting it', async () => {
+    const s = await scope();
+    const constraint = 'cards_reviewer_user_id_fkey';
+    const cardId = await accepts(cardStatement(s));
+    await schema.expectViolation(SET_REVIEWER, [uuidv7(), cardId], {
+      code: FOREIGN_KEY_VIOLATION,
+      constraint,
+    });
+    expect(await scalar('SELECT reviewer_user_id FROM cards WHERE id = $1', [cardId])).toBeNull();
+
+    const reviewerId = await insertUser(schema.client);
+    const updated = await schema.client.query(SET_REVIEWER, [reviewerId, cardId]);
+    expect(updated.rowCount).toBe(1);
+    await schema.expectViolation('DELETE FROM users WHERE id = $1', [reviewerId], {
+      code: RESTRICT_VIOLATION,
+      constraint,
+    });
+    expect(await scalar('SELECT reviewer_user_id FROM cards WHERE id = $1', [cardId])).toBe(
+      reviewerId,
+    );
   });
 });
 
