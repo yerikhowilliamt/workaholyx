@@ -37,15 +37,18 @@ export function testDatabaseName(key: string = workerKey()): string {
   return name;
 }
 
-async function createFromTemplate(name: string): Promise<void> {
-  await withAdmin(async (admin) => {
+/** Clones the template into `name`; false if an earlier test file already cloned it. */
+async function createFromTemplate(name: string): Promise<boolean> {
+  return withAdmin(async (admin) => {
     try {
       await admin.query(
         `CREATE DATABASE ${quoteName(name)} TEMPLATE ${quoteName(templateName(runPrefix()))}`,
       );
+      return true;
     } catch (error: unknown) {
       // An earlier test file in this worker already cloned it.
       if (!(error instanceof DatabaseError && error.code === DUPLICATE_DATABASE)) throw error;
+      return false;
     }
   });
 }
@@ -68,17 +71,21 @@ async function resetDatabase(prisma: PrismaClient): Promise<void> {
 /**
  * Connects to the database for `key` (the current worker by default), cloning it from the
  * template on first use, and resets it. Other keys give a test a second, separate database.
+ * A fresh clone is not reset: the template holds no rows (no migration inserts any), and the
+ * TRUNCATE of every table is the slowest step of the setup.
  */
 export async function connectTestDatabase(key: string = workerKey()): Promise<TestDatabase> {
   const name = testDatabaseName(key);
-  await createFromTemplate(name);
+  const fresh = await createFromTemplate(name);
   const url = databaseUrl(name);
   const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: url }) });
-  try {
-    await resetDatabase(prisma);
-  } catch (error: unknown) {
-    await prisma.$disconnect();
-    throw error;
+  if (!fresh) {
+    try {
+      await resetDatabase(prisma);
+    } catch (error: unknown) {
+      await prisma.$disconnect();
+      throw error;
+    }
   }
   return {
     name,

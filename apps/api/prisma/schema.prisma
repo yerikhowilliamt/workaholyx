@@ -15,7 +15,9 @@ datasource db {
   provider = "postgresql"
 }
 
-/// B0 test harness only (B0.13–B0.15); not an ERD entity. B1 decides whether to drop it.
+/// B0 test harness only (B0.13–B0.15); not an ERD entity. Kept by decision of the project owner
+/// (2026-10-08) because the B0 interleaving, transaction, isolation and reset tests use it; the
+/// schema test lists it as the one allowed extra table. Revisited at the Backend Gate.
 /// Raw SQL: CHECK harness_counters_name_nonblank.
 model HarnessCounter {
   id        String   @id @db.Uuid
@@ -24,4 +26,1133 @@ model HarnessCounter {
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
 
   @@map("harness_counters")
+}
+
+// ===== Identity (B1.2, ERD §2.1, §3.1) =====
+// Every FK to User is ON DELETE RESTRICT (ERD §5.1): users are never physically deleted.
+// Raw SQL: CHECK users_name_nonblank, CHECK users_name_max_length; extension citext.
+
+/// ERD §2.1 User. The email is citext (case-insensitive unique).
+model User {
+  id              String    @id @db.Uuid
+  email           String    @unique @db.Citext
+  name            String
+  emailVerifiedAt DateTime? @map("email_verified_at") @db.Timestamptz
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  passwordCredential PasswordCredential?
+  googleIdentity     GoogleIdentity?
+  authTokens         AuthToken[]
+  sessions           Session[]
+
+  organizationsCreated Organization[]
+  workspacesCreated    Workspace[]
+
+  organizationMemberships OrganizationMembership[]
+  workspaceMemberships    WorkspaceMembership[]
+  membershipEvents        MembershipEvent[]
+  invitationsSent         Invitation[]             @relation("InvitationInviter")
+  invitationsAccepted     Invitation[]             @relation("InvitationAcceptedBy")
+
+  boardsCreated    Board[]               @relation("BoardCreatedBy")
+  boardsArchived   Board[]               @relation("BoardArchivedBy")
+  cardsCreated     Card[]                @relation("CardCreatedBy")
+  cardsAssigned    Card[]                @relation("CardAssignee")
+  cardsReviewing   Card[]                @relation("CardReviewer")
+  cardChanges      CardChange[]
+  boardPreferences UserBoardPreference[]
+
+  assignmentsPrevious CardAssignmentChange[] @relation("AssignmentPreviousUser")
+  assignmentsNew      CardAssignmentChange[] @relation("AssignmentNewUser")
+  commentsAuthored    Comment[]
+  uploadAttempts      UploadAttempt[]
+
+  disputeCasesHandled DisputeCase[]         @relation("DisputeCaseHandler")
+  handlerEventsFrom   DisputeHandlerEvent[] @relation("HandlerEventFrom")
+  handlerEventsTo     DisputeHandlerEvent[] @relation("HandlerEventTo")
+  handlerEventsActed  DisputeHandlerEvent[] @relation("HandlerEventActor")
+  objectionsSubmitted DisputeObjection[]    @relation("ObjectionSubmittedBy")
+  decisionsMade       DisputeDecision[]     @relation("DecisionDecidedBy")
+
+  deletionRecords       CardDeletionRecord[]
+  notificationsReceived Notification[]       @relation("NotificationRecipient")
+  notificationsCaused   Notification[]       @relation("NotificationActor")
+  operationReceipts     OperationReceipt[]
+
+  @@map("users")
+}
+
+/// ERD §2.1 PasswordCredential. One password per account; absence means Google-only sign-in.
+model PasswordCredential {
+  userId        String   @id @map("user_id") @db.Uuid
+  passwordHash  String   @map("password_hash")
+  requiresReset Boolean  @default(false) @map("requires_reset")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@map("password_credentials")
+}
+
+/// ERD §2.1 GoogleIdentity. One linked Google account per user and per Google subject.
+model GoogleIdentity {
+  id              String   @id @db.Uuid
+  userId          String   @unique @map("user_id") @db.Uuid
+  providerSubject String   @unique @map("provider_subject")
+  emailAtLink     String?  @map("email_at_link") @db.Citext
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@map("google_identities")
+}
+
+/// ERD §2.1 AuthToken. Purpose-bound, single-use token; only a verifier of it is stored.
+model AuthToken {
+  id              String           @id @db.Uuid
+  userId          String           @map("user_id") @db.Uuid
+  purpose         AuthTokenPurpose
+  tokenVerifier   Bytes            @unique @map("token_verifier")
+  tokenKeyVersion Int              @map("token_key_version") @db.SmallInt
+  expiresAt       DateTime         @map("expires_at") @db.Timestamptz
+  consumedAt      DateTime?        @map("consumed_at") @db.Timestamptz
+  createdAt       DateTime         @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@map("auth_tokens")
+}
+
+/// ERD §2.1 Session. Opaque server-side session; only a verifier of the token is stored.
+model Session {
+  id            String    @id @db.Uuid
+  userId        String    @map("user_id") @db.Uuid
+  tokenVerifier Bytes     @unique @map("token_verifier")
+  expiresAt     DateTime  @map("expires_at") @db.Timestamptz
+  lastSeenAt    DateTime  @map("last_seen_at") @db.Timestamptz
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@map("sessions")
+}
+
+/// ERD §2.8 AuthTokenPurpose.
+enum AuthTokenPurpose {
+  EMAIL_VERIFICATION
+  PASSWORD_RESET
+  GOOGLE_LINK
+
+  @@map("auth_token_purpose")
+}
+
+// ===== Governance: organizations and workspaces (B1.3, ERD §2.2, §3.2 items 7-8, §3.7) =====
+// Every FK is ON DELETE RESTRICT (ERD §5.1): users, organizations and workspaces are never
+// physically deleted in the MVP. Memberships and invitations are B1.4 (below).
+// Raw SQL: CHECKs on name, description, display_name and activated_at; the review_required
+// freeze trigger and its function (see the migration).
+
+/// ERD §2.2 Organization. Its row is also the organization access guard in the lock order.
+model Organization {
+  id              String   @id @db.Uuid
+  name            String
+  description     String?
+  createdByUserId String   @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  createdBy   User                     @relation(fields: [createdByUserId], references: [id], onDelete: Restrict)
+  workspaces  Workspace[]
+  memberships OrganizationMembership[]
+  invitations Invitation[]
+
+  @@map("organizations")
+}
+
+/// ERD §2.2 Workspace. UNIQUE (id, organizationId) is the target of later composite FKs.
+model Workspace {
+  id                 String          @id @db.Uuid
+  organizationId     String          @map("organization_id") @db.Uuid
+  name               String
+  description        String?
+  status             WorkspaceStatus
+  activatedAt        DateTime?       @map("activated_at") @db.Timestamptz
+  reviewRequired     Boolean         @map("review_required")
+  firstCardCreatedAt DateTime?       @map("first_card_created_at") @db.Timestamptz
+  timezone           String
+  createdByUserId    String          @map("created_by_user_id") @db.Uuid
+  createdAt          DateTime        @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime        @updatedAt @map("updated_at") @db.Timestamptz
+
+  organization Organization           @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  createdBy    User                   @relation(fields: [createdByUserId], references: [id], onDelete: Restrict)
+  statusLabels WorkspaceStatusLabel[]
+  memberships  WorkspaceMembership[]
+  invitations  Invitation[]
+  boards       Board[]
+
+  deletionRecords CardDeletionRecord[]
+
+  @@unique([id, organizationId])
+  @@map("workspaces")
+}
+
+/// ERD §2.2 WorkspaceStatusLabel. Display names only; workflow semantics stay canonical (FR-11).
+model WorkspaceStatusLabel {
+  workspaceId String     @map("workspace_id") @db.Uuid
+  status      CardStatus
+  displayName String     @map("display_name")
+  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+
+  @@id([workspaceId, status])
+  @@map("workspace_status_labels")
+}
+
+/// ERD §2.8 WorkspaceStatus.
+enum WorkspaceStatus {
+  PENDING_ACTIVATION
+  ACTIVE
+
+  @@map("workspace_status")
+}
+
+/// ERD §2.8 CardStatus. Also used by Card (B1.5) and the six workspace labels.
+enum CardStatus {
+  TO_DO
+  IN_PROGRESS
+  AWAITING_REVIEW
+  IN_REVIEW
+  DONE
+  CANCELLED
+
+  @@map("card_status")
+}
+
+// ===== Governance: memberships and invitations (B1.4, ERD §2.2, §3.2 items 5-6 and 9-19, §3.7) =====
+// Every FK is ON DELETE RESTRICT (ERD §5.1); no optional relation uses SET NULL.
+// Raw SQL: partial UNIQUE current episode on both membership tables, partial UNIQUE pending
+// invitation (COALESCE over workspace_id), the role-promotion trigger and its function, and the
+// CHECKs on end_reason, ended_at, accepted_at and membership_events (see the migration).
+
+/// ERD §2.2 OrganizationMembership. One row per episode; re-entry creates a new row. UNIQUE
+/// (id, organizationId, userId) is the target of the WorkspaceMembership composite FK.
+model OrganizationMembership {
+  id                   String               @id @db.Uuid
+  organizationId       String               @map("organization_id") @db.Uuid
+  userId               String               @map("user_id") @db.Uuid
+  role                 Role
+  status               MembershipStatus
+  endReason            MembershipEndReason? @map("end_reason")
+  acceptedInvitationId String?              @unique @map("accepted_invitation_id") @db.Uuid
+  joinedAt             DateTime             @map("joined_at") @db.Timestamptz
+  deactivatedAt        DateTime?            @map("deactivated_at") @db.Timestamptz
+  endedAt              DateTime?            @map("ended_at") @db.Timestamptz
+  createdAt            DateTime             @default(now()) @map("created_at") @db.Timestamptz
+
+  organization         Organization          @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  user                 User                  @relation(fields: [userId], references: [id], onDelete: Restrict)
+  acceptedInvitation   Invitation?           @relation("OrganizationMembershipInvitation", fields: [acceptedInvitationId], references: [id], onDelete: Restrict)
+  workspaceMemberships WorkspaceMembership[]
+  events               MembershipEvent[]
+
+  @@unique([id, organizationId, userId])
+  @@map("organization_memberships")
+}
+
+/// ERD §2.2 WorkspaceMembership. organizationId is denormalized (ERD §1.2) and has no FK of its
+/// own: the two composite FKs bind the episode to its workspace and to the same user's
+/// organization episode in the same organization.
+model WorkspaceMembership {
+  id                       String               @id @db.Uuid
+  workspaceId              String               @map("workspace_id") @db.Uuid
+  organizationId           String               @map("organization_id") @db.Uuid
+  userId                   String               @map("user_id") @db.Uuid
+  organizationMembershipId String               @map("organization_membership_id") @db.Uuid
+  role                     Role
+  reviewerEligible         Boolean              @default(false) @map("reviewer_eligible")
+  status                   MembershipStatus
+  endReason                MembershipEndReason? @map("end_reason")
+  acceptedInvitationId     String               @unique @map("accepted_invitation_id") @db.Uuid
+  joinedAt                 DateTime             @map("joined_at") @db.Timestamptz
+  deactivatedAt            DateTime?            @map("deactivated_at") @db.Timestamptz
+  endedAt                  DateTime?            @map("ended_at") @db.Timestamptz
+  createdAt                DateTime             @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt                DateTime             @updatedAt @map("updated_at") @db.Timestamptz
+
+  workspace              Workspace              @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  user                   User                   @relation(fields: [userId], references: [id], onDelete: Restrict)
+  organizationMembership OrganizationMembership @relation(fields: [organizationMembershipId, organizationId, userId], references: [id, organizationId, userId], onDelete: Restrict)
+  acceptedInvitation     Invitation             @relation("WorkspaceMembershipInvitation", fields: [acceptedInvitationId], references: [id], onDelete: Restrict)
+  events                 MembershipEvent[]
+
+  @@map("workspace_memberships")
+}
+
+/// ERD §2.2 MembershipEvent. Append-only governance history; exactly one episode FK is set.
+model MembershipEvent {
+  id                       String              @id @db.Uuid
+  organizationMembershipId String?             @map("organization_membership_id") @db.Uuid
+  workspaceMembershipId    String?             @map("workspace_membership_id") @db.Uuid
+  actorUserId              String              @map("actor_user_id") @db.Uuid
+  eventType                MembershipEventType @map("event_type")
+  invitationId             String?             @unique @map("invitation_id") @db.Uuid
+  occurredAt               DateTime            @map("occurred_at") @db.Timestamptz
+  createdAt                DateTime            @default(now()) @map("created_at") @db.Timestamptz
+
+  organizationMembership OrganizationMembership? @relation(fields: [organizationMembershipId], references: [id], onDelete: Restrict)
+  workspaceMembership    WorkspaceMembership?    @relation(fields: [workspaceMembershipId], references: [id], onDelete: Restrict)
+  actor                  User                    @relation(fields: [actorUserId], references: [id], onDelete: Restrict)
+  invitation             Invitation?             @relation(fields: [invitationId], references: [id], onDelete: Restrict)
+
+  @@map("membership_events")
+}
+
+/// ERD §2.2 Invitation. workspaceId is NULL for an organization invitation; otherwise the composite
+/// FK (workspaceId, organizationId) keeps the workspace inside the invitation's organization.
+/// Email is citext, so a pending invitation differing only in case is a duplicate (D-19).
+model Invitation {
+  id                   String           @id @db.Uuid
+  organizationId       String           @map("organization_id") @db.Uuid
+  workspaceId          String?          @map("workspace_id") @db.Uuid
+  email                String           @db.Citext
+  role                 Role
+  inviterUserId        String           @map("inviter_user_id") @db.Uuid
+  tokenVerifier        Bytes            @unique @map("token_verifier")
+  tokenKeyVersion      Int              @map("token_key_version") @db.SmallInt
+  status               InvitationStatus
+  expiresAt            DateTime         @map("expires_at") @db.Timestamptz
+  replacesInvitationId String?          @unique @map("replaces_invitation_id") @db.Uuid
+  acceptedByUserId     String?          @map("accepted_by_user_id") @db.Uuid
+  acceptedAt           DateTime?        @map("accepted_at") @db.Timestamptz
+  closedAt             DateTime?        @map("closed_at") @db.Timestamptz
+  createdAt            DateTime         @default(now()) @map("created_at") @db.Timestamptz
+
+  organization           Organization            @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  workspace              Workspace?              @relation(fields: [workspaceId, organizationId], references: [id, organizationId], onDelete: Restrict)
+  inviter                User                    @relation("InvitationInviter", fields: [inviterUserId], references: [id], onDelete: Restrict)
+  acceptedBy             User?                   @relation("InvitationAcceptedBy", fields: [acceptedByUserId], references: [id], onDelete: Restrict)
+  replaces               Invitation?             @relation("InvitationReplacement", fields: [replacesInvitationId], references: [id], onDelete: Restrict)
+  replacedBy             Invitation?             @relation("InvitationReplacement")
+  organizationMembership OrganizationMembership? @relation("OrganizationMembershipInvitation")
+  workspaceMembership    WorkspaceMembership?    @relation("WorkspaceMembershipInvitation")
+  promotionEvent         MembershipEvent?
+
+  @@map("invitations")
+}
+
+/// ERD §2.8 Role.
+enum Role {
+  OWNER
+  MEMBER
+
+  @@map("role")
+}
+
+/// ERD §2.8 MembershipStatus.
+enum MembershipStatus {
+  ACTIVE
+  DEACTIVATED
+  ENDED
+
+  @@map("membership_status")
+}
+
+/// ERD §2.8 MembershipEndReason. ORGANIZATION_ENDED is for workspace episodes only.
+enum MembershipEndReason {
+  REMOVED
+  LEFT
+  ORGANIZATION_ENDED
+
+  @@map("membership_end_reason")
+}
+
+/// ERD §2.8 MembershipEventType.
+enum MembershipEventType {
+  JOINED
+  PROMOTED_TO_OWNER
+  DEACTIVATED
+  REACTIVATED
+  REMOVED
+  LEFT
+  ENDED_BY_ORGANIZATION
+  REVIEWER_GRANTED
+  REVIEWER_REVOKED
+
+  @@map("membership_event_type")
+}
+
+/// ERD §2.8 InvitationStatus.
+enum InvitationStatus {
+  PENDING
+  ACCEPTED
+  CANCELLED
+  SUPERSEDED
+  INVALIDATED
+  EXPIRED
+
+  @@map("invitation_status")
+}
+
+// ===== Boards, cards and card changes (B1.5, ERD §2.3, §3.3 items 20-22 and 25-28, §3.7) =====
+// Every FK to a user, workspace or board is ON DELETE RESTRICT (ERD §5.1); no optional relation
+// uses SET NULL. The three FKs inside the card subtree (CardChange.cardId, Card.outcomeChangeId,
+// CardChange.supersededByChangeId) are CASCADE here and DEFERRABLE INITIALLY DEFERRED in raw SQL.
+// CardChange gets commentId and commentVersionId in B1.6 and decisionId in B1.8.
+// Raw SQL: the deferrable unique on cards, the deferrable FKs and the CHECKs (see the migration).
+
+/// ERD §2.3 Board. UNIQUE (id, workspaceId) is the target of the Card composite FK.
+model Board {
+  id               String      @id @db.Uuid
+  workspaceId      String      @map("workspace_id") @db.Uuid
+  name             String
+  description      String?
+  status           BoardStatus
+  archivedAt       DateTime?   @map("archived_at") @db.Timestamptz
+  archivedByUserId String?     @map("archived_by_user_id") @db.Uuid
+  boardRevision    BigInt      @default(0) @map("board_revision")
+  createdByUserId  String      @map("created_by_user_id") @db.Uuid
+  createdAt        DateTime    @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime    @updatedAt @map("updated_at") @db.Timestamptz
+
+  workspace   Workspace             @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  archivedBy  User?                 @relation("BoardArchivedBy", fields: [archivedByUserId], references: [id], onDelete: Restrict)
+  createdBy   User                  @relation("BoardCreatedBy", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  cards       Card[]
+  preferences UserBoardPreference[]
+
+  @@unique([id, workspaceId])
+  @@map("boards")
+}
+
+/// ERD §2.3 Card. workspaceId is denormalized (ERD §1.2) and has no FK of its own: the composite
+/// FK (boardId, workspaceId) keeps it equal to the workspace of the board.
+model Card {
+  id                   String       @id @db.Uuid
+  boardId              String       @map("board_id") @db.Uuid
+  workspaceId          String       @map("workspace_id") @db.Uuid
+  title                String
+  description          String?
+  status               CardStatus   @default(TO_DO)
+  priority             CardPriority @default(NORMAL)
+  dueAt                DateTime?    @map("due_at") @db.Timestamptz
+  assigneeUserId       String       @map("assignee_user_id") @db.Uuid
+  reviewerUserId       String?      @map("reviewer_user_id") @db.Uuid
+  revisionRequested    Boolean      @default(false) @map("revision_requested")
+  columnPosition       Int          @map("column_position")
+  version              BigInt       @default(0)
+  firstStartedAt       DateTime?    @map("first_started_at") @db.Timestamptz
+  effectiveCompletedAt DateTime?    @map("effective_completed_at") @db.Timestamptz
+  outcomeChangeId      String?      @unique @map("outcome_change_id") @db.Uuid
+  createdByUserId      String       @map("created_by_user_id") @db.Uuid
+  createdAt            DateTime     @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt            DateTime     @updatedAt @map("updated_at") @db.Timestamptz
+
+  board          Board           @relation(fields: [boardId, workspaceId], references: [id, workspaceId], onDelete: Restrict)
+  assignee       User            @relation("CardAssignee", fields: [assigneeUserId], references: [id], onDelete: Restrict)
+  reviewer       User?           @relation("CardReviewer", fields: [reviewerUserId], references: [id], onDelete: Restrict)
+  createdBy      User            @relation("CardCreatedBy", fields: [createdByUserId], references: [id], onDelete: Restrict)
+  outcomeChange  CardChange?     @relation("CardOutcome", fields: [outcomeChangeId], references: [id], onDelete: Cascade)
+  changes        CardChange[]    @relation("CardChanges")
+  comments       Comment[]
+  uploadAttempts UploadAttempt[]
+  attachments    Attachment[]
+  disputeCases   DisputeCase[]
+
+  deletionRequests CardDeletionRequest[]
+  notifications    Notification[]
+
+  // Raw SQL turns this unique into a DEFERRABLE INITIALLY DEFERRED constraint (ERD §5.2).
+  @@unique([boardId, status, columnPosition])
+  // ERD §5.4 Q-05: assignment-hold check.
+  @@index([assigneeUserId])
+  @@index([reviewerUserId])
+  @@map("cards")
+}
+
+/// ERD §2.3 CardChange. Append-only history; each row except a resolution is a disputable matter.
+model CardChange {
+  id                   String         @id @db.Uuid
+  cardId               String         @map("card_id") @db.Uuid
+  sequence             BigInt
+  changeType           CardChangeType @map("change_type")
+  actorUserId          String         @map("actor_user_id") @db.Uuid
+  commentId            String?        @map("comment_id") @db.Uuid
+  commentVersionId     String?        @unique @map("comment_version_id") @db.Uuid
+  decisionId           String?        @map("decision_id") @db.Uuid
+  fromStatus           CardStatus?    @map("from_status")
+  toStatus             CardStatus?    @map("to_status")
+  workSummary          String?        @map("work_summary")
+  reason               String?
+  baseCardVersion      BigInt         @map("base_card_version")
+  resultingCardVersion BigInt         @map("resulting_card_version")
+  persistedAt          DateTime       @map("persisted_at") @db.Timestamptz
+  disputeClosesAt      DateTime?      @map("dispute_closes_at") @db.Timestamptz
+  anchorVerified       Boolean        @default(false) @map("anchor_verified")
+  finality             ChangeFinality
+  finalizedAt          DateTime?      @map("finalized_at") @db.Timestamptz
+  supersededByChangeId String?        @map("superseded_by_change_id") @db.Uuid
+  createdAt            DateTime       @default(now()) @map("created_at") @db.Timestamptz
+
+  card         Card         @relation("CardChanges", fields: [cardId], references: [id], onDelete: Cascade)
+  actor        User         @relation(fields: [actorUserId], references: [id], onDelete: Restrict)
+  supersededBy CardChange?  @relation("CardChangeSupersession", fields: [supersededByChangeId], references: [id], onDelete: Cascade)
+  supersedes   CardChange[] @relation("CardChangeSupersession")
+  outcomeOf    Card?        @relation("CardOutcome")
+
+  // ERD §2.3, §5.1: both comment links are card-subtree FKs, so CASCADE (made deferrable in raw SQL).
+  comment            Comment?               @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  commentVersion     CommentVersion?        @relation(fields: [commentVersionId], references: [id], onDelete: Cascade)
+  fieldChanges       CardFieldChange[]
+  assignmentChanges  CardAssignmentChange[]
+  attachmentsAdded   Attachment[]           @relation("AttachmentAddedChange")
+  attachmentsRemoved Attachment[]           @relation("AttachmentRemovedChange")
+
+  // ERD §2.3, §5.1: the decision a resolution change applied is a subtree FK, so CASCADE.
+  decision           DisputeDecision?          @relation("ChangeDecision", fields: [decisionId], references: [id], onDelete: Cascade)
+  objectionsTargeted DisputeObjection[]        @relation("ObjectionTarget")
+  evidenceCited      DisputeEvidence[]         @relation("EvidenceCardChange")
+  outcomesResulting  DisputeObjectionOutcome[] @relation("OutcomeResultingChange")
+
+  deletionRequest CardDeletionRequest? @relation("DeletionRequestChange")
+  notifications   Notification[]
+
+  @@unique([cardId, sequence])
+  // FK indexes for the card-subtree CASCADE keys no unique leads with (ERD §5.4 rule).
+  @@index([commentId])
+  @@index([decisionId])
+  @@index([supersededByChangeId])
+  @@map("card_changes")
+}
+
+/// ERD §2.3 UserBoardPreference. Personal sort mode per board; absence means MANUAL.
+model UserBoardPreference {
+  userId    String        @map("user_id") @db.Uuid
+  boardId   String        @map("board_id") @db.Uuid
+  sortMode  BoardSortMode @map("sort_mode")
+  createdAt DateTime      @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime      @updatedAt @map("updated_at") @db.Timestamptz
+
+  user  User  @relation(fields: [userId], references: [id], onDelete: Restrict)
+  board Board @relation(fields: [boardId], references: [id], onDelete: Restrict)
+
+  @@id([userId, boardId])
+  @@map("user_board_preferences")
+}
+
+/// ERD §2.8 BoardStatus.
+enum BoardStatus {
+  ACTIVE
+  ARCHIVED
+
+  @@map("board_status")
+}
+
+/// ERD §2.8 BoardSortMode.
+enum BoardSortMode {
+  MANUAL
+  AUTOMATIC
+
+  @@map("board_sort_mode")
+}
+
+/// ERD §2.8 CardPriority.
+enum CardPriority {
+  LOW
+  NORMAL
+  HIGH
+
+  @@map("card_priority")
+}
+
+/// ERD §2.8 CardChangeType. All 16 values, so later tasks never alter the enum.
+enum CardChangeType {
+  CREATED
+  STARTED
+  SUBMITTED
+  COMPLETED
+  REVIEW_STARTED
+  REVISION_REQUESTED
+  APPROVED
+  CANCELLED
+  METADATA_EDITED
+  ASSIGNMENT_REPLACED
+  ATTACHMENT_ADDED
+  ATTACHMENT_REMOVED
+  COMMENT_EDITED
+  COMMENT_DELETED
+  DELETION_REQUESTED
+  RESOLUTION_APPLIED
+
+  @@map("card_change_type")
+}
+
+/// ERD §2.8 ChangeFinality.
+enum ChangeFinality {
+  OPEN
+  UNDER_CASE
+  FINAL
+  RESOLVED
+  SUPERSEDED
+  NOT_APPLICABLE
+
+  @@map("change_finality")
+}
+
+/// ERD §2.3 CardFieldChange. Before/after values of a metadata edit; one row per changed field.
+model CardFieldChange {
+  changeId    String    @map("change_id") @db.Uuid
+  field       CardField
+  beforeValue Json?     @map("before_value")
+  afterValue  Json?     @map("after_value")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  change CardChange @relation(fields: [changeId], references: [id], onDelete: Cascade)
+
+  @@id([changeId, field])
+  @@map("card_field_changes")
+}
+
+/// ERD §2.3 CardAssignmentChange. Initial assignments and replacements; duringCaseId (B1.8) marks a
+/// handler-only repair made during a case (FR-37).
+model CardAssignmentChange {
+  changeId       String            @map("change_id") @db.Uuid
+  role           AssignmentRole
+  previousUserId String?           @map("previous_user_id") @db.Uuid
+  newUserId      String            @map("new_user_id") @db.Uuid
+  reason         ReplacementReason
+  duringCaseId   String?           @map("during_case_id") @db.Uuid
+  createdAt      DateTime          @default(now()) @map("created_at") @db.Timestamptz
+
+  change       CardChange   @relation(fields: [changeId], references: [id], onDelete: Cascade)
+  previousUser User?        @relation("AssignmentPreviousUser", fields: [previousUserId], references: [id], onDelete: Restrict)
+  newUser      User         @relation("AssignmentNewUser", fields: [newUserId], references: [id], onDelete: Restrict)
+  duringCase   DisputeCase? @relation(fields: [duringCaseId], references: [id], onDelete: Cascade)
+
+  @@id([changeId, role])
+  // FK index (ERD §5.4 rule).
+  @@index([duringCaseId])
+  @@map("card_assignment_changes")
+}
+
+/// ERD §2.4 Comment. Current state only; the text is in CommentVersion.
+model Comment {
+  id               String    @id @db.Uuid
+  cardId           String    @map("card_id") @db.Uuid
+  authorUserId     String    @map("author_user_id") @db.Uuid
+  currentVersionNo Int       @map("current_version_no")
+  deletedAt        DateTime? @map("deleted_at") @db.Timestamptz
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  card     Card             @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  author   User             @relation(fields: [authorUserId], references: [id], onDelete: Restrict)
+  versions CommentVersion[]
+  changes  CardChange[]
+
+  // ERD §5.4 Q-08: comment page (cursor); it also leads with the card_id FK.
+  @@index([cardId, createdAt, id])
+  @@map("comments")
+}
+
+/// ERD §2.4 CommentVersion. Immutable text; the unit cited as evidence.
+model CommentVersion {
+  id        String   @id @db.Uuid
+  commentId String   @map("comment_id") @db.Uuid
+  versionNo Int      @map("version_no")
+  body      String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  comment  Comment           @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  change   CardChange?
+  evidence DisputeEvidence[]
+
+  @@unique([commentId, versionNo])
+  @@map("comment_versions")
+}
+
+/// ERD §2.8 CardField.
+enum CardField {
+  TITLE
+  DESCRIPTION
+  DUE_AT
+  PRIORITY
+
+  @@map("card_field")
+}
+
+/// ERD §2.8 AssignmentRole.
+enum AssignmentRole {
+  ASSIGNEE
+  REVIEWER
+
+  @@map("assignment_role")
+}
+
+/// ERD §2.8 ReplacementReason. Vacation is intentionally not a value (FR-20).
+enum ReplacementReason {
+  INITIAL
+  MEMBER_LEFT
+  MEMBER_REMOVED
+  MEMBER_DEACTIVATED
+  REVIEWER_ELIGIBILITY_REVOKED
+
+  @@map("replacement_reason")
+}
+
+// ===== Uploads and attachments (B1.7, ERD §2.4, §3.4 items 31-35) =====
+// Every FK to User is ON DELETE RESTRICT (ERD §5.1). Every FK to a card-subtree row (Card,
+// UploadAttempt, CardChange) is CASCADE here and DEFERRABLE INITIALLY DEFERRED in raw SQL; the
+// optional removedChange relation declares onDelete too, so SET NULL never appears.
+// Raw SQL: the five deferrable FKs and CHECK attachments_content_type_allowed,
+// attachments_size_bytes_range and attachments_removed_change_id_iff_not_active (see the migration).
+// The five-active-files rule is an application rule (ERD §5.3, B7), not a constraint.
+
+/// ERD §2.4 UploadAttempt. Actor- and card-scoped temporary upload (System Design 5.2).
+model UploadAttempt {
+  id               String              @id @db.Uuid
+  cardId           String              @map("card_id") @db.Uuid
+  actorUserId      String              @map("actor_user_id") @db.Uuid
+  tempObjectKey    String              @unique @map("temp_object_key")
+  declaredFilename String              @map("declared_filename")
+  status           UploadAttemptStatus
+  expiresAt        DateTime            @map("expires_at") @db.Timestamptz
+  createdAt        DateTime            @default(now()) @map("created_at") @db.Timestamptz
+
+  card       Card        @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  actor      User        @relation(fields: [actorUserId], references: [id], onDelete: Restrict)
+  attachment Attachment?
+
+  // FK index (ERD §5.4 rule).
+  @@index([cardId])
+  @@map("upload_attempts")
+}
+
+/// ERD §2.4 Attachment. contentType and sizeBytes are checked in raw SQL (FR-22, D-16).
+model Attachment {
+  id               String          @id @db.Uuid
+  cardId           String          @map("card_id") @db.Uuid
+  uploadAttemptId  String          @unique @map("upload_attempt_id") @db.Uuid
+  originalFilename String          @map("original_filename")
+  contentType      String          @map("content_type")
+  sizeBytes        BigInt          @map("size_bytes")
+  objectKey        String          @unique @map("object_key")
+  state            AttachmentState
+  addedChangeId    String          @map("added_change_id") @db.Uuid
+  removedChangeId  String?         @map("removed_change_id") @db.Uuid
+  purgedAt         DateTime?       @map("purged_at") @db.Timestamptz
+  createdAt        DateTime        @default(now()) @map("created_at") @db.Timestamptz
+
+  card          Card              @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  uploadAttempt UploadAttempt     @relation(fields: [uploadAttemptId], references: [id], onDelete: Cascade)
+  addedChange   CardChange        @relation("AttachmentAddedChange", fields: [addedChangeId], references: [id], onDelete: Cascade)
+  removedChange CardChange?       @relation("AttachmentRemovedChange", fields: [removedChangeId], references: [id], onDelete: Cascade)
+  evidence      DisputeEvidence[]
+
+  // FK indexes (ERD §5.4 rule). The partial Q-12 and Q-13 indexes cannot serve a cascade
+  // over every state, so card_id and removed_change_id also get a full index.
+  @@index([addedChangeId])
+  @@index([cardId])
+  @@index([removedChangeId])
+  @@map("attachments")
+}
+
+/// ERD §2.8 UploadAttemptStatus.
+enum UploadAttemptStatus {
+  ISSUED
+  STORED
+  FINALIZED
+  REJECTED
+  EXPIRED
+
+  @@map("upload_attempt_status")
+}
+
+/// ERD §2.8 AttachmentState.
+enum AttachmentState {
+  ACTIVE
+  REMOVED
+  PURGED
+
+  @@map("attachment_state")
+}
+
+// ===== Disputes (B1.8, ERD §2.5, §3.5 items 38-51, §3.7 items 74-79) =====
+// Every FK to User is ON DELETE RESTRICT (ERD §5.1). Every FK to a card-subtree row (Card, DisputeCase,
+// DisputeObjection, DisputeDecision, CardChange, CommentVersion, Attachment) is CASCADE here and
+// DEFERRABLE INITIALLY DEFERRED in raw SQL; optional relations declare onDelete too, so SET NULL never
+// appears. CardChange.decisionId and CardAssignmentChange.duringCaseId are the two columns this task
+// adds to earlier tables.
+// Raw SQL: the partial unique dispute_cases_card_id_open_key, the 14 deferrable FKs and 13 CHECKs
+// (see the migration). MANUAL_OBJECTION on a comment change and evidence of the same card are
+// command rules (ERD §2.5, §5.3), not constraints.
+
+/// ERD §2.5 DisputeCase. At most one OPEN case per card (partial unique in raw SQL, FR-36).
+model DisputeCase {
+  id            String            @id @db.Uuid
+  cardId        String            @map("card_id") @db.Uuid
+  origin        DisputeOrigin
+  status        DisputeCaseStatus
+  handlerUserId String?           @map("handler_user_id") @db.Uuid
+  caseRevision  BigInt            @default(0) @map("case_revision")
+  closedAt      DateTime?         @map("closed_at") @db.Timestamptz
+  createdAt     DateTime          @default(now()) @map("created_at") @db.Timestamptz
+
+  card              Card                   @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  handler           User?                  @relation("DisputeCaseHandler", fields: [handlerUserId], references: [id], onDelete: Restrict)
+  handlerEvents     DisputeHandlerEvent[]
+  objections        DisputeObjection[]
+  decision          DisputeDecision?
+  assignmentChanges CardAssignmentChange[]
+  notifications     Notification[]
+
+  // FK index: the partial unique (status = 'OPEN') cannot serve a cascade over closed cases.
+  @@index([cardId])
+  @@map("dispute_cases")
+}
+
+/// ERD §2.5 DisputeHandlerEvent. Claim, transfer and release history (FR-37).
+model DisputeHandlerEvent {
+  id            String                @id @db.Uuid
+  caseId        String                @map("case_id") @db.Uuid
+  eventType     HandlerEventType      @map("event_type")
+  fromUserId    String?               @map("from_user_id") @db.Uuid
+  toUserId      String?               @map("to_user_id") @db.Uuid
+  actorUserId   String?               @map("actor_user_id") @db.Uuid
+  releaseReason HandlerReleaseReason? @map("release_reason")
+  occurredAt    DateTime              @map("occurred_at") @db.Timestamptz
+  createdAt     DateTime              @default(now()) @map("created_at") @db.Timestamptz
+
+  case      DisputeCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  fromUser  User?       @relation("HandlerEventFrom", fields: [fromUserId], references: [id], onDelete: Restrict)
+  toUser    User?       @relation("HandlerEventTo", fields: [toUserId], references: [id], onDelete: Restrict)
+  actorUser User?       @relation("HandlerEventActor", fields: [actorUserId], references: [id], onDelete: Restrict)
+
+  // FK index (ERD §5.4 rule).
+  @@index([caseId])
+  @@map("dispute_handler_events")
+}
+
+/// ERD §2.5 DisputeObjection. One challenged matter inside a case; rows exist only for accepted objections.
+model DisputeObjection {
+  id                 String          @id @db.Uuid
+  caseId             String          @map("case_id") @db.Uuid
+  kind               ObjectionKind
+  targetChangeId     String          @map("target_change_id") @db.Uuid
+  submittedByUserId  String          @map("submitted_by_user_id") @db.Uuid
+  registeredAt       DateTime        @map("registered_at") @db.Timestamptz
+  reason             String?
+  expectedOutcome    String?         @map("expected_outcome")
+  proposedCommand    Json?           @map("proposed_command")
+  observedContextRef String?         @map("observed_context_ref")
+  status             ObjectionStatus
+  createdAt          DateTime        @default(now()) @map("created_at") @db.Timestamptz
+
+  case         DisputeCase              @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  targetChange CardChange               @relation("ObjectionTarget", fields: [targetChangeId], references: [id], onDelete: Cascade)
+  submittedBy  User                     @relation("ObjectionSubmittedBy", fields: [submittedByUserId], references: [id], onDelete: Restrict)
+  evidence     DisputeEvidence[]
+  outcome      DisputeObjectionOutcome?
+
+  // FK indexes (ERD §5.4 rule).
+  @@index([caseId])
+  @@index([targetChangeId])
+  @@map("dispute_objections")
+}
+
+/// ERD §2.5 DisputeEvidence. Exactly one cited item (CHECK in raw SQL); same-card membership is a command rule.
+model DisputeEvidence {
+  id               String   @id @db.Uuid
+  objectionId      String   @map("objection_id") @db.Uuid
+  commentVersionId String?  @map("comment_version_id") @db.Uuid
+  attachmentId     String?  @map("attachment_id") @db.Uuid
+  cardChangeId     String?  @map("card_change_id") @db.Uuid
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  objection      DisputeObjection @relation(fields: [objectionId], references: [id], onDelete: Cascade)
+  commentVersion CommentVersion?  @relation(fields: [commentVersionId], references: [id], onDelete: Cascade)
+  attachment     Attachment?      @relation(fields: [attachmentId], references: [id], onDelete: Cascade)
+  cardChange     CardChange?      @relation("EvidenceCardChange", fields: [cardChangeId], references: [id], onDelete: Cascade)
+
+  // FK indexes (ERD §5.4 rule).
+  @@index([attachmentId])
+  @@index([cardChangeId])
+  @@index([commentVersionId])
+  @@index([objectionId])
+  @@map("dispute_evidence")
+}
+
+/// ERD §2.5 DisputeDecision. The single final decision that closes a case (FR-30); createdAt is the decision time.
+model DisputeDecision {
+  id                    String   @id @db.Uuid
+  caseId                String   @unique @map("case_id") @db.Uuid
+  decidedByUserId       String   @map("decided_by_user_id") @db.Uuid
+  reason                String
+  confirmedCaseRevision BigInt   @map("confirmed_case_revision")
+  confirmedImpact       Json     @map("confirmed_impact")
+  createdAt             DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  case              DisputeCase               @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  decidedBy         User                      @relation("DecisionDecidedBy", fields: [decidedByUserId], references: [id], onDelete: Restrict)
+  outcomes          DisputeObjectionOutcome[]
+  resolutionChanges CardChange[]              @relation("ChangeDecision")
+  rejectedDeletions CardDeletionRequest[]
+
+  @@map("dispute_decisions")
+}
+
+/// ERD §2.5 DisputeObjectionOutcome. One outcome per objection; resultingChangeId is required unless PRESERVE_SAVED.
+model DisputeObjectionOutcome {
+  objectionId       String           @id @map("objection_id") @db.Uuid
+  decisionId        String           @map("decision_id") @db.Uuid
+  outcome           ObjectionOutcome
+  resultingChangeId String?          @map("resulting_change_id") @db.Uuid
+  createdAt         DateTime         @default(now()) @map("created_at") @db.Timestamptz
+
+  objection       DisputeObjection @relation(fields: [objectionId], references: [id], onDelete: Cascade)
+  decision        DisputeDecision  @relation(fields: [decisionId], references: [id], onDelete: Cascade)
+  resultingChange CardChange?      @relation("OutcomeResultingChange", fields: [resultingChangeId], references: [id], onDelete: Cascade)
+
+  // FK indexes (ERD §5.4 rule).
+  @@index([decisionId])
+  @@index([resultingChangeId])
+  @@map("dispute_objection_outcomes")
+}
+
+/// ERD §2.8 DisputeOrigin.
+enum DisputeOrigin {
+  AUTOMATIC_CONFLICT
+  MANUAL
+
+  @@map("dispute_origin")
+}
+
+/// ERD §2.8 DisputeCaseStatus.
+enum DisputeCaseStatus {
+  OPEN
+  CLOSED
+
+  @@map("dispute_case_status")
+}
+
+/// ERD §2.8 HandlerEventType.
+enum HandlerEventType {
+  CLAIMED
+  TRANSFERRED
+  RELEASED
+
+  @@map("handler_event_type")
+}
+
+/// ERD §2.8 HandlerReleaseReason.
+enum HandlerReleaseReason {
+  HANDLER_LEFT
+  HANDLER_REMOVED
+  HANDLER_DEACTIVATED
+
+  @@map("handler_release_reason")
+}
+
+/// ERD §2.8 ObjectionKind.
+enum ObjectionKind {
+  CONFLICT_PROPOSAL
+  MANUAL_OBJECTION
+
+  @@map("objection_kind")
+}
+
+/// ERD §2.8 ObjectionStatus.
+enum ObjectionStatus {
+  ACCEPTED
+  RESOLVED
+
+  @@map("objection_status")
+}
+
+/// ERD §2.8 ObjectionOutcome. SELECT_PROPOSAL and GRANT_CORRECTION are limited by kind in the command, not here.
+enum ObjectionOutcome {
+  PRESERVE_SAVED
+  SELECT_PROPOSAL
+  GRANT_CORRECTION
+
+  @@map("objection_outcome")
+}
+
+// ===== Deletion, notifications, receipts and jobs (B1.9, ERD §2.6, §2.7, §3.5 items 52-55, §3.6, §3.7) =====
+// Every FK to User and Workspace is ON DELETE RESTRICT (ERD §5.1). CardDeletionRequest and Notification are
+// card-subtree members: their FKs to Card, CardChange, DisputeDecision and DisputeCase are CASCADE here and
+// DEFERRABLE INITIALLY DEFERRED in raw SQL; optional relations declare onDelete too, so SET NULL never
+// appears. OperationReceipt.cardId, OperationReceipt.targetId and CardDeletionRecord.cardId have no FK on
+// purpose (ERD §5.1): the receipt and the record outlive the card, and the purge deletes receipts and jobs by
+// cardId explicitly. Job payloads reference nothing.
+// Raw SQL: the partial unique card_deletion_requests_card_id_active_key, the 6 deferrable FKs and 2 CHECKs
+// (see the migration). This task completes the ERD: after it every entity of ERD §2 exists.
+
+/// ERD §2.6 CardDeletionRequest. At most one active (PENDING or PURGE_AUTHORIZED) request per card (partial unique in raw SQL).
+model CardDeletionRequest {
+  id                   String                @id @db.Uuid
+  cardId               String                @map("card_id") @db.Uuid
+  changeId             String                @unique @map("change_id") @db.Uuid
+  status               DeletionRequestStatus
+  rejectedByDecisionId String?               @map("rejected_by_decision_id") @db.Uuid
+  purgeAuthorizedAt    DateTime?             @map("purge_authorized_at") @db.Timestamptz
+  createdAt            DateTime              @default(now()) @map("created_at") @db.Timestamptz
+
+  card               Card             @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  change             CardChange       @relation("DeletionRequestChange", fields: [changeId], references: [id], onDelete: Cascade)
+  rejectedByDecision DisputeDecision? @relation(fields: [rejectedByDecisionId], references: [id], onDelete: Cascade)
+
+  // FK indexes: the partial unique (active statuses) cannot serve a cascade over rejected requests.
+  @@index([cardId])
+  @@index([rejectedByDecisionId])
+  @@map("card_deletion_requests")
+}
+
+/// ERD §2.6 CardDeletionRecord. The only data that survives permanent deletion; cardId has no FK because the card is gone.
+model CardDeletionRecord {
+  cardId          String   @id @map("card_id") @db.Uuid
+  workspaceId     String   @map("workspace_id") @db.Uuid
+  deletedByUserId String   @map("deleted_by_user_id") @db.Uuid
+  deletedAt       DateTime @map("deleted_at") @db.Timestamptz
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
+  deletedBy User      @relation(fields: [deletedByUserId], references: [id], onDelete: Restrict)
+
+  // ERD §5.4 Q-17: deletion records visible to owners.
+  @@index([workspaceId, deletedAt])
+  @@map("card_deletion_records")
+}
+
+/// ERD §2.7 Notification. References only; one notification per event and recipient (UNIQUE recipient + dedupeKey).
+model Notification {
+  id              String            @id @db.Uuid
+  recipientUserId String            @map("recipient_user_id") @db.Uuid
+  actorUserId     String?           @map("actor_user_id") @db.Uuid
+  eventType       NotificationEvent @map("event_type")
+  cardId          String            @map("card_id") @db.Uuid
+  cardChangeId    String?           @map("card_change_id") @db.Uuid
+  disputeCaseId   String?           @map("dispute_case_id") @db.Uuid
+  dedupeKey       String            @map("dedupe_key")
+  readAt          DateTime?         @map("read_at") @db.Timestamptz
+  createdAt       DateTime          @default(now()) @map("created_at") @db.Timestamptz
+
+  recipient   User         @relation("NotificationRecipient", fields: [recipientUserId], references: [id], onDelete: Restrict)
+  actor       User?        @relation("NotificationActor", fields: [actorUserId], references: [id], onDelete: Restrict)
+  card        Card         @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  cardChange  CardChange?  @relation(fields: [cardChangeId], references: [id], onDelete: Cascade)
+  disputeCase DisputeCase? @relation(fields: [disputeCaseId], references: [id], onDelete: Cascade)
+
+  @@unique([recipientUserId, dedupeKey])
+  // ERD §5.4 Q-09: inbox (cursor). The unread partial index is raw SQL. The other three are FK indexes.
+  @@index([recipientUserId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([cardId])
+  @@index([cardChangeId])
+  @@index([disputeCaseId])
+  @@map("notifications")
+}
+
+/// ERD §2.7 OperationReceipt. id is the client's operationId; cardId and targetId have no FK (ERD §5.1).
+model OperationReceipt {
+  id          String          @id @db.Uuid
+  actorUserId String          @map("actor_user_id") @db.Uuid
+  commandType String          @map("command_type")
+  payloadHash Bytes           @map("payload_hash")
+  targetType  String?         @map("target_type")
+  targetId    String?         @map("target_id") @db.Uuid
+  cardId      String?         @map("card_id") @db.Uuid
+  status      OperationStatus
+  outcomeCode String?         @map("outcome_code")
+  resultRef   Json?           @map("result_ref")
+  createdAt   DateTime        @default(now()) @map("created_at") @db.Timestamptz
+
+  actor User @relation(fields: [actorUserId], references: [id], onDelete: Restrict)
+
+  // ERD §5.4 Q-15: purge and retention cleanup. cardId has no FK; the index is for the explicit purge delete.
+  @@index([cardId])
+  @@index([createdAt])
+  @@map("operation_receipts")
+}
+
+/// ERD §2.7 Job. PostgreSQL-backed durable job; the payload holds identifiers only and has no FK.
+model Job {
+  id              String    @id @db.Uuid
+  type            JobType
+  payload         Json
+  status          JobStatus
+  idempotencyKey  String    @unique @map("idempotency_key")
+  runAfter        DateTime  @map("run_after") @db.Timestamptz
+  attempts        Int       @default(0)
+  maxAttempts     Int       @map("max_attempts")
+  leaseOwner      String?   @map("lease_owner")
+  leaseGeneration BigInt    @default(0) @map("lease_generation")
+  leaseExpiresAt  DateTime? @map("lease_expires_at") @db.Timestamptz
+  lastError       String?   @map("last_error")
+  completedAt     DateTime? @map("completed_at") @db.Timestamptz
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("jobs")
+}
+
+/// ERD §2.8 DeletionRequestStatus. Completion is not a status: the purge deletes the row with the card.
+enum DeletionRequestStatus {
+  PENDING
+  REJECTED
+  PURGE_AUTHORIZED
+
+  @@map("deletion_request_status")
+}
+
+/// ERD §2.8 NotificationEvent.
+enum NotificationEvent {
+  ASSIGNED
+  SUBMITTED_FOR_REVIEW
+  REVISION_REQUESTED
+  APPROVED
+  CARD_INFO_CHANGED
+  CARD_CANCELLED
+  CONFLICT_WARNING
+  CONFLICT_DETECTED
+  MANUAL_DISPUTE_SUBMITTED
+  DISPUTE_RESOLVED
+
+  @@map("notification_event")
+}
+
+/// ERD §2.8 OperationStatus.
+enum OperationStatus {
+  APPLIED
+  REJECTED
+  DISPUTE_RECORDED
+  NOT_APPLIED
+
+  @@map("operation_status")
+}
+
+/// ERD §2.8 JobType.
+enum JobType {
+  SEND_EMAIL
+  VERIFY_CHANGE_ANCHOR
+  FINALIZE_CHANGE_WINDOW
+  CLEAN_RETAINED_FILE
+  CLEAN_UPLOAD_ATTEMPT
+  PURGE_CARD
+  RELEASE_HANDLER
+  CHECK_DELETION_JOURNAL
+
+  @@map("job_type")
+}
+
+/// ERD §2.8 JobStatus.
+enum JobStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  FAILED_RETRYABLE
+  DEAD
+
+  @@map("job_status")
 }
