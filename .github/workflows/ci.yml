@@ -107,8 +107,9 @@ jobs:
           docker compose ps -a
           docker compose logs --no-color --tail 100 postgres minio minio-init
 
-  # Builds the API image for both architectures, one build per platform because a multi-platform
-  # image cannot be loaded into the local daemon. The tag comes from the commit SHA. Nothing is pushed.
+  # Builds the API image and the migrate image for both architectures, one build per platform because
+  # a multi-platform image cannot be loaded into the local daemon. The tags come from the commit SHA.
+  # Nothing is pushed. On arm64 the migrate image also runs against the PostgreSQL of docker-compose.yml.
   image:
     needs: integration
     runs-on: ubuntu-24.04
@@ -167,3 +168,65 @@ jobs:
           console.log('ok', process.arch, process.getuid());
           "
           ${{ matrix.node_arch }}
+
+      # Only the migrate image may hold a Prisma schema engine. Runs as root, so no directory is
+      # skipped for lack of permission.
+      - name: Smoke test, no schema engine
+        run: |
+          found=$(docker run --rm --platform ${{ matrix.platform }} --user root --entrypoint find \
+            workaholyx-api:${{ github.sha }}-${{ matrix.arch }} / -xdev -type f -name 'schema-engine*')
+          if [ -n "$found" ]; then
+            echo "schema engine in the runtime image:"
+            echo "$found"
+            exit 1
+          fi
+          echo "no schema engine"
+
+      # The build fails if the schema engine for this platform is missing or cannot load.
+      - name: Build migrate image
+        run: >
+          docker buildx build
+          --platform ${{ matrix.platform }}
+          --target migrate
+          --load
+          --tag workaholyx-migrate:${{ github.sha }}-${{ matrix.arch }}
+          --file apps/api/Dockerfile
+          .
+
+      # The deployment architecture (EC2 t4g), emulated by QEMU on this runner.
+      - name: Start PostgreSQL
+        if: matrix.arch == 'arm64'
+        run: docker compose up -d --wait postgres
+
+      # The image's default command (prisma migrate deploy) on the empty database, then status and row
+      # count. The URL is built from the password the container holds and passed by name, so no
+      # connection string appears in the log; psql uses the container's local socket.
+      - name: Migrate an empty database
+        if: matrix.arch == 'arm64'
+        run: |
+          password=$(docker compose exec -T postgres printenv POSTGRES_PASSWORD)
+          export DATABASE_URL="postgresql://workaholyx:${password}@postgres:5432/workaholyx"
+          migrate() {
+            docker run --rm --platform linux/arm64 --network workaholyx_default -e DATABASE_URL \
+              workaholyx-migrate:${{ github.sha }}-arm64 "$@"
+          }
+          start=$SECONDS
+          migrate
+          echo "migrate deploy took $((SECONDS - start)) s"
+          status=$(migrate node node_modules/prisma/build/index.js migrate status 2>&1) || {
+            echo "$status"
+            exit 1
+          }
+          echo "$status"
+          grep -qF 'Database schema is up to date!' <<<"$status"
+          expected=$(find apps/api/prisma/migrations -mindepth 1 -maxdepth 1 -type d | wc -l)
+          counts=$(docker compose exec -T postgres psql -U workaholyx -d workaholyx -tA -c \
+            "SELECT count(*), count(*) FILTER (WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL) FROM _prisma_migrations")
+          echo "_prisma_migrations rows, then rows finished and not rolled back: $counts; migration folders: $expected"
+          test "$counts" = "$expected|$expected"
+
+      - name: PostgreSQL logs
+        if: failure() && matrix.arch == 'arm64'
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail 100 postgres

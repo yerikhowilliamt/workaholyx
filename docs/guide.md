@@ -207,7 +207,7 @@ When a migration adds or changes an object, update the manifest from the ERD in 
 
 Prisma 7 does not load `.env` itself. `apps/api/prisma.config.ts` loads the root `.env` (variables already in the environment win), and `DATABASE_URL` is read there so that `prisma generate` works without a database.
 
-The runtime image carries no Prisma schema engine and is not meant to run `migrate`; migrations run from a checkout or a dedicated step. Integration tests need no separate migrate step: the Jest global setup migrates a template database once per run.
+The runtime image carries no Prisma schema engine and cannot run `migrate`. A deployed environment applies migrations with the migrate image (section 11), its one migration executor; locally, `pnpm --filter @workaholyx/api migrate` runs from a checkout. Integration tests need no separate migrate step: the Jest global setup migrates a template database once per run.
 
 **Source:** `apps/api/prisma/migrations/README.md`, `apps/api/prisma.config.ts`, `apps/api/prisma/schema.prisma`, `apps/api/test/integration/schema/erd-manifest.ts`, `erd.md` §1.1, §5.1, §5.2, §5.4.
 
@@ -393,7 +393,7 @@ test -n "$(find /tmp/workaholyx-worker-ready -mmin -0.5)"
 | --- | --- |
 | `checks` | `pnpm install --frozen-lockfile`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, then unit tests: `pnpm --filter @workaholyx/contracts test` and `pnpm --filter @workaholyx/api test --selectProjects unit` |
 | `integration` | `docker compose up -d --wait postgres minio`, `docker compose run --rm --no-deps minio-init`, then `pnpm --filter @workaholyx/api test --selectProjects integration e2e` with the `DATABASE_URL` and `S3_*` variables set at job level |
-| `image` | Builds the image for `linux/amd64` and `linux/arm64` (one build per platform), then a smoke test |
+| `image` | For `linux/amd64` and `linux/arm64` (one build per platform): builds the runtime image, runs a smoke test and fails if it contains a `schema-engine*` file, then builds the migrate image. On arm64 it also starts PostgreSQL with `docker compose up -d --wait postgres`, runs the migrate image on the empty database, and checks `prisma migrate status` and the `_prisma_migrations` row count against the migration folders |
 
 CI starts PostgreSQL and MinIO from `docker-compose.yml`, so images and settings are defined once. A change that passes locally with `pnpm lint`, `pnpm format:check`, `pnpm typecheck` and `pnpm test` should pass CI.
 
@@ -410,11 +410,32 @@ docker buildx build --platform linux/arm64 -f apps/api/Dockerfile -t workaholyx-
 | API (default) | `node dist/main.js` | `GET /health/ready` |
 | Worker | `node dist/worker.js` | `test -n "$(find /tmp/workaholyx-worker-ready -mmin -0.5)"` (shell form; file modified less than 30 s ago, §10) |
 
-- CI tags images `workaholyx-api:<40-character commit SHA>-<amd64|arm64>`. There is no mutable `latest`, and nothing is pushed.
+- A build without `--target` builds the last stage, `runtime`, which must stay last in the Dockerfile.
+- CI tags images `workaholyx-api:<40-character commit SHA>-<amd64|arm64>` and `workaholyx-migrate:<40-character commit SHA>-<amd64|arm64>`. There is no mutable `latest`, and nothing is pushed.
 - The image has no `HEALTHCHECK`, because one image serves two processes; the run definition supplies it. It has no `curl`; the API check can use `node -e` with `fetch`.
 - The base is the official Node image matching `.nvmrc`, pinned by digest. The process runs as the non-root user `node`.
 - The runtime stage skips install scripts, so it holds no Prisma schema engine and cannot run `migrate`. The query compiler is WASM inside `@prisma/client`, so the app needs no engine at runtime.
 - `.dockerignore` keeps environment files, repository metadata, documentation, tests and generated output out of the build context. No secret or `.env` belongs in an image; the container reads its configuration from the environment.
+
+### The migrate image
+
+The `migrate` target is the one migration executor of a deployed environment (`system-design.md` §6.1). Build it from the repository root:
+
+```sh
+docker buildx build --target migrate --platform linux/arm64 -f apps/api/Dockerfile -t workaholyx-migrate:<tag> .
+```
+
+- It holds the same production dependencies as the runtime image, the Prisma CLI they resolve, the schema engine for its target platform, `prisma.config.ts`, `prisma/schema.prisma` and `prisma/migrations`. It has no `dist`, no `.env` and no tests.
+- It runs as `node` in `apps/api`. The default command is `prisma migrate deploy` (`node node_modules/prisma/build/index.js migrate deploy`), against `DATABASE_URL` from the environment. It is a one-shot container: it applies the pending migrations and exits.
+- The engine is downloaded at build time by the `@prisma/engines` install script for the target platform, with checksum verification. That script does not fail on a failed download, so the build checks the engine itself: exactly one engine, every shared library found, and the engine and the CLI report their versions. The build therefore needs the network to Prisma's binary host; the container does not.
+- `CHECKPOINT_DISABLE=1` turns off Prisma's update check, which would otherwise send the CLI version, OS and command to Prisma.
+
+```sh
+docker run --rm -e DATABASE_URL workaholyx-migrate:<tag>
+docker run --rm -e DATABASE_URL workaholyx-migrate:<tag> node node_modules/prisma/build/index.js migrate status
+```
+
+`-e DATABASE_URL` without a value passes the variable from your shell, so the connection string does not appear in the command line. The container must reach PostgreSQL by name: attach it to the database's Docker network, for example `--network workaholyx_default` and the host `postgres:5432` for the local Compose stack.
 
 **Source:** `.github/workflows/ci.yml`, `apps/api/Dockerfile`, `.dockerignore`, `system-design.md` §6.1.
 
