@@ -163,6 +163,7 @@ The API and the worker validate the environment at startup with the same schema.
 | `S3_FORCE_PATH_STYLE` | No | `false` | `true` for MinIO |
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | No | | Local MinIO credentials. Set both or neither. Deployed environments use role credentials and set neither. |
 | `PORT` | No | `3000` | API listen port (1 to 65535) |
+| `TRUSTED_PROXY_ADDRESSES` | No | empty | Comma-separated exact IP addresses (IPv4 or IPv6; no CIDR range, hostname or zone ID) of the reverse proxies whose `X-Request-Id` the API adopts ([section 9](#request-id)). Spaces around entries are ignored. IPv6 is stored in the form Node reports a peer in (`0:0:0:0:0:0:0:1` becomes `::1`), and `::ffff:10.0.0.1` as `10.0.0.1`. An empty entry or a repeated address is invalid. Empty trusts no proxy. The worker validates it but does not use it. |
 
 `.env.example` also lists the variables read only by `docker-compose.yml` (`POSTGRES_*`, `MINIO_*`, `MAILPIT_*`) and `NODE_ENV`. Compose has defaults for its own variables, equal to `.env.example`.
 
@@ -336,7 +337,7 @@ Redaction works on **field names**. It cannot remove a protected value that is c
 
 ### Request ID
 
-Every request gets an ID (UUIDv7), returned in `X-Request-Id` and added as `requestId` to every log line written during that request, including lines from code that never sees the request object. An incoming `X-Request-Id` is adopted only from an explicitly trusted peer; today the trusted list is empty, so a fresh ID is always generated. Each request also writes one completion line: `event: http.request`, with method, matched route template, status, outcome, duration and request ID, and never the URL, query, headers or body.
+Every request gets an ID (UUIDv7), returned in `X-Request-Id` and added as `requestId` to every log line written during that request, including lines from code that never sees the request object. An incoming `X-Request-Id` is adopted only when the TCP peer's address is listed in `TRUSTED_PROXY_ADDRESSES` ([section 4](#environment-variables-per-deployment)) and the value is 8 to 64 characters of `A-Z`, `a-z`, `0-9`, `.`, `_` or `-`; otherwise a fresh ID is generated. The list is empty by default and in local development, so there every request gets a fresh ID. Each request also writes one completion line: `event: http.request`, with method, matched route template, status, outcome, duration and request ID, and never the URL, query, headers or body.
 
 The completion line is written at `info`, except for a health probe that answered below 500. A probe is `GET` or `HEAD` whose route template is `/health/live` or `/health/ready`: a query string does not change the template, and another method is not a probe. Its line is written at `debug`, so polling healthchecks do not fill the log at the `info` level. A probe answering 5xx, or one the client aborted before it was answered (`outcome: ABORTED`), stays at `info`. Probes still get an ID and the `X-Request-Id` header.
 
