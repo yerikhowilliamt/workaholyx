@@ -338,6 +338,8 @@ Redaction works on **field names**. It cannot remove a protected value that is c
 
 Every request gets an ID (UUIDv7), returned in `X-Request-Id` and added as `requestId` to every log line written during that request, including lines from code that never sees the request object. An incoming `X-Request-Id` is adopted only from an explicitly trusted peer; today the trusted list is empty, so a fresh ID is always generated. Each request also writes one completion line: `event: http.request`, with method, matched route template, status, outcome, duration and request ID, and never the URL, query, headers or body.
 
+The completion line is written at `info`, except for a health probe that answered below 500. A probe is `GET` or `HEAD` whose route template is `/health/live` or `/health/ready`: a query string does not change the template, and another method is not a probe. Its line is written at `debug`, so polling healthchecks do not fill the log at the `info` level. A probe answering 5xx, or one the client aborted before it was answered (`outcome: ABORTED`), stays at `info`. Probes still get an ID and the `X-Request-Id` header.
+
 **Source:** `apps/api/src/common/logging/redaction.ts`, `logger.module.ts`, `apps/api/src/common/middleware/request-id.middleware.ts`, `system-design.md` §7.1 and §7.4.
 
 ## 10. Health and readiness
