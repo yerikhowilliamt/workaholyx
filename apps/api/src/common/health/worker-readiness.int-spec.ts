@@ -15,7 +15,7 @@ import { ApiLogger, createJsonLogger, WORKER_SERVICE } from '../logging/logger.m
 import { quoteName, withAdmin } from '../../../test/integration/global-setup';
 import { connectTestDatabase, workerKey } from '../../../test/integration/database';
 import { WorkerModule } from '../../worker.module';
-import { HealthService, type ReadinessReport } from './health.service';
+import { HealthService, type ReadinessReport, type ReadinessStatus } from './health.service';
 import {
   DEFAULT_WORKER_READINESS_OPTIONS,
   WORKER_READINESS_OPTIONS,
@@ -30,6 +30,16 @@ const FAKE_S3_SECRET = 'fake-s3-secret-readiness-test';
 
 /** Long enough that the timer never fires inside a test that does not drive it. */
 const IDLE_INTERVAL_MS = 60_000;
+
+/**
+ * A stale modification time: a fixed whole second (2000-01-01T00:00:00Z), so it reads back
+ * exactly and no clock is involved. A refresh must move the time past it.
+ */
+const BACKDATED_S = 946_684_800;
+const BACKDATED_MS = BACKDATED_S * 1000;
+
+/** The Docker healthcheck's limit: the file must have been modified less than this ago. */
+const HEALTHCHECK_MAX_AGE_MS = 30_000;
 
 /** Text that must never reach a log line. */
 let leakTerms: string[] = [];
@@ -159,6 +169,26 @@ async function fileState(target: string = filePath): Promise<string> {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'absent';
     throw error;
   }
+}
+
+/** The file's modification time, read from disk (fake timers do not change it). */
+async function modifiedAt(target: string = filePath): Promise<number> {
+  return (await fsp.stat(target)).mtimeMs;
+}
+
+/** Makes the file look as if the worker had stopped refreshing it. */
+async function backdate(target: string = filePath): Promise<void> {
+  await fsp.utimes(target, BACKDATED_S, BACKDATED_S);
+  expect(await modifiedAt(target)).toBe(BACKDATED_MS);
+}
+
+/** Backdates the file, runs one check and reads the modification time it left. */
+async function checkAfterBackdating(
+  readiness: WorkerReadiness,
+): Promise<{ status: ReadinessStatus; modifiedMs: number }> {
+  await backdate();
+  const status = await readiness.check();
+  return { status, modifiedMs: await modifiedAt() };
 }
 
 function logged(transcript: readonly string[], event: string): Record<string, unknown>[] {
@@ -379,6 +409,84 @@ describe('with real PostgreSQL and S3', () => {
   });
 });
 
+describe('the heartbeat, with real PostgreSQL and S3', () => {
+  /** Two checks in a row, each against a file made to look stale, must each refresh it. */
+  async function expectTwoRefreshes(
+    readiness: WorkerReadiness,
+    expected: ReadinessStatus,
+  ): Promise<void> {
+    const results = [await checkAfterBackdating(readiness), await checkAfterBackdating(readiness)];
+    for (const { status, modifiedMs } of results) {
+      expect(status).toBe(expected);
+      expect(modifiedMs).toBeGreaterThan(BACKDATED_MS);
+      // What the healthcheck tests.
+      expect(Date.now() - modifiedMs).toBeLessThan(HEALTHCHECK_MAX_AGE_MS);
+    }
+    expect(await fileState()).toBe('ready\n');
+  }
+
+  it('refreshes the modification time on every check while ready', async () => {
+    running = await start();
+    const { readiness, transcript } = current();
+
+    await expectTwoRefreshes(readiness, 'ready');
+    // Nothing is left beside the file, and a refresh logs nothing.
+    expect(await fsp.readdir(directory)).toEqual(['worker-ready']);
+    expect(logged(transcript, 'worker.readiness_error')).toEqual([]);
+  });
+
+  it('refreshes the modification time on every check while degraded', async () => {
+    const port = await closedPort();
+    running = await start({ storageEndpoint: `http://127.0.0.1:${String(port)}` });
+    const { readiness, transcript } = current();
+
+    await expectTwoRefreshes(readiness, 'degraded');
+    expect(await fsp.readdir(directory)).toEqual(['worker-ready']);
+    expect(logged(transcript, 'worker.readiness_error')).toEqual([]);
+  });
+
+  it('writes the file again, without an error line, when it was deleted from outside', async () => {
+    running = await start();
+    const { readiness, transcript } = current();
+    const write = jest.spyOn(fsp, 'writeFile');
+    const rename = jest.spyOn(fsp, 'rename');
+    await fsp.rm(filePath);
+
+    expect(await readiness.check()).toBe('ready');
+    expect(await fileState()).toBe('ready\n');
+    // Written in full, next to the target and renamed into place.
+    expect(write).toHaveBeenCalledTimes(1);
+    const temporary = write.mock.calls[0]?.[0];
+    expect(temporary).not.toBe(filePath);
+    expect(rename).toHaveBeenCalledWith(temporary, filePath);
+    expect(await fsp.readdir(directory)).toEqual(['worker-ready']);
+    expect(logged(transcript, 'worker.readiness_error')).toEqual([]);
+
+    // From then on it is refreshed again.
+    const { modifiedMs } = await checkAfterBackdating(readiness);
+    expect(modifiedMs).toBeGreaterThan(BACKDATED_MS);
+  });
+
+  it('logs one write error per check while the file can be neither refreshed nor written', async () => {
+    running = await start();
+    const { readiness, transcript } = current();
+    // Without its directory the refresh fails, and so does the write that replaces it.
+    await fsp.rm(directory, { recursive: true });
+
+    expect(await readiness.check()).toBe('ready');
+    expect(await readiness.check()).toBe('ready');
+    expect(logged(transcript, 'worker.readiness_error')).toEqual([
+      expect.objectContaining({ level: 50, service: 'workaholyx-worker', operation: 'write' }),
+      expect.objectContaining({ level: 50, service: 'workaholyx-worker', operation: 'write' }),
+    ]);
+
+    await fsp.mkdir(directory);
+    expect(await readiness.check()).toBe('ready');
+    expect(await fileState()).toBe('ready\n');
+    expect(logged(transcript, 'worker.readiness_error')).toHaveLength(2);
+  });
+});
+
 describe('scheduling', () => {
   const INTERVAL_MS = 1000;
   const READY: ReadinessReport = {
@@ -515,5 +623,40 @@ describe('scheduling', () => {
     await started;
     expect(await fileState()).toBe('ready\n');
     await worker.onModuleDestroy();
+  });
+
+  it('refreshes the file at every interval, while ready and while degraded', async () => {
+    const DEGRADED: ReadinessReport = {
+      status: 'degraded',
+      checks: { database: { status: 'up' }, storage: { status: 'down', reason: 'UNAVAILABLE' } },
+    };
+    const readiness = jest
+      .fn<Promise<ReadinessReport>, []>()
+      .mockResolvedValueOnce(READY)
+      .mockResolvedValueOnce(READY)
+      .mockResolvedValueOnce(DEGRADED)
+      .mockResolvedValueOnce(DEGRADED);
+    const worker = stubbed(readiness);
+    await worker.onApplicationBootstrap();
+    expect(await fileState()).toBe('ready\n');
+
+    // Date is faked here, so the test reads time only from the file system: it backdates the
+    // file to a fixed past second and expects the timer-driven check to move it forward.
+    const rounds = [
+      { checks: 2, status: 'ready' },
+      { checks: 3, status: 'degraded' },
+      { checks: 4, status: 'degraded' },
+    ] as const;
+    for (const { checks, status } of rounds) {
+      await backdate();
+      await jest.advanceTimersByTimeAsync(INTERVAL_MS);
+      expect(readiness).toHaveBeenCalledTimes(checks);
+      expect(worker.current()).toBe(status);
+      expect(await modifiedAt()).toBeGreaterThan(BACKDATED_MS);
+      expect(await fileState()).toBe('ready\n');
+    }
+
+    await worker.onModuleDestroy();
+    expect(await fileState()).toBe('absent');
   });
 });

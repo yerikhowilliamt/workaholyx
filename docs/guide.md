@@ -368,13 +368,18 @@ Both are unauthenticated infrastructure probes, outside the envelope, with `Cach
 
 ### Worker readiness file
 
-The worker has no HTTP layer, so it reports readiness through a file that a Docker healthcheck reads:
+The worker has no HTTP layer, so it reports readiness through a file that a Docker healthcheck reads. The check passes while the file exists and was modified less than 30 s ago:
 
 ```text
-test -f /tmp/workaholyx-worker-ready
+test -n "$(find /tmp/workaholyx-worker-ready -mmin -0.5)"
 ```
 
-The file exists while the worker is `ready` or `degraded` and is removed when PostgreSQL is down, at startup (so a stale file from a crash never counts) and at shutdown. It is rewritten atomically (temporary file, then rename). The worker checks at startup and then every 5000 ms. It writes one `worker.readiness_changed` log line whenever the status changes. The container's `/tmp` must be writable; with a read-only root filesystem, mount a tmpfs there. Two workers on one host share the path, so run one per container.
+- It needs a shell (Docker `CMD-SHELL`) and GNU `find`, which the image has. `find` alone is not enough: for a stale file it prints nothing but still exits 0.
+- The file exists while the worker is `ready` or `degraded` and is removed when PostgreSQL is down, at startup (so a stale file from a crash never counts) and at shutdown.
+- The worker checks at startup and then 5000 ms after the previous check finished; a check takes at most about 2 s. Every check that finds the worker `ready` or `degraded` refreshes the file's modification time, so a worker whose event loop is stuck fails the healthcheck although the file is still there. 30 s allows about four missed refreshes. It is a deployment value, not a configured value of `system-design.md` §6.2.
+- When the file is missing, the worker writes it atomically (temporary file, then rename); otherwise it only moves the modification time forward. If the refresh fails, for example because the file was deleted, the same check writes the file again. A failed write logs one `worker.readiness_error` line per check and is retried on the next one.
+- The worker writes one `worker.readiness_changed` log line whenever the status changes.
+- The container's `/tmp` must be writable; with a read-only root filesystem, mount a tmpfs there. Two workers on one host share the path, so run one per container.
 
 **Source:** `apps/api/src/common/health/`, `system-design.md` §8.2.
 
@@ -403,7 +408,7 @@ docker buildx build --platform linux/arm64 -f apps/api/Dockerfile -t workaholyx-
 | Process | Command | Healthcheck |
 | --- | --- | --- |
 | API (default) | `node dist/main.js` | `GET /health/ready` |
-| Worker | `node dist/worker.js` | `test -f /tmp/workaholyx-worker-ready` |
+| Worker | `node dist/worker.js` | `test -n "$(find /tmp/workaholyx-worker-ready -mmin -0.5)"` (shell form; file modified less than 30 s ago, §10) |
 
 - CI tags images `workaholyx-api:<40-character commit SHA>-<amd64|arm64>`. There is no mutable `latest`, and nothing is pushed.
 - The image has no `HEALTHCHECK`, because one image serves two processes; the run definition supplies it. It has no `curl`; the API check can use `node -e` with `fetch`.
