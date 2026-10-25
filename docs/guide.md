@@ -387,13 +387,14 @@ test -n "$(find /tmp/workaholyx-worker-ready -mmin -0.5)"
 
 ### CI
 
-`.github/workflows/ci.yml` runs on every push and pull request, with `contents: read` and no secret. Credentials in it are the same fake development values as `.env.example`. Actions are pinned by commit SHA. Jobs, in order:
+`.github/workflows/ci.yml` runs on every push and pull request, and when started by hand (`workflow_dispatch`). It uses no stored secret: credentials in it are the same fake development values as `.env.example`, and the run's automatic `GITHUB_TOKEN` has `contents: read` in every job except `publish`, which also gets `packages: write`. Actions are pinned by commit SHA. Jobs, in order:
 
 | Job | Runs |
 | --- | --- |
 | `checks` | `pnpm install --frozen-lockfile`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, then unit tests: `pnpm --filter @workaholyx/contracts test` and `pnpm --filter @workaholyx/api test --selectProjects unit` |
 | `integration` | `docker compose up -d --wait postgres minio`, `docker compose run --rm --no-deps minio-init`, then `pnpm --filter @workaholyx/api test --selectProjects integration e2e` with the `DATABASE_URL` and `S3_*` variables set at job level |
 | `image` | For `linux/amd64` and `linux/arm64` (one build per platform): builds the runtime image, runs a smoke test and fails if it contains a `schema-engine*` file, then builds the migrate image. On arm64 it also starts PostgreSQL with `docker compose up -d --wait postgres`, runs the migrate image on the empty database, and checks `prisma migrate status` and the `_prisma_migrations` row count against the migration folders |
+| `publish` | Only for a push to `main` or a manual run started on `main`; skipped for every other branch, pull request and manual run. After `image` passed on both architectures: logs in to `ghcr.io` with `GITHUB_TOKEN`, rebuilds the runtime and migrate images for `linux/arm64`, pushes them under the full commit SHA, reads both back and prints their digests and compressed sizes, then logs out (see "Published images") |
 
 CI starts PostgreSQL and MinIO from `docker-compose.yml`, so images and settings are defined once. A change that passes locally with `pnpm lint`, `pnpm format:check`, `pnpm typecheck` and `pnpm test` should pass CI.
 
@@ -411,7 +412,7 @@ docker buildx build --platform linux/arm64 -f apps/api/Dockerfile -t workaholyx-
 | Worker | `node dist/worker.js` | `test -n "$(find /tmp/workaholyx-worker-ready -mmin -0.5)"` (shell form; file modified less than 30 s ago, §10) |
 
 - A build without `--target` builds the last stage, `runtime`, which must stay last in the Dockerfile.
-- CI tags images `workaholyx-api:<40-character commit SHA>-<amd64|arm64>` and `workaholyx-migrate:<40-character commit SHA>-<amd64|arm64>`. There is no mutable `latest`, and nothing is pushed.
+- The `image` job tags its images `workaholyx-api:<40-character commit SHA>-<amd64|arm64>` and `workaholyx-migrate:<40-character commit SHA>-<amd64|arm64>` and pushes nothing. Only the `publish` job pushes (see "Published images"). There is no mutable `latest`.
 - The image has no `HEALTHCHECK`, because one image serves two processes; the run definition supplies it. It has no `curl`; the API check can use `node -e` with `fetch`.
 - The base is the official Node image matching `.nvmrc`, pinned by digest. The process runs as the non-root user `node`.
 - The runtime stage skips install scripts, so it holds no Prisma schema engine and cannot run `migrate`. The query compiler is WASM inside `@prisma/client`, so the app needs no engine at runtime.
@@ -436,6 +437,23 @@ docker run --rm -e DATABASE_URL workaholyx-migrate:<tag> node node_modules/prism
 ```
 
 `-e DATABASE_URL` without a value passes the variable from your shell, so the connection string does not appear in the command line. The container must reach PostgreSQL by name: attach it to the database's Docker network, for example `--network workaholyx_default` and the host `postgres:5432` for the local Compose stack.
+
+### Published images
+
+The `publish` job is the only way an image reaches the registry. A release is a `main` commit whose CI run is green, so the job runs only for a push to `main` and for a manual run started on `main` (Actions tab, workflow `CI`, "Run workflow"); everywhere else it is skipped.
+
+| Target | Published as |
+| --- | --- |
+| `runtime` (API and worker) | `ghcr.io/yerikhowilliamt/workaholyx-api:<40-character commit SHA>` |
+| `migrate` (migration executor) | `ghcr.io/yerikhowilliamt/workaholyx-migrate:<40-character commit SHA>` |
+
+- Only `linux/arm64` is published, the architecture of the EC2 host. The tag is the full commit SHA and nothing else: no `latest`, no branch or version tag.
+- Provenance and SBOM attestations are off, so each tag points at one image manifest, not an index. Its digest, which the job prints, is the one a deployment pins. The compressed size the job prints is the config plus the layers: what the registry stores and what a first pull downloads.
+- The job rebuilds the images from the same commit, base image digest and lockfile as the images the `image` job tested. They are not byte-identical, because build timestamps differ. Re-running the job for the same commit pushes a new digest under the same tag, so a deployment records the digest it pulled.
+- The labels `org.opencontainers.image.source` (this repository's URL) and `org.opencontainers.image.revision` (the commit SHA) are set at build time, so `docker inspect` shows the commit an image was built from.
+- A package first pushed by a workflow with `GITHUB_TOKEN` is linked to this repository and private like it. Never push these names from a workstation: a package created outside the workflow is not linked, and the workflow's `GITHUB_TOKEN` can then no longer push to it.
+- Pulling needs `docker login ghcr.io` with a token that has the `read:packages` scope.
+- Creating a package, changing a package's settings (visibility, access) and deleting a package or a version need the project owner's approval.
 
 **Source:** `.github/workflows/ci.yml`, `apps/api/Dockerfile`, `.dockerignore`, `system-design.md` §6.1.
 
