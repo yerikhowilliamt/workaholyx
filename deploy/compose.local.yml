@@ -1,0 +1,81 @@
+# Local smoke test override, used only by smoke-test.sh, never on the host:
+#   docker compose -p workaholyx-ec2-smoke -f compose.yml -f compose.local.yml --env-file <smoke env> ...
+# Locally built images, SITE_ADDRESS=localhost (Caddy's internal CA), and MinIO with the bucket in
+# place of S3. compose.yml is interpolated first, so the smoke env still sets every variable it needs.
+name: workaholyx-ec2-smoke
+
+x-local-s3: &local-s3
+  S3_ENDPOINT: http://minio:9000
+  S3_FORCE_PATH_STYLE: "true"
+  S3_ACCESS_KEY_ID: smoke-minio-user
+  S3_SECRET_ACCESS_KEY: smoke-minio-password-not-secret
+
+services:
+  caddy:
+    environment:
+      SITE_ADDRESS: localhost
+
+  api:
+    image: workaholyx-api:smoke
+    environment: *local-s3
+    networks:
+      - s3
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+
+  worker:
+    image: workaholyx-api:smoke
+    environment: *local-s3
+    networks:
+      - s3
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+
+  migrate:
+    image: workaholyx-migrate:smoke
+
+  minio:
+    # Same pinned image as the development stack.
+    image: cgr.dev/chainguard/minio@sha256:4cf4831a2bbcf13ddca09c1cbcc9faff716dd3c4247e0babc32864b8ee8e0034
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: smoke-minio-user
+      MINIO_ROOT_PASSWORD: smoke-minio-password-not-secret
+    volumes:
+      - minio-data:/data
+    networks:
+      - s3
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          'MC_HOST_local="http://$${MINIO_ROOT_USER}:$${MINIO_ROOT_PASSWORD}@localhost:9000" mc ready local',
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    mem_limit: 256m
+
+  minio-init:
+    image: cgr.dev/chainguard/minio@sha256:4cf4831a2bbcf13ddca09c1cbcc9faff716dd3c4247e0babc32864b8ee8e0034
+    entrypoint: ["/bin/sh", "-c"]
+    command: ['mc mb --ignore-existing "local/$${S3_BUCKET_ATTACHMENTS}"']
+    environment:
+      MC_HOST_local: http://smoke-minio-user:smoke-minio-password-not-secret@minio:9000
+      S3_BUCKET_ATTACHMENTS: ${S3_BUCKET_ATTACHMENTS:?see app.env.example}
+    networks:
+      - s3
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+
+networks:
+  s3:
+    internal: true
+
+volumes:
+  minio-data:

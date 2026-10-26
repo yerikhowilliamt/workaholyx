@@ -1,0 +1,33 @@
+# Public entry point. Only GET and HEAD /health/live reach the API; every other request gets an
+# empty 404 from Caddy, /health/ready included (it queries PostgreSQL and S3, so it stays private).
+# Left at Caddy's defaults: TLS settings, the HTTP-to-HTTPS redirect (308), the ACME issuers (no
+# account email), the admin API on 127.0.0.1:2019 inside the container, no access log. Not enabled:
+# HSTS (no browser surface yet), rate limiting (the only public route calls no dependency), CORS.
+{
+	# The smoke test reads the local CA's root from /data instead of installing it.
+	skip_install_trust
+	servers {
+		# No HTTP/3: only TCP 80 and 443 are published.
+		protocols h1 h2
+	}
+}
+
+{$SITE_ADDRESS} {
+	@live {
+		method GET HEAD
+		# Exact and case-sensitive: the path matcher would also pass /HEALTH/LIVE and any path that
+		# cleans to /health/live (/health//live, /cards/..%2fhealth%2flive) on to the API unchanged.
+		expression {http.request.uri.path} == "/health/live"
+	}
+	handle @live {
+		# The API only ever sees the canonical path (a percent-encoded letter still matches above).
+		rewrite * /health/live
+		reverse_proxy api:3000 {
+			# Replaces any client-sent ID. The API adopts it because it trusts Caddy's address.
+			header_up X-Request-Id {http.request.uuid}
+		}
+	}
+	handle {
+		respond 404
+	}
+}
