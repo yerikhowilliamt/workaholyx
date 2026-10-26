@@ -25,7 +25,7 @@ Workaholyx is a real-time Kanban app. The backend is a NestJS API and worker on 
 
 You need Node.js, Docker (with Compose) and network access to the npm registry. Node and pnpm versions are pinned in files, so do not install other versions.
 
-1. **Node.** Use the version in `.nvmrc` (24.21.0). `package.json` `engines` accepts `>=24.21.0 <25`.
+1. **Node.** Use the version in `.nvmrc` (24.22.1). `package.json` `engines` accepts `>=24.21.0 <25`.
 2. **pnpm.** The version is pinned by `packageManager` in the root `package.json` (11.21.0). Enable it with `corepack enable`; do not install pnpm globally and do not use npm or yarn.
 3. **Install.** From the repository root:
 

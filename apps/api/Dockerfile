@@ -19,9 +19,9 @@
 # engine for its target platform, prisma.config.ts, the schema and the migrations. It runs
 # `prisma migrate deploy` as `node` against DATABASE_URL and has no other entrypoint.
 #
-# Node matches .nvmrc; the digest pins the multi-architecture index of node:24.21.0-trixie-slim.
+# Node matches .nvmrc; the digest pins the multi-architecture index of node:24.22.1-trixie-slim.
 
-ARG NODE_IMAGE=node:24.21.0-trixie-slim@sha256:173f125896c3b47ddf056734c7ea789d04595a6a08769a8f78e0df642781fb66
+ARG NODE_IMAGE=node:24.22.1-trixie-slim@sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1bea
 
 # Build stage: compiles TypeScript and generates the Prisma client. The output does not depend on
 # the CPU architecture, so it runs on the build platform and is shared by every target platform.
