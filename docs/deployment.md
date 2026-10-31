@@ -1,6 +1,6 @@
 # Deployment
 
-**Status:** the environment described here does not exist yet. Section 1 is the target. Section 2 is the cost estimate, approved by the project owner on 2026-10-19. That approval does not approve creating any AWS resource, buying the domain or changing the account: each of those is approved by name before it is done. The runbook (console steps, host bootstrap, deploy, rollback, verification) is added before provisioning.
+**Status:** the environment described here does not exist yet. Section 1 is the target. Section 2 is the cost estimate, approved by the project owner on 2026-10-19. Section 3 is the runbook that creates, deploys and verifies it. Neither the estimate nor the runbook approves creating any AWS resource, buying the domain, changing the account or running a command on the host: each of those is approved by name before it is done.
 
 **Design baseline:** [System Design](system-design.md) §3, §6.1, §7 and §8.2; [ADR-0008](adrs/0008-single-host-docker-compose-ec2-then-lightsail.md).
 
@@ -152,3 +152,291 @@ The Lightsail target after the EC2 period is USD 12 per month for the Small-2GB 
 | Lightsail bundles | [Lightsail bundles](https://docs.aws.amazon.com/lightsail/latest/userguide/amazon-lightsail-bundles.html); [Lightsail instance FAQ](https://docs.aws.amazon.com/lightsail/latest/userguide/amazon-lightsail-faq-instances.html) (no architecture stated); third-party: [VPSBenchmarks, Lightsail CPUs](https://www.vpsbenchmarks.com/hosters/amazon_lightsail/cpus) | undated |
 | External monitors | [UptimeRobot pricing](https://uptimerobot.com/pricing/); [Better Stack pricing](https://betterstack.com/pricing) | undated |
 | Domain `.com` at Porkbun, USD 11.08 registration and renewal | [Porkbun domain pricing](https://porkbun.com/products/domains), looked up 2026-10-19 | undated |
+
+## 3. Runbook
+
+The operator runs every step: in the AWS Console, on the Porkbun, GitHub and UptimeRobot pages, on their own machine, and on the host through Session Manager. Each step is marked:
+
+- **[read-only]** opens a page or runs a command that changes nothing.
+- **[state-changing]** creates, changes or deletes something, or spends money. Each one needs the project owner's approval of that resource or command by name before it is done.
+
+Click only the controls a step names. A console link can change the account at once: an "Upgrade" link once moved this account to the paid plan with no confirmation step.
+
+Conventions:
+
+- Region `ap-southeast-1` for every regional resource. Check the region selector before each step.
+- Tags `project=workaholyx` and `environment=ec2` on every resource that takes tags (§1.4). Names start with `workaholyx-ec2-`.
+- `<account-id>`, `<instance-id>`, `<domain>`, `<site address>`, `<bucket>` and `<sha>` are placeholders. `<sha>` is always the full 40-character commit SHA.
+- A secret value goes only into its Parameter Store value field. Never paste one into a document, ticket, chat or log, and never paste the output of `docker inspect` without `--format` or of `docker compose config` without `--quiet`: both print the database password.
+
+### 3.1 Provision the resources
+
+Do the steps in this order. Record each resource ID and setting as it is created.
+
+1. **[read-only] Credit.** Billing and Cost Management, Credits: note the remaining credit and its expiry with the release notes, never in this repository.
+2. **[state-changing] Domain.** Porkbun: register `<domain>` (`.com`, one year, §2.3), WHOIS privacy on, DNS at Porkbun. Auto-renew is the project owner's choice.
+3. **[state-changing] VPC.** VPC console, Your VPCs, Create VPC:
+   - Resources to create: VPC only. Name `workaholyx-ec2-vpc`.
+   - IPv4 CIDR `10.0.0.0/16`. It must not overlap `10.250.0.0/24`, the `edge` network of `deploy/compose.yml`.
+   - No IPv6 CIDR block. Tenancy: Default. DNS resolution: enabled (the default).
+4. **[state-changing] Subnet.** Subnets, Create subnet: VPC `workaholyx-ec2-vpc`, name `workaholyx-ec2-public-a`, Availability Zone `ap-southeast-1a`, IPv4 CIDR `10.0.1.0/24`. In its subnet settings, "Auto-assign public IPv4 address" stays off: the Elastic IP is the host's only public address.
+5. **[state-changing] Internet gateway.** Internet gateways, Create: name `workaholyx-ec2-igw`. Then Attach to VPC: `workaholyx-ec2-vpc`.
+6. **[state-changing] Route table.** Route tables, Create: name `workaholyx-ec2-public`, VPC `workaholyx-ec2-vpc`. Routes: add `0.0.0.0/0` to the internet gateway `workaholyx-ec2-igw`. Subnet associations: `workaholyx-ec2-public-a`. No NAT gateway.
+7. **[state-changing] Security group.** Security groups, Create: name `workaholyx-ec2-web`, description `HTTP and HTTPS from anywhere`, VPC `workaholyx-ec2-vpc`.
+   - Inbound: HTTP, TCP 80, `0.0.0.0/0`; HTTPS, TCP 443, `0.0.0.0/0`. No other inbound rule: no 22, 3000, 5432 or 9000.
+   - Outbound: the default rule, all traffic to `0.0.0.0/0` (image pulls, Parameter Store, S3, Session Manager, certificate issuance, package installs).
+8. **[state-changing] Attachments bucket.** S3, Create bucket:
+   - General purpose, region `ap-southeast-1`, name `<bucket>`, for example `workaholyx-ec2-attachments-<account-id>`.
+   - Object Ownership: ACLs disabled (Bucket owner enforced). Block all public access: on, all four settings.
+   - Bucket Versioning: Disable. Default encryption: SSE-S3.
+   - No bucket policy, no lifecycle rule, no Object Lock.
+9. **[state-changing] Instance role.** IAM, Roles, Create role:
+   - Trusted entity type: AWS service, use case EC2. The console writes the trust policy below and creates an instance profile with the role's name.
+   - Permissions: the AWS managed policy `AmazonSSMManagedInstanceCore`, and no other managed policy. Name `workaholyx-ec2-host`.
+   - Then on the role: Add permissions, Create inline policy, JSON. Paste the policy below with `<account-id>` and `<bucket>` filled in, and name it `workaholyx-ec2-host`.
+
+   Trust policy:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Principal": { "Service": "ec2.amazonaws.com" },
+         "Action": "sts:AssumeRole"
+       }
+     ]
+   }
+   ```
+
+   Inline policy:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Sid": "ReadDeployParameters",
+         "Effect": "Allow",
+         "Action": ["ssm:GetParameter", "ssm:GetParameters"],
+         "Resource": "arn:aws:ssm:ap-southeast-1:<account-id>:parameter/workaholyx/ec2/*"
+       },
+       {
+         "Sid": "DecryptParametersThroughSsm",
+         "Effect": "Allow",
+         "Action": "kms:Decrypt",
+         "Resource": "arn:aws:kms:ap-southeast-1:<account-id>:key/*",
+         "Condition": {
+           "StringEquals": { "kms:ViaService": "ssm.ap-southeast-1.amazonaws.com" }
+         }
+       },
+       {
+         "Sid": "CheckAttachmentsBucket",
+         "Effect": "Allow",
+         "Action": "s3:ListBucket",
+         "Resource": "arn:aws:s3:::<bucket>"
+       }
+     ]
+   }
+   ```
+
+   - `AmazonSSMManagedInstanceCore` already allows `ssm:GetParameter` and `ssm:GetParameters` on every parameter in the account. The scoped statement records the intent; the real limit is that the account holds no parameter outside `/workaholyx/ec2/`, so check the Parameter Store list before adding one.
+   - The key policy of the AWS managed key `aws/ssm` already lets the account's principals decrypt through Parameter Store. The statement keeps that grant explicit and limited to Parameter Store.
+   - `s3:ListBucket` is what the readiness check's `HeadBucket` needs. Attachments extend the policy when they are built.
+   - Every container on the host can use this role (hop limit 2, step 12). That is accepted only while the role holds these permissions.
+10. **[state-changing] Registry token.** GitHub, Settings, Developer settings, Personal access tokens, Tokens (classic), Generate new token (classic): note `workaholyx-ec2 image pull`, expiration Custom `2027-03-31`, scope `read:packages` only. GitHub Packages accepts only classic tokens. It is shown once: paste it straight into the parameter of step 11 and keep no other copy.
+11. **[state-changing] Parameters.** Systems Manager, Parameter Store, Create parameter, one per row. Tier Standard. For a SecureString: KMS key source "My current account", key `alias/aws/ssm`.
+
+    | Name | Type | Value |
+    | --- | --- | --- |
+    | `/workaholyx/ec2/database-password` | SecureString | The output of `openssl rand -hex 32` on the operator's machine: 64 letters and digits. `deploy.sh` refuses anything but letters and digits (at least 32), because the password goes into `DATABASE_URL` unencoded. Change it only with §3.6 |
+    | `/workaholyx/ec2/ghcr-token` | SecureString | The token of step 10 |
+    | `/workaholyx/ec2/site-address` | String | The public host name, lowercase, for example `api.<domain>` |
+    | `/workaholyx/ec2/attachments-bucket` | String | `<bucket>` from step 8 |
+
+12. **[state-changing] Instance.** EC2, Instances, Launch instances:
+    - Name `workaholyx-ec2-host`. Tags on Instances, Volumes and Network interfaces.
+    - AMI: Amazon Linux 2023 AMI, architecture 64-bit (Arm). Instance type `t4g.small`.
+    - Key pair: Proceed without a key pair.
+    - Network settings: VPC `workaholyx-ec2-vpc`, subnet `workaholyx-ec2-public-a`, Auto-assign public IP: Disable. Firewall: select the existing security group `workaholyx-ec2-web`.
+    - Storage: one volume, 20 GiB, gp3, 3000 IOPS and 125 MiB/s (the baseline included in the price). Encrypted: Yes, KMS key `aws/ebs`. Delete on termination: Yes.
+    - Advanced details: IAM instance profile `workaholyx-ec2-host`. Credit specification: Standard. Metadata accessible: Enabled. Metadata version: V2 only (token required). Metadata response hop limit: 2, so the API and worker containers reach the role's credentials. Allow tags in metadata: Disable. User data: empty.
+13. **[state-changing] Elastic IP.** EC2, Elastic IPs, Allocate: Amazon's pool of IPv4 addresses, network border group `ap-southeast-1`. Then Associate with the instance `workaholyx-ec2-host`. The address costs the same whether or not it is associated (§2.2 row 2).
+14. **[state-changing] DNS record.** Porkbun, `<domain>`, DNS: type `A`, host the first label of `<site address>` (for example `api`), answer the Elastic IP, TTL 600. Then **[read-only]** on the operator's machine, repeat until it prints only the Elastic IP: `dig +short <site address>`. `deploy.sh` makes the same check before Caddy requests its certificate.
+15. **[state-changing] Alert topic.** SNS, Topics, Create topic: Standard, name `workaholyx-ec2-alerts`. Create subscription: protocol Email, endpoint the operator's address. Open the confirmation email and confirm; the subscription shows Confirmed.
+16. **[state-changing] Status-check alarm.** CloudWatch, Alarms, Create alarm, metric EC2, Per-Instance Metrics, `<instance-id>`, `StatusCheckFailed_System`:
+    - Statistic Maximum, period 1 minute, Greater/Equal `1`, 2 out of 2 datapoints, missing data treated as missing.
+    - In alarm: notify `workaholyx-ec2-alerts`, and the EC2 action "Recover this instance".
+    - Name `workaholyx-ec2-system-status`.
+17. **[state-changing] Budget.** Billing and Cost Management, Budgets, Create budget, Customize (advanced), Cost budget:
+    - Name `workaholyx-ec2-monthly`. Period Monthly, recurring, budgeting method Fixed. Amount USD 27.78 (IDR 500,000 at the planning rate, §1.3). Scope: all AWS services.
+    - Advanced options: aggregate by unblended costs. Credits and Refunds unchecked, so the budget counts cost before credit. While credit lasts, a budget after credit stays near zero and never alerts.
+    - Alerts: actual cost above 100 % and forecasted cost above 100 %, both by email to the operator. No budget action: an alert notifies, it does not stop spending.
+
+Then run the checks of §3.7 "After provisioning".
+
+### 3.2 Prepare the host
+
+1. **[read-only]** Open a session: Systems Manager, Session Manager, Start session, `workaholyx-ec2-host`. If the instance is not listed, its role or its outbound route is wrong; never open port 22 instead. Run `sudo -i`: every host command in this runbook runs as root.
+2. **[state-changing]** Copy and extract the deploy files of the first release (§3.3, up to the extraction).
+3. **[state-changing]** `bash /tmp/workaholyx-release/deploy/bootstrap-host.sh`. It installs Docker from the Amazon Linux repository and Docker Compose v5.6.1 (checked against its SHA-256), makes `json-file` rotation (10 MB, 3 files) the daemon default and creates `/srv/workaholyx` (root only). It ends with the Engine version (25 or later), the Compose version and `Host ready for deploy.sh.` Running it again changes nothing.
+4. **[state-changing]** Finish §3.3 (install the files into `/srv/workaholyx`).
+
+### 3.3 Copy the deploy files of a release
+
+The host has no checkout of this private repository, and its token can only pull images. The operator copies the `deploy/` files of the release through the session.
+
+**[read-only]** On the operator's machine, in a checkout that has the commit:
+
+```sh
+git archive --format=tar <sha> deploy/compose.yml deploy/Caddyfile deploy/deploy.sh deploy/bootstrap-host.sh | gzip -n >workaholyx-deploy.tgz
+shasum -a 256 workaholyx-deploy.tgz
+openssl base64 <workaholyx-deploy.tgz
+```
+
+`openssl base64` wraps its output at 64 characters, short enough for the terminal.
+
+**[state-changing]** In the session, as root:
+
+```sh
+base64 -d >/tmp/workaholyx-deploy.tgz <<'END'
+<paste the base64 text>
+END
+sha256sum /tmp/workaholyx-deploy.tgz
+```
+
+The two checksums must be equal; otherwise paste again. Then:
+
+```sh
+dnf install -y -q tar gzip
+rm -rf /tmp/workaholyx-release && mkdir /tmp/workaholyx-release
+tar -xzf /tmp/workaholyx-deploy.tgz -C /tmp/workaholyx-release
+install -m 0600 /tmp/workaholyx-release/deploy/compose.yml /tmp/workaholyx-release/deploy/Caddyfile /srv/workaholyx/
+install -m 0700 /tmp/workaholyx-release/deploy/deploy.sh /srv/workaholyx/
+rm -rf /tmp/workaholyx-release /tmp/workaholyx-deploy.tgz
+```
+
+### 3.4 Deploy a release
+
+**[read-only] Before:** the release is a `main` commit whose CI run is green, and its `publish` job printed both digests. Note them. The files of §3.3 are those of the same commit.
+
+1. **[read-only]** `/srv/workaholyx/deploy.sh --dry-run <sha>` prints every step without running it.
+2. **[state-changing]** `/srv/workaholyx/deploy.sh <sha>`. It reads the parameters with the instance role, checks that `<site address>` resolves only to this host, logs in to the registry with the token on stdin, pulls both images by their SHA tag and logs out. It renders `/srv/workaholyx/app.env` (mode `0600`, never printed) with the digests it pulled, starts PostgreSQL and runs `migrate`. If `migrate` fails it stops, and Caddy, the API and the worker keep running the previous release. Otherwise it starts `caddy`, `api` and `worker`, waits until they are healthy, prints the services and appends `<UTC time> <sha> <api digest> <migrate digest>` to `/srv/workaholyx/releases.log`.
+3. **[read-only]** Compare the two digests it printed with the `publish` job's. If they differ, that job ran again for the commit and pushed new images under the same tag: stop and find out which run built them.
+4. **[read-only]** Run §3.7 "After every release".
+5. **First release only, [state-changing]:**
+   - UptimeRobot, Add New Monitor: type Keyword, URL `https://<site address>/health/live`, keyword `"status":"up"`, alert when the keyword does not exist, interval 5 minutes, alert contact the operator's email.
+   - SNS, Topics, `workaholyx-ec2-alerts`, Publish message, subject `test`: the email arrives.
+
+If `deploy.sh` stops, it prints the reason and records nothing in `releases.log`. The step it stopped in decides what comes next:
+
+- Before step 8 ("Start caddy, api and worker"): Caddy, the API and the worker still run the previous release, but `app.env` may already hold the new one. Fix the cause and run it again, or run it with the previous release's SHA to put `app.env` back.
+- In step 8 or later: the new release runs, and its migrations are applied. An earlier release's `migrate` accepts the newer schema without an error, so never run an earlier SHA from here without §3.5: roll back only if its step 1 prints nothing, otherwise fix forward.
+
+### 3.5 Roll back
+
+Migrations only move forward, and there is no restore before backups are built. A rollback deploys an earlier release with the same migrations.
+
+1. **[read-only]** On the operator's machine: `git diff --name-only <earlier-sha> <running-sha> -- apps/api/prisma/migrations`.
+2. Empty output: **[state-changing]** copy the files of `<earlier-sha>` (§3.3) and run `deploy.sh <earlier-sha>`. `releases.log` lists the digests each release ran with; if the digests pulled now differ, the tag was republished: stop.
+3. Any output: no rollback. Fix forward with a new release.
+
+The first release has nothing to roll back to.
+
+### 3.6 Secrets: rotation and recovery
+
+The parameters live outside the host, so a new host deploys with them unchanged. Migrate, the API and the worker share one database role, `workaholyx`, the superuser the PostgreSQL image creates. That is accepted while the database holds test data only; a separate role for the app is required before real data.
+
+**Database password, [state-changing]:**
+
+1. In the session, as root: run `/srv/workaholyx/deploy.sh <running-sha>` and see it finish. Its DNS check, registry login and pull come before it renders `app.env`; this run proves they work now, so that step 3 does not stop after PostgreSQL already has the new password.
+2. Parameter Store, `/workaholyx/ec2/database-password`, Edit: a new value from `openssl rand -hex 32`.
+3. In the session, as root. The new value goes from the parameter to PostgreSQL through stdin and is never typed or printed:
+
+   ```sh
+   cd /srv/workaholyx
+   new=$(aws ssm get-parameter --region ap-southeast-1 --with-decryption --name /workaholyx/ec2/database-password --query Parameter.Value --output text)
+   printf "ALTER ROLE workaholyx PASSWORD '%s';\n" "$new" | docker compose --env-file app.env exec -T postgres psql -v ON_ERROR_STOP=1 -U workaholyx -d workaholyx
+   unset new
+   ./deploy.sh <running-sha>
+   ```
+
+   `deploy.sh` renders `app.env` with the new value and recreates the containers whose settings changed. The data volume is kept. If it still stops before it renders `app.env`, the API and the worker keep the old password and their new database connections fail: fix the cause and run it again.
+
+**Registry token, [state-changing]:** generate a new classic token with the settings of §3.1 step 10, edit `/workaholyx/ec2/ghcr-token`, run `deploy.sh <running-sha>` to prove that it pulls, then delete the old token on GitHub. Do this before the token expires on 2027-03-31; GitHub emails a reminder.
+
+**Recovery:**
+
+- Lost host: launch a new instance (§3.1 step 12), move the Elastic IP to it (step 13), then §3.2 and §3.4. The database starts empty: test data only, and no backups before they are built.
+- Lost or wrong parameter: create it again. For the database password, also set it in PostgreSQL (step 3 above).
+
+### 3.7 Verification checklist
+
+Show each item with the console field or the command output, redacted.
+
+**After provisioning:**
+
+| Check | Where |
+| --- | --- |
+| Instance: IMDSv2 required, hop limit 2, credit specification `standard`, root volume gp3 and encrypted, no key pair | EC2, the instance: Details and Storage |
+| Security group: inbound 80 and 443 only | The security group's inbound rules |
+| Role: `AmazonSSMManagedInstanceCore` and the inline policy, nothing else | IAM, the role's Permissions |
+| Bucket: Block Public Access on, all four settings | S3, the bucket's Permissions |
+| The four parameters exist (names only) | Parameter Store list |
+| Budget and alarm exist; the SNS subscription is Confirmed | Budgets; CloudWatch alarms; SNS subscriptions |
+| `<site address>` resolves to the Elastic IP | `dig +short <site address>` |
+| A session opens; Docker and Compose run | `docker version`, `docker compose version` in the session |
+
+**After every release.** From the operator's machine:
+
+```sh
+curl -sS https://<site address>/health/live                                        # 200 {"status":"up"}; the certificate is verified (no -k)
+curl -sS -o /dev/null -w '%{http_code}\n' https://<site address>/health/ready       # 404
+curl -sS -o /dev/null -w '%{http_code}\n' https://<site address>/                   # 404
+curl -sS -o /dev/null -w '%{http_code}\n' https://<site address>/unknown            # 404
+curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' http://<site address>/health/live   # 308 to https://
+curl -sS -D - -o /dev/null -H 'X-Request-Id: client-supplied-id-0001' https://<site address>/health/live | grep -i '^x-request-id'
+                                                                                    # a UUIDv4 from Caddy, not the client's value
+for port in 22 3000 5432 9000; do nc -vz -w 5 <site address> $port; done            # each one refused or timed out
+```
+
+In the session, as root, in `/srv/workaholyx`:
+
+```sh
+docker compose --env-file app.env ps                                                # caddy, api, worker, postgres healthy
+docker compose --env-file app.env --profile migrate run --rm -T --no-deps migrate node node_modules/prisma/build/index.js migrate status
+                                                                                    # Database schema is up to date
+curl -sS http://127.0.0.1:3000/health/ready                                         # 200 {"status":"ready","database":"up","storage":"up"}: the role and s3:ListBucket work
+curl -sS -D - -o /dev/null http://127.0.0.1:3000/health/live | grep -i '^x-request-id'   # a UUIDv7: the API's own ID without Caddy
+docker compose --env-file app.env logs --since 15m api | grep -c '"route":"/health/'     # 0: successful probes write no info line
+stat -c '%a %U' app.env                                                             # 600 root
+tail -n 1 releases.log
+```
+
+The `/health/ready` check can also run from the operator's machine through a port forward: `aws ssm start-session --target <instance-id> --document-name AWS-StartPortForwardingSession --parameters portNumber=3000,localPortNumber=3000`, then `curl -sS http://127.0.0.1:3000/health/ready`.
+
+**Durability and shutdown, [state-changing]:**
+
+```sh
+docker compose --env-file app.env exec -T postgres psql -U workaholyx -d workaholyx -tAc 'SELECT count(*) FROM _prisma_migrations'
+reboot
+# in a new session after a few minutes: every service healthy again, the same count
+time docker compose --env-file app.env stop api worker                              # well under the 30 s grace period
+docker inspect --format '{{.Name}} {{.State.ExitCode}} {{.State.OOMKilled}}' $(docker compose --env-file app.env ps -aq api worker)   # exit 0, not OOM-killed
+docker compose --env-file app.env up -d --wait api worker
+```
+
+**Measured, [read-only]:** `free -m`, `docker stats --no-stream` against the memory limits in `compose.yml`, `df -h /`, `docker image ls`, and the remaining credit one day after the release.
+
+### 3.8 Release after a phase close
+
+1. **[read-only]** The phase is closed and its commits are on `main` (merging is the project owner's decision). The release commit's CI run is green and `publish` passed. Note the SHA, both digests and their sizes.
+2. **[read-only]** List the migrations the release applies: `git diff --name-only <running-sha> <sha> -- apps/api/prisma/migrations`. Once applied, §3.5 cannot go back past them.
+3. **[state-changing]** §3.3, then §3.4 with the release SHA.
+4. **[read-only]** §3.7 "After every release". Record the SHA, the digests, the results and the remaining credit with the phase's release notes.
+5. **[read-only]** Every month, check the remaining credit. Below USD 20, or on 2027-02-10 if that comes first, the environment moves to Lightsail (§3.9).
+
+### 3.9 Removal
+
+The EC2 resources are removed after the environment has moved to Lightsail and the restore there is verified (§1, System Design §7.2, ADR-0008). That move has its own runbook, and each deletion is approved by name. Until then nothing in this section's scope is deleted. A stopped instance still pays for its volume and its Elastic IP.

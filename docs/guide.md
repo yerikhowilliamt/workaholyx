@@ -84,7 +84,8 @@ apps/api/                 NestJS 12: one codebase, two entrypoints
   test/                   integration and e2e tests, and test support code
   Dockerfile              API and worker image
 packages/contracts/       Zod schemas and inferred types shared with the future frontend
-docs/                     approved design documents and this guide
+deploy/                   production stack, its local smoke test and the host scripts (section 11)
+docs/                     approved design documents, the deployment runbook and this guide
 .github/workflows/        CI
 ```
 
@@ -455,7 +456,22 @@ The `publish` job is the only way an image reaches the registry. A release is a 
 - Pulling needs `docker login ghcr.io` with a token that has the `read:packages` scope.
 - Creating a package, changing a package's settings (visibility, access) and deleting a package or a version need the project owner's approval.
 
-**Source:** `.github/workflows/ci.yml`, `apps/api/Dockerfile`, `.dockerignore`, `system-design.md` §6.1.
+### Deploying a release
+
+The first deployed environment is one EC2 host. Its runbook is [`deployment.md`](deployment.md) §3: provisioning, host preparation, deploy, rollback, secret rotation and the verification checklist. A release is a `main` commit whose CI run is green, `publish` included; the operator copies that commit's `deploy/` files to the host and runs `deploy.sh` with its SHA.
+
+| File in `deploy/` | Purpose |
+| --- | --- |
+| `compose.yml` | The production stack (project `workaholyx-ec2`): Caddy, API, worker, PostgreSQL and the one-shot `migrate`. The app images are pinned by commit SHA and digest |
+| `Caddyfile` | The public surface: only `GET` and `HEAD /health/live` reach the API, everything else gets 404 |
+| `app.env.example` | The variables `compose.yml` reads, with fake values. On the host `deploy.sh` renders `app.env`; a real one is never committed |
+| `bootstrap-host.sh` | Prepares a new Amazon Linux 2023 arm64 host: Docker, the Compose plugin checked against its SHA-256, log rotation, the root-only `/srv/workaholyx` |
+| `deploy.sh <full SHA>` | Deploys a published release: reads Parameter Store, pulls both images and pins their digests in `app.env`, starts PostgreSQL, runs `migrate` and stops if it fails, then starts Caddy, API and worker and appends the release to `releases.log`. `--dry-run` prints the steps without running them and works anywhere |
+| `compose.local.yml`, `smoke-test.sh` | The local smoke test of the production stack: `deploy/smoke-test.sh` builds both images, starts the stack as project `workaholyx-ec2-smoke` and checks routing, published ports, health, request IDs, a graceful stop and database durability. It binds ports 80, 443 and `127.0.0.1:3000` while it runs and removes its project, volumes included, when it exits |
+
+Only the operator runs `bootstrap-host.sh` and `deploy.sh`, on the host, and each run against the environment needs the project owner's approval.
+
+**Source:** `.github/workflows/ci.yml`, `apps/api/Dockerfile`, `.dockerignore`, `deploy/`, `deployment.md`, `system-design.md` §6.1.
 
 ## 12. Adding a module
 
