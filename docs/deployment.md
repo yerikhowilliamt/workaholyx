@@ -178,7 +178,8 @@ Do the steps in this order. Record each resource ID and setting as it is created
 3. **[state-changing] VPC.** VPC console, Your VPCs, Create VPC:
    - Resources to create: VPC only. Name `workaholyx-ec2-vpc`.
    - IPv4 CIDR `10.0.0.0/16`. It must not overlap `10.250.0.0/24`, the `edge` network of `deploy/compose.yml`.
-   - No IPv6 CIDR block. Tenancy: Default. DNS resolution: enabled (the default).
+   - No IPv6 CIDR block. Tenancy: Default. VPC encryption control: None (Monitor and Enforce mode are charged and not part of this environment). DNS resolution: enabled (the default).
+   - Creating the VPC also creates its main route table, its network ACL and its default security group, untagged. Add the two tags to each of them (Tags, Manage tags); they need no `Name`.
 4. **[state-changing] Subnet.** Subnets, Create subnet: VPC `workaholyx-ec2-vpc`, name `workaholyx-ec2-public-a`, Availability Zone `ap-southeast-1a`, IPv4 CIDR `10.0.1.0/24`. In its subnet settings, "Auto-assign public IPv4 address" stays off: the Elastic IP is the host's only public address.
 5. **[state-changing] Internet gateway.** Internet gateways, Create: name `workaholyx-ec2-igw`. Then Attach to VPC: `workaholyx-ec2-vpc`.
 6. **[state-changing] Route table.** Route tables, Create: name `workaholyx-ec2-public`, VPC `workaholyx-ec2-vpc`. Routes: add `0.0.0.0/0` to the internet gateway `workaholyx-ec2-igw`. Subnet associations: `workaholyx-ec2-public-a`. No NAT gateway.
@@ -186,7 +187,7 @@ Do the steps in this order. Record each resource ID and setting as it is created
    - Inbound: HTTP, TCP 80, `0.0.0.0/0`; HTTPS, TCP 443, `0.0.0.0/0`. No other inbound rule: no 22, 3000, 5432 or 9000.
    - Outbound: the default rule, all traffic to `0.0.0.0/0` (image pulls, Parameter Store, S3, Session Manager, certificate issuance, package installs).
 8. **[state-changing] Attachments bucket.** S3, Create bucket:
-   - General purpose, region `ap-southeast-1`, name `<bucket>`, for example `workaholyx-ec2-attachments-<account-id>`.
+   - General purpose, bucket namespace Global (the default; the policy and `deploy.sh` expect a global bucket name), region `ap-southeast-1`, name `<bucket>`, for example `workaholyx-ec2-attachments-<account-id>`.
    - Object Ownership: ACLs disabled (Bucket owner enforced). Block all public access: on, all four settings.
    - Bucket Versioning: Disable. Default encryption: SSE-S3.
    - No bucket policy, no lifecycle rule, no Object Lock.
