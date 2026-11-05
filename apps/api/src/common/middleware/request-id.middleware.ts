@@ -10,6 +10,10 @@ export const REQUEST_ID_HEADER = 'X-Request-Id';
 // Duplicate headers reach Node joined by a comma, which this pattern rejects.
 const ACCEPTED_ID = /^[A-Za-z0-9._-]{8,64}$/;
 
+// Route templates of the health probes. The API sets no global prefix, so these are the
+// templates the health controller declares.
+const PROBE_ROUTES: ReadonlySet<string> = new Set(['/health/live', '/health/ready']);
+
 export interface RequestIdOptions {
   /**
    * Exact IP addresses of proxies whose incoming request ID is trusted, compared with the
@@ -57,6 +61,23 @@ function routeTemplate(req: IncomingMessage): string | null {
   return typeof path === 'string' ? path : null;
 }
 
+/**
+ * A health probe (GET or HEAD on a probe route template) that answered below 500 is logged at
+ * debug, so polling healthchecks do not fill the info log. A probe answering 5xx, failing or
+ * aborted by the client stays at info, like every other request.
+ */
+function completionLevel(
+  req: IncomingMessage,
+  res: ServerResponse,
+  error?: Error,
+): 'debug' | 'info' {
+  const route = routeTemplate(req);
+  const probe =
+    (req.method === 'GET' || req.method === 'HEAD') && route !== null && PROBE_ROUTES.has(route);
+  const answered = error === undefined && res.writableFinished && res.statusCode < 500;
+  return probe && answered ? 'debug' : 'info';
+}
+
 function completionMessage(req: IncomingMessage, res: ServerResponse): string {
   return res.writableFinished ? 'HTTP request completed' : 'HTTP request aborted';
 }
@@ -96,6 +117,7 @@ export function createRequestIdMiddleware(
     wrapSerializers: false,
     serializers: { req: () => undefined },
     customAttributeKeys: { reqId: 'requestId' },
+    customLogLevel: completionLevel,
     customSuccessMessage: completionMessage,
     customErrorMessage: completionMessage,
     customSuccessObject: (req, res, logged: { responseTime: number }) =>

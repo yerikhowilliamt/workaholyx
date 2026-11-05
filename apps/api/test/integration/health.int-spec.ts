@@ -1,9 +1,9 @@
 // Health probes against real PostgreSQL (the integration harness) and the Compose MinIO.
 // Failures are injected without stopping Compose: a database that refuses connections while
 // the app runs, a closed port, and a TCP server that accepts a connection and never answers.
-import { createServer, type Server as NetServer, type Socket } from 'node:net';
-import type { Server } from 'node:http';
-import type { INestApplication } from '@nestjs/common';
+import { type AddressInfo, createServer, type Server as NetServer, type Socket } from 'node:net';
+import { request as httpRequest, type Server } from 'node:http';
+import { Controller, type INestApplication, Post, type Type } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { errorEnvelopeSchema, successEnvelopeSchema } from '@workaholyx/contracts';
 import request, { type Response } from 'supertest';
@@ -29,6 +29,20 @@ const FAKE_S3_SECRET = 'fake-s3-secret-health-test';
 
 /** Short deadlines, only for the scenarios that wait for one to pass. */
 const SHORT_TIMEOUTS: HealthCheckTimeouts = { databaseMs: 300, storageMs: 300 };
+
+const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+type LogLine = Record<string, unknown>;
+
+// Only the probe logging test registers this: another method on a probe route template, which
+// is not a probe. Production has no such route.
+@Controller('health')
+class ProbeRoutePostController {
+  @Post('live')
+  live() {
+    return { result: 'posted' };
+  }
+}
 
 const checkSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('up') }),
@@ -125,12 +139,22 @@ interface StartOptions {
   /** A storage endpoint (default: the Compose MinIO). Fake credentials go with it. */
   readonly storageEndpoint?: string;
   readonly timeouts?: HealthCheckTimeouts;
+  /** The capture logger's level (default: the production level, info). */
+  readonly logLevel?: 'debug';
+  /** Test-only controllers added next to AppModule's own. */
+  readonly controllers?: Type[];
 }
 
 interface Running {
   readonly app: INestApplication<Server>;
   readonly server: Server;
   readonly transcript: string[];
+  /**
+   * Waits until `done` holds for the completion lines logged so far, then returns them. It is
+   * re-checked on every log write: the line is written as the response ends, which may be
+   * after the client already has the response.
+   */
+  completions(done: (lines: readonly LogLine[]) => boolean): Promise<LogLine[]>;
   stop(): Promise<void>;
 }
 
@@ -142,13 +166,16 @@ const silent: Silent[] = [];
 /** The real AppModule, with the real probes and a real logger writing to a capture. */
 async function start(options: StartOptions = {}): Promise<Running> {
   const transcript: string[] = [];
-  const logger = new ApiLogger(
-    createJsonLogger({
-      write: (line: string) => {
-        transcript.push(line);
-      },
-    }),
-  );
+  let wake: (() => void) | undefined;
+  const output = createJsonLogger({
+    write: (line: string) => {
+      transcript.push(line);
+      wake?.();
+    },
+  });
+  // Child loggers take their level when created, so set it before the middleware exists.
+  if (options.logLevel !== undefined) output.level = options.logLevel;
+  const logger = new ApiLogger(output);
   const storage =
     options.storageEndpoint === undefined
       ? {}
@@ -165,7 +192,10 @@ async function start(options: StartOptions = {}): Promise<Running> {
     }),
     CONFIGURED_VALUES,
   );
-  const builder = Test.createTestingModule({ imports: [AppModule] })
+  const builder = Test.createTestingModule({
+    imports: [AppModule],
+    controllers: options.controllers ?? [],
+  })
     .overrideProvider(AppConfig)
     .useValue(config)
     .overrideProvider(ApiLogger)
@@ -183,6 +213,15 @@ async function start(options: StartOptions = {}): Promise<Running> {
     app,
     server: app.getHttpServer(),
     transcript,
+    completions: async (done) => {
+      while (!done(logged(transcript, 'http.request'))) {
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+      }
+      wake = undefined;
+      return logged(transcript, 'http.request');
+    },
     stop: async () => {
       // Hung connections end first, or closing the database pool would wait for them.
       await Promise.all(silent.splice(0).map((entry) => entry.close()));
@@ -227,6 +266,55 @@ async function live(): Promise<void> {
   const response = await probe('/health/live');
   expect(response.status).toBe(200);
   expect(liveSchema.parse(response.body)).toEqual({ status: 'up' });
+}
+
+interface Sent {
+  readonly method: 'GET' | 'HEAD' | 'POST';
+  readonly path: string;
+  readonly status: number;
+  readonly requestId: string;
+}
+
+/** Any request, probe or not. Every response must carry a generated request ID. */
+async function call(method: Sent['method'], path: string): Promise<Sent> {
+  const agent = request(current().server);
+  const response =
+    method === 'GET'
+      ? await agent.get(path)
+      : method === 'HEAD'
+        ? await agent.head(path)
+        : await agent.post(path);
+  const requestId: unknown = response.headers['x-request-id'];
+  expect(requestId).toEqual(expect.stringMatching(UUID_V7));
+  return { method, path, status: response.status, requestId: requestId as string };
+}
+
+/** The completion line exactly as the request ID middleware writes it for a finished response. */
+function completionLine(
+  sent: Sent,
+  level: number,
+  route: string | null,
+  outcome: 'OK' | 'CLIENT_ERROR' | 'SERVER_ERROR',
+): LogLine {
+  return {
+    level,
+    time: expect.any(String) as unknown,
+    service: 'workaholyx-api',
+    pid: process.pid,
+    event: 'http.request',
+    requestId: sent.requestId,
+    method: sent.method,
+    route,
+    status: sent.status,
+    outcome,
+    durationMs: expect.any(Number) as unknown,
+    msg: 'HTTP request completed',
+  };
+}
+
+/** True once a completion line exists for every one of these requests. */
+function loggedFor(sent: readonly Sent[]): (lines: readonly LogLine[]) => boolean {
+  return (lines) => sent.every((one) => lines.some((line) => line.requestId === one.requestId));
 }
 
 function logged(transcript: readonly string[], event: string): Record<string, unknown>[] {
@@ -476,5 +564,102 @@ describe('GET /health/live and /health/ready', () => {
       expect(result.report.checks.storage).toEqual({ status: 'down', reason: 'TIMEOUT' });
     }
     expect(storage.connections()).toBe(1);
+  });
+});
+
+describe('completion lines of health probes', () => {
+  it('writes no info line for GET and HEAD probes answering 200, and still returns the request ID', async () => {
+    running = await start({ controllers: [ProbeRoutePostController] });
+
+    const probes = [
+      await call('GET', '/health/live'),
+      await call('HEAD', '/health/live'),
+      await call('GET', '/health/ready'),
+      await call('HEAD', '/health/ready'),
+      // Matching is on the route template, which a query string does not change.
+      await call('GET', '/health/live?check=1'),
+    ];
+    for (const sent of probes) expect(sent.status).toBe(200);
+    // Not probes, sent last: once their lines exist, a probe line would already be written.
+    // Another method on a probe route template, and a probe path inside a query string.
+    const posted = await call('POST', '/health/live');
+    const queried = await call('GET', '/health?next=/health/live');
+    const lines = await current().completions(loggedFor([posted, queried]));
+
+    expect([posted.status, queried.status]).toEqual([201, 404]);
+    expect(lines).toEqual([
+      completionLine(posted, 30, '/health/live', 'OK'),
+      completionLine(queried, 30, null, 'CLIENT_ERROR'),
+    ]);
+  });
+
+  it('writes the completion line of a successful probe at debug', async () => {
+    running = await start({ logLevel: 'debug' });
+
+    const probes = [
+      await call('GET', '/health/live'),
+      await call('HEAD', '/health/live'),
+      await call('GET', '/health/ready'),
+      await call('HEAD', '/health/ready'),
+    ];
+    for (const sent of probes) expect(sent.status).toBe(200);
+    const lines = await current().completions(loggedFor(probes));
+
+    expect(lines).toEqual(probes.map((sent) => completionLine(sent, 20, sent.path, 'OK')));
+  });
+
+  it('keeps a ready probe answering 503 at info, while live stays quiet', async () => {
+    const port = await closedPort();
+    running = await start({
+      unreachableDatabaseUrl: `postgresql://health-user:${FAKE_DB_PASSWORD}@127.0.0.1:${String(port)}/health`,
+    });
+
+    const quiet = [await call('GET', '/health/live'), await call('HEAD', '/health/live')];
+    for (const sent of quiet) expect(sent.status).toBe(200);
+    const failed = [await call('GET', '/health/ready'), await call('HEAD', '/health/ready')];
+    for (const sent of failed) expect(sent.status).toBe(503);
+    const lines = await current().completions(loggedFor(failed));
+
+    // Exactly one line per failed probe, and none for live, which was sent first.
+    expect(lines).toEqual(
+      failed.map((sent) => completionLine(sent, 30, '/health/ready', 'SERVER_ERROR')),
+    );
+  });
+
+  it('keeps a probe the client aborted at info', async () => {
+    const storage = await silentServer();
+    silent.push(storage);
+    running = await start({
+      storageEndpoint: `http://127.0.0.1:${String(storage.port)}`,
+      // Longer than the test itself, so the check cannot answer before the client aborts.
+      timeouts: { databaseMs: DEFAULT_HEALTH_CHECK_TIMEOUTS.databaseMs, storageMs: 60_000 },
+    });
+    const port = (running.server.address() as AddressInfo).port;
+
+    const client = httpRequest({ host: '127.0.0.1', port, path: '/health/ready' });
+    client.on('error', () => undefined);
+    client.end();
+    // The handler is now waiting on the storage check, and no response has started.
+    await storage.waitForConnections(1);
+    client.destroy();
+    const lines = await current().completions((found) => found.length > 0);
+
+    // The status is still the default 200: an aborted probe gave no answer below 500.
+    expect(lines).toEqual([
+      {
+        level: 30,
+        time: expect.any(String) as unknown,
+        service: 'workaholyx-api',
+        pid: process.pid,
+        event: 'http.request',
+        requestId: expect.stringMatching(UUID_V7) as unknown,
+        method: 'GET',
+        route: '/health/ready',
+        status: 200,
+        outcome: 'ABORTED',
+        durationMs: expect.any(Number) as unknown,
+        msg: 'HTTP request aborted',
+      },
+    ]);
   });
 });

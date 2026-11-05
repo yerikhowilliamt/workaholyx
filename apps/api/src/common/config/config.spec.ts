@@ -43,6 +43,7 @@ beforeEach(() => {
   savedEnv = process.env;
   process.env = { ...savedEnv, DATABASE_URL: FAKE_DATABASE_URL, ...FAKE_S3_ENV };
   delete process.env.PORT;
+  delete process.env.TRUSTED_PROXY_ADDRESSES;
 });
 
 afterEach(() => {
@@ -139,6 +140,7 @@ describe('environment validation', () => {
         forcePathStyle: false,
         credentials: undefined,
       },
+      trustedProxyAddresses: [],
     });
     expect(
       parseEnvironment({ DATABASE_URL: FAKE_DATABASE_URL, ...FAKE_S3_ENV, PORT: '4100' }).port,
@@ -216,6 +218,91 @@ describe('S3 settings', () => {
     expect(run).toThrow(/S3_ENDPOINT \(invalid: [^)]+\)/);
     expect(run).toThrow(/S3_FORCE_PATH_STYLE \(invalid: [^)]+\)/);
     expect(run).not.toThrow(/fake-host-value|fake-flag-value/);
+  });
+});
+
+describe('trusted proxy addresses', () => {
+  const base = { DATABASE_URL: FAKE_DATABASE_URL, ...FAKE_S3_ENV };
+  const parse = (value: string) => (): Environment =>
+    parseEnvironment({ ...base, TRUSTED_PROXY_ADDRESSES: value });
+  const invalid = (problem: string): string =>
+    `Invalid environment: TRUSTED_PROXY_ADDRESSES (invalid: ${problem})`;
+
+  it('defaults to an empty, frozen list when absent', () => {
+    const { trustedProxyAddresses } = parseEnvironment(base);
+
+    expect(trustedProxyAddresses).toEqual([]);
+    expect(Object.isFrozen(trustedProxyAddresses)).toBe(true);
+  });
+
+  it('reads an empty or blank value as an empty list', () => {
+    expect(parse('')().trustedProxyAddresses).toEqual([]);
+    expect(parse('   ')().trustedProxyAddresses).toEqual([]);
+  });
+
+  it('reads one IPv4 address', () => {
+    const { trustedProxyAddresses } = parse('10.0.0.1')();
+
+    expect(trustedProxyAddresses).toEqual(['10.0.0.1']);
+    expect(Object.isFrozen(trustedProxyAddresses)).toBe(true);
+  });
+
+  it('reads IPv4 and IPv6 entries with spaces around them', () => {
+    expect(parse(' 10.0.0.2 ,  fd00::2 ')().trustedProxyAddresses).toEqual(['10.0.0.2', 'fd00::2']);
+  });
+
+  it('names an invalid entry without printing it', () => {
+    const hostname = parse('10.0.0.1, fake-proxy-host.invalid');
+    const range = parse('10.99.0.0/16');
+
+    expect(hostname).toThrow(invalid('entry 2 is not an IP address'));
+    expect(hostname).not.toThrow(/fake-proxy-host/);
+    expect(range).toThrow(invalid('entry 1 is not an IP address'));
+    expect(range).not.toThrow(/10\.99|\/16/);
+  });
+
+  it('fails module startup on an invalid entry without printing it', async () => {
+    process.env.TRUSTED_PROXY_ADDRESSES = 'fake-proxy-host.invalid';
+    const startup = compileConfig();
+
+    await expect(startup).rejects.toThrow(invalid('entry 1 is not an IP address'));
+    await expect(startup).rejects.not.toThrow(/fake-proxy-host/);
+  });
+
+  it('rejects an empty entry, including a trailing comma', () => {
+    const between = parse('10.0.0.1,,10.0.0.2');
+    const trailing = parse('10.0.0.1,');
+
+    expect(between).toThrow(invalid('entry 2 is empty'));
+    expect(trailing).toThrow(invalid('entry 2 is empty'));
+    expect(between).not.toThrow(/10\.0\.0/);
+  });
+
+  it('rejects an address that repeats an earlier entry in any written form', () => {
+    expect(parse('10.0.0.1, 10.0.0.1')).toThrow(invalid('entry 2 repeats entry 1'));
+    expect(parse('::1, 0:0:0:0:0:0:0:1')).toThrow(invalid('entry 2 repeats entry 1'));
+    expect(parse('10.0.0.5, fd00::5, ::ffff:10.0.0.5')).toThrow(invalid('entry 3 repeats entry 1'));
+    expect(parse('10.0.0.1, 10.0.0.1')).not.toThrow(/10\.0\.0/);
+  });
+
+  it('stores IPv6 in the form Node reports a peer address', () => {
+    expect(parse('0:0:0:0:0:0:0:1, FE80::A, 2001:DB8:0:0:1:0:0:1')().trustedProxyAddresses).toEqual(
+      ['::1', 'fe80::a', '2001:db8::1:0:0:1'],
+    );
+  });
+
+  it('rejects an IPv6 zone ID, which a peer address would only match by interface name', () => {
+    const zoned = parse('fe80::1%fake-iface0');
+
+    expect(zoned).toThrow(invalid('entry 1 has a zone ID'));
+    expect(zoned).not.toThrow(/fake-iface0|fe80/);
+  });
+
+  it('stores an IPv4-mapped IPv6 address as plain IPv4', () => {
+    expect(parse('::ffff:10.0.0.3, ::FFFF:a00:4')().trustedProxyAddresses).toEqual([
+      '10.0.0.3',
+      '10.0.0.4',
+    ]);
   });
 });
 

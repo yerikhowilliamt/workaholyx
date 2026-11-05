@@ -25,7 +25,7 @@ Workaholyx is a real-time Kanban app. The backend is a NestJS API and worker on 
 
 You need Node.js, Docker (with Compose) and network access to the npm registry. Node and pnpm versions are pinned in files, so do not install other versions.
 
-1. **Node.** Use the version in `.nvmrc` (24.21.0). `package.json` `engines` accepts `>=24.21.0 <25`.
+1. **Node.** Use the version in `.nvmrc` (24.22.1). `package.json` `engines` accepts `>=24.21.0 <25`.
 2. **pnpm.** The version is pinned by `packageManager` in the root `package.json` (11.21.0). Enable it with `corepack enable`; do not install pnpm globally and do not use npm or yarn.
 3. **Install.** From the repository root:
 
@@ -84,7 +84,8 @@ apps/api/                 NestJS 12: one codebase, two entrypoints
   test/                   integration and e2e tests, and test support code
   Dockerfile              API and worker image
 packages/contracts/       Zod schemas and inferred types shared with the future frontend
-docs/                     approved design documents and this guide
+deploy/                   production stack, its local smoke test and the host scripts (section 11)
+docs/                     approved design documents, the deployment runbook and this guide
 .github/workflows/        CI
 ```
 
@@ -163,6 +164,7 @@ The API and the worker validate the environment at startup with the same schema.
 | `S3_FORCE_PATH_STYLE` | No | `false` | `true` for MinIO |
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | No | | Local MinIO credentials. Set both or neither. Deployed environments use role credentials and set neither. |
 | `PORT` | No | `3000` | API listen port (1 to 65535) |
+| `TRUSTED_PROXY_ADDRESSES` | No | empty | Comma-separated exact IP addresses (IPv4 or IPv6; no CIDR range, hostname or zone ID) of the reverse proxies whose `X-Request-Id` the API adopts ([section 9](#request-id)). Spaces around entries are ignored. IPv6 is stored in the form Node reports a peer in (`0:0:0:0:0:0:0:1` becomes `::1`), and `::ffff:10.0.0.1` as `10.0.0.1`. An empty entry or a repeated address is invalid. Empty trusts no proxy. The worker validates it but does not use it. |
 
 `.env.example` also lists the variables read only by `docker-compose.yml` (`POSTGRES_*`, `MINIO_*`, `MAILPIT_*`) and `NODE_ENV`. Compose has defaults for its own variables, equal to `.env.example`.
 
@@ -206,7 +208,7 @@ When a migration adds or changes an object, update the manifest from the ERD in 
 
 Prisma 7 does not load `.env` itself. `apps/api/prisma.config.ts` loads the root `.env` (variables already in the environment win), and `DATABASE_URL` is read there so that `prisma generate` works without a database.
 
-The runtime image carries no Prisma schema engine and is not meant to run `migrate`; migrations run from a checkout or a dedicated step. Integration tests need no separate migrate step: the Jest global setup migrates a template database once per run.
+The runtime image carries no Prisma schema engine and cannot run `migrate`. A deployed environment applies migrations with the migrate image (section 11), its one migration executor; locally, `pnpm --filter @workaholyx/api migrate` runs from a checkout. Integration tests need no separate migrate step: the Jest global setup migrates a template database once per run.
 
 **Source:** `apps/api/prisma/migrations/README.md`, `apps/api/prisma.config.ts`, `apps/api/prisma/schema.prisma`, `apps/api/test/integration/schema/erd-manifest.ts`, `erd.md` §1.1, §5.1, §5.2, §5.4.
 
@@ -336,7 +338,9 @@ Redaction works on **field names**. It cannot remove a protected value that is c
 
 ### Request ID
 
-Every request gets an ID (UUIDv7), returned in `X-Request-Id` and added as `requestId` to every log line written during that request, including lines from code that never sees the request object. An incoming `X-Request-Id` is adopted only from an explicitly trusted peer; today the trusted list is empty, so a fresh ID is always generated. Each request also writes one completion line: `event: http.request`, with method, matched route template, status, outcome, duration and request ID, and never the URL, query, headers or body.
+Every request gets an ID (UUIDv7), returned in `X-Request-Id` and added as `requestId` to every log line written during that request, including lines from code that never sees the request object. An incoming `X-Request-Id` is adopted only when the TCP peer's address is listed in `TRUSTED_PROXY_ADDRESSES` ([section 4](#environment-variables-per-deployment)) and the value is 8 to 64 characters of `A-Z`, `a-z`, `0-9`, `.`, `_` or `-`; otherwise a fresh ID is generated. The list is empty by default and in local development, so there every request gets a fresh ID. Each request also writes one completion line: `event: http.request`, with method, matched route template, status, outcome, duration and request ID, and never the URL, query, headers or body.
+
+The completion line is written at `info`, except for a health probe that answered below 500. A probe is `GET` or `HEAD` whose route template is `/health/live` or `/health/ready`: a query string does not change the template, and another method is not a probe. Its line is written at `debug`, so polling healthchecks do not fill the log at the `info` level. A probe answering 5xx, or one the client aborted before it was answered (`outcome: ABORTED`), stays at `info`. Probes still get an ID and the `X-Request-Id` header.
 
 **Source:** `apps/api/src/common/logging/redaction.ts`, `logger.module.ts`, `apps/api/src/common/middleware/request-id.middleware.ts`, `system-design.md` §7.1 and §7.4.
 
@@ -365,13 +369,18 @@ Both are unauthenticated infrastructure probes, outside the envelope, with `Cach
 
 ### Worker readiness file
 
-The worker has no HTTP layer, so it reports readiness through a file that a Docker healthcheck reads:
+The worker has no HTTP layer, so it reports readiness through a file that a Docker healthcheck reads. The check passes while the file exists and was modified less than 30 s ago:
 
 ```text
-test -f /tmp/workaholyx-worker-ready
+test -n "$(find /tmp/workaholyx-worker-ready -mmin -0.5)"
 ```
 
-The file exists while the worker is `ready` or `degraded` and is removed when PostgreSQL is down, at startup (so a stale file from a crash never counts) and at shutdown. It is rewritten atomically (temporary file, then rename). The worker checks at startup and then every 5000 ms. It writes one `worker.readiness_changed` log line whenever the status changes. The container's `/tmp` must be writable; with a read-only root filesystem, mount a tmpfs there. Two workers on one host share the path, so run one per container.
+- It needs a shell (Docker `CMD-SHELL`) and GNU `find`, which the image has. `find` alone is not enough: for a stale file it prints nothing but still exits 0.
+- The file exists while the worker is `ready` or `degraded` and is removed when PostgreSQL is down, at startup (so a stale file from a crash never counts) and at shutdown.
+- The worker checks at startup and then 5000 ms after the previous check finished; a check takes at most about 2 s. Every check that finds the worker `ready` or `degraded` refreshes the file's modification time, so a worker whose event loop is stuck fails the healthcheck although the file is still there. 30 s allows about four missed refreshes. It is a deployment value, not a configured value of `system-design.md` §6.2.
+- When the file is missing, the worker writes it atomically (temporary file, then rename); otherwise it only moves the modification time forward. If the refresh fails, for example because the file was deleted, the same check writes the file again. A failed write logs one `worker.readiness_error` line per check and is retried on the next one.
+- The worker writes one `worker.readiness_changed` log line whenever the status changes.
+- The container's `/tmp` must be writable; with a read-only root filesystem, mount a tmpfs there. Two workers on one host share the path, so run one per container.
 
 **Source:** `apps/api/src/common/health/`, `system-design.md` §8.2.
 
@@ -379,13 +388,14 @@ The file exists while the worker is `ready` or `degraded` and is removed when Po
 
 ### CI
 
-`.github/workflows/ci.yml` runs on every push and pull request, with `contents: read` and no secret. Credentials in it are the same fake development values as `.env.example`. Actions are pinned by commit SHA. Jobs, in order:
+`.github/workflows/ci.yml` runs on every push and pull request, and when started by hand (`workflow_dispatch`). It uses no stored secret: credentials in it are the same fake development values as `.env.example`, and the run's automatic `GITHUB_TOKEN` has `contents: read` in every job except `publish`, which also gets `packages: write`. Actions are pinned by commit SHA. Jobs, in order:
 
 | Job | Runs |
 | --- | --- |
 | `checks` | `pnpm install --frozen-lockfile`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, then unit tests: `pnpm --filter @workaholyx/contracts test` and `pnpm --filter @workaholyx/api test --selectProjects unit` |
 | `integration` | `docker compose up -d --wait postgres minio`, `docker compose run --rm --no-deps minio-init`, then `pnpm --filter @workaholyx/api test --selectProjects integration e2e` with the `DATABASE_URL` and `S3_*` variables set at job level |
-| `image` | Builds the image for `linux/amd64` and `linux/arm64` (one build per platform), then a smoke test |
+| `image` | For `linux/amd64` and `linux/arm64` (one build per platform): builds the runtime image, runs a smoke test and fails if it contains a `schema-engine*` file, then builds the migrate image. On arm64 it also starts PostgreSQL with `docker compose up -d --wait postgres`, runs the migrate image on the empty database, and checks `prisma migrate status` and the `_prisma_migrations` row count against the migration folders |
+| `publish` | Only for a push to `main` or a manual run started on `main`; skipped for every other branch, pull request and manual run. After `image` passed on both architectures: logs in to `ghcr.io` with `GITHUB_TOKEN`, rebuilds the runtime and migrate images for `linux/arm64`, pushes them under the full commit SHA, reads both back and prints their digests and compressed sizes, then logs out (see "Published images") |
 
 CI starts PostgreSQL and MinIO from `docker-compose.yml`, so images and settings are defined once. A change that passes locally with `pnpm lint`, `pnpm format:check`, `pnpm typecheck` and `pnpm test` should pass CI.
 
@@ -400,15 +410,68 @@ docker buildx build --platform linux/arm64 -f apps/api/Dockerfile -t workaholyx-
 | Process | Command | Healthcheck |
 | --- | --- | --- |
 | API (default) | `node dist/main.js` | `GET /health/ready` |
-| Worker | `node dist/worker.js` | `test -f /tmp/workaholyx-worker-ready` |
+| Worker | `node dist/worker.js` | `test -n "$(find /tmp/workaholyx-worker-ready -mmin -0.5)"` (shell form; file modified less than 30 s ago, §10) |
 
-- CI tags images `workaholyx-api:<40-character commit SHA>-<amd64|arm64>`. There is no mutable `latest`, and nothing is pushed.
+- A build without `--target` builds the last stage, `runtime`, which must stay last in the Dockerfile.
+- The `image` job tags its images `workaholyx-api:<40-character commit SHA>-<amd64|arm64>` and `workaholyx-migrate:<40-character commit SHA>-<amd64|arm64>` and pushes nothing. Only the `publish` job pushes (see "Published images"). There is no mutable `latest`.
 - The image has no `HEALTHCHECK`, because one image serves two processes; the run definition supplies it. It has no `curl`; the API check can use `node -e` with `fetch`.
 - The base is the official Node image matching `.nvmrc`, pinned by digest. The process runs as the non-root user `node`.
 - The runtime stage skips install scripts, so it holds no Prisma schema engine and cannot run `migrate`. The query compiler is WASM inside `@prisma/client`, so the app needs no engine at runtime.
 - `.dockerignore` keeps environment files, repository metadata, documentation, tests and generated output out of the build context. No secret or `.env` belongs in an image; the container reads its configuration from the environment.
 
-**Source:** `.github/workflows/ci.yml`, `apps/api/Dockerfile`, `.dockerignore`, `system-design.md` §6.1.
+### The migrate image
+
+The `migrate` target is the one migration executor of a deployed environment (`system-design.md` §6.1). Build it from the repository root:
+
+```sh
+docker buildx build --target migrate --platform linux/arm64 -f apps/api/Dockerfile -t workaholyx-migrate:<tag> .
+```
+
+- It holds the same production dependencies as the runtime image, the Prisma CLI they resolve, the schema engine for its target platform, `prisma.config.ts`, `prisma/schema.prisma` and `prisma/migrations`. It has no `dist`, no `.env` and no tests.
+- It runs as `node` in `apps/api`. The default command is `prisma migrate deploy` (`node node_modules/prisma/build/index.js migrate deploy`), against `DATABASE_URL` from the environment. It is a one-shot container: it applies the pending migrations and exits.
+- The engine is downloaded at build time by the `@prisma/engines` install script for the target platform, with checksum verification. That script does not fail on a failed download, so the build checks the engine itself: exactly one engine, every shared library found, and the engine and the CLI report their versions. The build therefore needs the network to Prisma's binary host; the container does not.
+- `CHECKPOINT_DISABLE=1` turns off Prisma's update check, which would otherwise send the CLI version, OS and command to Prisma.
+
+```sh
+docker run --rm -e DATABASE_URL workaholyx-migrate:<tag>
+docker run --rm -e DATABASE_URL workaholyx-migrate:<tag> node node_modules/prisma/build/index.js migrate status
+```
+
+`-e DATABASE_URL` without a value passes the variable from your shell, so the connection string does not appear in the command line. The container must reach PostgreSQL by name: attach it to the database's Docker network, for example `--network workaholyx_default` and the host `postgres:5432` for the local Compose stack.
+
+### Published images
+
+The `publish` job is the only way an image reaches the registry. A release is a `main` commit whose CI run is green, so the job runs only for a push to `main` and for a manual run started on `main` (Actions tab, workflow `CI`, "Run workflow"); everywhere else it is skipped.
+
+| Target | Published as |
+| --- | --- |
+| `runtime` (API and worker) | `ghcr.io/yerikhowilliamt/workaholyx-api:<40-character commit SHA>` |
+| `migrate` (migration executor) | `ghcr.io/yerikhowilliamt/workaholyx-migrate:<40-character commit SHA>` |
+
+- Only `linux/arm64` is published, the architecture of the EC2 host. The tag is the full commit SHA and nothing else: no `latest`, no branch or version tag.
+- Provenance and SBOM attestations are off, so each tag points at one image manifest, not an index. Its digest, which the job prints, is the one a deployment pins. The compressed size the job prints is the config plus the layers: what the registry stores and what a first pull downloads.
+- The job rebuilds the images from the same commit, base image digest and lockfile as the images the `image` job tested. They are not byte-identical, because build timestamps differ. Re-running the job for the same commit pushes a new digest under the same tag, so a deployment records the digest it pulled.
+- The labels `org.opencontainers.image.source` (this repository's URL) and `org.opencontainers.image.revision` (the commit SHA) are set at build time, so `docker inspect` shows the commit an image was built from.
+- A package first pushed by a workflow with `GITHUB_TOKEN` is linked to this repository and private like it. Never push these names from a workstation: a package created outside the workflow is not linked, and the workflow's `GITHUB_TOKEN` can then no longer push to it.
+- Pulling needs `docker login ghcr.io` with a token that has the `read:packages` scope.
+- Creating a package, changing a package's settings (visibility, access) and deleting a package or a version need the project owner's approval.
+
+### Deploying a release
+
+The first deployed environment is one EC2 host. Its runbook is [`deployment.md`](deployment.md) §3: provisioning, host preparation, deploy, rollback, secret rotation and the verification checklist. A release is a `main` commit whose CI run is green, `publish` included; the operator copies that commit's `deploy/` files to the host and runs `deploy.sh` with its SHA.
+
+| File in `deploy/` | Purpose |
+| --- | --- |
+| `compose.yml` | The production stack (project `workaholyx-ec2`): Caddy, API, worker, PostgreSQL and the one-shot `migrate`. The app images are pinned by commit SHA and digest |
+| `Caddyfile` | The public surface: only `GET` and `HEAD /health/live` reach the API, everything else gets 404 |
+| `app.env.example` | The variables `compose.yml` reads, with fake values. On the host `deploy.sh` renders `app.env`; a real one is never committed |
+| `bootstrap-host.sh` | Prepares a new Amazon Linux 2023 arm64 host: Docker, the Compose plugin checked against its SHA-256, log rotation, the root-only `/srv/workaholyx` |
+| `deploy.sh <full SHA>` | Deploys a published release: reads Parameter Store, pulls both images and pins their digests in `app.env`, starts PostgreSQL, runs `migrate` and stops if it fails, then starts Caddy, API and worker and appends the release to `releases.log`. `--dry-run` prints the steps without running them and works anywhere |
+| `compose.local.yml`, `smoke-test.sh` | The local smoke test of the production stack: `deploy/smoke-test.sh` builds both images, starts the stack as project `workaholyx-ec2-smoke` and checks routing, published ports, health, request IDs, a graceful stop and database durability. It binds ports 80, 443 and `127.0.0.1:3000` while it runs and removes its project, volumes included, when it exits |
+
+Only the operator runs `bootstrap-host.sh` and `deploy.sh`, on the host, and each run against the environment needs the project owner's approval.
+
+**Source:** `.github/workflows/ci.yml`, `apps/api/Dockerfile`, `.dockerignore`, `deploy/`, `deployment.md`, `system-design.md` §6.1.
 
 ## 12. Adding a module
 

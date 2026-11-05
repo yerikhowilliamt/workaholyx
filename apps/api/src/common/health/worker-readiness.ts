@@ -1,3 +1,4 @@
+import { utimesSync } from 'node:fs';
 import { rename, rm, writeFile } from 'node:fs/promises';
 import {
   Inject,
@@ -9,15 +10,18 @@ import { type ApiLogger, workerLogger } from '../logging/logger.module';
 import { HealthService, type ReadinessReport, type ReadinessStatus } from './health.service';
 
 /**
- * The worker has no HTTP layer, so a Docker healthcheck reads this file instead:
- * `test -f /tmp/workaholyx-worker-ready` (exit 0 while the worker is ready). The file exists
- * only while the worker is ready or degraded; it is removed at startup, when the database is
- * down, and at shutdown, so a file left by a crashed worker never counts.
+ * The worker has no HTTP layer, so a Docker healthcheck reads this file instead, through a shell:
+ * `test -n "$(find /tmp/workaholyx-worker-ready -mmin -0.5)"` (exit 0 while the file was modified
+ * less than 30 s ago). The file exists only while the worker is ready or degraded, and every
+ * check that finds it so refreshes the modification time, so a stuck event loop fails the
+ * healthcheck although the file is still there. The file is removed at startup, when the
+ * database is down, and at shutdown, so a file left by a crashed worker never counts.
  */
 export const WORKER_READINESS_FILE = '/tmp/workaholyx-worker-ready';
 
 // Not a System Design §6.2 value and not an environment variable. Each check ends within the
-// health timeouts, so a cycle is short compared with this.
+// health timeouts, so a cycle is short compared with this. Refreshes are then at most about 7 s
+// apart, and the healthcheck's 30 s (a deployment value) allows about four missed ones.
 export const WORKER_READINESS_INTERVAL_MS = 5000;
 
 export const WORKER_READINESS_OPTIONS = Symbol('WORKER_READINESS_OPTIONS');
@@ -99,7 +103,8 @@ export class WorkerReadiness implements OnApplicationBootstrap, OnModuleDestroy 
     this.state = report.status;
     this.log(report);
     if (report.status === 'unavailable') await this.removeFile();
-    else if (!this.fileWritten) await this.writeFile();
+    else if (this.fileWritten) await this.refreshFile();
+    else await this.writeFile();
     return report.status;
   }
 
@@ -131,6 +136,21 @@ export class WorkerReadiness implements OnApplicationBootstrap, OnModuleDestroy 
       this.fileWritten = false;
       await rm(temporary, { force: true }).catch(() => undefined);
       this.logFileError('write');
+    }
+  }
+
+  /**
+   * Moves the modification time forward and keeps the content. Synchronous on purpose: it takes
+   * microseconds on a local file, so the check ends with no file I/O left before the next one is
+   * scheduled. A file that cannot be refreshed, for example one deleted from outside, is written
+   * again; only a failed write is logged.
+   */
+  private async refreshFile(): Promise<void> {
+    try {
+      const now = new Date();
+      utimesSync(this.options.filePath, now, now);
+    } catch {
+      await this.writeFile();
     }
   }
 
