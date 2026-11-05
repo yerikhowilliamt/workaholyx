@@ -1,6 +1,6 @@
 # Deployment
 
-**Status:** the environment described here does not exist yet. Section 1 is the target. Section 2 is the cost estimate, approved by the project owner on 2026-10-19. Section 3 is the runbook that creates, deploys and verifies it. Neither the estimate nor the runbook approves creating any AWS resource, buying the domain, changing the account or running a command on the host: each of those is approved by name before it is done.
+**Status:** the EC2 environment of section 1 was provisioned on 2026-11-04 and its first release was deployed and verified on 2026-11-05. Section 2 is the cost estimate, approved by the project owner on 2026-10-19. Section 3 is the runbook that creates, deploys and verifies it. Neither the estimate nor the runbook approves creating any AWS resource, buying the domain, changing the account or running a command on the host: each of those is approved by name before it is done.
 
 **Design baseline:** [System Design](system-design.md) §3, §6.1, §7 and §8.2; [ADR-0008](adrs/0008-single-host-docker-compose-ec2-then-lightsail.md).
 
@@ -380,12 +380,12 @@ Show each item with the console field or the command output, redacted.
 
 | Check | Where |
 | --- | --- |
-| Instance: IMDSv2 required, hop limit 2, credit specification `standard`, root volume gp3 and encrypted, no key pair | EC2, the instance: Details and Storage |
+| Instance: IMDSv2 required, hop limit 2, credit specification `standard`, root volume gp3 and encrypted, no key pair | EC2, the instance: Details and Storage; hop limit and credit specification from CloudTrail Event history, the instance's `RunInstances` event |
 | Security group: inbound 80 and 443 only | The security group's inbound rules |
 | Role: `AmazonSSMManagedInstanceCore` and the inline policy, nothing else | IAM, the role's Permissions |
 | Bucket: Block Public Access on, all four settings | S3, the bucket's Permissions |
 | The four parameters exist (names only) | Parameter Store list |
-| Budget and alarm exist; the SNS subscription is Confirmed | Budgets; CloudWatch alarms; SNS subscriptions |
+| Budget and alarm exist; the SNS subscription is Confirmed; the budget excludes credits: one day after usage starts, its actual cost is above USD 0.00 while the Credits page shows credit used | Budgets list; Billing and Cost Management, Credits; CloudWatch alarms; SNS subscriptions |
 | `<site address>` resolves to the Elastic IP | `dig +short <site address>` |
 | A session opens; Docker and Compose run | `docker version`, `docker compose version` in the session |
 
@@ -408,7 +408,7 @@ In the session, as root, in `/srv/workaholyx`:
 docker compose --env-file app.env ps                                                # caddy, api, worker, postgres healthy
 docker compose --env-file app.env --profile migrate run --rm -T --no-deps migrate node node_modules/prisma/build/index.js migrate status
                                                                                     # Database schema is up to date
-curl -sS http://127.0.0.1:3000/health/ready                                         # 200 {"status":"ready","database":"up","storage":"up"}: the role and s3:ListBucket work
+curl -sS http://127.0.0.1:3000/health/ready                                         # 200 {"status":"ready","checks":{"database":{"status":"up"},"storage":{"status":"up"}}}: the role and s3:ListBucket work
 curl -sS -D - -o /dev/null http://127.0.0.1:3000/health/live | grep -i '^x-request-id'   # a UUIDv7: the API's own ID without Caddy
 docker compose --env-file app.env logs --since 15m api | grep -c '"route":"/health/'     # 0: successful probes write no info line
 stat -c '%a %U' app.env                                                             # 600 root
