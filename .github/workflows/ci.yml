@@ -1,0 +1,344 @@
+name: CI
+
+# Push, pull request and manual runs. No stored secret is used: every credential below is a fake
+# development value (the same ones as .env.example and docker-compose.yml). The token is read-only in
+# every job except publish, which can also write packages.
+on:
+  push:
+  pull_request:
+  # Started from the Actions tab; the publish job runs only when it is started on main.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer run replaces an older one on feature branches; main and dev always run to the end.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_name != 'main' && github.ref_name != 'dev' }}
+
+env:
+  # `pnpm install` runs the `prepare` script, which would point git at the husky hooks.
+  HUSKY: "0"
+
+jobs:
+  # Install, lint, typecheck and unit tests. Needs no service, so it fails fast.
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No `version:` input: pnpm comes from the packageManager field of package.json.
+      - name: Set up pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      # Fails on a stale lockfile and on any build script not reviewed in pnpm-workspace.yaml.
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Format check
+        run: pnpm format:check
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Unit tests
+        run: |
+          pnpm --filter @workaholyx/contracts test
+          pnpm --filter @workaholyx/api test --selectProjects unit
+
+  # Integration and e2e tests against the PostgreSQL and MinIO of docker-compose.yml, so the images,
+  # PostgreSQL settings (track_commit_timestamp, timezone) and the bucket are defined in one place.
+  integration:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Read by the API and by the worker, which the tests start in the same process.
+    env:
+      DATABASE_URL: postgresql://workaholyx:workaholyx_dev_password_not_secret@127.0.0.1:55432/workaholyx
+      S3_ENDPOINT: http://127.0.0.1:9000
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY_ID: dev-minio-user
+      S3_SECRET_ACCESS_KEY: dev-minio-password-not-secret
+      S3_BUCKET_ATTACHMENTS: workaholyx-attachments
+      S3_FORCE_PATH_STYLE: "true"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Start PostgreSQL and MinIO
+        run: docker compose up -d --wait postgres minio
+
+      # Creates the attachments bucket, as it does locally; exits 0 when done.
+      - name: Create the attachments bucket
+        run: docker compose run --rm --no-deps minio-init
+
+      # The Jest global setup applies the migrations to a template database, so there is no migrate step.
+      - name: Integration and e2e tests
+        run: pnpm --filter @workaholyx/api test --selectProjects integration e2e
+
+      - name: Service logs
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail 100 postgres minio minio-init
+
+  # Builds the API image and the migrate image for both architectures, one build per platform because
+  # a multi-platform image cannot be loaded into the local daemon. The tags come from the commit SHA.
+  # Nothing is pushed. On arm64 the migrate image also runs against the PostgreSQL of docker-compose.yml.
+  image:
+    needs: integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            node_arch: x64
+          - platform: linux/arm64
+            arch: arm64
+            node_arch: arm64
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU
+        if: matrix.arch == 'arm64'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.33.0@sha256:6c2fa84a6b61ccd72899dde4239f8d5717f05f9a8ca6f3cad185fb1a95a94de3
+
+      - name: Build image
+        run: >
+          docker buildx build
+          --platform ${{ matrix.platform }}
+          --load
+          --tag workaholyx-api:${{ github.sha }}-${{ matrix.arch }}
+          --file apps/api/Dockerfile
+          .
+
+      # Starts nothing that needs a service: proves the image runs on this architecture as a
+      # non-root user, can write /tmp (the worker readiness file) and loads the built modules.
+      - name: Smoke test
+        run: >
+          docker run --rm --platform ${{ matrix.platform }}
+          workaholyx-api:${{ github.sha }}-${{ matrix.arch }}
+          node -e "
+          const fs = require('node:fs');
+          if (process.arch !== process.argv[1]) throw new Error('unexpected architecture ' + process.arch);
+          if (process.getuid() === 0) throw new Error('running as root');
+          fs.accessSync('/tmp', fs.constants.W_OK);
+          require('./dist/generated/prisma/client.js');
+          require('./dist/app.module.js');
+          require('./dist/worker.module.js');
+          console.log('ok', process.arch, process.getuid());
+          "
+          ${{ matrix.node_arch }}
+
+      # Only the migrate image may hold a Prisma schema engine. Runs as root, so no directory is
+      # skipped for lack of permission.
+      - name: Smoke test, no schema engine
+        run: |
+          found=$(docker run --rm --platform ${{ matrix.platform }} --user root --entrypoint find \
+            workaholyx-api:${{ github.sha }}-${{ matrix.arch }} / -xdev -type f -name 'schema-engine*')
+          if [ -n "$found" ]; then
+            echo "schema engine in the runtime image:"
+            echo "$found"
+            exit 1
+          fi
+          echo "no schema engine"
+
+      # The build fails if the schema engine for this platform is missing or cannot load.
+      - name: Build migrate image
+        run: >
+          docker buildx build
+          --platform ${{ matrix.platform }}
+          --target migrate
+          --load
+          --tag workaholyx-migrate:${{ github.sha }}-${{ matrix.arch }}
+          --file apps/api/Dockerfile
+          .
+
+      # The deployment architecture (EC2 t4g), emulated by QEMU on this runner.
+      - name: Start PostgreSQL
+        if: matrix.arch == 'arm64'
+        run: docker compose up -d --wait postgres
+
+      # The image's default command (prisma migrate deploy) on the empty database, then status and row
+      # count. The URL is built from the password the container holds and passed by name, so no
+      # connection string appears in the log; psql uses the container's local socket.
+      - name: Migrate an empty database
+        if: matrix.arch == 'arm64'
+        run: |
+          password=$(docker compose exec -T postgres printenv POSTGRES_PASSWORD)
+          export DATABASE_URL="postgresql://workaholyx:${password}@postgres:5432/workaholyx"
+          migrate() {
+            docker run --rm --platform linux/arm64 --network workaholyx_default -e DATABASE_URL \
+              workaholyx-migrate:${{ github.sha }}-arm64 "$@"
+          }
+          start=$SECONDS
+          migrate
+          echo "migrate deploy took $((SECONDS - start)) s"
+          status=$(migrate node node_modules/prisma/build/index.js migrate status 2>&1) || {
+            echo "$status"
+            exit 1
+          }
+          echo "$status"
+          grep -qF 'Database schema is up to date!' <<<"$status"
+          expected=$(find apps/api/prisma/migrations -mindepth 1 -maxdepth 1 -type d | wc -l)
+          counts=$(docker compose exec -T postgres psql -U workaholyx -d workaholyx -tA -c \
+            "SELECT count(*), count(*) FILTER (WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL) FROM _prisma_migrations")
+          echo "_prisma_migrations rows, then rows finished and not rolled back: $counts; migration folders: $expected"
+          test "$counts" = "$expected|$expected"
+
+      - name: PostgreSQL logs
+        if: failure() && matrix.arch == 'arm64'
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail 100 postgres
+
+  # Publishes the arm64 runtime and migrate images to GHCR under the full commit SHA, after the image
+  # job passed on both architectures. Only a push to main or a manual run on main gets here; every
+  # other run skips the job. The images are rebuilt, because the image job keeps nothing after its
+  # runner ends.
+  publish:
+    needs: image
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The only job that can write packages. Job permissions replace the workflow's, so contents: read
+    # is repeated for the checkout.
+    permissions:
+      contents: read
+      packages: write
+    env:
+      API_IMAGE: ghcr.io/yerikhowilliamt/workaholyx-api
+      MIGRATE_IMAGE: ghcr.io/yerikhowilliamt/workaholyx-migrate
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.33.0@sha256:6c2fa84a6b61ccd72899dde4239f8d5717f05f9a8ca6f3cad185fb1a95a94de3
+
+      # The token goes through stdin, never the command line; GitHub masks it in the log, and it
+      # expires when the job ends.
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      # One platform and no attestations, so the tag points at a single image manifest, not an index.
+      # The source label links the package to this repository; the revision label records the commit.
+      - name: Build and push API image
+        run: >
+          docker buildx build
+          --platform linux/arm64
+          --provenance=false
+          --sbom=false
+          --label org.opencontainers.image.source=https://github.com/yerikhowilliamt/workaholyx
+          --label org.opencontainers.image.revision=${{ github.sha }}
+          --tag ${{ env.API_IMAGE }}:${{ github.sha }}
+          --push
+          --file apps/api/Dockerfile
+          .
+
+      - name: Build and push migrate image
+        run: >
+          docker buildx build
+          --platform linux/arm64
+          --target migrate
+          --provenance=false
+          --sbom=false
+          --label org.opencontainers.image.source=https://github.com/yerikhowilliamt/workaholyx
+          --label org.opencontainers.image.revision=${{ github.sha }}
+          --tag ${{ env.MIGRATE_IMAGE }}:${{ github.sha }}
+          --push
+          --file apps/api/Dockerfile
+          .
+
+      # Reads both tags back from the registry. Each must be one linux/arm64 image manifest carrying
+      # this commit's revision label; its digest is the one a deployment pins. The compressed size is
+      # what the registry stores and a first pull downloads: the config plus the layers.
+      - name: Digests and compressed sizes
+        run: |
+          mb() { awk -v bytes="$1" 'BEGIN { printf "%.1f MB", bytes / 1e6 }'; }
+          report() {
+            local ref="$2:${{ github.sha }}" raw="$RUNNER_TEMP/$1.json" manifest config platform revision bytes
+            manifest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}')
+            config=$(docker buildx imagetools inspect "$ref" --format '{{json .Image}}')
+            docker buildx imagetools inspect "$ref" --raw >"$raw"
+            platform=$(jq -r '"\(.os)/\(.architecture)"' <<<"$config")
+            revision=$(jq -r '.config.Labels["org.opencontainers.image.revision"]' <<<"$config")
+            bytes=$(jq '[.config.size, .layers[].size] | add' "$raw")
+            echo "$ref"
+            echo "  digest:     $(jq -r .digest <<<"$manifest")"
+            echo "  media type: $(jq -r .mediaType <<<"$manifest")"
+            echo "  platform:   $platform"
+            echo "  revision:   $revision"
+            echo "  source:     $(jq -r '.config.Labels["org.opencontainers.image.source"]' <<<"$config")"
+            echo "  compressed: $bytes bytes ($(mb "$bytes")), config and $(jq '.layers | length' "$raw") layers"
+            jq -e '.layers and (.manifests | not)' "$raw" >/dev/null
+            test "$platform" = linux/arm64
+            test "$revision" = "${{ github.sha }}"
+          }
+          report api "$API_IMAGE"
+          report migrate "$MIGRATE_IMAGE"
+          api_raw="$RUNNER_TEMP/api.json"
+          migrate_raw="$RUNNER_TEMP/migrate.json"
+          shared=$(jq -s '(.[0].layers | map(.digest)) as $api
+            | [.[1].layers[] | select(.digest | IN($api[])) | .size] | add // 0' "$api_raw" "$migrate_raw")
+          total=$(jq -s '[.[] | .config, .layers[]] | unique_by(.digest) | map(.size) | add' "$api_raw" "$migrate_raw")
+          echo "layers in both images: $shared bytes ($(mb "$shared"))"
+          echo "both images, shared layers counted once: $total bytes ($(mb "$total"))"
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io

@@ -1,0 +1,13 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+
+# Install scripts of these Jest dependencies stay disabled: both ship prebuilt binaries
+# as optional dependencies, so their scripts are only a build-from-source fallback.
+allowBuilds:
+  "@parcel/watcher": false
+  unrs-resolver: false
+  # Prisma (B0.9): the engines postinstall downloads the schema engine binary that migrate
+  # needs; the prisma preinstall only checks the Node version, so it stays disabled.
+  "@prisma/engines": true
+  prisma: false

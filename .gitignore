@@ -1,1 +1,18 @@
-docs/plannings
+# Dependencies
+node_modules/
+
+# Generated Prisma client (prisma generate, run by the apps/api postinstall)
+apps/api/src/generated/
+
+# Build output
+dist/
+build/
+*.tsbuildinfo
+
+# Test coverage
+coverage/
+
+# Environment files
+.env
+.env.*
+!.env.example

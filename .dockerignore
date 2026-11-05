@@ -1,0 +1,33 @@
+# Build context for apps/api/Dockerfile (the repository root). Nothing here may reach an image:
+# no environment file, no repository metadata, no documentation, no tests.
+
+.git
+.github
+.husky
+
+# Environment files (only the committed example stays)
+.env
+.env.*
+!.env.example
+
+# Installed and generated
+**/node_modules
+**/dist
+**/coverage
+**/*.tsbuildinfo
+# Regenerated inside the image by prisma generate
+apps/api/src/generated
+
+# Documentation and notes of any kind (all Markdown, and the docs folder)
+docs
+**/*.md
+
+# Tests
+apps/api/test
+**/*.spec.ts
+**/*.int-spec.ts
+**/*.e2e-spec.ts
+
+# Editor and OS leftovers
+**/.DS_Store
+**/*.log

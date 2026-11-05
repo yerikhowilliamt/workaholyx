@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // NestJS dependency injection reads constructor types from decorator metadata.
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true,
+    // Required by ts-jest with module "nodenext"; ts-jest then transpiles without type-checking.
+    "isolatedModules": true,
+    "types": ["node", "jest"],
+    "noEmit": true
+  },
+  // Covers everything lint and typecheck must see; tsconfig.build.json narrows it for emit.
+  "include": ["src", "test", "jest.config.ts", "prisma.config.ts", "spikes"]
+}
