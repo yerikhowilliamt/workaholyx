@@ -272,7 +272,7 @@ Do the steps in this order. Record each resource ID and setting as it is created
     - Name `workaholyx-ec2-system-status`.
 17. **[state-changing] Budget.** Billing and Cost Management, Budgets, Create budget, Customize (advanced), Cost budget:
     - Name `workaholyx-ec2-monthly`. Period Monthly, recurring, budgeting method Fixed. Amount USD 27.78 (IDR 500,000 at the planning rate, §1.3). Scope: all AWS services.
-    - Advanced options: aggregate by unblended costs. Credits and Refunds unchecked, so the budget counts cost before credit. While credit lasts, a budget after credit stays near zero and never alerts.
+    - Scope options: Filter specific AWS cost dimensions, Dimension Charge type, Exclude Credit and Refund, so the budget counts cost before credit. While credit lasts, a budget after credit stays near zero and never alerts. Advanced options: aggregate by unblended costs.
     - Alerts: actual cost above 100 % and forecasted cost above 100 %, both by email to the operator. No budget action: an alert notifies, it does not stop spending.
 
 Then run the checks of §3.7 "After provisioning".
@@ -385,7 +385,7 @@ Show each item with the console field or the command output, redacted.
 | Role: `AmazonSSMManagedInstanceCore` and the inline policy, nothing else | IAM, the role's Permissions |
 | Bucket: Block Public Access on, all four settings | S3, the bucket's Permissions |
 | The four parameters exist (names only) | Parameter Store list |
-| Budget and alarm exist; the SNS subscription is Confirmed; the budget excludes credits: one day after usage starts, its actual cost is above USD 0.00 while the Credits page shows credit used | Budgets list; Billing and Cost Management, Credits; CloudWatch alarms; SNS subscriptions |
+| Budget and alarm exist; the SNS subscription is Confirmed; the budget excludes credits: its details show Excluded filters `Charge type: Credit, Refund`, and one day after usage starts its actual cost is above USD 0.00 while the Credits page shows credit used | Budgets, the budget's details and the list; Billing and Cost Management, Credits; CloudWatch alarms; SNS subscriptions |
 | `<site address>` resolves to the Elastic IP | `dig +short <site address>` |
 | A session opens; Docker and Compose run | `docker version`, `docker compose version` in the session |
 
