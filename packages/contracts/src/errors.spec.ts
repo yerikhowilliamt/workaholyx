@@ -1,0 +1,60 @@
+import { errorEnvelopeSchema } from './envelope.js';
+import { ERROR_HTTP_STATUS, ErrorCode, errorCodeSchema, errorItemSchema } from './errors.js';
+
+// The contract table: every code and the exact status it is returned with.
+const EXPECTED_STATUS = {
+  VALIDATION_ERROR: 400,
+  UNAUTHENTICATED: 401,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+  INTERNAL_ERROR: 500,
+  INVALID_CREDENTIALS: 401,
+  EMAIL_NOT_VERIFIED: 403,
+  PASSWORD_RESET_REQUIRED: 403,
+  TOKEN_INVALID: 400,
+  EMAIL_ALREADY_REGISTERED: 409,
+  EMAIL_ALREADY_VERIFIED: 409,
+  PASSWORD_ALREADY_SET: 409,
+  PASSWORD_NOT_SET: 409,
+  GOOGLE_ALREADY_LINKED: 409,
+  GOOGLE_ACCOUNT_IN_USE: 409,
+  RATE_LIMITED: 429,
+};
+
+const NEW_CODES = Object.keys(EXPECTED_STATUS).slice(5);
+
+describe('error codes', () => {
+  it('gives every code a status and no status to an unknown code', () => {
+    expect(Object.keys(ERROR_HTTP_STATUS).sort()).toEqual(Object.keys(ErrorCode).sort());
+    expect(errorCodeSchema.options.slice().sort()).toEqual(Object.keys(ErrorCode).sort());
+  });
+
+  it('returns each code with its listed status', () => {
+    expect(ERROR_HTTP_STATUS).toEqual(EXPECTED_STATUS);
+  });
+
+  it.each(NEW_CODES)('accepts %s in an error item and an error envelope', (code) => {
+    const item = { code, field: null, message: 'Fixed message' };
+    expect(errorItemSchema.parse(item)).toEqual(item);
+    const envelope = {
+      data: null,
+      errors: [item],
+      code,
+      status: ERROR_HTTP_STATUS[code as ErrorCode],
+    };
+    expect(errorEnvelopeSchema.parse(envelope)).toEqual(envelope);
+  });
+
+  it('rejects an unknown code in an error item and an error envelope', () => {
+    const item = { code: 'UNKNOWN_CODE', field: null, message: 'Fixed message' };
+    expect(errorItemSchema.safeParse(item).success).toBe(false);
+    expect(
+      errorEnvelopeSchema.safeParse({
+        data: null,
+        errors: [{ ...item, code: 'NOT_FOUND' }],
+        code: 'UNKNOWN_CODE',
+        status: 404,
+      }).success,
+    ).toBe(false);
+  });
+});

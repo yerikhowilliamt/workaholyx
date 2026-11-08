@@ -1,18 +1,11 @@
 import { type ArgumentsHost, Catch, type ExceptionFilter, HttpException } from '@nestjs/common';
 import { HttpAdapterHost } from '@nestjs/core';
-import type { ERROR_HTTP_STATUS, ErrorCode, ErrorEnvelope } from '@workaholyx/contracts';
+import { ERROR_HTTP_STATUS, type ErrorCode, type ErrorEnvelope } from '@workaholyx/contracts';
 import { ApiLogger, exceptionDetails } from '../logging/logger.module';
 import { RequestValidationException } from '../validation/zod-validation.pipe';
 
-// Type-only contracts imports disappear from the build. This table must match every
-// contract code and its exact status; adding or changing one fails typecheck here.
-const HTTP_STATUS = {
-  VALIDATION_ERROR: 400,
-  UNAUTHENTICATED: 401,
-  FORBIDDEN: 403,
-  NOT_FOUND: 404,
-  INTERNAL_ERROR: 500,
-} as const satisfies typeof ERROR_HTTP_STATUS;
+/** The only codes a plain Nest HttpException maps to, by status; anything else is a 500. */
+const GENERIC_CODES = ['VALIDATION_ERROR', 'UNAUTHENTICATED', 'FORBIDDEN', 'NOT_FOUND'] as const;
 
 const MESSAGES = {
   VALIDATION_ERROR: 'Request validation failed',
@@ -20,7 +13,30 @@ const MESSAGES = {
   FORBIDDEN: 'Forbidden',
   NOT_FOUND: 'Not found',
   INTERNAL_ERROR: 'Internal server error',
+  INVALID_CREDENTIALS: 'Invalid credentials',
+  EMAIL_NOT_VERIFIED: 'Email address not verified',
+  PASSWORD_RESET_REQUIRED: 'Password reset required',
+  TOKEN_INVALID: 'Invalid or expired token',
+  EMAIL_ALREADY_REGISTERED: 'Email address already registered',
+  EMAIL_ALREADY_VERIFIED: 'Email address already verified',
+  PASSWORD_ALREADY_SET: 'Password already set',
+  PASSWORD_NOT_SET: 'No password set',
+  GOOGLE_ALREADY_LINKED: 'Google account already linked',
+  GOOGLE_ACCOUNT_IN_USE: 'Google account linked to another user',
+  RATE_LIMITED: 'Too many requests',
 } as const satisfies Record<ErrorCode, string>;
+
+/**
+ * Answers with a contract error code: the envelope's code is this code, its status is the code's
+ * contract status and its message is fixed per code. Every non-generic code needs it: a plain
+ * HttpException maps only 400, 401, 403 and 404 to the generic codes and every other status,
+ * 429 included, to a 500.
+ */
+export class ApiException extends HttpException {
+  constructor(readonly code: ErrorCode) {
+    super(code, ERROR_HTTP_STATUS[code]);
+  }
+}
 
 /** Produces safe HTTP errors; never forwards an exception's message, body, stack or cause. */
 @Catch()
@@ -34,13 +50,14 @@ export class HttpExceptionFilter implements ExceptionFilter<unknown> {
     if (host.getType() !== 'http') throw exception;
 
     let code: ErrorCode = 'INTERNAL_ERROR';
-    if (exception instanceof HttpException) {
+    if (exception instanceof ApiException) {
+      // A code outside the table (a cast, a non-null assertion) would otherwise answer 200.
+      code = Object.hasOwn(ERROR_HTTP_STATUS, exception.code) ? exception.code : 'INTERNAL_ERROR';
+    } else if (exception instanceof HttpException) {
       const status = exception.getStatus();
-      code =
-        (Object.keys(HTTP_STATUS) as ErrorCode[]).find((key) => HTTP_STATUS[key] === status) ??
-        'INTERNAL_ERROR';
+      code = GENERIC_CODES.find((key) => ERROR_HTTP_STATUS[key] === status) ?? 'INTERNAL_ERROR';
     }
-    const status = HTTP_STATUS[code];
+    const status = ERROR_HTTP_STATUS[code];
     this.logger.write(
       status === 500 ? 'error' : 'warn',
       { event: 'http.exception', code, status, error: exceptionDetails(exception) },

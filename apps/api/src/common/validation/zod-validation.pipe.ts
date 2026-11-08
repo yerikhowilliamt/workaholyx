@@ -4,7 +4,7 @@ import {
   Injectable,
   type PipeTransform,
 } from '@nestjs/common';
-// Type-only: the contracts package has no runtime build yet, so nothing of it may reach dist.
+// Type-only: the pipe needs only the item type; the code literal is checked against it.
 import type { ErrorItem } from '@workaholyx/contracts';
 import { z } from 'zod';
 

@@ -12,6 +12,8 @@ import {
 import { Test } from '@nestjs/testing';
 import {
   ERROR_HTTP_STATUS,
+  type ErrorCode,
+  errorCodeSchema,
   errorEnvelopeSchema,
   paginatedEnvelopeSchema,
   successEnvelopeSchema,
@@ -22,6 +24,7 @@ import { AppModule } from '../../src/app.module';
 import { AppConfig, parseEnvironment } from '../../src/common/config/config.module';
 import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
 import { cursorPage } from '../../src/common/http/envelope.interceptor';
+import { ApiException } from '../../src/common/http/exception.filter';
 import { connectTestDatabase, type TestDatabase, workerKey } from '../integration/database';
 
 const readySchema = z.strictObject({ result: z.literal('ready') });
@@ -101,6 +104,23 @@ class EnvelopeTestController {
     );
   }
 
+  @Get('api/:code')
+  apiException(@Param('code', { schema: errorCodeSchema }) code: ErrorCode): never {
+    const exception = new ApiException(code);
+    exception.message = 'fake-private-message';
+    exception.cause = new Error('fake-private-cause');
+    throw exception;
+  }
+
+  @Get('api-invalid/:kind')
+  invalidApiException(
+    @Param('kind', { schema: z.enum(['unknown', 'missing']) }) kind: 'unknown' | 'missing',
+  ): never {
+    // Codes only a cast or a non-null assertion can produce.
+    const codes = { unknown: 'NOT_A_CONTRACT_CODE', missing: undefined };
+    throw new ApiException(codes[kind] as ErrorCode);
+  }
+
   @Get('bad-page/:kind')
   badPage(@Param('kind', { schema: z.enum(['limit', 'cursor', 'hasMore']) }) kind: string) {
     return cursorPage([], {
@@ -110,6 +130,15 @@ class EnvelopeTestController {
     });
   }
 }
+
+// The codes a plain HttpException maps to by status; every other code needs ApiException.
+const GENERIC_CODES = [
+  'VALIDATION_ERROR',
+  'UNAUTHENTICATED',
+  'FORBIDDEN',
+  'NOT_FOUND',
+  'INTERNAL_ERROR',
+] as const;
 
 const generic500 = {
   data: null,
@@ -278,7 +307,7 @@ describe('HTTP response envelope (real AppModule)', () => {
     expect(parseResponse(response, errorEnvelopeSchema)).toEqual(generic500);
   });
 
-  it.each(Object.entries(ERROR_HTTP_STATUS))(
+  it.each(GENERIC_CODES.map((code) => [code, ERROR_HTTP_STATUS[code]] as const))(
     'maps contract code %s to its HTTP status',
     async (code, status) => {
       const response = await request(server)
@@ -295,12 +324,35 @@ describe('HTTP response envelope (real AppModule)', () => {
     },
   );
 
+  it.each(Object.keys(ERROR_HTTP_STATUS) as ErrorCode[])(
+    'returns contract code %s from an ApiException with its status and a fixed message',
+    async (code) => {
+      const status = ERROR_HTTP_STATUS[code];
+      const response = await request(server).get(`/envelope-test/api/${code}`).expect(status);
+      expect(parseResponse(response, errorEnvelopeSchema)).toEqual({
+        data: null,
+        errors: [{ code, field: null, message: expect.any(String) as string }],
+        code,
+        status,
+      });
+      expect(response.text).not.toMatch(/fake-private|stack|cause|exception\.filter/);
+    },
+  );
+
   it.each([409, 429, 503])('normalizes unsupported HTTP %i to a generic 500', async (status) => {
     const response = await request(server)
       .get(`/envelope-test/http/${String(status)}`)
       .expect(500);
     expect(parseResponse(response, errorEnvelopeSchema)).toEqual(generic500);
   });
+
+  it.each(['unknown', 'missing'])(
+    'answers a generic 500 for an ApiException without a contract code (%s)',
+    async (kind) => {
+      const response = await request(server).get(`/envelope-test/api-invalid/${kind}`).expect(500);
+      expect(parseResponse(response, errorEnvelopeSchema)).toEqual(generic500);
+    },
+  );
 
   it.each(['limit', 'cursor', 'hasMore'])('rejects malformed cursor page %s', async (kind) => {
     const response = await request(server).get(`/envelope-test/bad-page/${kind}`).expect(500);
