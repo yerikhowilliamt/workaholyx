@@ -75,6 +75,10 @@ jobs:
       S3_SECRET_ACCESS_KEY: dev-minio-password-not-secret
       S3_BUCKET_ATTACHMENTS: workaholyx-attachments
       S3_FORCE_PATH_STYLE: "true"
+      PUBLIC_ORIGIN: http://localhost:3000
+      EMAILED_TOKEN_KEYS: "1:d29ya2Fob2x5eC1mYWtlLXRva2VuLWtleS0xLW5vdC1hLXNlY3JldA"
+      SMTP_URL: smtp://127.0.0.1:1025
+      MAIL_FROM: no-reply@workaholyx.invalid
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -93,8 +97,8 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
 
-      - name: Start PostgreSQL and MinIO
-        run: docker compose up -d --wait postgres minio
+      - name: Start PostgreSQL, MinIO and Mailpit
+        run: docker compose up -d --wait postgres minio mailpit
 
       # Creates the attachments bucket, as it does locally; exits 0 when done.
       - name: Create the attachments bucket
@@ -108,7 +112,7 @@ jobs:
         if: failure()
         run: |
           docker compose ps -a
-          docker compose logs --no-color --tail 100 postgres minio minio-init
+          docker compose logs --no-color --tail 100 postgres minio minio-init mailpit
 
   # Builds the API image and the migrate image for both architectures, one build per platform because
   # a multi-platform image cannot be loaded into the local daemon. The tags come from the commit SHA.

@@ -1,7 +1,94 @@
+import { createSecretKey, type KeyObject } from 'node:crypto';
 import { isIP, SocketAddress } from 'node:net';
 import { Global, Module } from '@nestjs/common';
 import { z } from 'zod';
 import { CONFIGURED_VALUES, type ConfiguredValues } from './configured-values';
+
+// Hosts a browser treats as local, so plain http is acceptable for PUBLIC_ORIGIN.
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+// One written form per version: no sign, no leading zero.
+const TOKEN_KEY_VERSION = /^[1-9][0-9]{0,4}$/;
+// The token row stores the version in a smallint column.
+const MAX_TOKEN_KEY_VERSION = 32_767;
+const MIN_TOKEN_KEY_BYTES = 32;
+// The HMAC-SHA256 block size; a longer key is hashed first (RFC 2104) and adds nothing.
+const MAX_TOKEN_KEY_BYTES = 64;
+const GOOGLE_CLIENT_ID = /^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/;
+
+/** One emailed-token derivation key. A KeyObject never prints or serializes its bytes. */
+export interface TokenKey {
+  readonly version: number;
+  readonly key: KeyObject;
+}
+
+/**
+ * The problem with a PUBLIC_ORIGIN value, if any. The value must already be its own origin,
+ * because the origin check compares the Origin header with it exactly.
+ */
+function originProblem(value: string): string | undefined {
+  const url = URL.parse(value);
+  if (url === null) return 'is not a URL';
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    return 'must use https, or http for a loopback host';
+  }
+  if (url.origin !== value) {
+    return 'must be an origin only: scheme, lower-case host and optional non-default port, nothing else';
+  }
+  if (url.protocol === 'http:' && !LOOPBACK_HOSTS.has(url.hostname)) {
+    return 'must use https unless the host is localhost, 127.0.0.1 or [::1]';
+  }
+  return undefined;
+}
+
+/**
+ * Splits EMAILED_TOKEN_KEYS (`<version>:<base64url key>`, comma-separated) into keys ordered
+ * from the highest version, which is current. A problem names the entry's position, never
+ * its version or key text.
+ */
+function parseTokenKeys(value: string): { keys: TokenKey[]; problems: string[] } {
+  // Each accepted version with the label of the entry that named it.
+  const labels = new Map<number, string>();
+  const keys: TokenKey[] = [];
+  const problems: string[] = [];
+  value.split(',').forEach((raw, index) => {
+    const entry = raw.trim();
+    const label = `entry ${String(index + 1)}`;
+    const separator = entry.indexOf(':');
+    const versionText = entry.slice(0, separator);
+    const keyText = entry.slice(separator + 1);
+    const version = Number(versionText);
+    // Node skips invalid characters when decoding, so only a lossless round trip proves the text.
+    const bytes = Buffer.from(keyText, 'base64url');
+    if (entry === '') {
+      problems.push(`${label} is empty`);
+    } else if (separator === -1) {
+      problems.push(`${label} has no version`);
+    } else if (!TOKEN_KEY_VERSION.test(versionText) || version > MAX_TOKEN_KEY_VERSION) {
+      problems.push(`${label} has an invalid version: 1 to 32767, no sign or leading zero`);
+    } else if (keyText === '' || bytes.toString('base64url') !== keyText) {
+      problems.push(`${label} key is not unpadded base64url`);
+    } else if (bytes.length < MIN_TOKEN_KEY_BYTES) {
+      problems.push(`${label} key is shorter than 32 bytes`);
+    } else if (bytes.length > MAX_TOKEN_KEY_BYTES) {
+      problems.push(`${label} key is longer than 64 bytes`);
+    } else {
+      const earlier = labels.get(version);
+      if (earlier === undefined) {
+        labels.set(version, label);
+        keys.push(Object.freeze({ version, key: createSecretKey(bytes) }));
+      } else {
+        problems.push(`${label} repeats the version of ${earlier}`);
+      }
+    }
+  });
+  keys.sort((a, b) => b.version - a.version);
+  return { keys, problems };
+}
+
+/** An optional variable written empty (`NAME=` in an env file) counts as absent. */
+function optional<T extends z.ZodType>(schema: T) {
+  return z.preprocess((value) => (value === '' ? undefined : value), schema.optional());
+}
 
 const MAPPED_IPV4_PREFIX = '::ffff:';
 
@@ -74,6 +161,29 @@ const environmentSchema = z
         for (const message of problems) context.addIssue({ code: 'custom', message });
         return Object.freeze(addresses);
       }),
+    // Origin of the web app: email links and the origin check use it.
+    PUBLIC_ORIGIN: z.string().superRefine((value, context) => {
+      const problem = originProblem(value);
+      if (problem !== undefined) context.addIssue({ code: 'custom', message: problem });
+    }),
+    // Emailed token derivation keys (System Design §6.2); older versions stay until their tokens expire.
+    EMAILED_TOKEN_KEYS: z.string().transform((value, context) => {
+      const { keys, problems } = parseTokenKeys(value);
+      for (const message of problems) context.addIssue({ code: 'custom', message });
+      // keys is empty only when there are problems, and then the parse fails.
+      return Object.freeze({ currentVersion: keys[0]?.version ?? 0, keys: Object.freeze(keys) });
+    }),
+    // Absent: the Google routes answer 404.
+    GOOGLE_CLIENT_ID: optional(
+      z.string().regex(GOOGLE_CLIENT_ID, { message: 'must be a Google web client ID' }),
+    ),
+    // Absent: the worker sends no email and SEND_EMAIL jobs wait. May hold credentials.
+    SMTP_URL: optional(
+      z
+        .url({ protocol: /^smtps?$/ })
+        .refine((value) => URL.parse(value)?.hostname !== '', { message: 'must name a host' }),
+    ),
+    MAIL_FROM: optional(z.email()),
   })
   .superRefine((env, context) => {
     if (env.S3_ACCESS_KEY_ID !== undefined && env.S3_SECRET_ACCESS_KEY === undefined) {
@@ -88,6 +198,20 @@ const environmentSchema = z
         code: 'custom',
         path: ['S3_ACCESS_KEY_ID'],
         message: 'must be set together with S3_SECRET_ACCESS_KEY',
+      });
+    }
+    if (env.SMTP_URL !== undefined && env.MAIL_FROM === undefined) {
+      context.addIssue({
+        code: 'custom',
+        path: ['MAIL_FROM'],
+        message: 'must be set together with SMTP_URL',
+      });
+    }
+    if (env.MAIL_FROM !== undefined && env.SMTP_URL === undefined) {
+      context.addIssue({
+        code: 'custom',
+        path: ['SMTP_URL'],
+        message: 'must be set together with MAIL_FROM',
       });
     }
   })
@@ -108,6 +232,13 @@ const environmentSchema = z
           : undefined,
     }),
     trustedProxyAddresses: env.TRUSTED_PROXY_ADDRESSES,
+    publicOrigin: env.PUBLIC_ORIGIN,
+    emailedTokenKeys: env.EMAILED_TOKEN_KEYS,
+    googleClientId: env.GOOGLE_CLIENT_ID,
+    email:
+      env.SMTP_URL !== undefined && env.MAIL_FROM !== undefined
+        ? Object.freeze({ smtpUrl: env.SMTP_URL, from: env.MAIL_FROM })
+        : undefined,
   }));
 
 export type Environment = Readonly<z.output<typeof environmentSchema>>;

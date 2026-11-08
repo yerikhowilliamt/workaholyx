@@ -153,7 +153,7 @@ There are two kinds of configuration, and they are never mixed.
 
 ### Environment variables (per deployment)
 
-The API and the worker validate the environment at startup with the same schema. A missing or invalid variable exits with code 1 and a message that names the variable and never its value.
+The API and the worker validate the environment at startup with the same schema. A missing or invalid variable exits with code 1 and a message that names the variable and never its value. For `GOOGLE_CLIENT_ID`, `SMTP_URL` and `MAIL_FROM`, an empty value (`NAME=`) counts as absent.
 
 | Variable | Required | Default | Meaning |
 | --- | --- | --- | --- |
@@ -165,6 +165,10 @@ The API and the worker validate the environment at startup with the same schema.
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | No | | Local MinIO credentials. Set both or neither. Deployed environments use role credentials and set neither. |
 | `PORT` | No | `3000` | API listen port (1 to 65535) |
 | `TRUSTED_PROXY_ADDRESSES` | No | empty | Comma-separated exact IP addresses (IPv4 or IPv6; no CIDR range, hostname or zone ID) of the reverse proxies whose `X-Request-Id` the API adopts ([section 9](#request-id)). Spaces around entries are ignored. IPv6 is stored in the form Node reports a peer in (`0:0:0:0:0:0:0:1` becomes `::1`), and `::ffff:10.0.0.1` as `10.0.0.1`. An empty entry or a repeated address is invalid. Empty trusts no proxy. The worker validates it but does not use it. |
+| `PUBLIC_ORIGIN` | Yes | | Origin of the web app, used for email links and the origin check. An origin only, written exactly as the browser sends it: scheme, lower-case host and an optional non-default port, with no path, trailing slash, user info, query or fragment. `https`, or `http` only for `localhost`, `127.0.0.1` or `[::1]`. |
+| `EMAILED_TOKEN_KEYS` | Yes | | Keys for emailed tokens: comma-separated `<version>:<key>`. A version is 1 to 32767, written without a sign or leading zero, and unique; a key is unpadded base64url of 32 to 64 bytes. The highest version is current; keep an older version until its tokens expire. Spaces around entries are ignored. A secret: an error names the entry's position only. |
+| `GOOGLE_CLIENT_ID` | No | | Google web client ID (`<digits>-<lower-case letters and digits>.apps.googleusercontent.com`). Absent: the Google routes answer 404. |
+| `SMTP_URL`, `MAIL_FROM` | No | | SMTP server (`smtp://` or `smtps://`, with a host; may hold credentials, a secret) and the sender address (an address only, no display name). Set both or neither. Absent: the worker sends no email and email jobs wait. Locally Mailpit. |
 
 `.env.example` also lists the variables read only by `docker-compose.yml` (`POSTGRES_*`, `MINIO_*`, `MAILPIT_*`) and `NODE_ENV`. Compose has defaults for its own variables, equal to `.env.example`.
 
