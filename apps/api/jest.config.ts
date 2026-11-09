@@ -4,14 +4,9 @@ import type { Config } from 'jest';
 // NestJS 12 is ESM-only: the `test` script sets --experimental-vm-modules so Jest can
 // require() it from the CommonJS test code.
 
-// Time limit for every test and hook of the projects that use PostgreSQL. Setting up a database
-// clones the migrated template and empties its tables; measured during full parallel runs on the
-// Compose stack, one clone took up to 3.4 s and one TRUNCATE of every table up to 4.9 s, so
-// Jest's default of 5 s failed hooks and tests that only set up a database. 30 s leaves a wide
-// margin over both worst cases together (about 8.3 s). A test that hangs still fails, only
-// later; a lock wait that never happens is now reported by the barrier helper's
-// waitUntilBlocked (10 s) with its own message. Unit tests keep the 5 s default.
-const DATABASE_TEST_TIMEOUT_MS = 30_000;
+// The projects that use PostgreSQL get a 30 s time limit from test/integration/test-timeout.ts,
+// which explains the value. Not `testTimeout`: Jest 30 accepts it inside a project, but its test
+// runner reads only the root config's value, which would also apply to unit tests (5 s default).
 
 const moduleNameMapper = {
   // The generated Prisma client imports its own .ts files with .js extensions (nodenext).
@@ -41,7 +36,7 @@ const config: Config = {
       moduleNameMapper,
       globalSetup: '<rootDir>/test/integration/global-setup.ts',
       globalTeardown: '<rootDir>/test/integration/global-teardown.ts',
-      testTimeout: DATABASE_TEST_TIMEOUT_MS,
+      setupFilesAfterEnv: ['<rootDir>/test/integration/test-timeout.ts'],
     },
     {
       displayName: 'e2e',
@@ -52,7 +47,7 @@ const config: Config = {
       moduleNameMapper,
       globalSetup: '<rootDir>/test/integration/global-setup.ts',
       globalTeardown: '<rootDir>/test/integration/global-teardown.ts',
-      testTimeout: DATABASE_TEST_TIMEOUT_MS,
+      setupFilesAfterEnv: ['<rootDir>/test/integration/test-timeout.ts'],
     },
   ],
 };
