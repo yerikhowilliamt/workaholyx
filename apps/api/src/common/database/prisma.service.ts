@@ -3,6 +3,13 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../../generated/prisma/client';
 import { AppConfig } from '../config/config.module';
 
+/**
+ * How long one attempt to open a pool connection may take. An attempt that never completes
+ * (a server that accepts and never answers) fails instead of holding a pool slot. pg-pool also
+ * applies it to waiting for a free slot when the pool is full.
+ */
+export const DATABASE_CONNECTION_TIMEOUT_MS = 5_000;
+
 /** Pulls the driver's one-line reason out of a Prisma error, which is multi-line. */
 function connectionFailureReason(error: unknown): string {
   if (!(error instanceof Error)) return 'unknown error';
@@ -23,7 +30,12 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   private readonly logger = new Logger(PrismaService.name);
 
   constructor(config: AppConfig) {
-    super({ adapter: new PrismaPg({ connectionString: config.env.databaseUrl }) });
+    super({
+      adapter: new PrismaPg({
+        connectionString: config.env.databaseUrl,
+        connectionTimeoutMillis: DATABASE_CONNECTION_TIMEOUT_MS,
+      }),
+    });
   }
 
   async onModuleInit(): Promise<void> {

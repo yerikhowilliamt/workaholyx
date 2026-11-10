@@ -105,8 +105,8 @@ function peerForm(address: string, family: number): string {
 
 /**
  * Splits TRUSTED_PROXY_ADDRESSES into peer-form addresses. An entry that is empty, not an IP
- * address, has a zone ID or repeats an earlier one is a problem; a problem names the entry's
- * position, never its text.
+ * address, has a zone ID, is an IPv4-compatible IPv6 address or repeats an earlier one is a
+ * problem; a problem names the entry's position, never its text.
  */
 function parseProxyAddresses(value: string): { addresses: string[]; problems: string[] } {
   // Each accepted address with the label of the entry that named it first.
@@ -127,7 +127,11 @@ function parseProxyAddresses(value: string): { addresses: string[]; problems: st
       } else {
         const address = peerForm(entry, family);
         const earlier = labels.get(address);
-        if (earlier === undefined) labels.set(address, label);
+        if (isIP(address) === 6 && address.includes('.')) {
+          // Node writes the deprecated `::/96` range as `::a.b.c.d`, which Express's
+          // `trust proxy` setting rejects when the API starts.
+          problems.push(`${label} is an IPv4-compatible IPv6 address`);
+        } else if (earlier === undefined) labels.set(address, label);
         else problems.push(`${label} repeats ${earlier}`);
       }
     });

@@ -322,6 +322,19 @@ describe('trusted proxy addresses', () => {
       '10.0.0.4',
     ]);
   });
+
+  it('rejects an IPv4-compatible IPv6 address, which Express would refuse at startup', () => {
+    const dotted = parse('10.0.0.1, ::1.2.3.4');
+    const problem = invalid('entry 2 is an IPv4-compatible IPv6 address');
+
+    expect(dotted).toThrow(problem);
+    expect(dotted).not.toThrow(/1\.2\.3\.4/);
+    // Node writes these as `::1.2.3.4` and `::0.1.0.0`.
+    expect(parse('10.0.0.1, 0::0102:0304')).toThrow(problem);
+    expect(parse('10.0.0.1, ::1:0')).toThrow(problem);
+    // The same range without a dotted peer form stays valid.
+    expect(parse('::, ::1, ::2')().trustedProxyAddresses).toEqual(['::', '::1', '::2']);
+  });
 });
 
 describe('public origin', () => {
