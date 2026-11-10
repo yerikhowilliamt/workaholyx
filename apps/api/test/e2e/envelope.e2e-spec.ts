@@ -25,6 +25,7 @@ import { AppConfig, parseEnvironment } from '../../src/common/config/config.modu
 import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
 import { cursorPage } from '../../src/common/http/envelope.interceptor';
 import { ApiException } from '../../src/common/http/exception.filter';
+import { Public } from '../../src/common/http/route-access';
 import { connectTestDatabase, type TestDatabase, workerKey } from '../integration/database';
 
 const readySchema = z.strictObject({ result: z.literal('ready') });
@@ -36,6 +37,7 @@ const inputSchema = z.strictObject({
 const meta = { nextCursor: 'opaque-cursor', hasMore: true, limit: 2 };
 
 // Only this test module knows this controller. Production AppModule has no endpoints yet.
+@Public()
 @Controller('envelope-test')
 class EnvelopeTestController {
   @Get('success')
