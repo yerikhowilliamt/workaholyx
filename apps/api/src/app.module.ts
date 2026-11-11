@@ -5,16 +5,23 @@ import { DatabaseModule } from './common/database/database.module';
 import { HealthModule } from './common/health/health.module';
 import { EnvelopeInterceptor } from './common/http/envelope.interceptor';
 import { HttpExceptionFilter } from './common/http/exception.filter';
+import { OriginGuard } from './common/http/origin.guard';
+import { RateLimitGuard, RateLimitInterceptor, RateLimitModule } from './common/http/rate-limit';
 import { LoggerModule } from './common/logging/logger.module';
 import { ZodValidationPipe } from './common/validation/zod-validation.pipe';
 import { SessionGuard } from './modules/identity/session.guard';
 
+// Global guards and interceptors run in the order they are registered: origin check, per-IP
+// limits (so 401 answers count), session, then per-account limits.
 @Module({
-  imports: [LoggerModule, ConfigModule, DatabaseModule, HealthModule],
+  imports: [LoggerModule, ConfigModule, DatabaseModule, HealthModule, RateLimitModule],
   providers: [
     { provide: APP_PIPE, useClass: ZodValidationPipe },
     { provide: APP_INTERCEPTOR, useClass: EnvelopeInterceptor },
+    { provide: APP_INTERCEPTOR, useClass: RateLimitInterceptor },
     { provide: APP_FILTER, useClass: HttpExceptionFilter },
+    { provide: APP_GUARD, useClass: OriginGuard },
+    { provide: APP_GUARD, useClass: RateLimitGuard },
     { provide: APP_GUARD, useClass: SessionGuard },
   ],
 })

@@ -45,6 +45,11 @@ export function readSessionToken(cookieHeader: string | undefined): string | nul
 
 const users = new WeakMap<object, FoundSession>();
 
+/** The session the guard admitted for this request; undefined on a route without one. */
+export function sessionOf(request: object): FoundSession | undefined {
+  return users.get(request);
+}
+
 /**
  * Global and fail closed: a route needs a valid session unless it is @Public(), and a verified
  * email unless it is @AllowUnverified(). Lookup and touch are single statements of their own,
