@@ -9,15 +9,22 @@ import {
   WorkerReadiness,
 } from './common/health/worker-readiness';
 import { LoggerModule, workerLogger } from './common/logging/logger.module';
+import {
+  JOB_HANDLERS,
+  JOB_RUNNER_DEFAULTS,
+  JOB_RUNNER_OPTIONS,
+  JobRunner,
+} from './modules/jobs/job-runner';
 
 // Nest 12 exports this options type only from '@nestjs/common/internal', so it is taken
 // from the public factory signature instead.
 type WorkerContextOptions = Parameters<typeof NestFactory.createApplicationContext>[1];
 
 // The worker's root module. It shares domain code with the API but has no HTTP or
-// Socket.IO layer (System Design §3, ADR-0001). The durable job runner arrives in B2: it plugs
-// in here (as an import or a provider) and reads WorkerReadiness.current() to see which
-// dependencies answer.
+// Socket.IO layer (System Design §3, ADR-0001). JobRunner claims and runs the durable jobs of
+// the types that have a handler in JOB_HANDLERS, while WorkerReadiness.current() reports that
+// the database answers. The map is empty until the first job type is registered, so the runner
+// claims nothing yet; its poll timer is what keeps the worker process alive.
 //
 // HealthModule brings its HTTP controller, which has no route in an application context but
 // still needs ApiLogger for injection, hence LoggerModule. The readiness checks themselves
@@ -27,6 +34,9 @@ type WorkerContextOptions = Parameters<typeof NestFactory.createApplicationConte
   providers: [
     WorkerReadiness,
     { provide: WORKER_READINESS_OPTIONS, useValue: DEFAULT_WORKER_READINESS_OPTIONS },
+    JobRunner,
+    { provide: JOB_HANDLERS, useValue: {} },
+    { provide: JOB_RUNNER_OPTIONS, useValue: JOB_RUNNER_DEFAULTS },
   ],
 })
 export class WorkerModule {}
