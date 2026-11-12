@@ -85,6 +85,16 @@ function parseTokenKeys(value: string): { keys: TokenKey[]; problems: string[] }
   return { keys, problems };
 }
 
+/** Whether `text` is valid percent-encoding: a "%" that starts no escape is not. */
+function decodes(text = ''): boolean {
+  try {
+    decodeURIComponent(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** An optional variable written empty (`NAME=` in an env file) counts as absent. */
 function optional<T extends z.ZodType>(schema: T) {
   return z.preprocess((value) => (value === '' ? undefined : value), schema.optional());
@@ -185,7 +195,15 @@ const environmentSchema = z
     SMTP_URL: optional(
       z
         .url({ protocol: /^smtps?$/ })
-        .refine((value) => URL.parse(value)?.hostname !== '', { message: 'must name a host' }),
+        .refine((value) => URL.parse(value)?.hostname !== '', { message: 'must name a host' })
+        // The worker percent-decodes the user name and the password, so both must decode.
+        .refine(
+          (value) => {
+            const url = URL.parse(value);
+            return decodes(url?.username) && decodes(url?.password);
+          },
+          { message: 'credentials must be percent-encoded' },
+        ),
     ),
     MAIL_FROM: optional(z.email()),
   })

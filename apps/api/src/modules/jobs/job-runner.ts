@@ -111,11 +111,19 @@ const ERROR_NAME = /^[A-Za-z][A-Za-z0-9_]{0,59}$/;
 interface ErrorCause {
   readonly errorName: string;
   readonly errorCode?: string;
+  /** Of a database error: the driver's error kind, such as DatabaseNotReachable. */
+  readonly dbKind?: string;
+  /** Of a database error: the SQLSTATE PostgreSQL answered with. */
+  readonly dbCode?: string;
 }
+
+const SQLSTATE = /^[0-9A-Z]{5}$/;
 
 /**
  * What a log line may say about a caught error: its class name and its code, each only when
  * it is fixed text. Never the message, which can name hosts, statements and payload values.
+ * Prisma reports every failed raw query with one code, so for a database error the line also
+ * carries what the driver adapter attached: its error kind and PostgreSQL's SQLSTATE.
  */
 function causeOf(error: unknown): ErrorCause {
   const { name, code } = (typeof error === 'object' && error !== null ? error : {}) as {
@@ -123,9 +131,19 @@ function causeOf(error: unknown): ErrorCause {
     code?: unknown;
   };
   const errorName = typeof name === 'string' && ERROR_NAME.test(name) ? name : 'unknown';
-  return typeof code === 'string' && JOB_ERROR_CODE.test(code)
-    ? { errorName, errorCode: code }
-    : { errorName };
+  const driver = (error as { meta?: { driverAdapterError?: { cause?: unknown } } } | null)?.meta
+    ?.driverAdapterError?.cause;
+  const { kind, originalCode } = (typeof driver === 'object' && driver !== null ? driver : {}) as {
+    kind?: unknown;
+    originalCode?: unknown;
+  };
+  return {
+    errorName,
+    ...(typeof code === 'string' && JOB_ERROR_CODE.test(code) && { errorCode: code }),
+    ...(typeof kind === 'string' && ERROR_NAME.test(kind) && { dbKind: kind }),
+    ...(typeof originalCode === 'string' &&
+      SQLSTATE.test(originalCode) && { dbCode: originalCode }),
+  };
 }
 
 /** Turns what a handler reported into what is recorded; anything malformed is HANDLER_ERROR. */

@@ -599,6 +599,27 @@ describe('email settings', () => {
     expect(sender).toThrow(/MAIL_FROM \(invalid: [^)]+\)/);
     expect(sender).not.toThrow(/fake-sender|fake-smtp/i);
   });
+
+  it('rejects credentials the worker could not percent-decode, without printing them', () => {
+    const run = (smtpUrl: string) => (): Environment =>
+      parseEnvironment({ ...BASE_ENV, SMTP_URL: smtpUrl, MAIL_FROM });
+
+    for (const smtpUrl of [
+      'smtp://fake-smtp-user:fake%smtp-password@127.0.0.1:1025',
+      'smtps://fake%smtp-user@smtp.example.test',
+      'smtps://fake-smtp-user:fake-smtp-password%FF@smtp.example.test',
+    ]) {
+      expect(run(smtpUrl)).toThrow(
+        'Invalid environment: SMTP_URL (invalid: credentials must be percent-encoded)',
+      );
+      expect(run(smtpUrl)).not.toThrow(/fake/);
+    }
+    // An escape that decodes is accepted, as before.
+    const encoded = 'smtps://fake%40smtp-user:fake%2Fsmtp-password@smtp.example.test:465';
+    expect(parseEnvironment({ ...BASE_ENV, SMTP_URL: encoded, MAIL_FROM }).email?.smtpUrl).toBe(
+      encoded,
+    );
+  });
 });
 
 describe('changing configured values', () => {

@@ -19,6 +19,7 @@ import {
   type Barrier,
 } from '../../../test/support/barrier';
 import { connectTestDatabase, type TestDatabase } from '../../../test/integration/database';
+import { mailpitSmtpUrl, messagesTo } from '../../../test/support/mailpit';
 import { AppConfig, parseEnvironment } from '../../common/config/config.module';
 import { CONFIGURED_VALUES } from '../../common/config/configured-values';
 import { PrismaService } from '../../common/database/prisma.service';
@@ -30,8 +31,10 @@ import {
 } from '../../common/health/worker-readiness';
 import { uuidv7 } from '../../common/ids/uuidv7';
 import { ApiLogger, createJsonLogger, WORKER_SERVICE } from '../../common/logging/logger.module';
+import { deriveEmailedToken } from '../../common/tokens/emailed-tokens';
 import { PrismaClient, type Prisma } from '../../generated/prisma/client';
 import { WorkerModule } from '../../worker.module';
+import { issueAuthToken } from '../identity/auth-tokens';
 import { enqueueJob, MAX_IDEMPOTENCY_KEY_LENGTH, type EnqueueJobInput } from './job-queue';
 import {
   backoffSeconds,
@@ -45,6 +48,7 @@ import {
   type JobResult,
   type JobRunnerOptions,
 } from './job-runner';
+import { authEmailJob } from './send-email.handler';
 
 const { idlePollMs: IDLE, drainMs: DRAIN, handlerTimeoutMs: TIME_LIMIT } = JOB_RUNNER_DEFAULTS;
 const SUCCEEDED: JobResult = { outcome: 'succeeded' };
@@ -1182,6 +1186,32 @@ describe('JobRunner: failures', () => {
     expect(line?.errorCode).toBe(cause.errorCode);
   });
 
+  // What the driver adapter attaches to a database error: logged only when it is fixed text.
+  it.each<[string, { kind: string; originalCode: string }, { dbKind?: string; dbCode?: string }]>([
+    [
+      'carries a database cause that is fixed text',
+      { kind: 'FakeKind', originalCode: '40P01' },
+      { dbKind: 'FakeKind', dbCode: '40P01' },
+    ],
+    [
+      'leaves out a database cause that is not fixed text',
+      { kind: 'fake kind, not fixed text', originalCode: 'fake-not-a-sqlstate' },
+      {},
+    ],
+  ])('the log line of a handler error %s', async (_name, cause, logged) => {
+    const id = await addJob({ maxAttempts: 3 });
+    leakTerms.push('fake kind, not fixed text', 'fake-not-a-sqlstate');
+    const error = Object.assign(new Error(ERROR_TEXT), { meta: { driverAdapterError: { cause } } });
+    const { runner, log } = createRunner({ SEND_EMAIL: () => Promise.reject(error) });
+
+    expect(await runner.runOnce()).toBe(1);
+
+    const [line] = log.events('job.retry');
+    expect(line).toMatchObject({ jobId: id, code: 'HANDLER_ERROR' });
+    expect(line?.dbKind).toBe(logged.dbKind);
+    expect(line?.dbCode).toBe(logged.dbCode);
+  });
+
   it('gives up on a handler at its time limit and ignores what it reports later', async () => {
     const id = await addJob();
     const work = controlled();
@@ -1220,9 +1250,41 @@ describe('JobRunner: failures', () => {
         outcome: 'SUCCEEDED',
         errorName: 'PrismaClientKnownRequestError',
         errorCode: expect.stringMatching(/^P\d{4}$/) as string,
+        dbKind: 'DatabaseNotReachable',
       },
     ]);
     expect(await job(id)).toMatchObject({ status: 'RUNNING', attempts: 1, generation: 1 });
+  });
+
+  it('logs the SQLSTATE of a claim that PostgreSQL rejects', async () => {
+    const id = await addJob();
+    // Every transaction of this client is read-only, so PostgreSQL refuses the claim's locks.
+    const readOnly = new PrismaClient({
+      adapter: new PrismaPg({
+        connectionString: db.url,
+        options: '-c default_transaction_read_only=on',
+      }),
+    });
+    cleanups.push(() => readOnly.$disconnect());
+    const { runner, log } = createRunner(
+      { SEND_EMAIL: answering(SUCCEEDED).handler },
+      {},
+      readOnly,
+    );
+
+    expect(await runner.runOnce()).toBe(0);
+
+    // Prisma gives every failed raw query the same code; the SQLSTATE tells them apart.
+    expect(log.events('job.claim_failed')).toMatchObject([
+      {
+        level: 50,
+        errorName: 'PrismaClientKnownRequestError',
+        errorCode: 'P2010',
+        dbKind: 'postgres',
+        dbCode: '25006',
+      },
+    ]);
+    expect(await job(id)).toMatchObject(UNTOUCHED);
   });
 
   it('a result that was not recorded on the last attempt: the job ends as DEAD, not run again', async () => {
@@ -1307,13 +1369,17 @@ describe('JobRunner: poll loop', () => {
     await delays.requested(IDLE, 2);
 
     // Two claims failed; the loop is still running and wrote one line.
-    expect(log.events('job.claim_failed')).toMatchObject([
+    const failed = log.events('job.claim_failed');
+    expect(failed).toMatchObject([
       {
         level: 50,
         errorName: 'PrismaClientKnownRequestError',
         errorCode: expect.stringMatching(/^P\d{4}$/) as string,
+        dbKind: 'DatabaseNotReachable',
       },
     ]);
+    // No server answered, so there is no SQLSTATE.
+    expect(failed[0]?.dbCode).toBeUndefined();
     expect(await job(id)).toMatchObject(UNTOUCHED);
 
     healthy = true;
@@ -1405,13 +1471,14 @@ describe('JobRunner in the worker module', () => {
   /** The real WorkerModule on the test database, with the runner's waits and logs captured. */
   async function startWorker(
     handlers?: JobHandlers,
+    environment: NodeJS.ProcessEnv = {},
   ): Promise<{ module: TestingModule; log: Capture; delays: Delays }> {
     directory = await fsp.mkdtemp(path.join(tmpdir(), 'workaholyx-jobs-'));
     cleanups.push(() => fsp.rm(directory, { recursive: true, force: true }));
     const log = capture();
     const delays = new Delays();
     const config = new AppConfig(
-      parseEnvironment({ ...process.env, DATABASE_URL: db.url }),
+      parseEnvironment({ ...process.env, DATABASE_URL: db.url, ...environment }),
       CONFIGURED_VALUES,
     );
     const readinessOptions: WorkerReadinessOptions = {
@@ -1465,17 +1532,70 @@ describe('JobRunner in the worker module', () => {
     expect(await job(id)).toMatchObject({ status: 'SUCCEEDED', attempts: 1, completed: true });
   });
 
-  it('registers no handler yet: the runner polls and claims nothing', async () => {
+  it('registers no handler without SMTP_URL: email is off and a SEND_EMAIL job stays PENDING', async () => {
     const id = await addJob();
-    const { module, log, delays } = await startWorker();
+    // An optional variable written empty counts as absent.
+    const { module, log, delays } = await startWorker(undefined, { SMTP_URL: '', MAIL_FROM: '' });
 
     await delays.requested(IDLE);
     delays.fire(IDLE);
     await delays.requested(IDLE, 2);
 
+    expect(log.events('email.disabled')).toMatchObject([{ level: 40 }]);
     expect(log.events('job.runner_started')).toMatchObject([{ types: [] }]);
     expect(await job(id)).toMatchObject(UNTOUCHED);
     await expect(module.close()).resolves.toBeUndefined();
+  });
+
+  it('registers the SEND_EMAIL handler when SMTP_URL is set', async () => {
+    // A port nothing listens on: the wiring is what is tested, and no job exists to send.
+    const { port } = await unreachableDatabase();
+    const { module, log, delays } = await startWorker(undefined, {
+      SMTP_URL: `smtp://127.0.0.1:${String(port)}`,
+      MAIL_FROM: 'no-reply@workaholyx.invalid',
+    });
+
+    await delays.requested(IDLE);
+
+    expect(log.events('email.disabled')).toEqual([]);
+    expect(log.events('job.runner_started')).toMatchObject([{ types: ['SEND_EMAIL'] }]);
+    await expect(module.close()).resolves.toBeUndefined();
+  });
+
+  it('sends an email through the SEND_EMAIL handler the worker builds', async () => {
+    // SMTP_URL of the environment, which the worker reads: the guard refuses any server but
+    // the Compose Mailpit.
+    const environment = parseEnvironment(process.env);
+    mailpitSmtpUrl(environment.email?.smtpUrl);
+    const userId = uuidv7();
+    const address = `user-${userId}@example.test`;
+    await prisma.$executeRaw`
+      INSERT INTO users (id, email, name, updated_at)
+      VALUES (${userId}::uuid, ${address}, 'Fake Name', now())`;
+    const { tokenId, jobId } = await inTransaction(async (tx) => {
+      const issued = await issueAuthToken(
+        tx,
+        { env: environment, values: CONFIGURED_VALUES },
+        userId,
+        'PASSWORD_RESET',
+      );
+      const enqueued = await enqueueJob(tx, authEmailJob(issued.id));
+      return { tokenId: issued.id, jobId: enqueued.id };
+    });
+    const keys = environment.emailedTokenKeys;
+    const token = deriveEmailedToken(keys, keys.currentVersion, 'PASSWORD_RESET', tokenId);
+    leakTerms.push(address, token);
+
+    const { log } = await startWorker();
+    await log.logged('job.succeeded');
+
+    expect(await job(jobId)).toMatchObject({ status: 'SUCCEEDED', attempts: 1, completed: true });
+    // The token of the row, which is the one whose verifier the row stores.
+    const messages = await messagesTo(address);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.text).toContain(
+      `${environment.publicOrigin}/reset-password#token=${token}`,
+    );
   });
 });
 

@@ -1,7 +1,8 @@
 import { type INestApplicationContext, Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import { ConfigModule } from './common/config/config.module';
+import { AppConfig, ConfigModule } from './common/config/config.module';
 import { DatabaseModule } from './common/database/database.module';
+import { PrismaService } from './common/database/prisma.service';
 import { HealthModule } from './common/health/health.module';
 import {
   DEFAULT_WORKER_READINESS_OPTIONS,
@@ -14,7 +15,10 @@ import {
   JOB_RUNNER_DEFAULTS,
   JOB_RUNNER_OPTIONS,
   JobRunner,
+  type JobHandlers,
+  type JobRunnerOptions,
 } from './modules/jobs/job-runner';
+import { createSendEmailHandler } from './modules/jobs/send-email.handler';
 
 // Nest 12 exports this options type only from '@nestjs/common/internal', so it is taken
 // from the public factory signature instead.
@@ -23,8 +27,9 @@ type WorkerContextOptions = Parameters<typeof NestFactory.createApplicationConte
 // The worker's root module. It shares domain code with the API but has no HTTP or
 // Socket.IO layer (System Design §3, ADR-0001). JobRunner claims and runs the durable jobs of
 // the types that have a handler in JOB_HANDLERS, while WorkerReadiness.current() reports that
-// the database answers. The map is empty until the first job type is registered, so the runner
-// claims nothing yet; its poll timer is what keeps the worker process alive.
+// the database answers. SEND_EMAIL is registered only when SMTP_URL is set: without it the
+// worker sends no email and claims no SEND_EMAIL job, so those jobs wait as PENDING. The
+// runner's poll timer keeps the worker process alive, also with an empty map.
 //
 // HealthModule brings its HTTP controller, which has no route in an application context but
 // still needs ApiLogger for injection, hence LoggerModule. The readiness checks themselves
@@ -35,7 +40,32 @@ type WorkerContextOptions = Parameters<typeof NestFactory.createApplicationConte
     WorkerReadiness,
     { provide: WORKER_READINESS_OPTIONS, useValue: DEFAULT_WORKER_READINESS_OPTIONS },
     JobRunner,
-    { provide: JOB_HANDLERS, useValue: {} },
+    {
+      provide: JOB_HANDLERS,
+      inject: [AppConfig, PrismaService, JOB_RUNNER_OPTIONS],
+      useFactory: (
+        config: AppConfig,
+        prisma: PrismaService,
+        { logger }: JobRunnerOptions,
+      ): JobHandlers => {
+        const { email } = config.env;
+        if (email === undefined) {
+          logger.write(
+            'warn',
+            { event: 'email.disabled' },
+            'Email is off: SMTP_URL is not set; SEND_EMAIL jobs wait',
+          );
+          return {};
+        }
+        return {
+          SEND_EMAIL: createSendEmailHandler({
+            prisma,
+            config: { env: { ...config.env, email }, values: config.values },
+            logger,
+          }),
+        };
+      },
+    },
     { provide: JOB_RUNNER_OPTIONS, useValue: JOB_RUNNER_DEFAULTS },
   ],
 })
