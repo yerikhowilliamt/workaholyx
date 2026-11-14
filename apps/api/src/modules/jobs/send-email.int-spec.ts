@@ -19,13 +19,11 @@ import {
 } from '../../common/tokens/emailed-tokens';
 import { PrismaClient } from '../../generated/prisma/client';
 import { issueAuthToken, type EmailedAuthTokenPurpose } from '../identity/auth-tokens';
-import { enqueueJob } from './job-queue';
+import { authEmailJob, enqueueJob, SEND_EMAIL_MAX_ATTEMPTS } from './job-queue';
 import { JOB_ERROR_CODE, JOB_RUNNER_DEFAULTS, JobRunner, type JobHandler } from './job-runner';
 import {
-  authEmailJob,
   createSendEmailHandler,
   SEND_EMAIL_CODE,
-  SEND_EMAIL_MAX_ATTEMPTS,
   SMTP_TIMEOUTS,
   smtpOptions,
   type SmtpTimeouts,

@@ -104,3 +104,18 @@ export async function enqueueJob(
   if (existing === undefined) throw new Error('The job with this idempotency key disappeared.');
   return { id: existing.id, created: false };
 }
+
+// Here and not in the handler's file: a service that enqueues the job loads no SMTP transport.
+
+/** How often a SEND_EMAIL job may run before it is DEAD. */
+export const SEND_EMAIL_MAX_ATTEMPTS = 8;
+
+/** The job that emails the token `authTokenId`; enqueue it in the transaction that issues it. */
+export function authEmailJob(authTokenId: string): EnqueueJobInput {
+  return {
+    type: 'SEND_EMAIL',
+    payload: { authTokenId },
+    idempotencyKey: `send-email:${authTokenId}`,
+    maxAttempts: SEND_EMAIL_MAX_ATTEMPTS,
+  };
+}

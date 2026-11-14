@@ -5,7 +5,6 @@ import type { ApiLogger } from '../../common/logging/logger.module';
 import { deriveEmailedToken } from '../../common/tokens/emailed-tokens';
 import type { PrismaClient } from '../../generated/prisma/client';
 import type { EmailedAuthTokenPurpose } from '../identity/auth-tokens';
-import type { EnqueueJobInput } from './job-queue';
 import { JOB_ERROR_CODE, type JobHandler, type JobResult } from './job-runner';
 
 // The SEND_EMAIL job for auth tokens (System Design 4.7, D-21): the payload holds the token
@@ -15,19 +14,6 @@ import { JOB_ERROR_CODE, type JobHandler, type JobResult } from './job-runner';
 // same job always sends the same link with the same Message-ID; it never issues a token and
 // never moves an expiry. No token, link or address reaches a log line or the job row: the
 // handler catches every transport error and reports a fixed code.
-
-/** How often a SEND_EMAIL job may run before it is DEAD. */
-export const SEND_EMAIL_MAX_ATTEMPTS = 8;
-
-/** The job that emails the token `authTokenId`; enqueue it in the transaction that issues it. */
-export function authEmailJob(authTokenId: string): EnqueueJobInput {
-  return {
-    type: 'SEND_EMAIL',
-    payload: { authTokenId },
-    idempotencyKey: `send-email:${authTokenId}`,
-    maxAttempts: SEND_EMAIL_MAX_ATTEMPTS,
-  };
-}
 
 /** The handler's last_error codes. `retry` runs the job again; `dead` ends it at once. */
 export const SEND_EMAIL_CODE = Object.freeze({

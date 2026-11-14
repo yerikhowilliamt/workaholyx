@@ -35,7 +35,12 @@ import { deriveEmailedToken } from '../../common/tokens/emailed-tokens';
 import { PrismaClient, type Prisma } from '../../generated/prisma/client';
 import { WorkerModule } from '../../worker.module';
 import { issueAuthToken } from '../identity/auth-tokens';
-import { enqueueJob, MAX_IDEMPOTENCY_KEY_LENGTH, type EnqueueJobInput } from './job-queue';
+import {
+  authEmailJob,
+  enqueueJob,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
+  type EnqueueJobInput,
+} from './job-queue';
 import {
   backoffSeconds,
   JOB_HANDLERS,
@@ -48,7 +53,6 @@ import {
   type JobResult,
   type JobRunnerOptions,
 } from './job-runner';
-import { authEmailJob } from './send-email.handler';
 
 const { idlePollMs: IDLE, drainMs: DRAIN, handlerTimeoutMs: TIME_LIMIT } = JOB_RUNNER_DEFAULTS;
 const SUCCEEDED: JobResult = { outcome: 'succeeded' };
