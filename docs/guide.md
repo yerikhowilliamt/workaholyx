@@ -110,7 +110,7 @@ Business modules go in `apps/api/src/modules/<module>/` (service, controller, ga
 
 ### `packages/contracts`
 
-Zod schemas and their inferred types: the envelope, the cursor pagination meta, the error codes and items, and reusable rules such as `limitedText(max)`, which counts Unicode code points after trimming. Request and response schemas of each module go here too, so the frontend can import the same package later. It is consumed as TypeScript source (`exports` points at `src/index.ts`) and the API imports it **type-only**, so no contracts code is loaded at runtime in the image.
+Zod schemas and their inferred types: the envelope, the cursor pagination meta, the error codes and items, and reusable rules such as `limitedText(max)`, which counts Unicode code points after trimming. Request and response schemas of each module go here too, so the frontend can import the same package later. Its `exports` give TypeScript the source (`src/index.ts`) and Node the build (`dist/index.js`, which the API's `build` script makes first); the API and the worker load that build at runtime, and the image copies it.
 
 **Source:** the folder tree itself, `apps/api/src/app.module.ts`, `apps/api/src/worker.module.ts`, `packages/contracts/package.json`, `system-design.md` §3 and §4.1.
 
@@ -178,9 +178,9 @@ The validator is `apps/api/src/common/config/config.module.ts`. Adding a variabl
 
 ### Configured values (per release)
 
-The values in System Design §6.2 (text limits, attachment limits, session and token lifetimes, operation ID windows, retention, and so on) are constants in `apps/api/src/common/config/configured-values.ts`. They are versioned with the code and are **never** environment variables. Code reads them through the injectable `AppConfig` (`config.values`). A test that needs other values replaces the `AppConfig` provider; it never sets an environment variable for them. Changing one is a design revision (see [section 13](#13-changes-that-need-the-project-owners-approval)).
+The values in System Design §6.2 (text limits, attachment limits, session and token lifetimes, operation ID windows, retention, and so on) are constants in `apps/api/src/common/config/configured-values.ts`, except the text limits: they are defined once, as `TEXT_LIMITS` in `packages/contracts/src/text.ts`, so the request schemas and the frontend share them, and `configured-values.ts` takes that same frozen object as `textLimits`. The values are versioned with the code and are **never** environment variables. Code reads them through the injectable `AppConfig` (`config.values`). A test that needs other values replaces the `AppConfig` provider; it never sets an environment variable for them. The request schemas read `TEXT_LIMITS` directly, so that replacement does not change the text limits validation enforces: a test of a text limit uses the §6.2 value. Changing one is a design revision (see [section 13](#13-changes-that-need-the-project-owners-approval)).
 
-**Source:** `apps/api/src/common/config/config.module.ts`, `configured-values.ts`, `.env.example`, `system-design.md` §6.2.
+**Source:** `apps/api/src/common/config/config.module.ts`, `configured-values.ts`, `packages/contracts/src/text.ts`, `.env.example`, `system-design.md` §6.2.
 
 ## 5. Migrations
 
@@ -481,9 +481,9 @@ Only the operator runs `bootstrap-host.sh` and `deploy.sh`, on the host, and eac
 
 The shape below is the convention for the first business module onward. No module exists yet, so the paths are the plan, not a copy of existing code.
 
-1. **Contracts first.** Add the request schemas (DTOs) and the response models in `packages/contracts`, using the shared envelope, pagination meta, error codes and `limitedText`. Add their unit tests there.
+1. **Contracts first.** Add the request schemas (DTOs) and the response models in `packages/contracts`, using the shared envelope, pagination meta, error codes and `limitedText` with a limit from `TEXT_LIMITS`. Add their unit tests there.
 2. **Schema.** If the module needs tables, the ERD defines them and a migration adds them (see [section 5](#5-migrations)). A table or column the ERD does not specify needs approval.
-3. **Service.** In `apps/api/src/modules/<module>/`, put policy and persistence in a service. Writes use `runInTransaction` with `lockRows` in the documented lock order. Take IDs from `uuidv7()`. Read limits from `AppConfig`, never from literals.
+3. **Service.** In `apps/api/src/modules/<module>/`, put policy and persistence in a service. Writes use `runInTransaction` with `lockRows` in the documented lock order. Take IDs from `uuidv7()`. Read limits from `AppConfig`, never from literals. Text limits are the exception in tests: replacing `AppConfig` does not change what the request schemas enforce (see [section 4](#4-configuration)).
 4. **Controller** (and a socket gateway where the module has one). Declare a Zod schema on every body, query and param. Return plain DTOs; use `cursorPage` for lists. Throw Nest HTTP exceptions with the standard statuses; the filter maps them to codes.
 5. **Wire it.** Add the module to `AppModule` (and to `WorkerModule` if jobs use it). `ConfigModule`, `DatabaseModule` and `LoggerModule` are global: inject `AppConfig`, `PrismaService` and `ApiLogger` without importing them.
 6. **Tests.** Unit tests for pure logic. Integration tests on real PostgreSQL for every database guarantee. Barrier tests for every concurrency claim. E2E tests for each endpoint against the contracts, including authorization failures and the error envelope.
