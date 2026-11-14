@@ -2,9 +2,9 @@
 // production HTTP setup on real PostgreSQL: what a registration commits (and that a failure
 // before COMMIT leaves nothing), concurrent registration of one email shown waiting in
 // PostgreSQL, the one answer for every failed sign-in, requiresReset (V-09), session rotation,
-// the user-row lock a sign-in holds to COMMIT and reads the credential under, the cookie
-// attributes and lifetime, each rate limit, and no email address, password, token or cookie in
-// any log line.
+// the user-row lock a sign-in holds to COMMIT and reads the credential under, password work
+// with no transaction open, the cookie attributes and lifetime, each rate limit, and no email
+// address, password, token or cookie in any log line.
 import { createHash } from 'node:crypto';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -279,6 +279,15 @@ async function lockWaiterPid(): Promise<number> {
     if (Date.now() > deadline) throw new Error('No backend of this database waited on a lock.');
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+}
+
+/** The states of the other client backends of this worker's database with a transaction open. */
+async function openTransactions(): Promise<string[]> {
+  const rows = await db.prisma.$queryRaw<{ state: string }[]>`
+    SELECT state FROM pg_stat_activity
+     WHERE datname = current_database() AND backend_type = 'client backend'
+       AND pid <> pg_backend_pid() AND xact_start IS NOT NULL`;
+  return rows.map((row) => row.state);
 }
 
 /** The parsed log lines written since `from` that carry `event`. */
@@ -958,6 +967,32 @@ describe('GET /me', () => {
     const { token } = await account();
     const response = await api().post('/auth/logout').set('Cookie', cookie(token));
     expect(response.status).toBe(204);
+  });
+});
+
+describe('password work', () => {
+  it('hashes and verifies with no transaction open, so the slow step holds no connection', async () => {
+    const open: string[][] = [];
+    const realHash = passwords.hashPassword;
+    const realVerify = passwords.verifyPassword;
+    jest.spyOn(passwords, 'hashPassword').mockImplementation(async (password) => {
+      open.push(await openTransactions());
+      return realHash(password);
+    });
+    jest.spyOn(passwords, 'verifyPassword').mockImplementation(async (stored, password) => {
+      open.push(await openTransactions());
+      return realVerify(stored, password);
+    });
+
+    const { email } = await account();
+    const signedIn = await signIn(email);
+    expectUser(signedIn, 200);
+    sessionTokenOf(signedIn);
+    expectError(await signIn(email, WRONG_PASSWORD), 'INVALID_CREDENTIALS', 401);
+    expectError(await signIn(fakeEmail()), 'INVALID_CREDENTIALS', 401);
+
+    // One hash and three verifications, each read from PostgreSQL while it ran.
+    expect(open).toEqual([[], [], [], []]);
   });
 });
 

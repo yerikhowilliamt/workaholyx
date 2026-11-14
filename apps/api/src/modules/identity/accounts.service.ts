@@ -90,12 +90,24 @@ export class AccountsService {
    * Password sign-in. A wrong password, an unknown email and an account without a password do
    * the same work and get the same answer. `cookieHeader` is the request's Cookie header: the
    * valid session it names, whoever it belongs to, is revoked when the sign-in succeeds.
+   * The password is verified before the transaction, so a queue of slow hashes holds no
+   * database connection; under the lock only a hash that changed in between is verified again.
    */
   async login(input: LoginRequest, cookieHeader: string | undefined): Promise<StartedSession> {
     const { name, limit, windowSeconds } = LOGIN_EMAIL_LIMIT;
     const key = createHash('sha256').update(input.email).digest('base64url');
     this.limiter.consume(name, key, limit, windowSeconds);
     const presented = readSessionToken(cookieHeader);
+
+    // Before the transaction: the verification (about 40 ms) holds no connection and no lock.
+    const [seen] = await this.prisma.$queryRaw<{ passwordHash: string }[]>`
+      SELECT p.password_hash AS "passwordHash"
+        FROM users u JOIN password_credentials p ON p.user_id = u.id
+       WHERE u.email = ${input.email}::citext`;
+    const verified = await verifyPassword(
+      seen?.passwordHash ?? DUMMY_PASSWORD_HASH,
+      input.password,
+    );
 
     return runInTransaction(
       this.prisma,
@@ -105,19 +117,19 @@ export class AccountsService {
         const userId = found?.id ?? null;
         let credential: { passwordHash: string; requiresReset: boolean } | undefined;
         if (userId !== null) {
-          // Held to COMMIT, and the hash is read under it: a credential change (FOR UPDATE)
-          // either waits for this sign-in and then revokes its session, or is seen here.
+          // Held to COMMIT, and the hash is read again under it: a credential change (FOR
+          // UPDATE) either waits for this sign-in and then revokes its session, or is seen here.
           await lockRows('entity', 'users', [userId], 'SHARE');
           [credential] = await tx.$queryRaw<{ passwordHash: string; requiresReset: boolean }[]>`
             SELECT password_hash AS "passwordHash", requires_reset AS "requiresReset"
               FROM password_credentials WHERE user_id = ${userId}::uuid`;
         }
-        // shortcut: the verification (about 40 ms) holds this connection and the lock; verify
-        // before the transaction and compare the hash again under the lock if pool waits show.
-        const matches = await verifyPassword(
-          credential?.passwordHash ?? DUMMY_PASSWORD_HASH,
-          input.password,
-        );
+        // A hash that changed since the verification is verified again, under the lock: the
+        // answer is always for the credential that is committed now.
+        const matches =
+          credential !== undefined && credential.passwordHash !== seen?.passwordHash
+            ? await verifyPassword(credential.passwordHash, input.password)
+            : verified;
         if (!matches || userId === null || credential === undefined) {
           throw this.refused('auth.login', 'INVALID_CREDENTIALS', userId);
         }
