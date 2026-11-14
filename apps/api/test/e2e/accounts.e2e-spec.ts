@@ -2,8 +2,9 @@
 // production HTTP setup on real PostgreSQL: what a registration commits (and that a failure
 // before COMMIT leaves nothing), concurrent registration of one email shown waiting in
 // PostgreSQL, the one answer for every failed sign-in, requiresReset (V-09), session rotation,
-// the user-row lock a sign-in holds to COMMIT, the cookie attributes, each rate limit, and no
-// email address, password, token or cookie in any log line.
+// the user-row lock a sign-in holds to COMMIT and reads the credential under, the cookie
+// attributes and lifetime, each rate limit, and no email address, password, token or cookie in
+// any log line.
 import { createHash } from 'node:crypto';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -20,14 +21,17 @@ import request, { type Response } from 'supertest';
 import { z } from 'zod';
 import { AppModule } from '../../src/app.module';
 import { AppConfig, parseEnvironment } from '../../src/common/config/config.module';
-import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
+import {
+  CONFIGURED_VALUES,
+  type ConfiguredValues,
+} from '../../src/common/config/configured-values';
 import { runInTransaction, setTransactionHooks } from '../../src/common/database/transaction';
 import { configureApp } from '../../src/common/http/configure-app';
 import { RateLimiter } from '../../src/common/http/rate-limit';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { ApiLogger, createJsonLogger } from '../../src/common/logging/logger.module';
 import { AccountsService } from '../../src/modules/identity/accounts.service';
-import { verifyPassword } from '../../src/modules/identity/passwords';
+import * as passwords from '../../src/modules/identity/passwords';
 import { createSession } from '../../src/modules/identity/sessions';
 import { connectTestDatabase, type TestDatabase, workerKey } from '../integration/database';
 import { backendPid, type Barrier, installBarrier, waitUntilBlocked } from '../support/barrier';
@@ -39,6 +43,7 @@ const NAME = 'Test User';
 // Obviously fake, and long enough for the password policy.
 const PASSWORD = 'fake-password-for-tests-0001';
 const WRONG_PASSWORD = 'fake-wrong-password-0002';
+const NEW_PASSWORD = 'fake-new-password-0003';
 
 // The security settings of this task, written out here and not imported from the source.
 const COOKIE_NAME = '__Host-workaholyx-session';
@@ -61,18 +66,20 @@ let server: Server;
 let clock = 1_000;
 let barrier: Barrier | undefined;
 let restoreHooks: (() => void) | undefined;
+/** A second application with other configured values, closed after the test that starts it. */
+let secondApp: NestExpressApplication | undefined;
 const transcript: string[] = [];
 /** Every value no log line may hold: email addresses, passwords, session tokens. */
-const secrets: string[] = [PASSWORD, WRONG_PASSWORD];
+const secrets: string[] = [PASSWORD, WRONG_PASSWORD, NEW_PASSWORD];
 
-beforeAll(async () => {
-  db = await connectTestDatabase(`e2e_${workerKey()}`);
+/** The real AppModule on this worker's database with the production HTTP setup. */
+async function startApp(values: ConfiguredValues): Promise<NestExpressApplication> {
   const logger = new ApiLogger(
     createJsonLogger({ write: (line: string) => transcript.push(line) }),
   );
   const config = new AppConfig(
     parseEnvironment({ ...process.env, DATABASE_URL: db.url, PUBLIC_ORIGIN }),
-    CONFIGURED_VALUES,
+    values,
   );
   const module = await Test.createTestingModule({ imports: [AppModule] })
     .overrideProvider(AppConfig)
@@ -82,9 +89,15 @@ beforeAll(async () => {
     .overrideProvider(RateLimiter)
     .useValue(new RateLimiter(() => clock))
     .compile();
-  app = module.createNestApplication<NestExpressApplication>({ logger });
-  configureApp(app, config);
-  await app.listen(0, PEER);
+  const started = module.createNestApplication<NestExpressApplication>({ logger });
+  configureApp(started, config);
+  await started.listen(0, PEER);
+  return started;
+}
+
+beforeAll(async () => {
+  db = await connectTestDatabase(`e2e_${workerKey()}`);
+  app = await startApp(CONFIGURED_VALUES);
   server = app.getHttpServer();
 });
 
@@ -93,11 +106,14 @@ beforeEach(() => {
   clock += LONGEST_WINDOW_MS + 1;
 });
 
-afterEach(() => {
+afterEach(async () => {
   barrier?.restore();
   barrier = undefined;
   restoreHooks?.();
   restoreHooks = undefined;
+  jest.restoreAllMocks();
+  await secondApp?.close();
+  secondApp = undefined;
 });
 
 afterAll(async () => {
@@ -105,14 +121,14 @@ afterAll(async () => {
   await db.disconnect();
 });
 
-function api(): ReturnType<typeof request> {
-  const { port } = server.address() as AddressInfo;
+function api(target: Server = server): ReturnType<typeof request> {
+  const { port } = target.address() as AddressInfo;
   return request(`http://${PEER}:${String(port)}`);
 }
 
 /** A fresh fake address, recorded as a value no log line may hold. */
-function fakeEmail(): string {
-  const email = `user-${uuidv7()}@example.test`;
+function fakeEmail(domain = 'example.test'): string {
+  const email = `user-${uuidv7()}@${domain}`;
   secrets.push(email);
   return email;
 }
@@ -121,10 +137,10 @@ const cookie = (token: string): string => `${COOKIE_NAME}=${token}`;
 const verifierOf = (token: string): Buffer => createHash('sha256').update(token, 'utf8').digest();
 
 /** The session token of the one Set-Cookie header, after checking every attribute. */
-function sessionTokenOf(response: Response): string {
+function sessionTokenOf(response: Response, pattern: RegExp = SET_COOKIE): string {
   const cookies = response.get('Set-Cookie') ?? [];
   expect(cookies).toHaveLength(1);
-  const token = SET_COOKIE.exec(cookies[0] ?? '')?.[1];
+  const token = pattern.exec(cookies[0] ?? '')?.[1];
   if (token === undefined) throw new Error('The Set-Cookie header is not the session cookie.');
   secrets.push(token);
   return token;
@@ -340,8 +356,8 @@ describe('POST /auth/register', () => {
       /^\$argon2id\$v=19\$m=19456,t=2,p=1\$[A-Za-z0-9+/]{22}\$[A-Za-z0-9+/]{43}$/,
     );
     expect(hash).not.toContain(PASSWORD);
-    expect(await verifyPassword(hash, PASSWORD)).toBe(true);
-    expect(await verifyPassword(hash, WRONG_PASSWORD)).toBe(false);
+    expect(await passwords.verifyPassword(hash, PASSWORD)).toBe(true);
+    expect(await passwords.verifyPassword(hash, WRONG_PASSWORD)).toBe(false);
 
     const tokens = await db.prisma.$queryRaw<
       {
@@ -439,6 +455,7 @@ describe('POST /auth/register', () => {
   it('leaves no user, credential, token, job or session when the transaction fails before COMMIT', async () => {
     const email = fakeEmail();
     const before = await counts();
+    const start = transcript.length;
     let failed = 0;
     restoreHooks = setTransactionHooks({
       beforeCommit: (event) => {
@@ -456,6 +473,7 @@ describe('POST /auth/register', () => {
     expect(failed).toBe(1);
     expect(await usersWithEmail(email)).toBe(0);
     expect(await counts()).toEqual(before);
+    expect(logged('auth.register', start)).toEqual([]); // no OK line without a COMMIT
 
     // Nothing of the failed attempt is in the way of the next one.
     restoreHooks();
@@ -561,6 +579,61 @@ describe('POST /auth/login', () => {
     expect(await counts()).toEqual(before);
   });
 
+  it('runs one verification per attempt: of the stored hash, or of the dummy hash when there is none', async () => {
+    const withPassword = await account();
+    const googleOnly = await googleOnlyUser();
+    const [stored] = await db.prisma.$queryRaw<{ hash: string }[]>`
+      SELECT password_hash AS hash FROM password_credentials
+       WHERE user_id = ${withPassword.userId}::uuid`;
+    if (stored === undefined) throw new Error('No credential row for this user.');
+    const verify = jest.spyOn(passwords, 'verifyPassword'); // observes; the real function runs
+
+    const signedIn = await signIn(withPassword.email);
+    expectUser(signedIn, 200);
+    sessionTokenOf(signedIn);
+    expectError(await signIn(withPassword.email, WRONG_PASSWORD), 'INVALID_CREDENTIALS', 401);
+    expectError(await signIn(fakeEmail()), 'INVALID_CREDENTIALS', 401);
+    expectError(await signIn(googleOnly.email), 'INVALID_CREDENTIALS', 401);
+
+    // The same work whether the account exists or not, so the answer's time tells nothing.
+    expect(verify.mock.calls.map(([hash]) => hash)).toEqual([
+      stored.hash,
+      stored.hash,
+      passwords.DUMMY_PASSWORD_HASH,
+      passwords.DUMMY_PASSWORD_HASH,
+    ]);
+  });
+
+  it('answers 500 for a stored hash that is not a valid hash, and starts no session', async () => {
+    const { userId, email } = await account();
+    const corrupt = 'fake-corrupt-password-hash';
+    secrets.push(corrupt);
+    await db.prisma.$executeRaw`
+      UPDATE password_credentials SET password_hash = ${corrupt} WHERE user_id = ${userId}::uuid`;
+    const start = transcript.length;
+
+    // A corrupt row is a data error, not a wrong password.
+    expectError(await signIn(email), 'INTERNAL_ERROR', 500);
+    expect(await sessionsOf(userId)).toBe(1); // only the registration's session
+    expect(logged('auth.login', start)).toEqual([]);
+  });
+
+  it('signs in an account whose address is longer than 64 characters', async () => {
+    // Longer than any key the rate limiter accepts: the per-email limit never gets the address.
+    const email = fakeEmail(`${'a'.repeat(60)}.example.test`);
+    expect(email.length).toBeGreaterThan(64);
+    const registered = await api()
+      .post('/auth/register')
+      .send({ name: NAME, email, password: PASSWORD });
+    expectUser(registered, 201);
+    sessionTokenOf(registered);
+
+    const signedIn = await signIn(email);
+    expect(expectUser(signedIn, 200).email).toBe(email);
+    sessionTokenOf(signedIn);
+    expectError(await signIn(email, WRONG_PASSWORD), 'INVALID_CREDENTIALS', 401);
+  });
+
   it('answers 403 PASSWORD_RESET_REQUIRED only when the password is correct', async () => {
     const { userId, email } = await account();
     await db.prisma.$executeRaw`
@@ -619,6 +692,29 @@ describe('POST /auth/login', () => {
 
     expectError(response, 'INVALID_CREDENTIALS', 401);
     expect(await sessionState(token)).toEqual({ userId, revoked: false });
+    expectUser(await api().get('/me').set('Cookie', cookie(token)), 200);
+  });
+
+  it('keeps the presented session, starts none and logs no OK when the transaction fails before COMMIT', async () => {
+    const { userId, email, token } = await account();
+    const start = transcript.length;
+    let failed = 0;
+    restoreHooks = setTransactionHooks({
+      beforeCommit: (event) => {
+        if (event.label !== 'auth.login') return;
+        failed += 1;
+        throw new Error('fake-failure-before-commit');
+      },
+    });
+
+    const response = await signIn(email).set('Cookie', cookie(token));
+
+    expectError(response, 'INTERNAL_ERROR', 500);
+    expect(failed).toBe(1);
+    // The revocation belongs to the sign-in's transaction, so it is rolled back with it.
+    expect(await sessionState(token)).toEqual({ userId, revoked: false });
+    expect(await sessionsOf(userId)).toBe(1);
+    expect(logged('auth.login', start)).toEqual([]);
     expectUser(await api().get('/me').set('Cookie', cookie(token)), 200);
   });
 
@@ -698,6 +794,49 @@ describe('POST /auth/login', () => {
     expect(await change).toEqual([userId]);
     expect(await sessionsOf(userId)).toBe(2);
   });
+
+  it.each([
+    ['new password hash', 'INVALID_CREDENTIALS', 401],
+    ['requiresReset', 'PASSWORD_RESET_REQUIRED', 403],
+  ] as const)(
+    'waits for a credential change that holds the user row, then answers for the %s it committed',
+    async (written, code, status) => {
+      const { userId, email } = await account();
+      const newHash = await passwords.hashPassword(NEW_PASSWORD);
+      const holderPid = Promise.withResolvers<number>();
+      const release = Promise.withResolvers<undefined>();
+      const change = runInTransaction(
+        db.prisma,
+        async ({ tx, lockRows }) => {
+          await lockRows('entity', 'users', [userId], 'UPDATE');
+          holderPid.resolve(await backendPid(tx));
+          await release.promise;
+          if (written === 'requiresReset') {
+            await tx.$executeRaw`
+              UPDATE password_credentials SET requires_reset = true
+               WHERE user_id = ${userId}::uuid`;
+          } else {
+            await tx.$executeRaw`
+              UPDATE password_credentials SET password_hash = ${newHash}
+               WHERE user_id = ${userId}::uuid`;
+          }
+        },
+        { label: 'test.credential-change' },
+      );
+      const holder = await holderPid.promise; // the user row is locked FOR UPDATE, not committed
+
+      // The password that was correct when the request was sent.
+      const pending = signIn(email).then((response) => response);
+      const wait = await waitUntilBlocked(db.prisma, await lockWaiterPid());
+      expect(wait.blockingPids).toEqual([holder]); // proof from PostgreSQL
+
+      release.resolve(undefined);
+      await change;
+      // The credential was read after the lock: the sign-in answers for what the change committed.
+      expectError(await pending, code, status);
+      expect(await sessionsOf(userId)).toBe(1); // only the registration's session
+    },
+  );
 });
 
 describe('POST /auth/logout', () => {
@@ -720,6 +859,19 @@ describe('POST /auth/logout', () => {
       'UNAUTHENTICATED',
       401,
     );
+  });
+
+  it("revokes only the request's session: another session of the user stays signed in", async () => {
+    const { userId, token } = await account();
+    const second = await createSession(db.prisma, { values: CONFIGURED_VALUES }, userId);
+    secrets.push(second.token);
+
+    const response = await api().post('/auth/logout').set('Cookie', cookie(token));
+
+    expect(response.status).toBe(204);
+    expect(await sessionState(token)).toEqual({ userId, revoked: true });
+    expect(await sessionState(second.token)).toEqual({ userId, revoked: false });
+    expectUser(await api().get('/me').set('Cookie', cookie(second.token)), 200);
   });
 
   it('answers 401 without a session', async () => {
@@ -759,6 +911,7 @@ describe('POST /auth/logout', () => {
 describe('GET /me', () => {
   it('answers an unverified session, and shows the email as verified once it is', async () => {
     const { userId, email, token } = await account();
+    const start = transcript.length;
     const unverified = expectUser(await api().get('/me').set('Cookie', cookie(token)), 200);
     expect(unverified).toEqual({
       id: userId,
@@ -773,6 +926,12 @@ describe('GET /me', () => {
       UPDATE users SET email_verified_at = now() WHERE id = ${userId}::uuid`;
     const verified = expectUser(await api().get('/me').set('Cookie', cookie(token)), 200);
     expect(verified).toEqual({ ...unverified, emailVerified: true });
+
+    // Reading the current user is not an account action: only the request lines are written.
+    const events = transcript
+      .slice(start)
+      .map((line) => logLineSchema.parse(JSON.parse(line)).event);
+    expect(events.filter((event) => event !== 'http.request')).toEqual([]);
   });
 
   it('shows an account with Google and without a password', async () => {
@@ -799,6 +958,34 @@ describe('GET /me', () => {
     const { token } = await account();
     const response = await api().post('/auth/logout').set('Cookie', cookie(token));
     expect(response.status).toBe(204);
+  });
+});
+
+describe('session lifetime', () => {
+  it('takes Max-Age and the session row from the configured absolute expiry', async () => {
+    secondApp = await startApp({
+      ...CONFIGURED_VALUES,
+      sessions: { idleExpirySeconds: 600, absoluteExpirySeconds: 1234 },
+    });
+    const target = secondApp.getHttpServer();
+    const shortCookie =
+      /^__Host-workaholyx-session=([A-Za-z0-9_-]{43}); Max-Age=1234; Path=\/; HttpOnly; Secure; SameSite=Lax$/;
+    const email = fakeEmail();
+
+    const registered = await api(target)
+      .post('/auth/register')
+      .send({ name: NAME, email, password: PASSWORD });
+    const signedIn = await api(target).post('/auth/login').send({ email, password: PASSWORD });
+
+    expectUser(registered, 201);
+    expectUser(signedIn, 200);
+    for (const response of [registered, signedIn]) {
+      const token = sessionTokenOf(response, shortCookie);
+      const [session] = await db.prisma.$queryRaw<{ lifetimeSeconds: number }[]>`
+        SELECT extract(epoch FROM expires_at - created_at)::int AS "lifetimeSeconds"
+          FROM sessions WHERE token_verifier = ${verifierOf(token)}`;
+      expect(session).toEqual({ lifetimeSeconds: 1234 });
+    }
   });
 });
 
@@ -887,6 +1074,38 @@ describe('rate limits', () => {
     const response = await signIn(email);
     expectUser(response, 200);
     sessionTokenOf(response);
+  });
+
+  it('counts an unknown email and successful sign-ins per email, and not a body that fails validation', async () => {
+    const { limit, windowSeconds } = LOGIN_EMAIL_LIMIT;
+
+    const unknown = fakeEmail();
+    for (let sent = 0; sent < limit; sent += 1) {
+      expectError(await signIn(unknown), 'INVALID_CREDENTIALS', 401);
+    }
+    expectLimited(await signIn(unknown), windowSeconds);
+
+    // Each part starts in a new window, so the per-IP limit of sign-in stays out of the way.
+    clock += windowSeconds * 1000;
+    const { email } = await account();
+    for (let sent = 0; sent < limit; sent += 1) {
+      const response = await signIn(email);
+      expectUser(response, 200);
+      sessionTokenOf(response);
+    }
+    expectLimited(await signIn(email), windowSeconds);
+
+    clock += windowSeconds * 1000;
+    for (let sent = 0; sent < limit + 2; sent += 1) {
+      expectFields(await api().post('/auth/login').send({ email, password: '' }), [
+        'body.password',
+      ]);
+    }
+    for (let sent = 0; sent < limit; sent += 1) {
+      const response = await signIn(email);
+      expectUser(response, 200);
+      sessionTokenOf(response);
+    }
   });
 });
 
