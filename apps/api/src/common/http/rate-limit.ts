@@ -12,10 +12,13 @@ import {
 import { Reflector } from '@nestjs/core';
 import { catchError, type Observable, throwError } from 'rxjs';
 import { sessionOf } from '../../modules/identity/session.guard';
+import { ApiLogger } from '../logging/logger.module';
 import { ApiException } from './exception.filter';
 
 // Rate limits (System Design §7.1): fixed windows in memory, per process, reset on restart.
-// Each route's task sets its own values; none is set here.
+// Each route's task sets its own values; none is set here. A limit is declared once, when its
+// module loads: by its @RateLimit mark, or by declareRateLimit for a limit a service passes to
+// consume(). A name declared with different values stops the application from starting.
 
 /** At most this many windows; a new key on a full map evicts the oldest one. */
 export const MAX_RATE_LIMIT_ENTRIES = 100_000;
@@ -23,6 +26,11 @@ export const MAX_RATE_LIMIT_ENTRIES = 100_000;
 export const RATE_LIMIT_SWEEP_INTERVAL_MS = 60_000;
 /** The one shared key for a client address that is not an IP address (fails closed). */
 export const INVALID_IP_KEY = 'invalid-ip';
+/**
+ * A key is at most this long, so the entry bound also bounds memory. A service whose key can be
+ * longer (an email address) passes its SHA-256 digest, which also keeps the value out of memory.
+ */
+export const MAX_RATE_LIMIT_KEY_LENGTH = 64;
 
 const RATE_LIMITS = 'workaholyx:rate-limits';
 // No ':' in a name, so `${name}:${key}` never collides, whatever the key holds.
@@ -52,9 +60,35 @@ function checkRule({ name, limit, windowSeconds }: RateLimitRule): void {
   }
 }
 
-/** 429 RATE_LIMITED; carries only the wait, never the name or the key. */
+// Every declared limit of this process, by name.
+const declared = new Map<string, RateLimitRule>();
+
+/**
+ * Declares a limit and returns it. Call it when the module loads (@RateLimit does): the same
+ * name with another limit or window throws here, at startup, not when a request arrives. The
+ * same name with the same values is one limit, whose counters its users share.
+ */
+export function declareRateLimit(rule: RateLimitRule): RateLimitRule {
+  checkRule(rule);
+  const known = declared.get(rule.name);
+  if (known === undefined) {
+    const { name, limit, windowSeconds } = rule;
+    const added = Object.freeze({ name, limit, windowSeconds });
+    declared.set(name, added);
+    return added;
+  }
+  if (known.limit !== rule.limit || known.windowSeconds !== rule.windowSeconds) {
+    throw new Error(`Rate limit ${rule.name} is declared with different values`);
+  }
+  return known;
+}
+
+/** 429 RATE_LIMITED; carries the wait and the limit's name, never the key. */
 export class RateLimitedException extends ApiException {
-  constructor(readonly retryAfterSeconds: number) {
+  constructor(
+    readonly retryAfterSeconds: number,
+    readonly limitName: string,
+  ) {
     super('RATE_LIMITED');
   }
 }
@@ -85,16 +119,22 @@ export class RateLimiter {
   /**
    * Counts one request for `key` under `name`, or throws RateLimitedException once `limit`
    * requests were counted in the window. The window starts at the key's first request; a
-   * refused request is not counted and does not extend it. The key is never logged.
+   * refused request is not counted and does not extend it. The key is 1 to
+   * MAX_RATE_LIMIT_KEY_LENGTH characters (anything else is a programming error) and is never
+   * logged.
    */
   consume(name: string, key: string, limit: number, windowSeconds: number): void {
     const rule = { name, limit, windowSeconds };
-    const known = this.rules.get(name);
+    // A declared limit decides; an undeclared name is checked against this limiter's first use.
+    const known = declared.get(name) ?? this.rules.get(name);
     if (known === undefined) {
       checkRule(rule);
       this.rules.set(name, rule);
     } else if (known.limit !== limit || known.windowSeconds !== windowSeconds) {
       throw new Error(`Rate limit ${name} is used with different values`);
+    }
+    if (key.length < 1 || key.length > MAX_RATE_LIMIT_KEY_LENGTH) {
+      throw new Error(`Rate limit ${name} is used with a key that is empty or too long`);
     }
 
     const now = this.now();
@@ -109,7 +149,7 @@ export class RateLimiter {
       this.windows.set(id, window);
     }
     if (window.count >= limit) {
-      throw new RateLimitedException(Math.max(1, Math.ceil((window.endsAt - now) / 1000)));
+      throw new RateLimitedException(Math.max(1, Math.ceil((window.endsAt - now) / 1000)), name);
     }
     window.count += 1;
   }
@@ -165,7 +205,7 @@ export function ipKey(address: string | undefined): string {
  * IP and per account), and a controller's marks apply together with its methods'.
  */
 export function RateLimit(options: RateLimitOptions): ClassDecorator & MethodDecorator {
-  checkRule(options);
+  declareRateLimit(options);
   const mark = Object.freeze({ ...options });
   const decorator = (target: object, _key?: string | symbol, descriptor?: PropertyDescriptor) => {
     const holder = (descriptor?.value as object | undefined) ?? target;
@@ -192,11 +232,20 @@ interface HeaderTarget {
   setHeader(name: string, value: string): unknown;
 }
 
-// The exception filter sets no header, so the 429's wait is set on the response here.
-function setRetryAfter(response: HeaderTarget, error: unknown): void {
-  if (error instanceof RateLimitedException) {
-    response.setHeader('Retry-After', String(error.retryAfterSeconds));
-  }
+// The exception filter sets no header and knows no limit, so a refusal sets the 429's wait on
+// the response here and writes the one log line that names the limit, never the key.
+function onRefused(response: HeaderTarget, logger: ApiLogger, error: unknown): void {
+  if (!(error instanceof RateLimitedException)) return;
+  response.setHeader('Retry-After', String(error.retryAfterSeconds));
+  logger.write(
+    'warn',
+    {
+      event: 'rate_limit.refused',
+      limit: error.limitName,
+      retryAfterSeconds: error.retryAfterSeconds,
+    },
+    'Rate limit reached',
+  );
 }
 
 function consumeAll(
@@ -204,11 +253,12 @@ function consumeAll(
   marks: RateLimitOptions[],
   key: string,
   response: HeaderTarget,
+  logger: ApiLogger,
 ): void {
   try {
     for (const mark of marks) limiter.consume(mark.name, key, mark.limit, mark.windowSeconds);
   } catch (error) {
-    setRetryAfter(response, error);
+    onRefused(response, logger, error);
     throw error;
   }
 }
@@ -219,6 +269,7 @@ export class RateLimitGuard implements CanActivate {
   constructor(
     private readonly reflector: Reflector,
     private readonly limiter: RateLimiter,
+    private readonly logger: ApiLogger,
   ) {}
 
   canActivate(context: ExecutionContext): boolean {
@@ -227,7 +278,7 @@ export class RateLimitGuard implements CanActivate {
     if (marks.length === 0) return true;
     const http = context.switchToHttp();
     const key = ipKey(http.getRequest<{ ip?: string }>().ip);
-    consumeAll(this.limiter, marks, key, http.getResponse<HeaderTarget>());
+    consumeAll(this.limiter, marks, key, http.getResponse<HeaderTarget>(), this.logger);
     return true;
   }
 }
@@ -242,6 +293,7 @@ export class RateLimitInterceptor implements NestInterceptor<unknown, unknown> {
   constructor(
     private readonly reflector: Reflector,
     private readonly limiter: RateLimiter,
+    private readonly logger: ApiLogger,
   ) {}
 
   intercept(context: ExecutionContext, next: CallHandler<unknown>): Observable<unknown> {
@@ -254,11 +306,11 @@ export class RateLimitInterceptor implements NestInterceptor<unknown, unknown> {
       if (session === undefined) {
         throw new Error('A per-account rate limit is used on a route without a session.');
       }
-      consumeAll(this.limiter, marks, session.userId, response);
+      consumeAll(this.limiter, marks, session.userId, response, this.logger);
     }
     return next.handle().pipe(
       catchError((error: unknown) => {
-        setRetryAfter(response, error);
+        onRefused(response, this.logger, error);
         return throwError(() => error);
       }),
     );

@@ -1,7 +1,9 @@
 import { Reflector } from '@nestjs/core';
 import {
+  declareRateLimit,
   INVALID_IP_KEY,
   ipKey,
+  MAX_RATE_LIMIT_KEY_LENGTH,
   RATE_LIMIT_SWEEP_INTERVAL_MS,
   RateLimit,
   RateLimitedException,
@@ -176,6 +178,96 @@ describe('RateLimiter', () => {
     expect(JSON.stringify(thrown)).not.toContain(key);
     expect((thrown as Error).message).not.toContain(key);
   });
+
+  it('names the limit that refused in the exception', () => {
+    const { limiter } = limiterAt();
+    limiter.consume('named-limit', 'k', 1, 60);
+    let thrown: unknown;
+    try {
+      limiter.consume('named-limit', 'k', 1, 60);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(RateLimitedException);
+    expect((thrown as RateLimitedException).limitName).toBe('named-limit');
+  });
+
+  it('accepts a key of 1 to 64 characters and refuses any other without storing it', () => {
+    expect(MAX_RATE_LIMIT_KEY_LENGTH).toBe(64);
+    const { limiter } = limiterAt();
+    limiter.consume('a', 'k', 1, 60);
+    limiter.consume('a', 'k'.repeat(64), 1, 60);
+    expect(limiter.size).toBe(2);
+    const tooLong = 'fake-long-key-'.repeat(5);
+    expect(tooLong).toHaveLength(70);
+    for (const key of ['', 'k'.repeat(65), tooLong]) {
+      let thrown: unknown;
+      try {
+        limiter.consume('a', key, 1, 60);
+      } catch (error) {
+        thrown = error;
+      }
+      // A programming error (500), not a 429.
+      expect(thrown).toBeInstanceOf(Error);
+      expect(thrown).not.toBeInstanceOf(RateLimitedException);
+      expect((thrown as Error).message).toBe(
+        'Rate limit a is used with a key that is empty or too long',
+      );
+    }
+    expect(limiter.size).toBe(2);
+  });
+
+  it('refuses values that differ from a declared limit, on the first use of any limiter', () => {
+    declareRateLimit({ name: 'declared-for-consume', limit: 2, windowSeconds: 60 });
+    for (const [limit, window] of [
+      [3, 60],
+      [2, 30],
+    ] as const) {
+      const { limiter } = limiterAt();
+      expect(() => {
+        limiter.consume('declared-for-consume', 'k', limit, window);
+      }).toThrow('used with different values');
+      expect(limiter.size).toBe(0);
+    }
+    const { limiter } = limiterAt();
+    expect(attempt(limiter, 'declared-for-consume', 'k', 2, 60)).toBeNull();
+  });
+});
+
+describe('declareRateLimit', () => {
+  it('returns the frozen rule, and the same one for the same values', () => {
+    const rule = declareRateLimit({ name: 'declared-once', limit: 5, windowSeconds: 60 });
+    expect(rule).toEqual({ name: 'declared-once', limit: 5, windowSeconds: 60 });
+    expect(Object.isFrozen(rule)).toBe(true);
+    expect(declareRateLimit({ name: 'declared-once', limit: 5, windowSeconds: 60 })).toBe(rule);
+  });
+
+  it('refuses a name that is already declared with another limit or window', () => {
+    declareRateLimit({ name: 'declared-twice', limit: 5, windowSeconds: 60 });
+    expect(() => declareRateLimit({ name: 'declared-twice', limit: 6, windowSeconds: 60 })).toThrow(
+      'Rate limit declared-twice is declared with different values',
+    );
+    expect(() => declareRateLimit({ name: 'declared-twice', limit: 5, windowSeconds: 61 })).toThrow(
+      'Rate limit declared-twice is declared with different values',
+    );
+    // The first declaration stands.
+    expect(declareRateLimit({ name: 'declared-twice', limit: 5, windowSeconds: 60 })).toEqual({
+      name: 'declared-twice',
+      limit: 5,
+      windowSeconds: 60,
+    });
+  });
+
+  it('refuses invalid values and declares nothing for them', () => {
+    expect(() => declareRateLimit({ name: 'declared-bad', limit: 0, windowSeconds: 60 })).toThrow(
+      'Invalid rate limit',
+    );
+    expect(() => declareRateLimit({ name: 'Declared', limit: 1, windowSeconds: 60 })).toThrow(
+      'Invalid rate limit',
+    );
+    // Not declared by the refused call, so any valid values are still free.
+    expect(declareRateLimit({ name: 'declared-bad', limit: 9, windowSeconds: 9 }).limit).toBe(9);
+  });
 });
 
 describe('ipKey', () => {
@@ -234,5 +326,28 @@ describe('@RateLimit', () => {
     expect(() => RateLimit({ name: 'X', by: 'ip', limit: 1, windowSeconds: 1 })).toThrow(
       'Invalid rate limit',
     );
+  });
+
+  it('refuses a name already declared with other values when the mark is declared', () => {
+    // Declaration is when the module that holds the route loads: the application does not start.
+    RateLimit({ name: 'mark-twice', by: 'ip', limit: 5, windowSeconds: 60 });
+    expect(() => RateLimit({ name: 'mark-twice', by: 'ip', limit: 10, windowSeconds: 60 })).toThrow(
+      'Rate limit mark-twice is declared with different values',
+    );
+    expect(() =>
+      RateLimit({ name: 'mark-twice', by: 'account', limit: 5, windowSeconds: 120 }),
+    ).toThrow('Rate limit mark-twice is declared with different values');
+    // The same values are one limit, on another route or for another kind of key.
+    expect(() =>
+      RateLimit({ name: 'mark-twice', by: 'account', limit: 5, windowSeconds: 60 }),
+    ).not.toThrow();
+    // A mark and a service's declaration share the names.
+    expect(() => declareRateLimit({ name: 'mark-twice', limit: 1, windowSeconds: 60 })).toThrow(
+      'Rate limit mark-twice is declared with different values',
+    );
+    declareRateLimit({ name: 'service-first', limit: 3, windowSeconds: 60 });
+    expect(() =>
+      RateLimit({ name: 'service-first', by: 'ip', limit: 4, windowSeconds: 60 }),
+    ).toThrow('Rate limit service-first is declared with different values');
   });
 });
