@@ -6,7 +6,9 @@
 import { errorEnvelopeSchema } from '@workaholyx/contracts';
 import {
   account,
+  accountState,
   api,
+  bystander,
   cookie,
   emailJobsOf,
   expectDone,
@@ -15,8 +17,10 @@ import {
   expectLimited,
   expectNoSecretLogged,
   expireToken,
+  idleInTransactionPid,
   INFO,
   latestToken,
+  lockWaiterPid,
   logged,
   logMark,
   markVerified,
@@ -29,9 +33,11 @@ import {
   testDb,
   tokensOf,
   unknownToken,
+  useBarrier,
   useTransactionHooks,
   WARN,
 } from '../support/accounts-app';
+import { waitUntilBlocked } from '../support/barrier';
 
 setupAccountsApp();
 
@@ -77,6 +83,7 @@ function verifiedOnlyRoute(sessionToken: string): ReturnType<ReturnType<typeof a
 describe('POST /auth/email-verification/confirm', () => {
   it('confirms with no session: 204, verified in the database, then a verified-only route admits the session', async () => {
     const { userId, token } = await account();
+    const other = await bystander();
     const [registered] = await tokensOf(userId, 'EMAIL_VERIFICATION');
     if (registered === undefined) throw new Error('Registration issued no token.');
     expectError(await verifiedOnlyRoute(token), 'EMAIL_NOT_VERIFIED', 403);
@@ -94,6 +101,54 @@ describe('POST /auth/email-verification/confirm', () => {
     expect(await consumed(registered.id)).toBe(true);
     // The session that existed before the confirmation passes the guard now.
     expectError(await verifiedOnlyRoute(token), 'PASSWORD_ALREADY_SET', 409);
+    expect(await accountState(other.userId)).toEqual(other.before); // only the token's owner
+  });
+
+  it('confirms one token once under concurrency: the second waits on the user row, then gets 400', async () => {
+    const { userId } = await account();
+    const [row] = await tokensOf(userId, 'EMAIL_VERIFICATION');
+    const barrier = useBarrier();
+    const firstHolds = barrier.checkpoint('first confirmation before COMMIT', 'beforeCommit', {
+      label: 'auth.email-verification.confirm',
+    });
+
+    const first = confirm(row?.token).then((response) => response);
+    await firstHolds.reached;
+    const holderPid = await idleInTransactionPid();
+    const second = confirm(row?.token).then((response) => response);
+    const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+    expect(wait.blockingPids).toEqual([holderPid]); // proof from PostgreSQL
+    const from = logMark();
+
+    firstHolds.release();
+    expectDone(await first, 204);
+    expectError(await second, 'TOKEN_INVALID', 400);
+    expect(outcomes('auth.email-verification.confirm', from)).toEqual([
+      { level: INFO, outcome: 'OK', userId },
+      { level: WARN, outcome: 'TOKEN_INVALID', userId: null },
+    ]);
+  });
+
+  it('locks the user row FOR UPDATE before it touches the token row', async () => {
+    const { userId } = await account();
+    const [row] = await tokensOf(userId, 'EMAIL_VERIFICATION');
+    const barrier = useBarrier();
+    const locked = barrier.checkpoint('confirmation locked the user row', 'afterLock', {
+      label: 'auth.email-verification.confirm',
+      level: 'entity',
+      table: 'users',
+    });
+
+    const pending = confirm(row?.token).then((response) => response);
+    expect(await locked.reached).toMatchObject({ mode: 'UPDATE', ids: [userId] });
+    // The token row is not locked yet: NOWAIT would fail at once if it were.
+    const free = await testDb().prisma.$transaction(
+      (tx) => tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM auth_tokens WHERE id = ${row?.id ?? ''}::uuid FOR UPDATE NOWAIT`,
+    );
+    expect(free).toHaveLength(1);
+    locked.release();
+    expectDone(await pending, 204);
   });
 
   it('consumes a usable token of a verified email and keeps the first verification time', async () => {

@@ -331,6 +331,33 @@ export async function liveSessions(userId: string): Promise<number> {
   return row?.count ?? -1;
 }
 
+export interface AccountState {
+  readonly credential: CredentialRow | undefined;
+  readonly liveSessions: number;
+  readonly verifiedAt: Date | null;
+  readonly updatedAt: Date;
+}
+
+/** Everything a credential or verification route could write for `userId`. */
+export async function accountState(userId: string): Promise<AccountState> {
+  const [row] = await db.prisma.$queryRaw<{ verifiedAt: Date | null; updatedAt: Date }[]>`
+    SELECT email_verified_at AS "verifiedAt", updated_at AS "updatedAt"
+      FROM users WHERE id = ${userId}::uuid`;
+  if (row === undefined) throw new Error('No user row.');
+  return {
+    credential: await credentialOf(userId),
+    liveSessions: await liveSessions(userId),
+    ...row,
+  };
+}
+
+/** A second account with two live sessions, which no request of the test may change. */
+export async function bystander(): Promise<{ userId: string; before: AccountState }> {
+  const { userId, email } = await account();
+  await newSession(email);
+  return { userId, before: await accountState(userId) };
+}
+
 export interface CredentialRow {
   readonly passwordHash: string;
   readonly requiresReset: boolean;

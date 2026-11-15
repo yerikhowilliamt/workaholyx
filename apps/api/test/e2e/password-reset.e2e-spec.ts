@@ -7,7 +7,9 @@ import { errorEnvelopeSchema } from '@workaholyx/contracts';
 import * as passwords from '../../src/modules/identity/passwords';
 import {
   account,
+  accountState,
   api,
+  bystander,
   cookie,
   credentialOf,
   emailJobsOf,
@@ -235,6 +237,7 @@ describe('POST /auth/password-reset/confirm', () => {
     const { userId, email, token } = await account();
     const second = await newSession(email);
     const reset = await resetToken(email, userId);
+    const other = await bystander();
 
     const response = await api()
       .post('/auth/password-reset/confirm')
@@ -253,6 +256,7 @@ describe('POST /auth/password-reset/confirm', () => {
     expectError(await signIn(email), 'INVALID_CREDENTIALS', 401);
     expectUser(await signIn(email, NEW_PASSWORD), 200);
     expect((await credentialOf(userId))?.passwordHash).toMatch(/^\$argon2id\$/);
+    expect(await accountState(other.userId)).toEqual(other.before); // only the token's owner
   });
 
   it('clears requiresReset: a sign-in that got 403 gets 200 with the new password', async () => {
@@ -484,9 +488,14 @@ describe('sign-in against a reset (the user-row lock)', () => {
     const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
     expect(wait.blockingPids).toEqual([holderPid]);
 
+    const from = logMark();
     firstHolds.release();
     expectDone(await one, 204);
     expectError(await two, 'TOKEN_INVALID', 400); // the first reset consumed the user's other reset tokens; no deadlock
+    expect(outcomes('auth.password-reset.confirm', from)).toEqual([
+      { level: INFO, outcome: 'OK', userId },
+      { level: WARN, outcome: 'TOKEN_INVALID', userId: null },
+    ]);
     expectUser(await signIn(email, NEW_PASSWORD), 200);
   });
 });

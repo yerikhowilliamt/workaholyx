@@ -6,7 +6,9 @@
 import * as passwords from '../../src/modules/identity/passwords';
 import {
   account,
+  accountState,
   api,
+  bystander,
   cookie,
   credentialOf,
   expectDone,
@@ -93,6 +95,7 @@ describe('PUT /me/password', () => {
     const { userId, email, token } = await verifiedAccount();
     const other = await newSession(email);
     const third = await newSession(email);
+    const bystanding = await bystander();
 
     const response = await api()
       .put('/me/password')
@@ -109,6 +112,29 @@ describe('PUT /me/password', () => {
     expectError(await api().get('/me').set('Cookie', cookie(other)), 'UNAUTHENTICATED', 401);
     expectError(await signIn(email), 'INVALID_CREDENTIALS', 401);
     expectUser(await signIn(email, NEW_PASSWORD), 200);
+    // Only the signed-in user's rows change.
+    expect(await accountState(bystanding.userId)).toEqual(bystanding.before);
+  });
+
+  it('changes nothing when the transaction fails before COMMIT', async () => {
+    const { userId, email, token } = await verifiedAccount();
+    const other = await newSession(email);
+    expectDone(await api().post('/auth/password-reset').send({ email }), 202);
+    const [reset] = await tokensOf(userId, 'PASSWORD_RESET');
+    const before = await accountState(userId);
+    useTransactionHooks({
+      beforeCommit: (event) => {
+        if (event.label === 'auth.password.change') throw new Error('Forced failure before COMMIT');
+      },
+    });
+    const from = logMark();
+
+    expectError(await change(token), 'INTERNAL_ERROR', 500);
+
+    expect(await accountState(userId)).toEqual(before);
+    expect(await isRevoked(other)).toBe(false);
+    expect(await consumedOf([reset?.id])).toEqual([false]);
+    expect(logged('auth.password.change', from)).toEqual([]);
   });
 
   it("consumes the user's usable reset tokens, so a reset link asked for earlier no longer works", async () => {
@@ -415,9 +441,13 @@ describe('concurrent credential changes of one user (the user-row lock)', () => 
     const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
     expect(wait.blockingPids).toEqual([holderPid]); // proof from PostgreSQL
 
+    const from = logMark();
     changeHolds.release();
     expectDone(await changing, 204);
     expectError(await resetting, 'TOKEN_INVALID', 400);
+    expect(outcomes('auth.password-reset.confirm', from)).toEqual([
+      { level: WARN, outcome: 'TOKEN_INVALID', userId: null },
+    ]);
     // The reset read its token again under the lock and found it consumed by the change.
     expect(await isRevoked(token)).toBe(false);
     expect(await liveSessions(userId)).toBe(1);

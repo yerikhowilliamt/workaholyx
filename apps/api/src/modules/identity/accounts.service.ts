@@ -193,11 +193,16 @@ export class AccountsService {
    */
   async confirmEmail(input: EmailVerificationConfirmRequest): Promise<void> {
     const event = 'auth.email-verification.confirm';
+    const userId = await this.usableTokenOwner(input.token, 'EMAIL_VERIFICATION');
+    if (userId === null) throw this.refused(event, 'TOKEN_INVALID', null);
     await runInTransaction(
       this.prisma,
-      async ({ tx, afterCommit }) => {
-        const userId = await consumeAuthToken(tx, input.token, 'EMAIL_VERIFICATION');
-        if (userId === null) throw this.refused(event, 'TOKEN_INVALID', null);
+      async ({ tx, lockRows, afterCommit }) => {
+        // The user row before the token row, as every identity path takes them.
+        await lockRows('entity', 'users', [userId], 'UPDATE');
+        if ((await consumeAuthToken(tx, input.token, 'EMAIL_VERIFICATION')) === null) {
+          throw this.refused(event, 'TOKEN_INVALID', null);
+        }
         const verified = await tx.$executeRaw`
           UPDATE users SET email_verified_at = now(), updated_at = now()
            WHERE id = ${userId}::uuid AND email_verified_at IS NULL`;
@@ -266,15 +271,9 @@ export class AccountsService {
    */
   async confirmPasswordReset(input: PasswordResetConfirmRequest): Promise<void> {
     const event = 'auth.password-reset.confirm';
-    // Before any work: a token that matches no usable row costs no hash. It names the user
-    // row to lock; the conditional UPDATE under the lock decides.
-    const [usable] = await this.prisma.$queryRaw<{ userId: string }[]>`
-      SELECT user_id AS "userId" FROM auth_tokens
-       WHERE token_verifier = ${tokenVerifier(input.token)}
-         AND purpose = 'PASSWORD_RESET'::auth_token_purpose
-         AND consumed_at IS NULL AND expires_at > now()`;
-    if (usable === undefined) throw this.refused(event, 'TOKEN_INVALID', null);
-    const { userId } = usable;
+    // Before any work: a token that matches no usable row costs no hash.
+    const userId = await this.usableTokenOwner(input.token, 'PASSWORD_RESET');
+    if (userId === null) throw this.refused(event, 'TOKEN_INVALID', null);
     // Before the transaction: about 40 ms of work that needs no connection and no lock.
     const passwordHash = await hashPassword(input.newPassword);
     await runInTransaction(
@@ -387,6 +386,21 @@ export class AccountsService {
       SELECT password_hash AS "passwordHash", requires_reset AS "requiresReset"
         FROM password_credentials WHERE user_id = ${userId}::uuid`;
     return credential;
+  }
+
+  /**
+   * The owner of `token` when it is usable for `purpose`, read without a lock: it names the
+   * user row to lock first; the conditional UPDATE under that lock decides.
+   */
+  private async usableTokenOwner(
+    token: string,
+    purpose: 'EMAIL_VERIFICATION' | 'PASSWORD_RESET',
+  ): Promise<string | null> {
+    const [row] = await this.prisma.$queryRaw<{ userId: string }[]>`
+      SELECT user_id AS "userId" FROM auth_tokens
+       WHERE token_verifier = ${tokenVerifier(token)} AND purpose = ${purpose}::auth_token_purpose
+         AND consumed_at IS NULL AND expires_at > now()`;
+    return row?.userId ?? null;
   }
 
   /** Consumes every usable PASSWORD_RESET token of `userId`; the caller holds the user row. */
