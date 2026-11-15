@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { workerLogger } from './common/logging/logger.module';
 import { createWorkerContext } from './worker.module';
 
 async function bootstrap(): Promise<void> {
@@ -11,4 +12,9 @@ async function bootstrap(): Promise<void> {
   // The job runner's poll timer keeps the event loop busy until a shutdown signal.
 }
 
-void bootstrap();
+// A failure while the context starts (the database check of PrismaService) rejects here: log it
+// through the logger, never as Node's unhandled-rejection output with its stack and cause.
+void bootstrap().catch((error: unknown) => {
+  workerLogger.error(error);
+  process.exitCode = 1;
+});

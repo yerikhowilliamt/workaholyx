@@ -240,6 +240,27 @@ describe('S3 settings', () => {
     expect(secretOnly).not.toThrow(/fake-secret-access-key/);
   });
 
+  it('names a set-together problem next to a variable that fails its own check', () => {
+    const missing = (): Environment =>
+      parseEnvironment({
+        ...BASE_ENV,
+        DATABASE_URL: undefined,
+        S3_SECRET_ACCESS_KEY: 'fake-secret-access-key',
+      });
+    const invalid = (): Environment =>
+      parseEnvironment({ ...BASE_ENV, PORT: 'fake-port', SMTP_URL: 'smtp://127.0.0.1:1025' });
+
+    expect(missing).toThrow(/DATABASE_URL \(missing\).*S3_ACCESS_KEY_ID \(missing\)/);
+    expect(missing).not.toThrow(/fake-secret-access-key/);
+    expect(invalid).toThrow(/PORT \(invalid: [^)]+\).*MAIL_FROM \(missing\)/);
+  });
+
+  it('names each set-together problem once', () => {
+    expect(() => parseEnvironment({ ...BASE_ENV, S3_ACCESS_KEY_ID: 'fake-access-key-id' })).toThrow(
+      /^Invalid environment: S3_SECRET_ACCESS_KEY \(missing\)$/,
+    );
+  });
+
   it('rejects an invalid endpoint and path-style flag without printing them', () => {
     const run = (): Environment =>
       parseEnvironment({

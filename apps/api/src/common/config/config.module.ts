@@ -96,6 +96,26 @@ function decodes(text = ''): boolean {
   }
 }
 
+// Variables that are set together or not at all; an empty value counts as absent.
+const PAIRED_VARIABLES = [
+  ['S3_ACCESS_KEY_ID', 'S3_SECRET_ACCESS_KEY'],
+  ['SMTP_URL', 'MAIL_FROM'],
+] as const;
+
+/** For each pair with one variable set, the other one and why it is needed. */
+function pairIssues(
+  values: Readonly<Record<string, unknown>>,
+): { name: string; message: string }[] {
+  const set = (name: string): boolean => values[name] !== undefined && values[name] !== '';
+  return PAIRED_VARIABLES.flatMap(([first, second]): { name: string; message: string }[] => {
+    if (set(first) && !set(second))
+      return [{ name: second, message: `must be set together with ${first}` }];
+    if (set(second) && !set(first))
+      return [{ name: first, message: `must be set together with ${second}` }];
+    return [];
+  });
+}
+
 /** An optional variable written empty (`NAME=` in an env file) counts as absent. */
 function optional<T extends z.ZodType>(schema: T) {
   return z.preprocess((value) => (value === '' ? undefined : value), schema.optional());
@@ -210,33 +230,8 @@ const environmentSchema = z
     MAIL_FROM: optional(z.email()),
   })
   .superRefine((env, context) => {
-    if (env.S3_ACCESS_KEY_ID !== undefined && env.S3_SECRET_ACCESS_KEY === undefined) {
-      context.addIssue({
-        code: 'custom',
-        path: ['S3_SECRET_ACCESS_KEY'],
-        message: 'must be set together with S3_ACCESS_KEY_ID',
-      });
-    }
-    if (env.S3_SECRET_ACCESS_KEY !== undefined && env.S3_ACCESS_KEY_ID === undefined) {
-      context.addIssue({
-        code: 'custom',
-        path: ['S3_ACCESS_KEY_ID'],
-        message: 'must be set together with S3_SECRET_ACCESS_KEY',
-      });
-    }
-    if (env.SMTP_URL !== undefined && env.MAIL_FROM === undefined) {
-      context.addIssue({
-        code: 'custom',
-        path: ['MAIL_FROM'],
-        message: 'must be set together with SMTP_URL',
-      });
-    }
-    if (env.MAIL_FROM !== undefined && env.SMTP_URL === undefined) {
-      context.addIssue({
-        code: 'custom',
-        path: ['SMTP_URL'],
-        message: 'must be set together with MAIL_FROM',
-      });
+    for (const { name, message } of pairIssues(env)) {
+      context.addIssue({ code: 'custom', path: [name], message });
     }
   })
   .transform((env) => ({
@@ -274,12 +269,22 @@ export type Environment = Readonly<z.output<typeof environmentSchema>>;
 export function parseEnvironment(source: NodeJS.ProcessEnv): Environment {
   const result = environmentSchema.safeParse(source);
   if (!result.success) {
-    const problems = result.error.issues.map((issue) => {
-      const name = issue.path.join('.');
-      return source[name] === undefined
-        ? `${name} (missing)`
-        : `${name} (invalid: ${issue.message})`;
-    });
+    // Zod skips the object-level pair check once a variable fails its own check, so the pairs
+    // are checked again on the raw values: one start names every failing variable.
+    const issues = [
+      ...result.error.issues.map((issue) => ({
+        name: issue.path.join('.'),
+        message: issue.message,
+      })),
+      ...pairIssues(source),
+    ];
+    const problems = [
+      ...new Set(
+        issues.map(({ name, message }) =>
+          source[name] === undefined ? `${name} (missing)` : `${name} (invalid: ${message})`,
+        ),
+      ),
+    ];
     throw new StartupError(`Invalid environment: ${problems.join('; ')}`);
   }
   return Object.freeze(result.data);

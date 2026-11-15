@@ -18,7 +18,7 @@ function connectionFailureReason(error: unknown): string {
   // timeout": Prisma either passes the driver error through or ends its own multi-line message
   // with "Message: `<driver message>`". The driver names host, port and user, never the
   // password or the DATABASE_URL. Other text is not printed: the logger writes this reason.
-  const driverMessage = /Message: `([^`]+)`/.exec(error.message)?.[1];
+  const driverMessage = /Message: `([^`\n]+)`/.exec(error.message)?.[1];
   if (driverMessage !== undefined) return driverMessage;
   return /^[^\n]+$/.test(error.message) ? error.message : 'unknown reason';
 }

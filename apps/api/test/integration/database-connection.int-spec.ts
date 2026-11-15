@@ -110,10 +110,35 @@ it('fails to start with the timeout reason when the database never answers', asy
   }
 });
 
+// A Prisma-shaped message: several lines, the driver's one line inside the marker.
+const PRISMA_MESSAGE = [
+  'Invalid `prisma.$queryRaw()` invocation:',
+  '',
+  "Can't reach database server. Message: `Can't reach database server at 127.0.0.1:1`",
+].join('\n');
+
 it.each([
-  ['multi-line text without the driver marker', new Error('first line\nfake-user:fake-password')],
-  ['a rejection that is not an Error', 'postgresql://fake-user:fake-password@fake_database'],
-])('prints only "unknown reason" for %s', async (_case, rejection: unknown) => {
+  [
+    'the driver line inside the marker',
+    new Error(PRISMA_MESSAGE),
+    "Can't reach database server at 127.0.0.1:1",
+  ],
+  [
+    'multi-line text without the driver marker',
+    new Error('first line\nfake-user:fake-password'),
+    'unknown reason',
+  ],
+  [
+    'a marker whose text breaks the line',
+    new Error('Message: `first line\nfake-user:fake-password`'),
+    'unknown reason',
+  ],
+  [
+    'a rejection that is not an Error',
+    'postgresql://fake-user:fake-password@fake_database',
+    'unknown reason',
+  ],
+])('prints only the reason it may for %s', async (_case, rejection: unknown, reason: string) => {
   const transcript: string[] = [];
   const logger = new ApiLogger(
     createJsonLogger({ write: (line: string) => transcript.push(line) }),
@@ -133,6 +158,6 @@ it.each([
   await prisma.$disconnect();
 
   expect(failure).toBeInstanceOf(StartupError);
-  expect((failure as Error).message).toBe('Cannot connect to the database: unknown reason');
+  expect((failure as Error).message).toBe(`Cannot connect to the database: ${reason}`);
   for (const part of FAKE_PARTS) expect(transcript.join('')).not.toContain(part);
 });
