@@ -15,6 +15,7 @@ import {
   expectLimited,
   expectNoSecretLogged,
   expectUser,
+  extraSession,
   googleOnlyUser,
   idleInTransactionPid,
   INFO,
@@ -37,6 +38,7 @@ import {
   signIn,
   testDb,
   useBarrier,
+  useTransactionHooks,
   verifiedAccount,
   WARN,
   WRONG_PASSWORD,
@@ -150,6 +152,7 @@ describe('PUT /me/password', () => {
 describe('POST /me/password', () => {
   it('adds a password to a Google-only account: 204, then the password signs in', async () => {
     const { userId, email, token } = await googleOnlyUser();
+    const other = await extraSession(userId);
 
     const response = await api()
       .post('/me/password')
@@ -162,11 +165,29 @@ describe('POST /me/password', () => {
       passwordHash: expect.stringMatching(/^\$argon2id\$/) as string,
       requiresReset: false,
     });
-    expect(await isRevoked(token)).toBe(false); // adding revokes no session
+    // Adding a password revokes no session: neither the request's nor another one.
+    expect(await isRevoked(token)).toBe(false);
+    expect(await isRevoked(other)).toBe(false);
+    expect(await liveSessions(userId)).toBe(2);
     expect(await me(token)).toMatchObject({ hasPassword: true, googleLinked: true });
     const signedIn = await signIn(email, NEW_PASSWORD);
     expect(expectUser(signedIn, 200).id).toBe(userId);
     sessionTokenOf(signedIn);
+  });
+
+  it('leaves no credential and no OK line when the transaction fails before COMMIT', async () => {
+    const { userId, token } = await googleOnlyUser();
+    useTransactionHooks({
+      beforeCommit: (event) => {
+        if (event.label === 'auth.password.add') throw new Error('Forced failure before COMMIT');
+      },
+    });
+    const from = logMark();
+
+    expectError(await add(token), 'INTERNAL_ERROR', 500);
+
+    expect(await credentialOf(userId)).toBeUndefined();
+    expect(logged('auth.password.add', from)).toEqual([]);
   });
 
   it('answers 409 PASSWORD_ALREADY_SET for an account with a password, without hashing', async () => {

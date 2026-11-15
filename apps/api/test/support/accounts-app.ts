@@ -122,9 +122,9 @@ export function api(): ReturnType<typeof request> {
   return request(`http://${PEER}:${String(port)}`);
 }
 
-/** A fresh fake address, recorded as a value no log line may hold. */
-export function fakeEmail(): string {
-  const email = `user-${uuidv7()}@example.test`;
+/** A fresh fake address, recorded as a value no log line may hold; `padding` lengthens it. */
+export function fakeEmail(padding = 0): string {
+  const email = `user-${uuidv7()}${'x'.repeat(padding)}@example.test`;
   secrets.push(email);
   return email;
 }
@@ -192,8 +192,7 @@ export interface Account {
 }
 
 /** Registers a fresh account through the API; its email is not verified. */
-export async function account(): Promise<Account> {
-  const email = fakeEmail();
+export async function account(email: string = fakeEmail()): Promise<Account> {
   const response = await api()
     .post('/auth/register')
     .send({ name: NAME, email, password: PASSWORD });
@@ -238,6 +237,13 @@ export async function googleOnlyUser(): Promise<Account> {
   const { token } = await createSession(db.prisma, config, userId);
   secrets.push(token);
   return { userId, email, token };
+}
+
+/** One more session of `userId`, made directly; its token is recorded as a secret. */
+export async function extraSession(userId: string): Promise<string> {
+  const { token } = await createSession(db.prisma, config, userId);
+  secrets.push(token);
+  return token;
 }
 
 export interface JobRow {

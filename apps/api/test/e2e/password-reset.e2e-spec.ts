@@ -120,6 +120,33 @@ describe('POST /auth/password-reset', () => {
     });
   });
 
+  it('issues a token to an account whose address is longer than 64 characters', async () => {
+    const email = fakeEmail(40);
+    expect(email.length).toBeGreaterThan(64);
+    const { userId } = await account(email);
+
+    expectDone(await requestReset(email), 202);
+
+    expect(await tokensOf(userId, 'PASSWORD_RESET')).toHaveLength(1);
+    expect(await emailJobsOf(userId, 'PASSWORD_RESET')).toHaveLength(1);
+  });
+
+  it('leaves no token, no job and no line when the transaction fails before COMMIT', async () => {
+    const { userId, email } = await account();
+    useTransactionHooks({
+      beforeCommit: (event) => {
+        if (event.label === 'auth.password-reset.request') throw new Error('Forced failure');
+      },
+    });
+    const from = logMark();
+
+    expectError(await requestReset(email), 'INTERNAL_ERROR', 500);
+
+    expect(await tokensOf(userId, 'PASSWORD_RESET')).toEqual([]);
+    expect(await emailJobsOf(userId, 'PASSWORD_RESET')).toEqual([]);
+    expect(logged('auth.password-reset.request', from)).toEqual([]);
+  });
+
   it('runs one transaction for each of the three cases', async () => {
     const labels: string[] = [];
     useTransactionHooks({
@@ -459,7 +486,7 @@ describe('sign-in against a reset (the user-row lock)', () => {
 
     firstHolds.release();
     expectDone(await one, 204);
-    expectError(await two, 'TOKEN_INVALID', 400); // consumed by the first (D-19), no deadlock
+    expectError(await two, 'TOKEN_INVALID', 400); // the first reset consumed the user's other reset tokens; no deadlock
     expectUser(await signIn(email, NEW_PASSWORD), 200);
   });
 });

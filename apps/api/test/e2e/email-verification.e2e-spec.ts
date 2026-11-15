@@ -151,6 +151,25 @@ describe('POST /auth/email-verification/confirm', () => {
     );
   });
 
+  it('verifies nothing and writes no OK line when the transaction fails before COMMIT', async () => {
+    const { userId } = await account();
+    const [row] = await tokensOf(userId, 'EMAIL_VERIFICATION');
+    useTransactionHooks({
+      beforeCommit: (event) => {
+        if (event.label === 'auth.email-verification.confirm') {
+          throw new Error('Forced failure before COMMIT');
+        }
+      },
+    });
+    const from = logMark();
+
+    expectError(await confirm(row?.token), 'INTERNAL_ERROR', 500);
+
+    expect((await userState(userId)).verifiedAt).toBeNull();
+    expect(await consumed(row?.id ?? '')).toBe(false);
+    expect(logged('auth.email-verification.confirm', from)).toEqual([]);
+  });
+
   it('answers 400 VALIDATION_ERROR with the field path for a body that breaks the contract', async () => {
     expectFields(await api().post('/auth/email-verification/confirm').send({}), ['body.token']);
     expectFields(await confirm('A'.repeat(42)), ['body.token']);
