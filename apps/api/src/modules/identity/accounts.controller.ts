@@ -1,13 +1,23 @@
-import { Body, Controller, Get, Headers, HttpCode, Post, Res } from '@nestjs/common';
+import { Body, Controller, Get, Headers, HttpCode, Post, Put, Res } from '@nestjs/common';
 import {
+  type AddPasswordRequest,
+  addPasswordRequestSchema,
+  type ChangePasswordRequest,
+  changePasswordRequestSchema,
   type CurrentUser as CurrentUserModel,
+  type EmailVerificationConfirmRequest,
+  emailVerificationConfirmRequestSchema,
   type LoginRequest,
   loginRequestSchema,
+  type PasswordResetConfirmRequest,
+  passwordResetConfirmRequestSchema,
+  type PasswordResetRequest,
+  passwordResetRequestSchema,
   type RegisterRequest,
   registerRequestSchema,
 } from '@workaholyx/contracts';
 import { AppConfig } from '../../common/config/config.module';
-import { RateLimit } from '../../common/http/rate-limit';
+import { RateLimit, type RateLimitOptions } from '../../common/http/rate-limit';
 import { AllowUnverified, Public } from '../../common/http/route-access';
 import { AccountsService } from './accounts.service';
 import { CurrentUser, SESSION_COOKIE } from './session.guard';
@@ -17,11 +27,19 @@ import type { FoundSession } from './sessions';
 // cross-site subrequests; state-changing requests are also checked against the site's origin.
 const COOKIE_ATTRIBUTES = 'Path=/; HttpOnly; Secure; SameSite=Lax';
 
+/** One counter for both password routes of an account. */
+const PASSWORD_ACCOUNT_LIMIT: RateLimitOptions = {
+  name: 'me.password.account',
+  by: 'account',
+  limit: 10,
+  windowSeconds: 3600,
+};
+
 interface HeaderTarget {
   setHeader(name: string, value: string): unknown;
 }
 
-/** Registration, sign-in, sign-out and the current user. */
+/** Registration, sign-in, sign-out, the current user, email verification and passwords. */
 @Controller()
 export class AccountsController {
   constructor(
@@ -70,6 +88,74 @@ export class AccountsController {
   @Get('me')
   me(@CurrentUser() session: FoundSession): Promise<CurrentUserModel> {
     return this.accounts.currentUser(session.userId);
+  }
+
+  @Public()
+  @Post('auth/email-verification/confirm')
+  @HttpCode(204)
+  @RateLimit({
+    name: 'auth.email-verification.confirm.ip',
+    by: 'ip',
+    limit: 30,
+    windowSeconds: 600,
+  })
+  confirmEmail(
+    @Body({ schema: emailVerificationConfirmRequestSchema }) input: EmailVerificationConfirmRequest,
+  ): Promise<void> {
+    return this.accounts.confirmEmail(input);
+  }
+
+  @AllowUnverified()
+  @Post('me/email-verification')
+  @HttpCode(202)
+  @RateLimit({
+    name: 'me.email-verification.account',
+    by: 'account',
+    limit: 5,
+    windowSeconds: 3600,
+  })
+  resendVerification(@CurrentUser() session: FoundSession): Promise<void> {
+    return this.accounts.resendVerification(session.userId);
+  }
+
+  @Public()
+  @Post('auth/password-reset')
+  @HttpCode(202)
+  @RateLimit({ name: 'auth.password-reset.ip', by: 'ip', limit: 10, windowSeconds: 3600 })
+  requestPasswordReset(
+    @Body({ schema: passwordResetRequestSchema }) input: PasswordResetRequest,
+  ): Promise<void> {
+    return this.accounts.requestPasswordReset(input);
+  }
+
+  @Public()
+  @Post('auth/password-reset/confirm')
+  @HttpCode(204)
+  @RateLimit({ name: 'auth.password-reset.confirm.ip', by: 'ip', limit: 10, windowSeconds: 600 })
+  confirmPasswordReset(
+    @Body({ schema: passwordResetConfirmRequestSchema }) input: PasswordResetConfirmRequest,
+  ): Promise<void> {
+    return this.accounts.confirmPasswordReset(input);
+  }
+
+  @Put('me/password')
+  @HttpCode(204)
+  @RateLimit(PASSWORD_ACCOUNT_LIMIT)
+  changePassword(
+    @CurrentUser() session: FoundSession,
+    @Body({ schema: changePasswordRequestSchema }) input: ChangePasswordRequest,
+  ): Promise<void> {
+    return this.accounts.changePassword(session, input);
+  }
+
+  @Post('me/password')
+  @HttpCode(204)
+  @RateLimit(PASSWORD_ACCOUNT_LIMIT)
+  addPassword(
+    @CurrentUser() session: FoundSession,
+    @Body({ schema: addPasswordRequestSchema }) input: AddPasswordRequest,
+  ): Promise<void> {
+    return this.accounts.addPassword(session, input);
   }
 
   // Max-Age is the session's absolute lifetime, so the cookie never outlives its session. The
