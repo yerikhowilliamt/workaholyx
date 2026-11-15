@@ -25,9 +25,18 @@ import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { ApiLogger, createJsonLogger } from '../../src/common/logging/logger.module';
 import { deriveEmailedToken } from '../../src/common/tokens/emailed-tokens';
 import type { EmailedAuthTokenPurpose } from '../../src/modules/identity/auth-tokens';
+import { GOOGLE_KEY_SET } from '../../src/modules/identity/google-id-token';
 import { createSession } from '../../src/modules/identity/sessions';
 import { connectTestDatabase, type TestDatabase, workerKey } from '../integration/database';
 import { type Barrier, installBarrier } from './barrier';
+import {
+  type GoogleClaimOverrides,
+  fakeSubject,
+  GOOGLE_CLIENT_ID,
+  localGoogleKeySet,
+  type SigningKey,
+  signGoogleIdToken,
+} from './google-id-tokens';
 
 export const PUBLIC_ORIGIN = 'https://app.workaholyx.test';
 export const OTHER_ORIGIN = 'https://attacker.example.test';
@@ -61,15 +70,24 @@ const transcript: string[] = [];
 /** Every value no log line may hold: email addresses, passwords, tokens. */
 const secrets: string[] = [PASSWORD, WRONG_PASSWORD, NEW_PASSWORD, OTHER_PASSWORD];
 
-/** Registers the Jest hooks that start the application, reset the limits and clean up. */
-export function setupAccountsApp(): void {
+/**
+ * Registers the Jest hooks that start the application, reset the limits and clean up. The
+ * Google routes exist only with `google: true`, which sets a fake client ID; in both cases the
+ * key set is a local one and `.env` is ignored, so no test reaches Google.
+ */
+export function setupAccountsApp({ google = false }: { google?: boolean } = {}): void {
   beforeAll(async () => {
     db = await connectTestDatabase(`e2e_${workerKey()}`);
     const logger = new ApiLogger(
       createJsonLogger({ write: (line: string) => transcript.push(line) }),
     );
     config = new AppConfig(
-      parseEnvironment({ ...process.env, DATABASE_URL: db.url, PUBLIC_ORIGIN }),
+      parseEnvironment({
+        ...process.env,
+        DATABASE_URL: db.url,
+        PUBLIC_ORIGIN,
+        GOOGLE_CLIENT_ID: google ? GOOGLE_CLIENT_ID : undefined,
+      }),
       CONFIGURED_VALUES,
     );
     const module = await Test.createTestingModule({ imports: [AppModule] })
@@ -79,6 +97,8 @@ export function setupAccountsApp(): void {
       .useValue(logger)
       .overrideProvider(RateLimiter)
       .useValue(new RateLimiter(() => clock))
+      .overrideProvider(GOOGLE_KEY_SET)
+      .useValue(await localGoogleKeySet())
       .compile();
     app = module.createNestApplication<NestExpressApplication>({ logger });
     configureApp(app, config);
@@ -127,6 +147,27 @@ export function fakeEmail(padding = 0): string {
   const email = `user-${uuidv7()}${'x'.repeat(padding)}@example.test`;
   secrets.push(email);
   return email;
+}
+
+/** Records a value no log line may hold. */
+export function recordSecret(value: string): string {
+  secrets.push(value);
+  return value;
+}
+
+/** A fresh fake Gmail address, recorded as a secret. */
+export const gmailAddress = (): string => recordSecret(`user-${uuidv7()}@gmail.com`);
+
+/** A signed Google ID token; the token and the subject and address it carries are secrets. */
+export async function googleIdToken(
+  claims: GoogleClaimOverrides = {},
+  signWith: SigningKey = 'known',
+): Promise<string> {
+  const given = { sub: fakeSubject(), ...claims };
+  for (const claim of [given.sub, given.email, given.nonce]) {
+    if (claim !== undefined) recordSecret(claim);
+  }
+  return recordSecret(await signGoogleIdToken(given, signWith));
 }
 
 export const cookie = (token: string): string => `${COOKIE_NAME}=${token}`;

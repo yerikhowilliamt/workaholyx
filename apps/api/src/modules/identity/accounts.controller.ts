@@ -1,4 +1,14 @@
-import { Body, Controller, Get, Headers, HttpCode, Post, Put, Res } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  Post,
+  Put,
+  Res,
+  UseGuards,
+} from '@nestjs/common';
 import {
   type AddPasswordRequest,
   addPasswordRequestSchema,
@@ -7,6 +17,9 @@ import {
   type CurrentUser as CurrentUserModel,
   type EmailVerificationConfirmRequest,
   emailVerificationConfirmRequestSchema,
+  type GoogleCredentialRequest,
+  googleCredentialRequestSchema,
+  type GoogleLinkStart,
   type LoginRequest,
   loginRequestSchema,
   type PasswordResetConfirmRequest,
@@ -20,6 +33,7 @@ import { AppConfig } from '../../common/config/config.module';
 import { RateLimit, type RateLimitOptions } from '../../common/http/rate-limit';
 import { AllowUnverified, Public } from '../../common/http/route-access';
 import { AccountsService } from './accounts.service';
+import { GoogleConfigured, GoogleService } from './google.service';
 import { CurrentUser, SESSION_COOKIE } from './session.guard';
 import type { FoundSession } from './sessions';
 
@@ -35,15 +49,25 @@ const PASSWORD_ACCOUNT_LIMIT: RateLimitOptions = {
   windowSeconds: 3600,
 };
 
+/** Start and link of one account share a counter: a link attempt is one start and one link. */
+const GOOGLE_LINK_ACCOUNT_LIMIT: RateLimitOptions = {
+  name: 'me.google-link.account',
+  by: 'account',
+  limit: 20,
+  windowSeconds: 3600,
+};
+
 interface HeaderTarget {
   setHeader(name: string, value: string): unknown;
+  status(code: number): unknown;
 }
 
-/** Registration, sign-in, sign-out, the current user, email verification and passwords. */
+/** Registration, sign-in, sign-out, the current user, email verification, passwords and Google. */
 @Controller()
 export class AccountsController {
   constructor(
     private readonly accounts: AccountsService,
+    private readonly google: GoogleService,
     private readonly config: AppConfig,
   ) {}
 
@@ -156,6 +180,45 @@ export class AccountsController {
     @Body({ schema: addPasswordRequestSchema }) input: AddPasswordRequest,
   ): Promise<void> {
     return this.accounts.addPassword(session, input);
+  }
+
+  @Public()
+  @UseGuards(GoogleConfigured)
+  @Post('auth/google')
+  @HttpCode(201)
+  @RateLimit({ name: 'auth.google.ip', by: 'ip', limit: 30, windowSeconds: 600 })
+  async signInWithGoogle(
+    @Body({ schema: googleCredentialRequestSchema }) input: GoogleCredentialRequest,
+    @Headers('cookie') cookieHeader: string | undefined,
+    @Res({ passthrough: true }) response: HeaderTarget,
+  ): Promise<CurrentUserModel> {
+    const { user, session, created } = await this.google.signIn(input.idToken, cookieHeader);
+    // 201 for a new account, 200 for an existing one.
+    if (!created) response.status(200);
+    this.setSessionCookie(response, session.token);
+    return user;
+  }
+
+  @UseGuards(GoogleConfigured)
+  @Post('me/google-link/start')
+  @HttpCode(200)
+  @RateLimit(GOOGLE_LINK_ACCOUNT_LIMIT)
+  startGoogleLink(@CurrentUser() session: FoundSession): Promise<GoogleLinkStart> {
+    return this.google.startLink(session.userId);
+  }
+
+  @UseGuards(GoogleConfigured)
+  @Post('me/google-link')
+  @HttpCode(200)
+  @RateLimit(GOOGLE_LINK_ACCOUNT_LIMIT)
+  async linkGoogle(
+    @CurrentUser() session: FoundSession,
+    @Body({ schema: googleCredentialRequestSchema }) input: GoogleCredentialRequest,
+    @Res({ passthrough: true }) response: HeaderTarget,
+  ): Promise<CurrentUserModel> {
+    const { user, session: rotated } = await this.google.link(session, input.idToken);
+    this.setSessionCookie(response, rotated.token);
+    return user;
   }
 
   // Max-Age is the session's absolute lifetime, so the cookie never outlives its session. The
