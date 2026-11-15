@@ -383,8 +383,13 @@ The parameters live outside the host, so a new host deploys with them unchanged.
    ```
 
 2. Parameter Store, `/workaholyx/ec2/emailed-token-keys`, Edit: append a comma and the new entry to the value, keeping the existing entries.
-3. In the session, as root: `/srv/workaholyx/deploy.sh <running-sha>`. From then on new tokens use the new version; tokens already sent stay valid.
-4. After the longest token lifetime that uses these keys, edit the value again to remove the old entry and run `deploy.sh <running-sha>` again. That lifetime is 7 days once invitations use the keys; today the longest is 24 hours (email verification). An email job that is still pending for a token of a removed version ends as `DEAD`, because its link cannot be derived again.
+3. In the session, as root, deploy the running release again. From then on new tokens use the new version; tokens already sent stay valid:
+
+   ```sh
+   /srv/workaholyx/deploy.sh <running-sha>
+   ```
+
+4. Seven days later (the longest token lifetime that uses these keys, an invitation), edit the value again to remove the old entry and run the same command again. An email job that is still pending for a token of a removed version ends as `DEAD`, because its link cannot be derived again.
 
 This order assumes one host: `deploy.sh` restarts every API and worker process with the new value at once. The highest version becomes current as soon as a process starts, so with more than one host the new version must reach every process before any of them uses it (distribute, then promote); this runbook has no such step.
 
@@ -398,7 +403,7 @@ docker compose --env-file app.env exec -T postgres psql -v ON_ERROR_STOP=1 -U wo
 **Recovery:**
 
 - Lost host: launch a new instance (§3.1 step 12), move the Elastic IP to it (step 13), then §3.2 and §3.4. The database starts empty: test data only, and no backups before they are built.
-- Lost or wrong parameter: create it again. For the database password, also set it in PostgreSQL (step 3 above). For the emailed-token keys, a new value with any version works: links already emailed keep working, because a token is checked against its stored hash; email jobs still pending for older tokens end as `DEAD`.
+- Lost or wrong parameter: create it again. For the database password, also set it in PostgreSQL (step 3 above). For the emailed-token keys, the new entry's version must be higher than any version used before, so it never reuses a lost key's number: with a reused number the worker would derive a different link for a pending email, send a link that never works and record the job as succeeded. With a higher version, links already emailed keep working (a token is checked against its stored hash) and email jobs still pending for older tokens end as `DEAD`.
 
 ### 3.7 Verification checklist
 

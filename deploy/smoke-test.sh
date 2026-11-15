@@ -303,14 +303,13 @@ disabled=$(compose logs --no-color --no-log-prefix worker 2>/dev/null |
   jq -cR 'fromjson? | select(type == "object" and .event == "email.disabled")' | wc -l | tr -d ' ')
 check "email.disabled lines in the worker log (no SMTP_URL): $disabled" [ "$disabled" = 1 ]
 
-section "K14 an invalid key ring stops the API and the worker with exit code 1"
+section "K14 and K15 a startup failure stops the API and the worker with a JSON log line only"
 # bounded <stdout file> <stderr file> <command...>: runs the command and sets $code to its exit
 # code; a command still running after 60 s is stopped and reported.
 bounded() {
   local out=$1 err=$2 pid waited=0
   shift 2
-  # One file for both streams when the caller names it twice.
-  if [ "$out" = "$err" ]; then "$@" >"$out" 2>&1 & else "$@" >"$out" 2>"$err" & fi
+  "$@" >"$out" 2>"$err" &
   pid=$!
   while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 60 ]; do
     sleep 1
@@ -325,34 +324,29 @@ bounded() {
     wait "$pid" || code=$?
   fi
 }
-for service in api worker; do
-  bounded "$tmp/refused-$service.log" "$tmp/refused-$service.log" \
-    compose run --rm --no-deps -T -e "EMAILED_TOKEN_KEYS=$BAD_TOKEN_KEYS" "$service"
-  named=$(jq -cR 'fromjson? | select(type == "object" and .msg == "startup.failed")
-    | select(.problem | startswith("Invalid environment: EMAILED_TOKEN_KEYS (invalid: "))' \
-    "$tmp/refused-$service.log" | wc -l | tr -d ' ')
-  # A middle part of the key, which no message may hold.
-  leaked=$(grep -cF "${TOKEN_KEYS:10:20}" "$tmp/refused-$service.log" || true)
-  check "$service with a padded key: exit $code, startup.failed lines naming EMAILED_TOKEN_KEYS $named, key text $leaked" \
-    [ "$code $named $leaked" = "1 1 0" ]
-done
-
-section "K15 an unreachable database stops the API and the worker with a log line only"
-# Run straight from the image with no network, so stdout and stderr stay apart: a startup error
-# must reach stdout as JSON, never Node's own output with the stack and the cause on stderr.
-for entry in main worker; do
-  bounded "$tmp/nodb-$entry.out" "$tmp/nodb-$entry.err" docker run --rm --network none \
-    -e DATABASE_URL=postgresql://workaholyx:smokeUnreachableNotSecret@127.0.0.1:1/workaholyx \
+# Straight from the image with no network, so stdout and stderr stay apart: a startup error must
+# reach stdout as JSON, never Node's own output with the stack and the cause on stderr.
+readonly UNREACHABLE_DB=postgresql://workaholyx:smokeUnreachableNotSecret@127.0.0.1:1/workaholyx
+# start_failing <check name> <entry> <key ring> <problem prefix> <text that must not appear>
+start_failing() {
+  local base="$tmp/$1-$2" lines other stderr leaked
+  bounded "$base.out" "$base.err" docker run --rm --network none -e "DATABASE_URL=$UNREACHABLE_DB" \
     -e S3_REGION=us-east-1 -e S3_BUCKET_ATTACHMENTS=workaholyx-attachments-smoke \
-    -e PUBLIC_ORIGIN=https://localhost -e "EMAILED_TOKEN_KEYS=$TOKEN_KEYS" \
-    "$API_IMAGE" node "dist/$entry.js"
-  failed=$(jq -cR 'fromjson? | select(type == "object" and .msg == "startup.failed")
-    | select(.problem | startswith("Cannot connect to the database: "))' "$tmp/nodb-$entry.out" | wc -l | tr -d ' ')
-  other=$(jq -cR 'fromjson? // "not json" | select(type != "object")' "$tmp/nodb-$entry.out" | wc -l | tr -d ' ')
-  stderr=$(wc -l <"$tmp/nodb-$entry.err" | tr -d ' ')
-  leaked=$(cat "$tmp/nodb-$entry.out" "$tmp/nodb-$entry.err" | grep -c 'smokeUnreachableNotSecret' || true)
-  check "dist/$entry.js without a database: exit $code, startup.failed lines $failed, lines that are not JSON $other, stderr lines $stderr, password $leaked" \
-    [ "$code $((failed > 0)) $other $stderr $leaked" = "1 1 0 0 0" ]
+    -e PUBLIC_ORIGIN=https://localhost -e "EMAILED_TOKEN_KEYS=$3" "$API_IMAGE" node "dist/$2.js"
+  lines=$(jq -cR --arg prefix "$4" 'fromjson? | select(type == "object" and .msg == "startup.failed")
+    | select(.problem | startswith($prefix))' "$base.out" | wc -l | tr -d ' ')
+  other=$(jq -cR 'fromjson? // "not json" | select(type != "object")' "$base.out" | wc -l | tr -d ' ')
+  stderr=$(wc -l <"$base.err" | tr -d ' ')
+  leaked=$(cat "$base.out" "$base.err" | grep -cF "$5" || true)
+  check "$1 dist/$2.js: exit $code, startup.failed lines \"$4...\" $lines, lines that are not JSON $other, stderr lines $stderr, secret text $leaked" \
+    [ "$code $((lines > 0)) $other $stderr $leaked" = "1 1 0 0 0" ]
+}
+for entry in main worker; do
+  # K14: the padded key ring; the message names the variable, never a part of the key.
+  start_failing K14 "$entry" "$BAD_TOKEN_KEYS" "Invalid environment: EMAILED_TOKEN_KEYS (invalid: " \
+    "${TOKEN_KEYS:10:20}"
+  # K15: a valid key ring and no database.
+  start_failing K15 "$entry" "$TOKEN_KEYS" "Cannot connect to the database: " smokeUnreachableNotSecret
 done
 
 section "K6 the API adopts Caddy's request ID"
