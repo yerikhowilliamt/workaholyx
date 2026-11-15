@@ -2,6 +2,7 @@ import { createSecretKey, type KeyObject } from 'node:crypto';
 import { isIP, SocketAddress } from 'node:net';
 import { Global, Module } from '@nestjs/common';
 import { z } from 'zod';
+import { StartupError } from '../logging/logger.module';
 import { CONFIGURED_VALUES, type ConfiguredValues } from './configured-values';
 
 // Hosts a browser treats as local, so plain http is acceptable for PUBLIC_ORIGIN.
@@ -166,7 +167,8 @@ const environmentSchema = z
     // Locally the MinIO credentials; deployed environments use role credentials and set neither.
     S3_ACCESS_KEY_ID: z.string().min(1).optional(),
     S3_SECRET_ACCESS_KEY: z.string().min(1).optional(),
-    // Reverse proxies whose X-Request-Id the API adopts. Empty trusts no incoming header.
+    // Reverse proxies the API trusts: they decide req.ip (the client address the rate limits
+    // key on) and whose X-Request-Id is adopted. Empty trusts no proxy.
     TRUSTED_PROXY_ADDRESSES: z
       .string()
       .default('')
@@ -278,7 +280,7 @@ export function parseEnvironment(source: NodeJS.ProcessEnv): Environment {
         ? `${name} (missing)`
         : `${name} (invalid: ${issue.message})`;
     });
-    throw new Error(`Invalid environment: ${problems.join('; ')}`);
+    throw new StartupError(`Invalid environment: ${problems.join('; ')}`);
   }
   return Object.freeze(result.data);
 }

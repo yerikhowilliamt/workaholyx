@@ -7,7 +7,7 @@ import {
   DATABASE_CONNECTION_TIMEOUT_MS,
   PrismaService,
 } from '../../src/common/database/prisma.service';
-import { ApiLogger, createJsonLogger } from '../../src/common/logging/logger.module';
+import { ApiLogger, createJsonLogger, StartupError } from '../../src/common/logging/logger.module';
 
 // The connection timer may fire about a millisecond early; a refused connection fails within
 // milliseconds and never reaches the server, so the bound and the accepted socket together show
@@ -82,7 +82,8 @@ it('fails to start with the timeout reason when the database never answers', asy
   // Not module.close(): it awaits the failed initialization again and rethrows its error.
   await module.get(PrismaService).$disconnect();
 
-  expect(failure).toBeInstanceOf(Error);
+  // The class is what lets the logger print the message (see the log assertions below).
+  expect(failure).toBeInstanceOf(StartupError);
   const message = (failure as Error).message;
   expect(message).toBe(
     'Cannot connect to the database: Connection terminated due to connection timeout',
@@ -92,10 +93,46 @@ it('fails to start with the timeout reason when the database never answers', asy
   expect(elapsed).toBeLessThanOrEqual(UPPER_BOUND_MS);
 
   const log = transcript.join('');
-  // ApiLogger redacts the text of a Nest Logger error; the line itself is written.
-  expect(log).toContain('"context":"PrismaService"');
+  // The operator sees the reason on the line PrismaService writes; the cause stays out.
+  const lines = transcript.map((line) => JSON.parse(line) as Record<string, unknown>);
+  expect(lines).toEqual([
+    expect.objectContaining({
+      level: 50,
+      context: 'PrismaService',
+      problem: message,
+      msg: 'startup.failed',
+    }),
+  ]);
+  expect(lines[0]).not.toHaveProperty('error');
   for (const part of FAKE_PARTS) {
     expect(message).not.toContain(part);
     expect(log).not.toContain(part);
   }
+});
+
+it.each([
+  ['multi-line text without the driver marker', new Error('first line\nfake-user:fake-password')],
+  ['a rejection that is not an Error', 'postgresql://fake-user:fake-password@fake_database'],
+])('prints only "unknown reason" for %s', async (_case, rejection: unknown) => {
+  const transcript: string[] = [];
+  const logger = new ApiLogger(
+    createJsonLogger({ write: (line: string) => transcript.push(line) }),
+  );
+  const config = new AppConfig(parseEnvironment(process.env), CONFIGURED_VALUES);
+  const module = await Test.createTestingModule({
+    providers: [PrismaService, { provide: AppConfig, useValue: config }],
+  }).compile();
+  module.useLogger(logger);
+  const prisma = module.get(PrismaService);
+  jest.spyOn(prisma, '$connect').mockRejectedValue(rejection);
+
+  const failure: unknown = await module.init().then(
+    () => new Error('PrismaService started'),
+    (error: unknown) => error,
+  );
+  await prisma.$disconnect();
+
+  expect(failure).toBeInstanceOf(StartupError);
+  expect((failure as Error).message).toBe('Cannot connect to the database: unknown reason');
+  for (const part of FAKE_PARTS) expect(transcript.join('')).not.toContain(part);
 });

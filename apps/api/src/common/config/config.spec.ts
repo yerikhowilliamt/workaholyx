@@ -1,7 +1,10 @@
 import { KeyObject } from 'node:crypto';
-import { inspect } from 'node:util';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { inspect, parseEnv } from 'node:util';
 import { Injectable } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
+import { StartupError } from '../logging/logger.module';
 import { AppConfig, ConfigModule, type Environment, parseEnvironment } from './config.module';
 import { CONFIGURED_VALUES, type ConfiguredValues } from './configured-values';
 
@@ -168,7 +171,19 @@ describe('environment validation', () => {
   it('fails module startup with a message naming a missing required variable', async () => {
     delete process.env.DATABASE_URL;
 
-    await expect(compileConfig()).rejects.toThrow('Invalid environment: DATABASE_URL (missing)');
+    const startup = compileConfig();
+
+    await expect(startup).rejects.toThrow('Invalid environment: DATABASE_URL (missing)');
+    // The class that lets the logger print the message at startup.
+    await expect(startup).rejects.toBeInstanceOf(StartupError);
+  });
+
+  it('accepts the fake values of .env.example as they are', () => {
+    const example = parseEnv(
+      readFileSync(resolve(__dirname, '../../../../../.env.example'), 'utf8'),
+    );
+
+    expect(() => parseEnvironment(example)).not.toThrow();
   });
 
   it('names an invalid variable without printing its value', () => {
@@ -410,15 +425,30 @@ describe('emailed token keys', () => {
   const LONG_KEY = fakeKey('fake-key-65-bytes-not-a-secret'.padEnd(65, '!')); // 65 bytes
   const KEYS = [fakeKey(FAKE_KEY_TEXT), KEY_2, KEY_7, SHORT_KEY, LONG_KEY];
   const keyTexts = new RegExp(KEYS.join('|'));
+  // Every 8 characters of each form, escaped, so a fragment matches only its own text.
+  const fragmentPattern = (forms: string[]): RegExp =>
+    new RegExp(
+      forms
+        .flatMap((form) =>
+          Array.from({ length: form.length - 7 }, (_, at) => form.slice(at, at + 8)),
+        )
+        .map((fragment) => fragment.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+        .join('|'),
+    );
   // Part of a key is key text too: no 8 characters of a key, of its bytes as text or of their hex.
-  const keyFragments = new RegExp(
+  const keyFragments = fragmentPattern(
     KEYS.flatMap((key) => {
       const bytes = Buffer.from(key, 'base64url');
       return [key, bytes.toString('latin1'), bytes.toString('hex')];
-    })
-      .flatMap((form) => Array.from({ length: form.length - 7 }, (_, at) => form.slice(at, at + 8)))
-      .join('|'),
+    }),
   );
+
+  it('builds fragment patterns that match regular-expression characters literally', () => {
+    const text = 'fake+key*text?(1)[x]';
+
+    expect(text).toMatch(fragmentPattern([text]));
+    expect('fakeeekey').not.toMatch(fragmentPattern(['fake+key']));
+  });
 
   it('names a missing key ring', () => {
     expect(() => parseEnvironment({ ...BASE_ENV, EMAILED_TOKEN_KEYS: undefined })).toThrow(
@@ -514,6 +544,7 @@ describe('emailed token keys', () => {
     const startup = compileConfig();
 
     await expect(startup).rejects.toThrow(invalid('entry 1 key is shorter than 32 bytes'));
+    await expect(startup).rejects.toBeInstanceOf(StartupError);
     await expect(startup).rejects.not.toThrow(keyTexts);
     await expect(startup).rejects.not.toThrow(keyFragments);
   });
