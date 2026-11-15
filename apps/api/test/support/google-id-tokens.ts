@@ -67,7 +67,7 @@ export interface GoogleClaimOverrides {
   readonly name?: string;
   readonly nonce?: string;
   readonly iss?: string;
-  readonly aud?: string;
+  readonly aud?: string | readonly string[];
   /** Seconds from now; negative for an expired token. */
   readonly expiresIn?: number;
   /** Claims to leave out of the token. */
@@ -133,14 +133,21 @@ export interface KeySetServer {
   readonly close: () => Promise<void>;
 }
 
-/** Serves the key set over HTTP on 127.0.0.1; `status` other than 200 simulates an outage. */
-export async function serveGoogleKeySet(status = 200): Promise<KeySetServer> {
+/**
+ * How the key endpoint behaves: `200` serves the key set, `500` is an outage, `invalid` answers
+ * 200 with a body that is not a key set, `hang` accepts the request and never answers.
+ */
+export type KeyEndpoint = 200 | 500 | 'invalid' | 'hang';
+
+/** Serves the key set over HTTP on 127.0.0.1, or fails the way `behavior` says. */
+export async function serveGoogleKeySet(behavior: KeyEndpoint = 200): Promise<KeySetServer> {
   const body = JSON.stringify(await keySetJson());
   let served = 0;
   const server: Server = createServer((_request, response) => {
     served += 1;
-    response.writeHead(status, { 'content-type': 'application/json' });
-    response.end(status === 200 ? body : '{}');
+    if (behavior === 'hang') return;
+    response.writeHead(behavior === 500 ? 500 : 200, { 'content-type': 'application/json' });
+    response.end(behavior === 200 ? body : '{}');
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
@@ -149,6 +156,7 @@ export async function serveGoogleKeySet(status = 200): Promise<KeySetServer> {
     requests: () => served,
     close: () =>
       new Promise((resolve) => {
+        server.closeAllConnections();
         server.close(() => {
           resolve();
         });

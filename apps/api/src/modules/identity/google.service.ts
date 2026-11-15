@@ -4,6 +4,7 @@ import {
   type ErrorCode,
   type GoogleLinkStart,
   registerRequestSchema,
+  TEXT_LIMITS,
 } from '@workaholyx/contracts';
 import type { JWTVerifyGetKey } from 'jose';
 import { AppConfig } from '../../common/config/config.module';
@@ -34,7 +35,11 @@ export interface GoogleSignIn extends StartedSession {
 /** Thrown inside a sign-up whose Google account was linked by someone else in the meantime. */
 class SubjectTaken extends Error {}
 
-/** Without GOOGLE_CLIENT_ID the Google routes do not exist: 404, before any body is read. */
+/**
+ * Without GOOGLE_CLIENT_ID the Google routes do not exist: 404, after the global checks and
+ * before the body is validated. The application parses every body first, so a body that is not
+ * JSON still gets 400.
+ */
 @Injectable()
 export class GoogleConfigured implements CanActivate {
   constructor(private readonly config: AppConfig) {}
@@ -95,8 +100,9 @@ export class GoogleService {
 
   /**
    * Links the Google account of `idToken` to the signed-in user and rotates the session. The ID
-   * token's nonce must be a usable GOOGLE_LINK token of this user. The user row is locked before
-   * the token row; a refusal rolls the transaction back, so the nonce stays usable.
+   * token's nonce must be a usable GOOGLE_LINK token of this user, and the presented session must
+   * still be valid under the lock. The user row is locked before the session and token rows; a
+   * refusal rolls the transaction back, so the nonce stays usable.
    */
   async link(session: FoundSession, idToken: string): Promise<StartedSession> {
     const event = 'auth.google.link';
@@ -109,6 +115,12 @@ export class GoogleService {
       this.prisma,
       async ({ tx, lockRows, afterCommit }) => {
         await lockRows('entity', 'users', [userId], 'UPDATE');
+        // The guard admitted this session before the lock; a password reset or a sign-out may
+        // have revoked it since. Revoking it here, under the lock, answers as the guard would
+        // have, and any refusal below rolls the revocation back with the rest.
+        if (!(await revokeSession(tx, sessionId))) {
+          throw this.refused(event, 'UNAUTHENTICATED', userId);
+        }
         if (await this.isLinked(tx, userId)) {
           throw this.refused(event, 'GOOGLE_ALREADY_LINKED', userId);
         }
@@ -119,7 +131,6 @@ export class GoogleService {
         // the same Google account waits for the first one's transaction and inserts nothing.
         const inserted = await this.insertIdentity(tx, userId, claims.sub, email);
         if (!inserted) throw this.refused(event, 'GOOGLE_ACCOUNT_IN_USE', userId);
-        await revokeSession(tx, sessionId);
         const created = await createSession(tx, this.config, userId);
         const user = await this.accounts.currentUser(userId, tx);
         afterCommit(() => {
@@ -174,7 +185,7 @@ export class GoogleService {
           RETURNING id`;
         if (inserted.length === 0) {
           // The email is taken. By the user a concurrent sign-up of this same Google account just
-          // created (D-22): sign in to it. By anyone else: no merge.
+          // created: sign in to it. By anyone else: no merge.
           const created = await this.userOfSubject(tx, claims.sub);
           if (created !== null) return signInTo(created);
           throw this.refused('auth.google', 'EMAIL_ALREADY_REGISTERED', null);
@@ -205,7 +216,10 @@ export class GoogleService {
   /** The name claim through the registration rules, else the address's local part. */
   private nameOf(claims: GoogleClaims, email: string): string {
     const parsed = registerRequestSchema.shape.name.min(1).safeParse(claims.name);
-    return parsed.success ? parsed.data : (email.split('@')[0] ?? email);
+    // The local part is not bounded by the email rules, the name is: cut it to the limit.
+    return parsed.success
+      ? parsed.data
+      : (email.split('@')[0] ?? email).slice(0, TEXT_LIMITS.userName);
   }
 
   private async userOfSubject(tx: Prisma.TransactionClient, sub: string): Promise<string | null> {

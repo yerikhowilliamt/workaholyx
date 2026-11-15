@@ -79,6 +79,9 @@ export async function verifyGoogleIdToken(
     });
     const sub = text(payload.sub);
     const tokenNonce = text(payload.nonce);
+    // `jose` also accepts an `aud` list that contains our client ID; Google's tokens carry one
+    // string, and the rule is that it equals our client ID.
+    if (payload.aud !== clientId) return null;
     if (sub === null || (nonce === 'required' && tokenNonce === null)) return null;
     return {
       sub,

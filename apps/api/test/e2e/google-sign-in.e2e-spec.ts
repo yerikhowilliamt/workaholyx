@@ -1,9 +1,10 @@
 // Google sign-in and sign-up through the real AppModule on real PostgreSQL, with ID tokens signed
 // by a local key and verified against a local key set (no test reaches Google): sign-up creates
 // the user and the identity, a second sign-in reuses them, a matching email merges nothing, the
-// email-proof rule (D-21), the presented session revoked, the lock, two concurrent sign-ups of
-// one new Google account (D-22), the limit, and no email address, ID token or Google subject in
+// email-proof rule (a Google-authoritative address), the presented session revoked, the lock, two concurrent sign-ups of
+// one new Google account, the limit, and no email address, ID token or Google subject in
 // any log line.
+import { errors } from 'jose';
 import {
   account,
   accountState,
@@ -36,6 +37,7 @@ import {
   testDb,
   tokensOf,
   useBarrier,
+  useFailingGoogleKeySet,
   useTransactionHooks,
   verifiedAccount,
   WARN,
@@ -234,21 +236,21 @@ describe('POST /auth/google: sign-up', () => {
   });
 
   it.each([
-    ['a verified Gmail address', 'gmail', { email_verified: true }, true],
+    ['a verified Gmail address', true, 'gmail', { email_verified: true }],
     [
       'a verified address of a hosted domain',
+      true,
       'other',
       { email_verified: true, hd: 'example.test' },
-      true,
     ],
-    ['a verified third-party address', 'other', { email_verified: true }, false],
-    ['an unverified Gmail address', 'gmail', { email_verified: false }, false],
-    ['an unverified hosted address', 'other', { email_verified: false, hd: 'example.test' }, false],
-    ['the string "true" for Gmail', 'gmail', { email_verified: 'true' }, false],
-    ['an empty hosted domain', 'other', { email_verified: true, hd: '' }, false],
+    ['a verified third-party address', false, 'other', { email_verified: true }],
+    ['an unverified Gmail address', false, 'gmail', { email_verified: false }],
+    ['an unverified hosted address', false, 'other', { email_verified: false, hd: 'example.test' }],
+    ['the string "true" for Gmail', false, 'gmail', { email_verified: 'true' }],
+    ['an empty hosted domain', false, 'other', { email_verified: true, hd: '' }],
   ] as const)(
-    'D-21: %s gives an account whose email verified is %s',
-    async (_name, kind, claims, verified) => {
+    '%s gives an account whose email verified is %s',
+    async (_name, verified, kind, claims) => {
       const email = kind === 'gmail' ? gmailAddress() : fakeEmail();
 
       const response = await signInWith(await googleIdToken({ email, ...claims }));
@@ -284,6 +286,61 @@ describe('POST /auth/google: sign-up', () => {
     const user = expectUser(await signInWith(await googleIdToken({ email, ...claims })), 201);
 
     expect(user.name).toBe(expected ?? email.split('@')[0]);
+  });
+});
+
+describe('POST /auth/google: claims that must not decide', () => {
+  it('cuts the local part to the name limit when the token has no usable name', async () => {
+    const local = recordSecret(`${'a'.repeat(120)}-${fakeSubject()}`);
+    const email = recordSecret(`${local}@gmail.com`);
+
+    const user = expectUser(await signInWith(await googleIdToken({ email, omit: ['name'] })), 201);
+
+    expect(user.name).toBe(local.slice(0, 100));
+    expect(user.email).toBe(email);
+  });
+
+  it('signs a linked account in whatever email the token carries, and never changes an account', async () => {
+    const sub = fakeSubject();
+    const own = gmailAddress();
+    const user = expectUser(await signInWith(await googleIdToken({ sub, email: own })), 201);
+    const stranger = await verifiedAccount();
+    const { before, userId: otherUser } = await bystander();
+    const rows = await counts();
+
+    for (const claims of [
+      { email: stranger.email, email_verified: true, hd: 'example.test' },
+      { email: 'not an address' },
+      { email: gmailAddress(), email_verified: true },
+    ]) {
+      const response = await signInWith(await googleIdToken({ sub, ...claims }));
+      expect(expectUser(response, 200)).toMatchObject({ id: user.id, email: own });
+    }
+
+    expect(await counts()).toEqual(rows);
+    expect(await usersWithEmail(stranger.email)).toHaveLength(1);
+    expect(await identitiesOf(sub)).toEqual([{ userId: user.id, emailAtLink: own }]);
+    expect(await accountState(stranger.userId)).toMatchObject({ liveSessions: 1 });
+    expect(await accountState(otherUser)).toEqual(before);
+  });
+});
+
+describe('POST /auth/google: an unreachable key endpoint', () => {
+  it.each([
+    ['a timeout', () => new errors.JWKSTimeout()],
+    ['an invalid key set', () => new errors.JWKSInvalid('no keys')],
+    ['a network error', () => new TypeError('fetch failed')],
+  ])('answers 500 INTERNAL_ERROR for %s, and creates nothing', async (_name, makeError) => {
+    const idToken = await googleIdToken({ email: gmailAddress() });
+    const rows = await counts();
+    const from = logMark();
+    useFailingGoogleKeySet(makeError());
+
+    expectError(await signInWith(idToken), 'INTERNAL_ERROR', 500);
+
+    expect(await counts()).toEqual(rows);
+    expect(logged('auth.google', from)).toEqual([]);
+    expect(logged('http.exception', from)).toMatchObject([{ status: 500 }]);
   });
 });
 
@@ -400,7 +457,7 @@ describe('POST /auth/google: sessions and locks', () => {
   });
 });
 
-describe('POST /auth/google: concurrent sign-ups (D-22)', () => {
+describe('POST /auth/google: concurrent sign-ups of one new Google account', () => {
   it('signs the second request in to the user the first one created', async () => {
     const sub = fakeSubject();
     const email = gmailAddress();

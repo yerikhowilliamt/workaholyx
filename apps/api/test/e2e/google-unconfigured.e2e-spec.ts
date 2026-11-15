@@ -1,5 +1,6 @@
 // Without GOOGLE_CLIENT_ID the three Google routes do not exist: 404 NOT_FOUND from the route
-// guard, after the global checks (origin, address limit, session) and before the body is read,
+// guard, after the global checks (origin, address limit, session) and before the body is
+// validated (the application parses every body first, so a body that is not JSON gets 400),
 // with nothing created and no action line logged. The helper clears GOOGLE_CLIENT_ID whatever
 // the environment holds.
 import {
@@ -56,7 +57,7 @@ describe('the Google routes without GOOGLE_CLIENT_ID', () => {
     }
   });
 
-  it('answer 404 before the body is read', async () => {
+  it('answer 404 before the body is validated', async () => {
     const { token } = await verifiedAccount();
     expectError(await api().post('/auth/google').send({}), 'NOT_FOUND', 404);
     expectError(
@@ -64,6 +65,14 @@ describe('the Google routes without GOOGLE_CLIENT_ID', () => {
       'NOT_FOUND',
       404,
     );
+  });
+
+  it('answer 400 to a body that is not JSON: the application parses it before any guard', async () => {
+    const response = await api()
+      .post('/auth/google')
+      .set('Content-Type', 'application/json')
+      .send('{not json');
+    expectError(response, 'VALIDATION_ERROR', 400);
   });
 
   it('keep the global checks first: another origin 403, no session 401', async () => {

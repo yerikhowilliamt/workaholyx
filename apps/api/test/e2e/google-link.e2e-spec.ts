@@ -5,11 +5,13 @@
 // Google account, a link racing a sign-up, the limits, and no ID token, nonce or Google subject
 // in any log line.
 import { googleLinkStartSchema, successEnvelopeSchema } from '@workaholyx/contracts';
+import { errors } from 'jose';
 import {
   accountState,
   api,
   bystander,
   cookie,
+  expectDone,
   expectError,
   expectFields,
   expectLimited,
@@ -21,10 +23,12 @@ import {
   idleInTransactionPid,
   INFO,
   isRevoked,
+  latestToken,
   liveSessions,
   lockWaiterPid,
   logged,
   logMark,
+  NEW_PASSWORD,
   OTHER_ORIGIN,
   outcomes,
   PASSWORD,
@@ -35,6 +39,7 @@ import {
   testDb,
   unknownToken,
   useBarrier,
+  useFailingGoogleKeySet,
   useTransactionHooks,
   verifiedAccount,
   verifierOf,
@@ -446,6 +451,146 @@ describe('POST /me/google-link', () => {
   });
 });
 
+describe('POST /me/google-link: the session that asked', () => {
+  it.each([
+    [
+      'a password reset',
+      async ({ userId, email }: { userId: string; email: string; token: string }) => {
+        expectDone(await api().post('/auth/password-reset').send({ email }), 202);
+        const reset = await latestToken(userId, 'PASSWORD_RESET');
+        const body = { token: reset, newPassword: NEW_PASSWORD };
+        expectDone(await api().post('/auth/password-reset/confirm').send(body), 204);
+      },
+    ],
+    [
+      'a sign-out',
+      async ({ token }: { userId: string; email: string; token: string }) => {
+        expect((await api().post('/auth/logout').set('Cookie', cookie(token))).status).toBe(204);
+      },
+    ],
+  ])(
+    'answers 401 and starts no session when %s revoked the session after the guard admitted the link',
+    async (_name, revoke) => {
+      const user = await verifiedAccount();
+      const nonce = await nonceOf(user.token);
+      const idToken = await googleIdToken({ nonce });
+      const barrier = useBarrier();
+      const beforeLock = barrier.checkpoint('link before its user-row lock', 'beforeLock', {
+        label: 'auth.google.link',
+        level: 'entity',
+        table: 'users',
+      });
+      const pending = link(user.token, idToken).then((response) => response);
+      await beforeLock.reached;
+      await revoke(user);
+      const from = logMark();
+      beforeLock.release();
+
+      expectError(await pending, 'UNAUTHENTICATED', 401);
+
+      expect(await isRevoked(user.token)).toBe(true);
+      expect(await liveSessions(user.userId)).toBe(0);
+      expect(await identitiesOf(user.userId)).toEqual([]);
+      expect((await tokenOfNonce(nonce))?.consumed).toBe(false);
+      expect(outcomes('auth.google.link', from)).toEqual([
+        { level: WARN, outcome: 'UNAUTHENTICATED', userId: user.userId },
+      ]);
+    },
+  );
+});
+
+/** Sends a link, signs the session out after the guard admitted it, and returns its answer. */
+async function linkAfterSignOut(
+  token: string,
+  idToken: string,
+): Promise<Awaited<ReturnType<typeof link>>> {
+  const barrier = useBarrier();
+  const beforeLock = barrier.checkpoint('link before its user-row lock', 'beforeLock', {
+    label: 'auth.google.link',
+    level: 'entity',
+    table: 'users',
+  });
+  const pending = link(token, idToken).then((response) => response);
+  await beforeLock.reached;
+  expect((await api().post('/auth/logout').set('Cookie', cookie(token))).status).toBe(204);
+  beforeLock.release();
+  return pending;
+}
+
+describe('POST /me/google-link: a revoked session is answered first', () => {
+  it('answers 401, not 400, for an unknown nonce', async () => {
+    const { token } = await verifiedAccount();
+    const idToken = await googleIdToken({ nonce: unknownToken() });
+
+    expectError(await linkAfterSignOut(token, idToken), 'UNAUTHENTICATED', 401);
+  });
+
+  it('answers 401, not 409, for an account that is already linked', async () => {
+    const { userId, token } = await verifiedAccount();
+    const first = await nonceOf(token);
+    const second = await nonceOf(token);
+    // Another session of the user, made before the account is linked; it keeps working after.
+    const other = await extraSession(userId);
+    expectUser(await link(token, await googleIdToken({ nonce: first })), 200);
+    const idToken = await googleIdToken({ nonce: second });
+
+    expectError(await linkAfterSignOut(other, idToken), 'UNAUTHENTICATED', 401);
+    expect(await identitiesOf(userId)).toHaveLength(1);
+  });
+});
+
+describe('POST /me/google-link: claims that must not decide', () => {
+  it('links whatever email Google reports, and never changes the account that owns that address', async () => {
+    const stranger = await verifiedAccount();
+    const strangerBefore = await accountState(stranger.userId);
+    const { before, userId: otherUser } = await bystander();
+    const { userId, email, token } = await verifiedAccount();
+    const nonce = await nonceOf(token);
+
+    const response = await link(
+      token,
+      await googleIdToken({
+        nonce,
+        email: stranger.email,
+        email_verified: true,
+        hd: 'example.test',
+      }),
+    );
+
+    expect(expectUser(response, 200)).toMatchObject({ id: userId, email, googleLinked: true });
+    expect(await identitiesOf(userId)).toMatchObject([{ emailAtLink: stranger.email }]);
+    expect(await accountState(stranger.userId)).toEqual(strangerBefore);
+    expect(await identitiesOf(stranger.userId)).toEqual([]);
+    expect(await accountState(otherUser)).toEqual(before);
+  });
+
+  it('links an account whose token carries an address that fails the email rules, with no email at link', async () => {
+    const { userId, token } = await verifiedAccount();
+    const nonce = await nonceOf(token);
+
+    expectUser(await link(token, await googleIdToken({ nonce, email: 'not an address' })), 200);
+
+    expect(await identitiesOf(userId)).toMatchObject([{ emailAtLink: null }]);
+  });
+});
+
+describe('the link routes: an unreachable key endpoint', () => {
+  it('answers 500 INTERNAL_ERROR and leaves the nonce, the identity and the session', async () => {
+    const { userId, token } = await verifiedAccount();
+    const nonce = await nonceOf(token);
+    const idToken = await googleIdToken({ nonce });
+    const from = logMark();
+    useFailingGoogleKeySet(new errors.JWKSTimeout());
+
+    expectError(await link(token, idToken), 'INTERNAL_ERROR', 500);
+
+    expect((await tokenOfNonce(nonce))?.consumed).toBe(false);
+    expect(await identitiesOf(userId)).toEqual([]);
+    expect(await isRevoked(token)).toBe(false);
+    expect(logged('auth.google.link', from)).toEqual([]);
+  });
+});
+
 describe('concurrent links and sign-ups', () => {
   it('lets one of two users linking one Google account win; the other gets 409 GOOGLE_ACCOUNT_IN_USE', async () => {
     const sub = fakeSubject();
@@ -576,6 +721,22 @@ describe('the link routes: access, limits and logs', () => {
     expect(await identitiesOf(userId)).toEqual([]);
     expect(await isRevoked(token)).toBe(false);
     expect(logged('auth.google.link', from)).toEqual([]);
+  });
+
+  it('leaves no token and no OK line when the start fails before COMMIT', async () => {
+    const { userId, token } = await verifiedAccount();
+    useTransactionHooks({
+      beforeCommit: (event) => {
+        if (event.label === 'auth.google.link-start')
+          throw new Error('Forced failure before COMMIT');
+      },
+    });
+    const from = logMark();
+
+    expectError(await start(token), 'INTERNAL_ERROR', 500);
+
+    expect(await linkTokensOf(userId)).toBe(0);
+    expect(logged('auth.google.link-start', from)).toEqual([]);
   });
 
   it('writes no email address, ID token, nonce, Google subject or cookie to any log line', () => {

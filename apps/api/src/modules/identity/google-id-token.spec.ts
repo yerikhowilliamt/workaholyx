@@ -101,6 +101,14 @@ describe('verifyGoogleIdToken: each invalid token gives null', () => {
     expect(await verify(await signGoogleIdToken({ omit: ['aud'] }))).toBeNull();
   });
 
+  it('rejects an audience list, even one that contains the client ID', async () => {
+    expect(await verify(await signGoogleIdToken({ aud: [GOOGLE_CLIENT_ID] }))).toBeNull();
+    expect(
+      await verify(await signGoogleIdToken({ aud: [GOOGLE_CLIENT_ID, OTHER_CLIENT_ID] })),
+    ).toBeNull();
+    expect(await verify(await signGoogleIdToken({ aud: GOOGLE_CLIENT_ID }))).not.toBeNull();
+  });
+
   it('rejects an expired token, with no clock tolerance', async () => {
     expect(await verify(await signGoogleIdToken({ expiresIn: -1 }))).toBeNull();
     expect(await verify(await signGoogleIdToken({ expiresIn: -30 }))).toBeNull();
@@ -202,23 +210,32 @@ describe('verifyGoogleIdToken: a remote key set', () => {
     }
   });
 
-  it('throws, and does not answer null, when the key endpoint fails', async () => {
-    const down = await serveGoogleKeySet(500);
-    const closed = await serveGoogleKeySet();
-    await closed.close();
-    try {
-      for (const url of [down.url, closed.url]) {
+  it.each([
+    ['answers 500', 500],
+    ['answers 200 with a body that is not a key set', 'invalid'],
+    ['never answers', 'hang'],
+    ['is not listening', 'closed'],
+  ] as const)(
+    'throws, and does not answer null, when the key endpoint %s',
+    async (_name, behavior) => {
+      const server = await serveGoogleKeySet(behavior === 'closed' ? 200 : behavior);
+      if (behavior === 'closed') await server.close();
+      try {
         const options = {
-          keySet: createRemoteJWKSet(url),
+          keySet: createRemoteJWKSet(server.url, { timeoutDuration: 150 }),
           clientId: GOOGLE_CLIENT_ID,
           nonce: 'ignored',
         } as const;
         await expect(verifyGoogleIdToken(await signGoogleIdToken(), options)).rejects.toThrow();
+        // Whatever the token: an unreachable key endpoint is never reported as a bad credential.
+        await expect(
+          verifyGoogleIdToken(await signGoogleIdToken({}, 'forged'), options),
+        ).rejects.toThrow();
+      } finally {
+        if (behavior !== 'closed') await server.close();
       }
-    } finally {
-      await down.close();
-    }
-  });
+    },
+  );
 });
 
 describe('the default key set', () => {

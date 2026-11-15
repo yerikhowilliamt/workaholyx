@@ -13,6 +13,7 @@ import {
   errorEnvelopeSchema,
   successEnvelopeSchema,
 } from '@workaholyx/contracts';
+import type { JWTVerifyGetKey } from 'jose';
 import request, { type Response } from 'supertest';
 import { z } from 'zod';
 import { AppModule } from '../../src/app.module';
@@ -65,6 +66,8 @@ let config: AppConfig;
 /** The limiter's clock, in milliseconds; a test moves it instead of waiting. */
 let clock = 1_000;
 let barrier: Barrier | undefined;
+/** When set, the Google key set throws it, as an unreachable key endpoint does. */
+let keySetFailure: Error | undefined;
 let restoreHooks: (() => void) | undefined;
 const transcript: string[] = [];
 /** Every value no log line may hold: email addresses, passwords, tokens. */
@@ -98,7 +101,7 @@ export function setupAccountsApp({ google = false }: { google?: boolean } = {}):
       .overrideProvider(RateLimiter)
       .useValue(new RateLimiter(() => clock))
       .overrideProvider(GOOGLE_KEY_SET)
-      .useValue(await localGoogleKeySet())
+      .useValue(await failableKeySet())
       .compile();
     app = module.createNestApplication<NestExpressApplication>({ logger });
     configureApp(app, config);
@@ -115,6 +118,7 @@ export function setupAccountsApp({ google = false }: { google?: boolean } = {}):
     barrier = undefined;
     restoreHooks?.();
     restoreHooks = undefined;
+    keySetFailure = undefined;
     jest.restoreAllMocks();
   });
 
@@ -130,6 +134,20 @@ export const testDb = (): TestDatabase => db;
 export function useBarrier(): Barrier {
   barrier = installBarrier();
   return barrier;
+}
+
+/** The local key set, unless a test asked for the key endpoint to fail. */
+async function failableKeySet(): Promise<JWTVerifyGetKey> {
+  const local = await localGoogleKeySet();
+  return (header, token) => {
+    if (keySetFailure !== undefined) return Promise.reject(keySetFailure);
+    return local(header, token);
+  };
+}
+
+/** Makes the Google key set throw `error` until the test ends; no request reaches Google. */
+export function useFailingGoogleKeySet(error: Error): void {
+  keySetFailure = error;
 }
 
 /** Transaction hooks removed after the test. */
