@@ -20,7 +20,7 @@ The first deployed environment is a single AWS EC2 host. It runs the backend as 
 | Images | Built and validated by CI, published to GitHub Container Registry (`ghcr.io/yerikhowilliamt/workaholyx-api`, `.../workaholyx-migrate`) for `linux/arm64`, tagged with the full commit SHA, never `latest` |
 | Migrations | Run only by the `migrate` service before the API and worker are replaced: one migration executor (System Design §6.1) |
 | Attachments | Private S3 bucket in the same region: Block Public Access on, bucket-owner-enforced ownership, SSE-S3, no versioning. The instance role gets only `s3:ListBucket` on it until attachments are built |
-| Secrets | SSM Parameter Store `SecureString` under `/workaholyx/ec2/` (database password, registry read token), rendered on the host into a root-only (`0600`) env file. No secret in the repository |
+| Secrets | SSM Parameter Store `SecureString` under `/workaholyx/ec2/` (database password, registry read token, emailed-token keys), rendered on the host into a root-only (`0600`) env file. No secret in the repository |
 | Instance metadata | IMDSv2 required, hop limit 2, so containers use the instance role instead of static keys |
 
 ### 1.2 Access
@@ -42,10 +42,12 @@ The first deployed environment is a single AWS EC2 host. It runs the backend as 
 ### 1.4 Environment rules
 
 - Test data only: the database holds the migrations and nothing a person entered.
-- No email provider and no Mailpit.
+- No email provider and no Mailpit: the worker sends no email, and email jobs stay pending.
+- No Google OAuth client: the three Google sign-in and linking routes answer 404.
+- From the B2 release on, the API has accounts, sessions (a cookie) and in-memory rate limits. They are reachable only on `127.0.0.1:3000` of the host: Caddy passes only `GET` and `HEAD /health/live`.
 - Every AWS resource is tagged `project=workaholyx` and `environment=ec2`.
 - Every resource created, every spend and every command run against the environment needs the project owner's approval first. Approving this estimate does not approve them.
-- Not part of this environment yet: the frontend, Redis, backups and the deletion journal, an email provider, cookies and rate limits, CloudWatch Logs.
+- Not part of this environment yet: the frontend, Redis, backups and the deletion journal, an email provider, a Google client, CloudWatch Logs.
 
 ## 2. Cost estimate
 
@@ -255,6 +257,11 @@ Do the steps in this order. Record each resource ID and setting as it is created
     | `/workaholyx/ec2/ghcr-token` | SecureString | The token of step 10 |
     | `/workaholyx/ec2/site-address` | String | The public host name, lowercase, for example `api.<domain>` |
     | `/workaholyx/ec2/attachments-bucket` | String | `<bucket>` from step 8 |
+    | `/workaholyx/ec2/emailed-token-keys` | SecureString | The output of the command below on the operator's machine: `1:` and 32 random bytes as unpadded base64url, 45 characters. `deploy.sh` refuses any other form without printing it: comma-separated `<version>:<key>`, a version 1 to 32767 with no sign or leading zero and never repeated, a key of 32 to 64 bytes as unpadded base64url, no spaces. `openssl rand -base64 32` alone gives padded standard base64 and is refused. Change it only with §3.6 |
+
+    ```sh
+    printf '1:%s\n' "$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
+    ```
 
 12. **[state-changing] Instance.** EC2, Instances, Launch instances:
     - Name `workaholyx-ec2-host`. Tags on Instances, Volumes and Network interfaces.
@@ -367,10 +374,31 @@ The parameters live outside the host, so a new host deploys with them unchanged.
 
 **Registry token, [state-changing]:** generate a new classic token with the settings of §3.1 step 10, edit `/workaholyx/ec2/ghcr-token`, run `deploy.sh <running-sha>` to prove that it pulls, then delete the old token on GitHub. Do this before the token expires on 2027-03-31; GitHub emails a reminder.
 
+**Emailed-token keys, [state-changing]:** the API signs the tokens it emails (email verification, password reset) with the highest version in `/workaholyx/ec2/emailed-token-keys`, and the worker derives a link again from the stored row with that row's version whenever it sends or resends an email. An older version therefore stays in the value until every token made with it has expired.
+
+1. On the operator's machine, make the next entry. `<n>` is the highest version in the value plus one:
+
+   ```sh
+   printf '<n>:%s\n' "$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
+   ```
+
+2. Parameter Store, `/workaholyx/ec2/emailed-token-keys`, Edit: append a comma and the new entry to the value, keeping the existing entries.
+3. In the session, as root: `/srv/workaholyx/deploy.sh <running-sha>`. From then on new tokens use the new version; tokens already sent stay valid.
+4. After the longest token lifetime that uses these keys, edit the value again to remove the old entry and run `deploy.sh <running-sha>` again. That lifetime is 7 days once invitations use the keys; today the longest is 24 hours (email verification). An email job that is still pending for a token of a removed version ends as `DEAD`, because its link cannot be derived again.
+
+This order assumes one host: `deploy.sh` restarts every API and worker process with the new value at once. The highest version becomes current as soon as a process starts, so with more than one host the new version must reach every process before any of them uses it (distribute, then promote); this runbook has no such step.
+
+A leaked key: remove its entry at once (steps 2 and 3, without waiting), and also end the tokens made with it. A token is checked against its stored hash, not against the key, so removing the key alone does not end it. In the session, as root, with `<version>` the leaked version:
+
+```sh
+cd /srv/workaholyx
+docker compose --env-file app.env exec -T postgres psql -v ON_ERROR_STOP=1 -U workaholyx -d workaholyx -c "UPDATE auth_tokens SET consumed_at = now() WHERE token_key_version = <version> AND consumed_at IS NULL"
+```
+
 **Recovery:**
 
 - Lost host: launch a new instance (§3.1 step 12), move the Elastic IP to it (step 13), then §3.2 and §3.4. The database starts empty: test data only, and no backups before they are built.
-- Lost or wrong parameter: create it again. For the database password, also set it in PostgreSQL (step 3 above).
+- Lost or wrong parameter: create it again. For the database password, also set it in PostgreSQL (step 3 above). For the emailed-token keys, a new value with any version works: links already emailed keep working, because a token is checked against its stored hash; email jobs still pending for older tokens end as `DEAD`.
 
 ### 3.7 Verification checklist
 
@@ -384,7 +412,7 @@ Show each item with the console field or the command output, redacted.
 | Security group: inbound 80 and 443 only | The security group's inbound rules |
 | Role: `AmazonSSMManagedInstanceCore` and the inline policy, nothing else | IAM, the role's Permissions |
 | Bucket: Block Public Access on, all four settings | S3, the bucket's Permissions |
-| The four parameters exist (names only) | Parameter Store list |
+| The five parameters exist (names only) | Parameter Store list |
 | Budget and alarm exist; the SNS subscription is Confirmed; the budget excludes credits: its details show Excluded filters `Charge type: Credit, Refund`, and one day after usage starts its actual cost is above USD 0.00 while the Credits page shows credit used | Budgets, the budget's details and the list; Billing and Cost Management, Credits; CloudWatch alarms; SNS subscriptions |
 | `<site address>` resolves to the Elastic IP | `dig +short <site address>` |
 | A session opens; Docker and Compose run | `docker version`, `docker compose version` in the session |
@@ -399,8 +427,15 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://<site address>/unknown        
 curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' http://<site address>/health/live   # 308 to https://
 curl -sS -D - -o /dev/null -H 'X-Request-Id: client-supplied-id-0001' https://<site address>/health/live | grep -i '^x-request-id'
                                                                                     # a UUIDv4 from Caddy, not the client's value
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST https://<site address>/auth/login   # 404: the account routes stay private
+curl -sS -o /dev/null -w '%{http_code}\n' https://<site address>/me                   # 404
+nc -vz -w 5 192.0.2.1 22                                                            # control first: refused or timed out
 for port in 22 3000 5432 9000; do nc -vz -w 5 <site address> $port; done            # each one refused or timed out
 ```
+
+The control target `192.0.2.1` (TEST-NET-1) has no host. If it connects, the network in use answers every connection itself, and the port loop proves nothing: run the probes again from another network, for example a phone hotspot. On macOS `-w` does not bound the connect time, so each attempt there takes about 75 s; add `-G 5` to both lines to bound it at 5 s.
+
+A request with the site's certificate but another `Host` header gets an empty 200 from Caddy, because no site matches; it never reaches the API. That is Caddy's default and is accepted.
 
 In the session, as root, in `/srv/workaholyx`:
 
@@ -411,6 +446,11 @@ docker compose --env-file app.env --profile migrate run --rm -T --no-deps migrat
 curl -sS http://127.0.0.1:3000/health/ready                                         # 200 {"status":"ready","checks":{"database":{"status":"up"},"storage":{"status":"up"}}}: the role and s3:ListBucket work
 curl -sS -D - -o /dev/null http://127.0.0.1:3000/health/live | grep -i '^x-request-id'   # a UUIDv7: the API's own ID without Caddy
 docker compose --env-file app.env logs --since 15m api | grep -c '"route":"/health/'     # 0: successful probes write no info line
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/json' --data '{}' http://127.0.0.1:3000/auth/login
+                                                                                    # 400: the API's own routes answer (validation error)
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/json' --data '{}' http://127.0.0.1:3000/auth/google
+                                                                                    # 404: no Google client in this environment
+docker compose --env-file app.env logs worker | grep -c '"event":"email.disabled"'    # 1 or more (one per worker start): no email provider
 stat -c '%a %U' app.env                                                             # 600 root
 tail -n 1 releases.log
 ```
@@ -428,12 +468,13 @@ docker inspect --format '{{.Name}} {{.State.ExitCode}} {{.State.OOMKilled}}' $(d
 docker compose --env-file app.env up -d --wait api worker
 ```
 
-**Measured, [read-only]:** `free -m`, `docker stats --no-stream` against the memory limits in `compose.yml`, `df -h /`, `docker image ls`, and the remaining credit one day after the release.
+**Measured, [read-only]:** `free -m`, `docker stats --no-stream` against the memory limits in `compose.yml` (record the worker's value against its 256 MiB), `df -h /`, `docker image ls`, and the remaining credit one day after the release.
 
 ### 3.8 Release after a phase close
 
 1. **[read-only]** The phase is closed and its commits are on `main` (merging is the project owner's decision). The release commit's CI run is green and `publish` passed. Note the SHA, both digests and their sizes.
-2. **[read-only]** List the migrations the release applies: `git diff --name-only <running-sha> <sha> -- apps/api/prisma/migrations`. Once applied, §3.5 cannot go back past them.
+2. **[read-only]** List the migrations the release applies: `git diff --name-only <running-sha> <sha> -- apps/api/prisma/migrations`. Once applied, §3.5 cannot go back past them. Also compare the parameters `deploy.sh` reads (its step 2 in `deploy.sh --dry-run <sha>`) with the Parameter Store list.
+   - **[state-changing]** Create a parameter the release reads for the first time before step 3 (§3.1 step 11). The B2 release is the first to read `/workaholyx/ec2/emailed-token-keys`; without it `deploy.sh` stops before it changes anything.
 3. **[state-changing]** §3.3, then §3.4 with the release SHA.
 4. **[read-only]** §3.7 "After every release". Record the SHA, the digests, the results and the remaining credit with the phase's release notes.
 5. **[read-only]** Every month, check the remaining credit. Below USD 20, or on 2027-02-10 if that comes first, the environment moves to Lightsail (§3.9).

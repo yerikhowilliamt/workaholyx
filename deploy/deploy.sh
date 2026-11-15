@@ -2,7 +2,8 @@
 # Deploys one release on the EC2 host: sudo ./deploy.sh [--dry-run] <full commit SHA>, run in an SSM
 # session. compose.yml, Caddyfile and this script sit in /srv/workaholyx, copied from that same release
 # (docs/deployment.md §3). It reads the parameters with the instance role, pulls both images by their
-# SHA tag and pins the digests it pulled, renders app.env (mode 0600, never printed), starts
+# SHA tag and pins the digests it pulled, renders app.env (mode 0600, never printed; secrets are
+# checked for their form first, without printing them), starts
 # PostgreSQL, runs migrate and stops if it fails, then starts caddy, api and worker, waits until they
 # are healthy, prints the services and appends the release to releases.log.
 # --dry-run prints every step without running anything; it needs neither root, AWS nor Docker.
@@ -75,6 +76,49 @@ param() {
     --query Parameter.Value --output text
 }
 
+# token_keys_problem <value>: the first problem of an emailed-token key ring, naming the entry's
+# position only; nothing when the value is valid. The API's rules: comma-separated
+# <version>:<key>, a version 1 to 32767 without sign or leading zero and never repeated, a key of
+# 32 to 64 bytes as unpadded base64url. Stricter than the API: no spaces, since app.env holds the
+# value unquoted. Builtins only, so the value never appears in a process's arguments.
+token_keys_problem() {
+  local value=$1 rest entry version key n=0 seen=,
+  [[ $value =~ ^[A-Za-z0-9_:,-]*$ ]] || {
+    printf 'holds a character other than letters, digits, "-", "_", ":" and ","'
+    return
+  }
+  rest=$value,
+  while [ -n "$rest" ]; do
+    entry=${rest%%,*}
+    rest=${rest#*,}
+    n=$((n + 1))
+    if [ -z "$entry" ]; then
+      printf 'entry %d is empty' "$n"
+      return
+    fi
+    if ! [[ $entry =~ ^([1-9][0-9]{0,4}):([A-Za-z0-9_-]+)$ ]] || [ "${BASH_REMATCH[1]}" -gt 32767 ]; then
+      printf 'entry %d is not <version>:<key> with a version 1 to 32767, no sign or leading zero' "$n"
+      return
+    fi
+    version=${BASH_REMATCH[1]}
+    key=${BASH_REMATCH[2]}
+    # 32 to 64 bytes are 43 to 86 characters, never one more than a multiple of 4, and the unused
+    # low bits of the last character are zero: the text is exactly what encoding gives back.
+    if [ "${#key}" -lt 43 ] || [ "${#key}" -gt 86 ] || [ $((${#key} % 4)) = 1 ] ||
+      { [ $((${#key} % 4)) = 2 ] && ! [[ ${key: -1} =~ [AQgw] ]]; } ||
+      { [ $((${#key} % 4)) = 3 ] && ! [[ ${key: -1} =~ [AEIMQUYcgkosw048] ]]; }; then
+      printf 'entry %d key is not unpadded base64url of 32 to 64 bytes' "$n"
+      return
+    fi
+    case $seen in *",$version,"*)
+      printf 'entry %d repeats the version of an earlier entry' "$n"
+      return
+      ;;
+    esac
+    seen=$seen$version,
+  done
+}
+
 check_host() {
   [ "$(id -u)" = 0 ] || die "run as root: sudo $0 $sha"
   local tool
@@ -91,6 +135,7 @@ read_parameters() {
   password=$(param database-password)
   site_address=$(param site-address)
   bucket=$(param attachments-bucket)
+  token_keys=$(param emailed-token-keys)
   # compose.yml puts the password into DATABASE_URL without URL encoding.
   [[ $password =~ ^[A-Za-z0-9]{32,}$ ]] ||
     die "$PARAMETERS/database-password must be letters and digits only, at least 32 characters"
@@ -98,6 +143,9 @@ read_parameters() {
     die "$PARAMETERS/site-address must be a lowercase host name"
   [[ $bucket =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] ||
     die "$PARAMETERS/attachments-bucket must be an S3 bucket name"
+  local problem
+  problem=$(token_keys_problem "$token_keys")
+  [ -z "$problem" ] || die "$PARAMETERS/emailed-token-keys: $problem (the value is not printed)"
 }
 
 # Caddy requests its certificate as soon as it starts; a name that does not point here yet fails the
@@ -138,7 +186,7 @@ pull_images() {
 render_env() {
   local tmp
   tmp=$(mktemp .app.env.XXXXXX)
-  # printf is a shell builtin, so the password never appears in a process's arguments.
+  # printf is a shell builtin, so no secret ever appears in a process's arguments.
   printf '%s\n' \
     "RELEASE_SHA=$sha" \
     "API_DIGEST=$api_digest" \
@@ -146,9 +194,10 @@ render_env() {
     "POSTGRES_PASSWORD=$password" \
     "SITE_ADDRESS=$site_address" \
     "S3_REGION=$REGION" \
-    "S3_BUCKET_ATTACHMENTS=$bucket" >"$tmp"
+    "S3_BUCKET_ATTACHMENTS=$bucket" \
+    "EMAILED_TOKEN_KEYS=$token_keys" >"$tmp"
   chmod 0600 "$tmp"
-  # config without --quiet would print the password.
+  # config without --quiet would print the password and the token keys.
   docker compose --env-file "$tmp" config --quiet || {
     rm -f "$tmp"
     die "compose.yml does not accept the rendered values; app.env is unchanged"
@@ -170,7 +219,9 @@ step "Read the parameters with the instance role (values are never printed)" \
   "aws ssm get-parameter --region $REGION --with-decryption --name $PARAMETERS/database-password" \
   "aws ssm get-parameter --region $REGION --with-decryption --name $PARAMETERS/site-address" \
   "aws ssm get-parameter --region $REGION --with-decryption --name $PARAMETERS/attachments-bucket" \
-  "check: password letters and digits only, at least 32; lowercase host name; S3 bucket name"
+  "aws ssm get-parameter --region $REGION --with-decryption --name $PARAMETERS/emailed-token-keys" \
+  "check: password letters and digits only, at least 32; lowercase host name; S3 bucket name;" \
+  "  token keys <version>:<unpadded base64url key of 32 to 64 bytes>, comma-separated, versions unique"
 live read_parameters
 
 step "Check that the site address resolves to this host only" \
@@ -185,7 +236,8 @@ step "Pull both images by their SHA tag and read their digests" \
 live pull_images
 
 step "Render app.env (mode 0600, never printed) and validate it" \
-  "RELEASE_SHA, API_DIGEST, MIGRATE_DIGEST, POSTGRES_PASSWORD, SITE_ADDRESS, S3_REGION, S3_BUCKET_ATTACHMENTS" \
+  "RELEASE_SHA, API_DIGEST, MIGRATE_DIGEST, POSTGRES_PASSWORD, SITE_ADDRESS, S3_REGION, S3_BUCKET_ATTACHMENTS," \
+  "EMAILED_TOKEN_KEYS" \
   "docker compose --env-file <new file> config --quiet, then the file replaces app.env"
 live render_env
 

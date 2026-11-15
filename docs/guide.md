@@ -15,7 +15,7 @@ Workaholyx is a real-time Kanban app. The backend is a NestJS API and worker on 
 7. [The barrier helper](#7-the-barrier-helper)
 8. [Response envelope and validation](#8-response-envelope-and-validation)
 9. [Logging rules](#9-logging-rules)
-10. [Health and readiness](#10-health-and-readiness)
+10. [Health, readiness and jobs](#10-health-readiness-and-jobs)
 11. [CI and the image](#11-ci-and-the-image)
 12. [Adding a module](#12-adding-a-module)
 13. [Changes that need the project owner's approval](#13-changes-that-need-the-project-owners-approval)
@@ -41,7 +41,7 @@ You need Node.js, Docker (with Compose) and network access to the npm registry. 
    cp .env.example .env
    ```
 
-   `.env` is ignored by git. Every value in `.env.example` is a fake development placeholder. Never put a real secret in `.env.example` or in any other committed file. The API, the worker and the tests need `.env`; Compose only needs it to override its defaults.
+   `.env` is ignored by git. Every value in `.env.example` is a fake development placeholder. Never put a real secret in `.env.example` or in any other committed file. The API, the worker and the tests need `.env`; Compose only needs it to override its defaults. An older `.env` lacks the required `PUBLIC_ORIGIN` and `EMAILED_TOKEN_KEYS`: compare it with `.env.example`, then copy again.
 
 5. **Local services.**
 
@@ -50,13 +50,13 @@ You need Node.js, Docker (with Compose) and network access to the npm registry. 
    docker compose ps -a
    ```
 
-   `up -d` returns before the services are healthy. Repeat `ps -a` until you see `postgres`, `minio` and `mailpit` as `healthy` and `minio-init` as `Exited (0)` (about 10 to 20 seconds). Do not use `docker compose up -d --wait` for the whole stack: `minio-init` is a one-shot service that exits on purpose, so `--wait` reports failure (exit code 1) even though everything is up. To wait for the two services the tests need, use `docker compose up -d --wait postgres minio`, then `docker compose run --rm --no-deps minio-init`. The services are bound to `127.0.0.1`:
+   `up -d` returns before the services are healthy. Repeat `ps -a` until you see `postgres`, `minio` and `mailpit` as `healthy` and `minio-init` as `Exited (0)` (about 10 to 20 seconds). Do not use `docker compose up -d --wait` for the whole stack: `minio-init` is a one-shot service that exits on purpose, so `--wait` reports failure (exit code 1) even though everything is up. To wait for the three services the tests need, use `docker compose up -d --wait postgres minio mailpit`, then `docker compose run --rm --no-deps minio-init`. The services are bound to `127.0.0.1`:
 
    | Service | Address | Notes |
    | --- | --- | --- |
    | PostgreSQL 18 | `127.0.0.1:55432` | `track_commit_timestamp=on`, `timezone=UTC`. Port 55432, not 5432, so a PostgreSQL on the host does not collide. |
    | MinIO (S3) | `127.0.0.1:9000`, console `9001` | `minio-init` creates the private `workaholyx-attachments` bucket and exits. |
-   | Mailpit | SMTP `127.0.0.1:1025`, UI `http://127.0.0.1:8025` | Catches outgoing mail. |
+   | Mailpit | SMTP `127.0.0.1:1025`, UI `http://127.0.0.1:8025` | Catches outgoing mail. The integration tests read it through its HTTP API on `MAILPIT_UI_PORT` (8025). |
 
    `docker compose down` stops the stack and keeps the named volumes. Do not add `-v` unless you mean to delete the local database and bucket.
 
@@ -79,6 +79,7 @@ apps/api/                 NestJS 12: one codebase, two entrypoints
   src/app.module.ts       root module of the API
   src/worker.module.ts    root module of the worker
   src/common/             what every module uses (see below)
+  src/modules/            business modules: identity, jobs
   src/generated/          Prisma client, generated, ignored by git
   prisma/                 schema.prisma and migrations
   test/                   integration and e2e tests, and test support code
@@ -99,18 +100,31 @@ The API and the worker share domain code (`system-design.md` §3, ADR-0001), so 
 | --- | --- |
 | `config` | Environment validation (`config.module.ts`) and the System Design §6.2 constants (`configured-values.ts`) |
 | `database` | `PrismaService`, the transaction helper (`transaction.ts`) and the lock-order rules (`lock-order.ts`) |
-| `http` | The response envelope interceptor and the exception filter |
+| `http` | The response envelope interceptor, the exception filter and `ApiException`, the route marks (`@Public()`, `@AllowUnverified()`), the origin guard, rate limits and the shared HTTP setup (`configureApp`) (section 8) |
 | `validation` | The global Zod validation pipe |
-| `logging` | The JSON logger and the redaction policy |
+| `logging` | The JSON logger, the redaction policy and `StartupError` (section 9) |
 | `middleware` | The request ID middleware |
 | `health` | The health routes and the worker readiness file |
 | `ids` | UUIDv7 generation (`uuidv7()`) and timestamp extraction |
+| `tokens` | The emailed-token derivation (`deriveEmailedToken`, `tokenVerifier`): HMAC-SHA256 of the purpose and the row ID with a key of `EMAILED_TOKEN_KEYS`. The encoding is permanent: the worker derives links again from stored rows, so changing it breaks every token already issued |
 
-Business modules go in `apps/api/src/modules/<module>/` (service, controller, gateway). None exists yet; see [Adding a module](#12-adding-a-module).
+Business modules go in `apps/api/src/modules/<module>/` (service, controller, gateway); see [Adding a module](#12-adding-a-module).
+
+| Module | Holds |
+| --- | --- |
+| `identity` | Passwords (`passwords.ts`), sessions (`sessions.ts`), emailed and Google-link tokens (`auth-tokens.ts`), the global `SessionGuard` and `@CurrentUser()`, Google ID token verification (`google-id-token.ts`), `AccountsService`, `GoogleService` and the one `AccountsController` (section 8) |
+| `jobs` | The durable job queue (`enqueueJob`), the worker's `JobRunner` and the `SEND_EMAIL` handler (section 10) |
 
 ### `packages/contracts`
 
 Zod schemas and their inferred types: the envelope, the cursor pagination meta, the error codes and items, and reusable rules such as `limitedText(max)`, which counts Unicode code points after trimming. Request and response schemas of each module go here too, so the frontend can import the same package later. Its `exports` give TypeScript the source (`src/index.ts`) and Node the build (`dist/index.js`, which the API's `build` script makes first); the API and the worker load that build at runtime, and the image copies it.
+
+The identity request schemas are in `src/dto/identity.ts` (`registerRequestSchema`, `loginRequestSchema`, `googleCredentialRequestSchema`, `emailVerificationConfirmRequestSchema`, `passwordResetRequestSchema`, `passwordResetConfirmRequestSchema`, `addPasswordRequestSchema`, `changePasswordRequestSchema`; strict objects, so an unknown field is a 400) and the models in `src/models/identity.ts` (`currentUserSchema`, `googleLinkStartSchema`). Their rules:
+
+- **Email** (`emailSchema`): trimmed, at most 254 characters, Zod's email pattern (ASCII only, so an international domain or a punycode top-level domain is refused), then lower-cased.
+- **New password** (`passwordSchema`): a well-formed string of 12 to 128 code points after NFKC, not trimmed, no composition rule, no breached-password list (`PASSWORD_LENGTH`). A presented password (sign-in, current password) is 1 to 1024 code points.
+- **Tokens**: an emailed token is 43 base64url characters; a Google ID token is 1 to 4096 characters.
+- `limitedText(max)` also refuses U+0000, which PostgreSQL `text` cannot store. Zod counts a string's `min`, `max` and `length` in code points.
 
 **Source:** the folder tree itself, `apps/api/src/app.module.ts`, `apps/api/src/worker.module.ts`, `packages/contracts/package.json`, `system-design.md` §3 and §4.1.
 
@@ -128,8 +142,9 @@ Run everything from the repository root. The scripts in `package.json` are the t
 | `pnpm test` | Every package's `test` script: `contracts` and all three `apps/api` Jest projects | Yes |
 | `pnpm --filter @workaholyx/api test --selectProjects unit` | Unit tests only | No |
 | `pnpm --filter @workaholyx/api test --selectProjects integration` | Integration tests only (also `e2e`) | Yes |
+| `pnpm --filter @workaholyx/api test --selectProjects integration --testPathPatterns job-runner` | The specs whose path matches the pattern | Yes |
 | `pnpm --filter @workaholyx/contracts test` | Contracts tests | No |
-| `pnpm --filter @workaholyx/api build` | Compiles the API and the worker to `apps/api/dist` | No |
+| `pnpm --filter @workaholyx/api build` | Builds `packages/contracts` (its own `build` script) to `packages/contracts/dist`, then compiles the API and the worker to `apps/api/dist` | No |
 | `pnpm --filter @workaholyx/api start` | Runs the built API on `PORT` (default 3000) | Yes |
 | `pnpm --filter @workaholyx/api start:worker` | Runs the built worker | Yes |
 | `pnpm --filter @workaholyx/api migrate` | Applies every pending migration (`prisma migrate deploy`) to `DATABASE_URL` | Yes |
@@ -153,7 +168,7 @@ There are two kinds of configuration, and they are never mixed.
 
 ### Environment variables (per deployment)
 
-The API and the worker validate the environment at startup with the same schema. A missing or invalid variable exits with code 1 and a message that names the variable and never its value. For `GOOGLE_CLIENT_ID`, `SMTP_URL` and `MAIL_FROM`, an empty value (`NAME=`) counts as absent.
+The API and the worker validate the environment at startup with the same schema. A missing or invalid variable exits with code 1 and writes one `startup.failed` line whose `problem` names the variable and never its value, for example `Invalid environment: EMAILED_TOKEN_KEYS (invalid: entry 1 key is shorter than 32 bytes)`. For `GOOGLE_CLIENT_ID`, `SMTP_URL` and `MAIL_FROM`, an empty value (`NAME=`) counts as absent.
 
 | Variable | Required | Default | Meaning |
 | --- | --- | --- | --- |
@@ -164,15 +179,15 @@ The API and the worker validate the environment at startup with the same schema.
 | `S3_FORCE_PATH_STYLE` | No | `false` | `true` for MinIO |
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | No | | Local MinIO credentials. Set both or neither. Deployed environments use role credentials and set neither. |
 | `PORT` | No | `3000` | API listen port (1 to 65535) |
-| `TRUSTED_PROXY_ADDRESSES` | No | empty | Comma-separated exact IP addresses (IPv4 or IPv6; no CIDR range, hostname or zone ID) of the reverse proxies whose `X-Request-Id` the API adopts ([section 9](#request-id)). Spaces around entries are ignored. IPv6 is stored in the form Node reports a peer in (`0:0:0:0:0:0:0:1` becomes `::1`), and `::ffff:10.0.0.1` as `10.0.0.1`. An empty entry, a repeated address or an IPv4-compatible IPv6 address (`::1.2.3.4`, the deprecated `::/96` range) is invalid. Empty trusts no proxy. The worker validates it but does not use it. |
+| `TRUSTED_PROXY_ADDRESSES` | No | empty | Comma-separated exact IP addresses (IPv4 or IPv6; no CIDR range, hostname or zone ID) of the reverse proxies the API trusts. They decide two things: the client address `req.ip`, which the rate limits key on (with a listed peer, the nearest address in `X-Forwarded-For` that is not listed; otherwise the TCP peer), and whose `X-Request-Id` is adopted ([section 9](#request-id)). Spaces around entries are ignored. IPv6 is stored in the form Node reports a peer in (`0:0:0:0:0:0:0:1` becomes `::1`), and `::ffff:10.0.0.1` as `10.0.0.1`. An empty entry, a repeated address or an IPv4-compatible IPv6 address (`::1.2.3.4`, the deprecated `::/96` range) is invalid. Empty trusts no proxy. The worker validates it but does not use it. |
 | `PUBLIC_ORIGIN` | Yes | | Origin of the web app, used for email links and the origin check. An origin only, written exactly as the browser sends it: scheme, lower-case host and an optional non-default port, with no path, trailing slash, user info, query or fragment. `https`, or `http` only for `localhost`, `127.0.0.1` or `[::1]`. |
-| `EMAILED_TOKEN_KEYS` | Yes | | Keys for emailed tokens: comma-separated `<version>:<key>`. A version is 1 to 32767, written without a sign or leading zero, and unique; a key is unpadded base64url of 32 to 64 bytes. The highest version is current; keep an older version until its tokens expire. Spaces around entries are ignored. A secret: an error names the entry's position only. |
-| `GOOGLE_CLIENT_ID` | No | | Google web client ID (`<digits>-<lower-case letters and digits>.apps.googleusercontent.com`). Absent: the Google routes answer 404. |
-| `SMTP_URL`, `MAIL_FROM` | No | | SMTP server (`smtp://` or `smtps://`, with a host; may hold credentials, a secret) and the sender address (an address only, no display name). Set both or neither. Absent: the worker sends no email and email jobs wait. Locally Mailpit. |
+| `EMAILED_TOKEN_KEYS` | Yes | | Keys for emailed tokens: comma-separated `<version>:<key>`. A version is 1 to 32767, written without a sign or leading zero, and unique; a key is unpadded base64url of 32 to 64 bytes (make one with `printf '1:%s\n' "$(openssl rand -base64 32 \| tr '+/' '-_' \| tr -d '=')"`; `openssl rand -base64` alone is padded and refused). The highest version is current. Keep an older version until every token made with it has expired (24 hours today, 7 days once invitations use the keys), because the worker derives a link again from the row's version whenever it sends or resends an email. Spaces around entries are ignored. A secret: an error names the entry's position only. |
+| `GOOGLE_CLIENT_ID` | No | | Google web client ID (`<digits>-<lower-case letters and digits>.apps.googleusercontent.com`). Absent: the three Google routes answer 404 `NOT_FOUND` (section 8). Set: the API fetches Google's signing keys from `https://www.googleapis.com/oauth2/v3/certs` when it verifies the first Google token, so it needs outbound HTTPS to that host; without a client ID it never calls Google. |
+| `SMTP_URL`, `MAIL_FROM` | No | | SMTP server (`smtp://` or `smtps://`, with a host; may hold credentials, a secret) and the sender address (an address only, no display name). Set both or neither. User name and password in the URL are percent-decoded, so both must decode. `smtps://` is TLS from the start; `smtp://` requires STARTTLS except to a host on this machine (Mailpit); certificates are always verified; the URL's query string is ignored. Absent: the worker sends no email and email jobs wait (section 10). Locally Mailpit. |
 
 `.env.example` also lists the variables read only by `docker-compose.yml` (`POSTGRES_*`, `MINIO_*`, `MAILPIT_*`) and `NODE_ENV`. Compose has defaults for its own variables, equal to `.env.example`.
 
-The API and worker connect to PostgreSQL at startup. If it is unreachable they exit with code 1 and `Cannot connect to the database: <reason>`, never the URL. Start the services first.
+The API and worker connect to PostgreSQL at startup. If it is unreachable they exit with code 1 and write `Cannot connect to the database: <reason>` on a `startup.failed` line, never the URL or the password. The reason is the driver's one-line message, for example `Can't reach database server at 127.0.0.1:55432`, which names host, port and user; any other text is written as `unknown reason`. One connection attempt is abandoned after 5 s (`DATABASE_CONNECTION_TIMEOUT_MS`), also against a server that accepts and never answers. Start the services first.
 
 The validator is `apps/api/src/common/config/config.module.ts`. Adding a variable means adding it there, to `.env.example`, to the CI workflow's `integration` job if tests need it, and to this table.
 
@@ -180,7 +195,7 @@ The validator is `apps/api/src/common/config/config.module.ts`. Adding a variabl
 
 The values in System Design §6.2 (text limits, attachment limits, session and token lifetimes, operation ID windows, retention, and so on) are constants in `apps/api/src/common/config/configured-values.ts`, except the text limits: they are defined once, as `TEXT_LIMITS` in `packages/contracts/src/text.ts`, so the request schemas and the frontend share them, and `configured-values.ts` takes that same frozen object as `textLimits`. The values are versioned with the code and are **never** environment variables. Code reads them through the injectable `AppConfig` (`config.values`). A test that needs other values replaces the `AppConfig` provider; it never sets an environment variable for them. The request schemas read `TEXT_LIMITS` directly, so that replacement does not change the text limits validation enforces: a test of a text limit uses the §6.2 value. Changing one is a design revision (see [section 13](#13-changes-that-need-the-project-owners-approval)).
 
-**Source:** `apps/api/src/common/config/config.module.ts`, `configured-values.ts`, `packages/contracts/src/text.ts`, `.env.example`, `system-design.md` §6.2.
+**Source:** `apps/api/src/common/config/config.module.ts`, `configured-values.ts`, `packages/contracts/src/text.ts`, `apps/api/src/common/database/prisma.service.ts`, `apps/api/src/modules/jobs/send-email.handler.ts`, `.env.example`, `system-design.md` §6.2.
 
 ## 5. Migrations
 
@@ -223,11 +238,18 @@ The runtime image carries no Prisma schema engine and cannot run `migrate`. A de
 | Project | Files | Uses services? | Purpose |
 | --- | --- | --- | --- |
 | `unit` | `apps/api/src/**/*.spec.ts` | No | Pure logic: validation pipe, lock-order rules, redaction, UUIDv7, config |
-| `integration` | `apps/api/test/integration/**/*.int-spec.ts`, `apps/api/src/**/*.int-spec.ts` | PostgreSQL, MinIO | Database guarantees, transactions, health, worker readiness |
-| `e2e` | `apps/api/test/e2e/**/*.e2e-spec.ts` | PostgreSQL, MinIO | The real `AppModule` over HTTP: envelope, request ID |
+| `integration` | `apps/api/test/integration/**/*.int-spec.ts`, `apps/api/src/**/*.int-spec.ts` | PostgreSQL, MinIO, Mailpit | Database guarantees, transactions, health, worker readiness, tokens and sessions, the job runner, email delivery |
+| `e2e` | `apps/api/test/e2e/**/*.e2e-spec.ts` | PostgreSQL, MinIO | The real `AppModule` over HTTP: envelope, request ID, HTTP setup, origin check and rate limits, the account and Google routes |
 | `contracts` | `packages/contracts/src/**/*.spec.ts` | No | Zod schemas and rules |
 
-The integration and e2e projects read `DATABASE_URL` and the `S3_*` variables from the root `.env`, so `cp .env.example .env` and `docker compose up -d` (wait until the services are healthy) come first.
+The integration and e2e projects read the root `.env` (the database, S3, `PUBLIC_ORIGIN`, `EMAILED_TOKEN_KEYS` and `SMTP_URL`), so `cp .env.example .env` and `docker compose up -d` (wait until the services are healthy) come first.
+
+### Test helpers for identity, jobs and email
+
+- **Accounts.** `test/support/accounts-app.ts`: `setupAccountsApp({ google })` starts the real `AppModule` with a fixed `PUBLIC_ORIGIN`, captured log lines, the barrier and fake passwords; it clears `GOOGLE_CLIENT_ID` unless `google: true` sets a fake one, so a developer's `.env` cannot change a test.
+- **Google.** `test/support/google-id-tokens.ts` signs ID tokens with an RSA key made at load (`signGoogleIdToken`, `localGoogleKeySet`) and serves a key set that fails on purpose (`serveGoogleKeySet`: 500, an invalid key set, no answer). The `GOOGLE_KEY_SET` provider is always replaced by a local key set: no test calls Google.
+- **Mailpit.** `test/support/mailpit.ts` reads what Mailpit received through its HTTP API: `messagesTo(recipient)` returns each message with `raw`, the message as received (every header, then the body). Jest workers share one Mailpit, so a test reads only its own unique recipient and never deletes a message.
+- **SMTP faults.** The email tests inject faults instead of stopping a service: a closed port, a server that accepts and never answers, scripted SMTP answers (a 4xx, a 5xx to `RCPT TO`, `530`), and a worker that loses its lease after the server accepted a message.
 
 ### How the test databases work
 
@@ -259,7 +281,7 @@ What a test may claim depends on what it ran against:
 
 Test files that exercise a failing dependency do it without stopping a Compose service: PostgreSQL loss is simulated with `ALTER DATABASE ... ALLOW_CONNECTIONS false` plus `pg_terminate_backend`, then restored.
 
-**Source:** `apps/api/jest.config.ts`, `apps/api/test/integration/global-setup.ts`, `global-teardown.ts`, `database.ts`, `apps/api/test/support/schema.ts`, `fixtures.ts`, `apps/api/test/integration/schema/`, `system-design.md` §9.2.
+**Source:** `apps/api/jest.config.ts`, `apps/api/test/integration/global-setup.ts`, `global-teardown.ts`, `database.ts`, `apps/api/test/support/` (`schema.ts`, `fixtures.ts`, `accounts-app.ts`, `google-id-tokens.ts`, `mailpit.ts`), `apps/api/test/integration/schema/`, `system-design.md` §9.2.
 
 ## 7. The barrier helper
 
@@ -293,14 +315,14 @@ Every JSON response from the API has the same shape (defined in `packages/contra
 ```
 
 - `status` repeats the HTTP status.
-- `code` is `OK` on success, otherwise a stable error code: `VALIDATION_ERROR` (400), `UNAUTHENTICATED` (401), `FORBIDDEN` (403), `NOT_FOUND` (404) or `INTERNAL_ERROR` (500).
+- `code` is `OK` on success, otherwise a stable error code from `ERROR_HTTP_STATUS` in `packages/contracts/src/errors.ts`. Generic: `VALIDATION_ERROR` (400), `UNAUTHENTICATED` (401), `FORBIDDEN` (403), `NOT_FOUND` (404), `INTERNAL_ERROR` (500). Identity: `INVALID_CREDENTIALS` (401), `EMAIL_NOT_VERIFIED` and `PASSWORD_RESET_REQUIRED` (403), `TOKEN_INVALID` (400), `EMAIL_ALREADY_REGISTERED`, `EMAIL_ALREADY_VERIFIED`, `PASSWORD_ALREADY_SET`, `PASSWORD_NOT_SET`, `GOOGLE_ALREADY_LINKED` and `GOOGLE_ACCOUNT_IN_USE` (409), `RATE_LIMITED` (429).
 - `errors` is `null` on success, or an array of `{ code, field, message }`. `data` is `null` on failure.
 - `meta` appears only on paginated lists: `{ nextCursor, hasMore, limit }`. Pagination is cursor-based, with no page number or total.
 - The request ID is the `X-Request-Id` response header, never an envelope field. Socket events and file downloads do not use the envelope.
 
 Handlers return plain data; the global `EnvelopeInterceptor` wraps it. A handler that returns something already shaped like an envelope fails. List handlers return `cursorPage(items, meta)`. Return application DTOs, never ORM records.
 
-Errors become envelopes in the global `HttpExceptionFilter`. It never forwards an exception's message, stack, cause or body: it uses fixed messages per code, and an unsupported status becomes a generic 500. The health routes are the exception to the envelope (see [section 10](#10-health-and-readiness)).
+Errors become envelopes in the global `HttpExceptionFilter`. It never forwards an exception's message, stack, cause or body: it uses fixed messages per code, and an unsupported status becomes a generic 500. A domain error is `throw new ApiException('<CODE>')`: the filter answers with that code, its status from `ERROR_HTTP_STATUS` and a fixed message. A plain Nest `HttpException` maps only 400, 401, 403 and 404 to the generic codes, and every other status (429 included) to a 500. The health routes are the exception to the envelope (see [section 10](#10-health-readiness-and-jobs)).
 
 ### Validation
 
@@ -316,7 +338,46 @@ get(@Param('id', { schema: idSchema }) id: string) { ... }
 
 A body, query or param without a schema is a programming error and throws, so no route receives unvalidated input. A failure returns 400 `VALIDATION_ERROR` with one item per failed field. `field` is the path with a prefix, `body.`, `query.` or `params.`, for example `body.title`. Schemas live in `packages/contracts`, and text limits use `limitedText(max)` with the constants from §6.2, never a copied number.
 
-**Source:** `apps/api/src/common/http/`, `apps/api/src/common/validation/zod-validation.pipe.ts`, `apps/api/src/common/database/transaction.ts`, `packages/contracts/src/`, `system-design.md` §4.6 and §4.8.3.
+### Requests: HTTP setup, origin check and rate limits
+
+- **HTTP setup** (`configureApp`, shared by `main.ts` and the e2e tests): `trust proxy` from `TRUSTED_PROXY_ADDRESSES` (section 4), no `X-Powered-By` header, and `Cache-Control: no-store` on every response unless a route sets its own. A body is limited to 100 kb and parsed before any guard, so a body that is not JSON gets 400 `VALIDATION_ERROR` on every route.
+- **Origin check** (`OriginGuard`, global, before authentication, `@Public()` routes included): every method except `GET` and `HEAD` is refused with 403 `FORBIDDEN` when it sends an `Origin` other than `PUBLIC_ORIGIN` (compared exactly) or a `Sec-Fetch-Site` other than `same-origin` or `none`. A request with neither header passes. No CORS header is ever sent.
+- **Rate limits** (`common/http/rate-limit.ts`; System Design §7.1): fixed windows in memory, per process, reset on restart, at most 100 000 windows (a new key on a full map evicts the oldest). `@RateLimit({ name, by, limit, windowSeconds })` on a route or a controller; marks add up, a controller's marks apply with its methods'. `by: 'ip'` is counted in a global guard after the origin check and before the session guard, so a 401 counts; `by: 'account'` (the user ID, shared by every session of the user) after every guard and before body validation, so an invalid body counts. A service limits by another key with `consume()` and a limit declared once with `declareRateLimit` (an email is passed as its SHA-256, so a key is at most 64 characters). A name declared twice with different values stops the start. A refusal is 429 `RATE_LIMITED` with `Retry-After` in seconds and one `rate_limit.refused` line naming the limit, never the key. The IP key: an IPv4 address as it is, an IPv4-mapped IPv6 address as its IPv4 form, any other IPv6 address as its /64, and anything else as one shared key `invalid-ip`.
+
+### Accounts and sessions
+
+- **Route marks** (`common/http/route-access.ts`): the global `SessionGuard` fails closed. A route needs a session whose email is verified unless it is marked `@Public()` (no session; the cookie is not read at all) or `@AllowUnverified()` (a session, verified or not). A mark on the controller or the method applies; test-only controllers need marks too. Handlers read the signed-in user with `@CurrentUser()`, which throws on a route without a session.
+- **Session guard:** no valid session is 401 `UNAUTHENTICATED`; an unverified email on an unmarked route is 403 `EMAIL_NOT_VERIFIED`, after the 401 check. A session cookie sent twice (also across two `Cookie` headers) counts as none. The lookup and the touch are single statements of their own, before the handler's work.
+- **Cookie:** `__Host-workaholyx-session`, an opaque 32-byte token in base64url, with `Path=/; HttpOnly; Secure; SameSite=Lax` and `Max-Age` up to the session's absolute expiry. The server stores only its SHA-256. Sign-in sets it; only logout clears it.
+- **Sessions** (`sessions.ts`, System Design §6.2): absolute expiry 30 days, idle expiry 7 days, both in database time (`now()`), never the process clock. `lastSeenAt` moves at most once per hour. Every sign-in creates a session and revokes the valid one the request presented, whoever owns it; a Google link replaces the presented session; a password change revokes the user's other sessions; a reset revokes all of them and starts none; logout revokes the current one.
+- **Passwords** (`passwords.ts`): Argon2id from `node:crypto` (m = 19456 KiB, t = 2, p = 1, 16-byte salt, 32-byte hash), stored as a PHC string; the password is NFKC-normalized, then UTF-8 encoded, an encoding that is permanent. An unknown email is checked against a dummy hash, so it costs the same work. Sign-in verifies the password before its transaction, then holds the user row `FOR SHARE` until COMMIT and verifies again if the hash changed meanwhile, so a concurrent credential change either waits or is seen.
+- **Emailed and link tokens** (`auth-tokens.ts`): purpose-bound (`EMAIL_VERIFICATION` 24 hours, `PASSWORD_RESET` 1 hour, `GOOGLE_LINK` 10 minutes), single use through one conditional `UPDATE`, stored only as a verifier. Earlier tokens stay valid until they expire, except that a successful reset or a password change consumes the user's other reset tokens.
+
+### Account routes
+
+Every route below also gives 400 `VALIDATION_ERROR` (with field paths), 403 `FORBIDDEN` (origin) and 429 `RATE_LIMITED`.
+
+| Route | Access | Success | Errors | Limit (requests per window) |
+| --- | --- | --- | --- | --- |
+| `POST /auth/register` | `@Public()` | 201, the current user; a session | 409 `EMAIL_ALREADY_REGISTERED` | `auth.register.ip` 10 per 3600 s |
+| `POST /auth/login` | `@Public()` | 200, the current user; a session | 401 `INVALID_CREDENTIALS` (wrong password, unknown email, no password); 403 `PASSWORD_RESET_REQUIRED` (only after a correct password) | `auth.login.ip` 30 per 600 s; `auth.login.email` 10 per 600 s per address |
+| `POST /auth/logout` | `@AllowUnverified()` | 204; the cookie cleared | 401 | none |
+| `GET /me` | `@AllowUnverified()` | 200 `{ id, name, email, emailVerified, hasPassword, googleLinked }` | 401 | none |
+| `POST /auth/email-verification/confirm` | `@Public()` | 204 | 400 `TOKEN_INVALID` | `auth.email-verification.confirm.ip` 30 per 600 s |
+| `POST /me/email-verification` | `@AllowUnverified()` | 202 | 401; 409 `EMAIL_ALREADY_VERIFIED` | `me.email-verification.account` 5 per 3600 s |
+| `POST /auth/password-reset` | `@Public()` | 202, the same for every address; an email only for an account with a password | none | `auth.password-reset.ip` 10 per 3600 s; `auth.password-reset.email` 5 per 3600 s per address |
+| `POST /auth/password-reset/confirm` | `@Public()` | 204; every session revoked, none started | 400 `TOKEN_INVALID` | `auth.password-reset.confirm.ip` 10 per 600 s |
+| `PUT /me/password` | verified | 204; the other sessions revoked | 401 `INVALID_CREDENTIALS` (current password); 403 `PASSWORD_RESET_REQUIRED`; 409 `PASSWORD_NOT_SET` | `me.password.account` 10 per 3600 s, shared with `POST /me/password` |
+| `POST /me/password` | verified | 204 | 409 `PASSWORD_ALREADY_SET` | `me.password.account` |
+| `POST /auth/google` | `@Public()` | 201 for a new account, 200 for an existing one; a session | 401 `INVALID_CREDENTIALS` (invalid ID token, or no usable email at sign-up); 409 `EMAIL_ALREADY_REGISTERED` | `auth.google.ip` 30 per 600 s |
+| `POST /me/google-link/start` | verified | 200 `{ nonce, expiresAt }` | 409 `GOOGLE_ALREADY_LINKED` | `me.google-link.account` 20 per 3600 s, one counter with `POST /me/google-link` |
+| `POST /me/google-link` | verified | 200, the current user; the presented session replaced | 401 `INVALID_CREDENTIALS` (ID token); 401 `UNAUTHENTICATED` (session revoked meanwhile); 400 `TOKEN_INVALID` (nonce); 409 `GOOGLE_ALREADY_LINKED`; 409 `GOOGLE_ACCOUNT_IN_USE` | `me.google-link.account` |
+
+"Verified" means a session whose email is verified: 401 without a session, 403 `EMAIL_NOT_VERIFIED` with an unverified one.
+
+**Google.** The API verifies a Google ID token itself (`jose`, RS256 only, Google's published keys, both issuer forms, the audience equal to `GOOGLE_CLIENT_ID`, expiry with no clock tolerance); a key endpoint failure is a 500, not a 401. A link binds the token's `nonce` to a `GOOGLE_LINK` token of the signed-in user. Without `GOOGLE_CLIENT_ID` the three Google routes answer 404 `NOT_FOUND` after the global checks (origin, per-IP limit, session) and before the body is validated; a body that is not JSON still gets 400. Sign-up sets the email as verified only when Google is authoritative for it (`email_verified` true and a `@gmail.com` address or an `hd` claim); otherwise it sends a verification email. Known limits, open design questions: a stolen session can link the thief's Google account, and the link survives a password reset (there is no unlinking); an account made by Google sign-up has no password, so a password reset cannot recover it.
+
+**Source:** `apps/api/src/common/http/`, `apps/api/src/common/validation/zod-validation.pipe.ts`, `apps/api/src/common/database/transaction.ts`, `apps/api/src/modules/identity/`, `packages/contracts/src/`, `system-design.md` §4.6, §4.8.3, §6.2, §7.1 and §8.1.
 
 ## 9. Logging rules
 
@@ -338,7 +399,13 @@ Redaction works on **field names**. It cannot remove a protected value that is c
 
 - The message and the `event` of every log call are **fixed operational text**. Never interpolate user input, a URL or query string, a credential, an error's text, or the content of a comment, card, title, description or file.
 - To log a failure, use `write(level, fields, event)` with fixed fields (an `event` name, a status, a code), not `logger.error(error)` or a template string containing the error. Raw error message, stack and cause are deliberately unavailable in logs; fixed class labels and outcome codes remain.
-- Never put a secret, token, cookie, connection string or content in a log, a test name or a committed file. Redact test output you paste anywhere.
+- The one exception is a `StartupError` (`common/logging`), thrown when the environment is invalid or the database is unreachable at startup. Its message is built only from fixed text, variable names and the driver's one-line reason, and the logger writes it as `problem` on a `startup.failed` line, without the stack or the cause.
+- Never put a secret, token, cookie, connection string or content in a log, a test name or a committed file. Redact test output you paste anywhere. For identity this also means no email address, password, emailed token, link, ID token, Google subject or nonce, in a log, a job payload or a test name; the identity tests capture the log lines and check it.
+
+### Event lines
+
+- **Identity actions** write one line each with fixed fields `event`, `outcome` and `userId` (the ID only): `auth.register`, `auth.login`, `auth.logout`, `auth.email-verification.confirm`, `auth.email-verification.resend`, `auth.password-reset.request`, `auth.password-reset.confirm`, `auth.password.change`, `auth.password.add`, `auth.google`, `auth.google.link-start`, `auth.google.link`. A success is `info` and written after COMMIT; a refusal is `warn` and names its outcome code (for example `INVALID_CREDENTIALS`). A 404 and a 429 write no action line; a 429 writes `rate_limit.refused` with the limit's name.
+- **Jobs** (section 10): `job.succeeded`, `job.retry` and `job.dead` (`error`) with `jobId`, `type`, `attempts` and a fixed `code`, never the payload; a caught error adds only `errorName` and `errorCode` when they are fixed text, and for a database error `dbKind` (the driver adapter's error kind) and `dbCode` (the SQLSTATE). `email.skipped` for a consumed or expired token, `email.disabled` once at worker start without `SMTP_URL`.
 
 ### Request ID
 
@@ -346,9 +413,9 @@ Every request gets an ID (UUIDv7), returned in `X-Request-Id` and added as `requ
 
 The completion line is written at `info`, except for a health probe that answered below 500. A probe is `GET` or `HEAD` whose route template is `/health/live` or `/health/ready`: a query string does not change the template, and another method is not a probe. Its line is written at `debug`, so polling healthchecks do not fill the log at the `info` level. A probe answering 5xx, or one the client aborted before it was answered (`outcome: ABORTED`), stays at `info`. Probes still get an ID and the `X-Request-Id` header.
 
-**Source:** `apps/api/src/common/logging/redaction.ts`, `logger.module.ts`, `apps/api/src/common/middleware/request-id.middleware.ts`, `system-design.md` §7.1 and §7.4.
+**Source:** `apps/api/src/common/logging/redaction.ts`, `logger.module.ts`, `apps/api/src/common/middleware/request-id.middleware.ts`, `apps/api/src/modules/identity/`, `apps/api/src/modules/jobs/`, `system-design.md` §7.1 and §7.4.
 
-## 10. Health and readiness
+## 10. Health, readiness and jobs
 
 ### API routes
 
@@ -386,7 +453,25 @@ test -n "$(find /tmp/workaholyx-worker-ready -mmin -0.5)"
 - The worker writes one `worker.readiness_changed` log line whenever the status changes.
 - The container's `/tmp` must be writable; with a read-only root filesystem, mount a tmpfs there. Two workers on one host share the path, so run one per container.
 
-**Source:** `apps/api/src/common/health/`, `system-design.md` §8.2.
+### Jobs
+
+Durable work the worker does after a request committed (System Design §4.7, ERD `Job`). Today one type exists, `SEND_EMAIL`.
+
+- **Enqueue** with `enqueueJob(tx, { type, payload, idempotencyKey, maxAttempts })` inside the transaction of the change it belongs to, so the job exists exactly when that change commits. It is `PENDING` and due at once (database time). The payload is a plain, flat object whose keys are short names (a letter, then letters and digits, at most 40 characters) and whose values are UUIDs only, so no address, link or token can reach it. The idempotency key (1 to 200 characters, built from IDs) names one logical effect: a repeated key keeps the existing job and returns `{ id, created: false }`. `maxAttempts` (1 to 2 147 483 647) counts attempts that started. Invalid input throws before any SQL.
+- **The runner** (`JobRunner`, worker only) claims due jobs in batches of 5 in one short transaction with `FOR UPDATE SKIP LOCKED` (expired leases first), raising `attempts` and `lease_generation`. A lease lasts 60 s; with nothing due it polls every 1 s. Handlers run outside any transaction with a 45 s limit, and each result is recorded only `WHERE lease_generation = <claimed>` (lease fencing), so a job whose lease expired cannot overwrite a newer run. A job runs at least once, never exactly once.
+- **Results:** a handler returns `succeeded`, `retry` or `dead` with a fixed code; a thrown error counts as `retry` with `HANDLER_ERROR`, a time-out as `HANDLER_TIMEOUT`. A retry waits 30 s, doubling up to 1 h; after `maxAttempts` the job is `DEAD` (logged at `error`). A lease that expires on the job's last attempt ends it as `DEAD` without running it again.
+- **Shutdown:** the runner stops claiming and waits up to 20 s for running handlers, within the 30 s stop grace period.
+- **Handlers** are registered in the `JOB_HANDLERS` map of `WorkerModule`; the runner claims only types that have one. The constants are not System Design §6.2 values and not environment variables; only tests replace them (`JOB_RUNNER_OPTIONS`).
+
+### Email (`SEND_EMAIL`)
+
+- **Enqueue** with `authEmailJob(authTokenId)` (`job-queue.ts`: 8 attempts, idempotency key `send-email:<authTokenId>`) in the transaction that issues the token. The payload is exactly `{ authTokenId }`.
+- **Send:** the worker reads the token row and its user, derives the token again with the row's key version, and sends a plain-text English email with `PUBLIC_ORIGIN/verify-email#token=…` or `PUBLIC_ORIGIN/reset-password#token=…` (the fragment keeps the token out of server logs) and the `Message-ID` `<send-email.<job ID>@<MAIL_FROM domain>>`, so a retry sends the same link with the same ID. A consumed or expired token sends nothing and succeeds (`email.skipped`).
+- **Codes:** a refused connection, a time-out, a TLS failure, a failed login (`530` included), a 4xx answer and anything unexpected retry; a 5xx answer to `MAIL FROM`, `RCPT TO` or `DATA`, an invalid payload, a missing row, a non-emailed purpose and a missing key version are `DEAD` at once. Each is a fixed `EMAIL_*` code; no transport text is stored or logged.
+- **Time-outs:** connection 10 s, greeting 10 s, idle socket 10 s, DNS 5 s, one whole send 30 s. One transport per process, no pool.
+- **Without `SMTP_URL`** the worker registers no `SEND_EMAIL` handler and writes one `email.disabled` line (`warn`); email jobs stay `PENDING` until a worker with email settings runs.
+
+**Source:** `apps/api/src/common/health/`, `apps/api/src/modules/jobs/`, `apps/api/src/worker.module.ts`, `system-design.md` §4.7, §4.8.3 and §8.2.
 
 ## 11. CI and the image
 
@@ -397,7 +482,7 @@ test -n "$(find /tmp/workaholyx-worker-ready -mmin -0.5)"
 | Job | Runs |
 | --- | --- |
 | `checks` | `pnpm install --frozen-lockfile`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, then unit tests: `pnpm --filter @workaholyx/contracts test` and `pnpm --filter @workaholyx/api test --selectProjects unit` |
-| `integration` | `docker compose up -d --wait postgres minio`, `docker compose run --rm --no-deps minio-init`, then `pnpm --filter @workaholyx/api test --selectProjects integration e2e` with the `DATABASE_URL` and `S3_*` variables set at job level |
+| `integration` | `docker compose up -d --wait postgres minio mailpit`, `docker compose run --rm --no-deps minio-init`, then `pnpm --filter @workaholyx/api test --selectProjects integration e2e` with `DATABASE_URL`, the `S3_*` variables, `PUBLIC_ORIGIN`, `EMAILED_TOKEN_KEYS`, `SMTP_URL` and `MAIL_FROM` (fake values) set at job level |
 | `image` | For `linux/amd64` and `linux/arm64` (one build per platform): builds the runtime image, runs a smoke test and fails if it contains a `schema-engine*` file, then builds the migrate image. On arm64 it also starts PostgreSQL with `docker compose up -d --wait postgres`, runs the migrate image on the empty database, and checks `prisma migrate status` and the `_prisma_migrations` row count against the migration folders |
 | `publish` | Only for a push to `main` or a manual run started on `main`; skipped for every other branch, pull request and manual run. After `image` passed on both architectures: logs in to `ghcr.io` with `GITHUB_TOKEN`, rebuilds the runtime and migrate images for `linux/arm64`, pushes them under the full commit SHA, reads both back and prints their digests and compressed sizes, then logs out (see "Published images") |
 
@@ -421,6 +506,7 @@ docker buildx build --platform linux/arm64 -f apps/api/Dockerfile -t workaholyx-
 - The image has no `HEALTHCHECK`, because one image serves two processes; the run definition supplies it. It has no `curl`; the API check can use `node -e` with `fetch`.
 - The base is the official Node image matching `.nvmrc`, pinned by digest. The process runs as the non-root user `node`.
 - The runtime stage skips install scripts, so it holds no Prisma schema engine and cannot run `migrate`. The query compiler is WASM inside `@prisma/client`, so the app needs no engine at runtime.
+- The runtime stage also copies the contracts build (`packages/contracts/dist`) with the package's own production dependencies (`zod`), because the API loads it at runtime. `jose` is an ES module that the compiled CommonJS loads with `require()`, as it loads NestJS; the smoke test checks it in the image.
 - `.dockerignore` keeps environment files, repository metadata, documentation, tests and generated output out of the build context. No secret or `.env` belongs in an image; the container reads its configuration from the environment.
 
 ### The migrate image
@@ -468,10 +554,10 @@ The first deployed environment is one EC2 host. Its runbook is [`deployment.md`]
 | --- | --- |
 | `compose.yml` | The production stack (project `workaholyx-ec2`): Caddy, API, worker, PostgreSQL and the one-shot `migrate`. The app images are pinned by commit SHA and digest |
 | `Caddyfile` | The public surface: only `GET` and `HEAD /health/live` reach the API, everything else gets 404 |
-| `app.env.example` | The variables `compose.yml` reads, with fake values. On the host `deploy.sh` renders `app.env`; a real one is never committed |
+| `app.env.example` | The variables `compose.yml` reads, with fake values (its `EMAILED_TOKEN_KEYS` placeholder is invalid on purpose). On the host `deploy.sh` renders `app.env`; it is ignored by git and never committed. `compose.yml` gives the API and the worker `PUBLIC_ORIGIN` (`https://` and the site address) and `EMAILED_TOKEN_KEYS`, and no `SMTP_URL`, `MAIL_FROM` or `GOOGLE_CLIENT_ID` |
 | `bootstrap-host.sh` | Prepares a new Amazon Linux 2023 arm64 host: Docker, the Compose plugin checked against its SHA-256, log rotation, the root-only `/srv/workaholyx` |
-| `deploy.sh <full SHA>` | Deploys a published release: reads Parameter Store, pulls both images and pins their digests in `app.env`, starts PostgreSQL, runs `migrate` and stops if it fails, then starts Caddy, API and worker and appends the release to `releases.log`. `--dry-run` prints the steps without running them and works anywhere |
-| `compose.local.yml`, `smoke-test.sh` | The local smoke test of the production stack: `deploy/smoke-test.sh` builds both images, starts the stack as project `workaholyx-ec2-smoke` and checks routing, published ports, health, request IDs, a graceful stop and database durability. It binds ports 80, 443 and `127.0.0.1:3000` while it runs and removes its project, volumes included, when it exits |
+| `deploy.sh <full SHA>` | Deploys a published release: reads Parameter Store (the emailed-token keys checked for their form without being printed), pulls both images and pins their digests in `app.env`, starts PostgreSQL, runs `migrate` and stops if it fails, then starts Caddy, API and worker and appends the release to `releases.log`. `--dry-run` prints the steps without running them and works anywhere |
+| `compose.local.yml`, `smoke-test.sh` | The local smoke test of the production stack: `deploy/smoke-test.sh` builds both images, checks the static settings of `compose.yml` (`config --format json` with `jq`), starts the stack as project `workaholyx-ec2-smoke` and checks routing (Caddy answers 404 for every path but `/health/live`), published ports, health, the API's own routes on `127.0.0.1:3000`, the origin it received, the Google routes off, `jose` in the image, no email, an invalid key ring and an unreachable database each stopping the API and the worker with exit code 1 and a JSON log line only (nothing on stderr), the worker's memory against its 256 MiB, request IDs, a graceful stop and database durability. It binds ports 80, 443 and `127.0.0.1:3000` while it runs and removes its project, volumes included, when it exits |
 
 Only the operator runs `bootstrap-host.sh` and `deploy.sh`, on the host, and each run against the environment needs the project owner's approval.
 
@@ -479,15 +565,16 @@ Only the operator runs `bootstrap-host.sh` and `deploy.sh`, on the host, and eac
 
 ## 12. Adding a module
 
-The shape below is the convention for the first business module onward. No module exists yet, so the paths are the plan, not a copy of existing code.
+The shape below is the convention for every business module; `modules/identity` and `modules/jobs` follow it.
 
 1. **Contracts first.** Add the request schemas (DTOs) and the response models in `packages/contracts`, using the shared envelope, pagination meta, error codes and `limitedText` with a limit from `TEXT_LIMITS`. Add their unit tests there.
 2. **Schema.** If the module needs tables, the ERD defines them and a migration adds them (see [section 5](#5-migrations)). A table or column the ERD does not specify needs approval.
 3. **Service.** In `apps/api/src/modules/<module>/`, put policy and persistence in a service. Writes use `runInTransaction` with `lockRows` in the documented lock order. Take IDs from `uuidv7()`. Read limits from `AppConfig`, never from literals. Text limits are the exception in tests: replacing `AppConfig` does not change what the request schemas enforce (see [section 4](#4-configuration)).
-4. **Controller** (and a socket gateway where the module has one). Declare a Zod schema on every body, query and param. Return plain DTOs; use `cursorPage` for lists. Throw Nest HTTP exceptions with the standard statuses; the filter maps them to codes.
-5. **Wire it.** Add the module to `AppModule` (and to `WorkerModule` if jobs use it). `ConfigModule`, `DatabaseModule` and `LoggerModule` are global: inject `AppConfig`, `PrismaService` and `ApiLogger` without importing them.
-6. **Tests.** Unit tests for pure logic. Integration tests on real PostgreSQL for every database guarantee. Barrier tests for every concurrency claim. E2E tests for each endpoint against the contracts, including authorization failures and the error envelope.
-7. **Regression.** Run `pnpm lint`, `pnpm format:check`, `pnpm typecheck` and `pnpm test`. Every earlier module's tests must still pass.
+4. **Controller** (and a socket gateway where the module has one). Declare a Zod schema on every body, query and param. Return plain DTOs; use `cursorPage` for lists. Every route needs a verified session unless it is marked `@Public()` or `@AllowUnverified()` (section 8); read the user with `@CurrentUser()`. A domain error is `throw new ApiException('<CODE>')` with a code from the contracts; a plain Nest exception maps only to the generic codes. Give each route that can be abused a `@RateLimit` with its own name, or `consume()` a declared limit in the service.
+5. **Jobs.** Work that must happen after the commit, such as an email, is `enqueueJob` in the same transaction, with a payload of IDs only, and a handler in `JOB_HANDLERS` (section 10).
+6. **Wire it.** Add the module to `AppModule` (and to `WorkerModule` if jobs use it). `ConfigModule`, `DatabaseModule` and `LoggerModule` are global: inject `AppConfig`, `PrismaService` and `ApiLogger` without importing them.
+7. **Tests.** Unit tests for pure logic. Integration tests on real PostgreSQL for every database guarantee. Barrier tests for every concurrency claim. E2E tests for each endpoint against the contracts, including authorization failures and the error envelope.
+8. **Regression.** Run `pnpm lint`, `pnpm format:check`, `pnpm typecheck` and `pnpm test`. Every earlier module's tests must still pass.
 
 Code that every module needs goes to `common`; business rules stay in the owning module.
 
@@ -514,9 +601,10 @@ Two more rules apply to all changes:
 
 | Symptom | Cause and fix |
 | --- | --- |
-| `Invalid environment: DATABASE_URL (missing)` or another variable named | `.env` is missing or incomplete. `cp .env.example .env`. |
+| `Invalid environment: DATABASE_URL (missing)` or another variable named (the `problem` of a `startup.failed` line) | `.env` is missing or incomplete, for example `PUBLIC_ORIGIN (missing)` or `EMAILED_TOKEN_KEYS (missing)` in an `.env` older than the identity work. Compare it with `.env.example`, then `cp .env.example .env`. |
 | `Cannot connect to the database: ...` | The services are not up. `docker compose up -d`, then `docker compose ps -a` until they are healthy. |
 | `Integration tests need the Compose PostgreSQL (docker compose up -d): ...` | Same: start the services and check `DATABASE_URL`. |
+| Email tests fail with a refused connection to `127.0.0.1:1025` or `8025` | Mailpit is not running. `docker compose up -d mailpit`, then `docker compose ps -a` until it is `healthy`. |
 | `typecheck` or `build` cannot find `src/generated/prisma` | The client was not generated. `pnpm install`, or `pnpm --filter @workaholyx/api run postinstall`. |
 | `pnpm install` fails on an unreviewed build script | A new dependency ships an install script. It must be reviewed in `pnpm-workspace.yaml` (`allowBuilds`); adding a dependency needs approval. |
 | `pnpm install` times out on the registry | A slow link to the npm registry. Retry; the cache makes later runs fast. |
@@ -526,4 +614,4 @@ Two more rules apply to all changes:
 | `Exceeded timeout of 30000 ms` in an integration or e2e test | More than 30 s is not a slow setup (clone up to 3.4 s, `TRUNCATE` up to 4.9 s as measured): look for a hang, such as a lock never released or a promise never settled. Do not raise the limit to get green. |
 | Two stacks, one host | Compose names the project `workaholyx`, so a second checkout reuses the first one's containers and volumes. Stop the first with `docker compose down`, or set `COMPOSE_PROJECT_NAME` and different ports. |
 
-**Source:** the error messages in `apps/api/src/common/config`, `apps/api/src/common/database/prisma.service.ts` and `apps/api/test/integration/global-setup.ts`; `docker-compose.yml`.
+**Source:** the error messages in `apps/api/src/common/config`, `apps/api/src/common/database/prisma.service.ts` and `apps/api/test/integration/global-setup.ts`; `apps/api/test/support/mailpit.ts`; `docker-compose.yml`.
