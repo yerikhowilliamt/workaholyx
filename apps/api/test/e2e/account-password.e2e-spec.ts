@@ -1,5 +1,5 @@
 // Changing and adding a password through the real AppModule on real PostgreSQL: the current
-// password, the other sessions revoked and the current one kept, the 409 answers, the verified
+// password, the user's reset tokens consumed, the other sessions revoked and the current one kept, the 409 answers, the verified
 // email the routes require, the shared per-account limit, the user-row lock every credential
 // change takes (a concurrent change and reset, two concurrent additions, sign-in against a change
 // in both directions, each shown waiting in PostgreSQL), and no secret in any log line.
@@ -15,6 +15,7 @@ import {
   expectLimited,
   expectNoSecretLogged,
   expectUser,
+  expireToken,
   extraSession,
   googleOnlyUser,
   idleInTransactionPid,
@@ -37,6 +38,7 @@ import {
   setupAccountsApp,
   signIn,
   testDb,
+  tokensOf,
   useBarrier,
   useTransactionHooks,
   verifiedAccount,
@@ -73,6 +75,14 @@ async function me(sessionToken: string): Promise<ReturnType<typeof expectUser>> 
   return expectUser(await api().get('/me').set('Cookie', cookie(sessionToken)), 200);
 }
 
+/** Whether each token row is consumed, in the order given. */
+async function consumedOf(ids: (string | undefined)[]): Promise<boolean[]> {
+  const rows = await testDb().prisma.$queryRaw<{ id: string; consumed: boolean }[]>`
+    SELECT id, consumed_at IS NOT NULL AS consumed FROM auth_tokens
+     WHERE id = ANY(${ids.map((id) => id ?? '')}::uuid[])`;
+  return ids.map((id) => rows.find((row) => row.id === id)?.consumed ?? false);
+}
+
 async function setRequiresReset(userId: string): Promise<void> {
   await testDb().prisma.$executeRaw`
     UPDATE password_credentials SET requires_reset = true WHERE user_id = ${userId}::uuid`;
@@ -99,6 +109,65 @@ describe('PUT /me/password', () => {
     expectError(await api().get('/me').set('Cookie', cookie(other)), 'UNAUTHENTICATED', 401);
     expectError(await signIn(email), 'INVALID_CREDENTIALS', 401);
     expectUser(await signIn(email, NEW_PASSWORD), 200);
+  });
+
+  it("consumes the user's usable reset tokens, so a reset link asked for earlier no longer works", async () => {
+    const { userId, email, token } = await verifiedAccount();
+    expectDone(await api().post('/auth/password-reset').send({ email }), 202);
+    expectDone(await api().post('/auth/password-reset').send({ email }), 202);
+    const [first, second] = await tokensOf(userId, 'PASSWORD_RESET');
+    const [verification] = await tokensOf(userId, 'EMAIL_VERIFICATION');
+    await expireToken(first?.token ?? '');
+    const other = await verifiedAccount();
+    expectDone(await api().post('/auth/password-reset').send({ email: other.email }), 202);
+    const [othersToken] = await tokensOf(other.userId, 'PASSWORD_RESET');
+
+    expectDone(await change(token), 204);
+
+    expect(await consumedOf([first?.id, second?.id, verification?.id, othersToken?.id])).toEqual([
+      false, // expired, never used
+      true,
+      false, // another purpose
+      false, // another user
+    ]);
+    const response = await api()
+      .post('/auth/password-reset/confirm')
+      .send({ token: second?.token, newPassword: RESET_PASSWORD });
+    expectError(response, 'TOKEN_INVALID', 400);
+    expectUser(await signIn(email, NEW_PASSWORD), 200);
+  });
+
+  it('locks the user row before it touches a reset token row', async () => {
+    const { userId, email, token } = await verifiedAccount();
+    expectDone(await api().post('/auth/password-reset').send({ email }), 202);
+    const [reset] = await tokensOf(userId, 'PASSWORD_RESET');
+    const barrier = useBarrier();
+    const locked = barrier.checkpoint('change locked the user row', 'afterLock', {
+      label: 'auth.password.change',
+      level: 'entity',
+      table: 'users',
+    });
+
+    const pending = change(token).then((response) => response);
+    await locked.reached;
+    // The token row is not locked yet: NOWAIT would fail at once if it were.
+    const free = await testDb().prisma.$transaction(
+      (tx) => tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM auth_tokens WHERE id = ${reset?.id ?? ''}::uuid FOR UPDATE NOWAIT`,
+    );
+    expect(free).toHaveLength(1);
+    locked.release();
+    expectDone(await pending, 204);
+  });
+
+  it('consumes no reset token when the change is refused', async () => {
+    const { userId, email, token } = await verifiedAccount();
+    expectDone(await api().post('/auth/password-reset').send({ email }), 202);
+    const [reset] = await tokensOf(userId, 'PASSWORD_RESET');
+
+    expectError(await change(token, WRONG_PASSWORD), 'INVALID_CREDENTIALS', 401);
+
+    expect(await consumedOf([reset?.id])).toEqual([false]);
   });
 
   it('answers 401 INVALID_CREDENTIALS for a wrong current password and changes nothing', async () => {
@@ -331,7 +400,7 @@ describe('concurrent credential changes of one user (the user-row lock)', () => 
     return api().post('/auth/password-reset/confirm').send({ token, newPassword: RESET_PASSWORD });
   }
 
-  it('a reset that waits for a change: both 204, the reset hash and no live session remain', async () => {
+  it('a reset that waits for a change gets 400: the change consumed its token, the change hash remains', async () => {
     const { userId, email, token } = await verifiedAccount();
     const reset = await resetTokenOf(email, userId);
     const barrier = useBarrier();
@@ -348,12 +417,12 @@ describe('concurrent credential changes of one user (the user-row lock)', () => 
 
     changeHolds.release();
     expectDone(await changing, 204);
-    expectDone(await resetting, 204);
-    // The second one's result is what is committed.
-    expect(await liveSessions(userId)).toBe(0);
-    expect(await isRevoked(token)).toBe(true);
-    expectError(await signIn(email, NEW_PASSWORD), 'INVALID_CREDENTIALS', 401);
-    expectUser(await signIn(email, RESET_PASSWORD), 200);
+    expectError(await resetting, 'TOKEN_INVALID', 400);
+    // The reset read its token again under the lock and found it consumed by the change.
+    expect(await isRevoked(token)).toBe(false);
+    expect(await liveSessions(userId)).toBe(1);
+    expectError(await signIn(email, RESET_PASSWORD), 'INVALID_CREDENTIALS', 401);
+    expectUser(await signIn(email, NEW_PASSWORD), 200);
   });
 
   it('a change that waits for a reset is verified again and gets 401: the reset hash remains', async () => {

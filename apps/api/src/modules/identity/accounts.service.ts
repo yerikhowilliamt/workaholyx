@@ -286,10 +286,7 @@ export class AccountsService {
         if ((await consumeAuthToken(tx, input.token, 'PASSWORD_RESET')) === null) {
           throw this.refused(event, 'TOKEN_INVALID', null);
         }
-        await tx.$executeRaw`
-          UPDATE auth_tokens SET consumed_at = now()
-           WHERE user_id = ${userId}::uuid AND purpose = 'PASSWORD_RESET'::auth_token_purpose
-             AND consumed_at IS NULL AND expires_at > now()`;
+        await this.consumeResetTokens(tx, userId);
         const updated = await tx.$executeRaw`
           UPDATE password_credentials
              SET password_hash = ${passwordHash}, requires_reset = false, updated_at = now()
@@ -305,8 +302,8 @@ export class AccountsService {
   }
 
   /**
-   * Changes the password after checking the current one, and revokes every other session of the
-   * user. The verification and the new hash run before the transaction; under the user-row lock
+   * Changes the password after checking the current one, consumes the user's usable reset
+   * tokens and revokes every other session of the user. The verification and the new hash run before the transaction; under the user-row lock
    * only a hash that changed in between is verified again.
    */
   async changePassword(session: FoundSession, input: ChangePasswordRequest): Promise<void> {
@@ -326,6 +323,8 @@ export class AccountsService {
             ? await verifyPassword(credential.passwordHash, input.currentPassword)
             : verified;
         this.checkCurrentPassword(userId, credential, matches);
+        // A reset link asked for before the change must not set a password after it.
+        await this.consumeResetTokens(tx, userId);
         await tx.$executeRaw`
           UPDATE password_credentials SET password_hash = ${passwordHash}, updated_at = now()
            WHERE user_id = ${userId}::uuid`;
@@ -388,6 +387,14 @@ export class AccountsService {
       SELECT password_hash AS "passwordHash", requires_reset AS "requiresReset"
         FROM password_credentials WHERE user_id = ${userId}::uuid`;
     return credential;
+  }
+
+  /** Consumes every usable PASSWORD_RESET token of `userId`; the caller holds the user row. */
+  private async consumeResetTokens(tx: Prisma.TransactionClient, userId: string): Promise<void> {
+    await tx.$executeRaw`
+      UPDATE auth_tokens SET consumed_at = now()
+       WHERE user_id = ${userId}::uuid AND purpose = 'PASSWORD_RESET'::auth_token_purpose
+         AND consumed_at IS NULL AND expires_at > now()`;
   }
 
   /** The checks of a password change, in order: a credential, the current password, no reset. */
