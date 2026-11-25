@@ -12,6 +12,7 @@ import { AppModule } from '../../src/app.module';
 import { AppConfig, parseEnvironment } from '../../src/common/config/config.module';
 import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
 import { PrismaService } from '../../src/common/database/prisma.service';
+import { Public } from '../../src/common/http/route-access';
 import {
   DEFAULT_HEALTH_CHECK_TIMEOUTS,
   HEALTH_CHECK_TIMEOUTS,
@@ -36,6 +37,7 @@ type LogLine = Record<string, unknown>;
 
 // Only the probe logging test registers this: another method on a probe route template, which
 // is not a probe. Production has no such route.
+@Public()
 @Controller('health')
 class ProbeRoutePostController {
   @Post('live')

@@ -11,6 +11,8 @@
 // placement, status transition placement and reorder (Card workflow), retained attachment
 // (Discussion and attachments, §5.4.3).
 
+import { TEXT_LIMITS } from '@workaholyx/contracts';
+
 const MINUTE = 60;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
@@ -100,25 +102,8 @@ export const CONFIGURED_VALUES: ConfiguredValues = deepFreeze({
     maxSizeBytes: 10_000_000,
     maxActiveFilesPerCard: 5,
   },
-  textLimits: {
-    cardTitle: 200,
-    cardDescription: 10_000,
-    workSummary: 5_000,
-    revisionReason: 5_000,
-    cancellationReason: 5_000,
-    disputeReason: 5_000,
-    expectedOutcome: 5_000,
-    decisionReason: 5_000,
-    comment: 5_000,
-    organizationName: 100,
-    workspaceName: 100,
-    boardName: 100,
-    organizationDescription: 1_000,
-    workspaceDescription: 1_000,
-    boardDescription: 1_000,
-    userName: 100,
-    statusDisplayLabel: 40,
-  },
+  // One definition, shared with the request schemas and the frontend.
+  textLimits: TEXT_LIMITS,
   sessions: {
     idleExpirySeconds: 7 * DAY,
     absoluteExpirySeconds: 30 * DAY,

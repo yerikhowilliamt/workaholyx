@@ -46,6 +46,13 @@ export function createJsonLogger(
   );
 }
 
+/**
+ * A startup failure for the operator. Its message is built only from fixed text and the names
+ * of what failed (an environment variable, the database connection), never from a value, a URL
+ * or a credential, so ApiLogger writes it. Every other error's text stays redacted.
+ */
+export class StartupError extends Error {}
+
 /** Fixed classifications only; an Error's mutable name/message is not trusted. */
 export function exceptionDetails(exception: unknown): Record<string, unknown> {
   const type =
@@ -75,7 +82,8 @@ const frameworkContexts = new Set([
 
 /**
  * Nest adapter and injectable API logger. Application messages/events must be fixed
- * operational text. Error strings and optional trace arguments are never copied.
+ * operational text. Error strings and optional trace arguments are never copied, except the
+ * message of a StartupError (event `startup.failed`, field `problem`).
  * Use write() for structured diagnostics, rather than interpolating an exception.
  */
 export class ApiLogger implements LoggerService {
@@ -129,7 +137,10 @@ export class ApiLogger implements LoggerService {
     const last = params.at(-1);
     const context = typeof last === 'string' && frameworkContexts.has(last) ? last : undefined;
     const isError = level === 'error' || level === 'fatal' || message instanceof Error;
-    if (isError) {
+    if (message instanceof StartupError) {
+      // Under a field name the redaction list does not hold; never the stack or the cause.
+      this.write(level, { context, problem: message.message }, 'startup.failed');
+    } else if (isError) {
       this.write(level, { context, error: exceptionDetails(message) }, 'nest.error');
     } else if (typeof message === 'string') {
       this.write(level, { context }, message);

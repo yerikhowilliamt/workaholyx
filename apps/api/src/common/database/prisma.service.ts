@@ -2,15 +2,25 @@ import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from '@ne
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../../generated/prisma/client';
 import { AppConfig } from '../config/config.module';
+import { StartupError } from '../logging/logger.module';
 
-/** Pulls the driver's one-line reason out of a Prisma error, which is multi-line. */
+/**
+ * How long one attempt to open a pool connection may take. An attempt that never completes
+ * (a server that accepts and never answers) fails instead of holding a pool slot. pg-pool also
+ * applies it to waiting for a free slot when the pool is full.
+ */
+export const DATABASE_CONNECTION_TIMEOUT_MS = 5_000;
+
+/** The driver's one-line reason for a failed connection, or `unknown reason`. */
 function connectionFailureReason(error: unknown): string {
-  if (!(error instanceof Error)) return 'unknown error';
-  // Prisma ends the message with "Message: `<driver message>`", for example
-  // "Can't reach database server at 127.0.0.1:55432". It names host, port and user,
-  // never the password or the full DATABASE_URL.
-  const driverMessage = /Message: `([^`]+)`/.exec(error.message)?.[1];
-  return driverMessage ?? error.message.trim().split('\n').pop() ?? error.name;
+  if (!(error instanceof Error)) return 'unknown reason';
+  // The driver's own one-line reason, for example "Connection terminated due to connection
+  // timeout": Prisma either passes the driver error through or ends its own multi-line message
+  // with "Message: `<driver message>`". The driver names host, port and user, never the
+  // password or the DATABASE_URL. Other text is not printed: the logger writes this reason.
+  const driverMessage = /Message: `([^`\n]+)`/.exec(error.message)?.[1];
+  if (driverMessage !== undefined) return driverMessage;
+  return /^[^\n]+$/.test(error.message) ? error.message : 'unknown reason';
 }
 
 /**
@@ -23,7 +33,12 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   private readonly logger = new Logger(PrismaService.name);
 
   constructor(config: AppConfig) {
-    super({ adapter: new PrismaPg({ connectionString: config.env.databaseUrl }) });
+    super({
+      adapter: new PrismaPg({
+        connectionString: config.env.databaseUrl,
+        connectionTimeoutMillis: DATABASE_CONNECTION_TIMEOUT_MS,
+      }),
+    });
   }
 
   async onModuleInit(): Promise<void> {
@@ -33,9 +48,12 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
       await this.$connect();
       await this.$queryRaw`SELECT 1`;
     } catch (error: unknown) {
-      const message = `Cannot connect to the database: ${connectionFailureReason(error)}`;
-      this.logger.error(message);
-      throw new Error(message, { cause: error });
+      const failure = new StartupError(
+        `Cannot connect to the database: ${connectionFailureReason(error)}`,
+        { cause: error },
+      );
+      this.logger.error(failure);
+      throw failure;
     }
   }
 

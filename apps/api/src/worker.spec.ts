@@ -16,6 +16,11 @@ import { createWorkerContext, WorkerModule } from './worker.module';
 const FAKE_DATABASE_URL = 'postgresql://test-user:fake-password-not-secret@127.0.0.1:55432/test';
 // Required by the validated environment; no storage is contacted by these tests.
 const FAKE_S3_ENV = { S3_REGION: 'us-east-1', S3_BUCKET_ATTACHMENTS: 'fake-attachments-bucket' };
+// Required by the validated environment; the key is base64url of readable fake text.
+const FAKE_IDENTITY_ENV = {
+  PUBLIC_ORIGIN: 'https://app.example.test',
+  EMAILED_TOKEN_KEYS: `1:${Buffer.from('workaholyx-fake-token-key-1-not-a-secret').toString('base64url')}`,
+};
 
 /** Open TCP servers (listening sockets) in this process. */
 function tcpServerCount(): number {
@@ -28,7 +33,12 @@ let readinessBootstrap: jest.SpiedFunction<WorkerReadiness['onApplicationBootstr
 
 beforeEach(() => {
   savedEnv = process.env;
-  process.env = { ...savedEnv, DATABASE_URL: FAKE_DATABASE_URL, ...FAKE_S3_ENV };
+  process.env = {
+    ...savedEnv,
+    DATABASE_URL: FAKE_DATABASE_URL,
+    ...FAKE_S3_ENV,
+    ...FAKE_IDENTITY_ENV,
+  };
   prismaInit = jest.spyOn(PrismaService.prototype, 'onModuleInit').mockResolvedValue(undefined);
   // The readiness checks reach the database and storage; they are verified against the real
   // services in worker-readiness.int-spec.ts, so no dependency is contacted here.

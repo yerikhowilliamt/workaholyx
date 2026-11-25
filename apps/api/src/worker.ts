@@ -1,18 +1,20 @@
 import 'reflect-metadata';
+import { workerLogger } from './common/logging/logger.module';
 import { createWorkerContext } from './worker.module';
-
-// The longest delay setInterval accepts (about 24.8 days).
-const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 async function bootstrap(): Promise<void> {
   // An invalid environment makes Nest log the error and exit with code 1.
   const worker = await createWorkerContext();
   // On SIGTERM/SIGINT, close the context and exit 0. Without useProcessExit, Nest re-raises
-  // the signal after closing, so the process ends with 143 instead.
+  // the signal after closing, so the process ends with 143 instead. Closing lets the job runner
+  // finish its running jobs first, up to its drain limit.
   worker.enableShutdownHooks([], { useProcessExit: true });
-  // Nothing else keeps the event loop busy yet, so Node would exit at once. This timer holds
-  // the process until a shutdown signal; the B2 job runner replaces it.
-  setInterval(() => undefined, MAX_TIMER_DELAY_MS);
+  // The job runner's poll timer keeps the event loop busy until a shutdown signal.
 }
 
-void bootstrap();
+// A failure while the context starts (the database check of PrismaService) rejects here: log it
+// through the logger, never as Node's unhandled-rejection output with its stack and cause.
+void bootstrap().catch((error: unknown) => {
+  workerLogger.error(error);
+  process.exitCode = 1;
+});

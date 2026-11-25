@@ -110,7 +110,14 @@ describe('barrier: interleaving self-test', () => {
     // While A is held: PostgreSQL shows B waiting for A, and A still open and uncommitted.
     const holder = await aPid.promise;
     const bWait = await waitUntilBlocked(prisma, await bPid.promise);
-    const aActivity = await backendActivity(prisma, holder);
+    // A backend that is idle in a transaction leaves its client wait for a moment whenever it
+    // serves an interrupt, and then reports no wait event: read until it is back, with a limit.
+    let aActivity = await backendActivity(prisma, holder);
+    const deadline = Date.now() + 10_000;
+    while (aActivity.waitEventType !== 'Client' && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      aActivity = await backendActivity(prisma, holder);
+    }
     const outsideValue = await committedValue(id);
     const whileHeld = {
       aSettled: aFlag.settled,

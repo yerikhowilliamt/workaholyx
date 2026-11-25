@@ -1,0 +1,121 @@
+import { uuidv7 } from '../../common/ids/uuidv7';
+import type { JobType, Prisma } from '../../generated/prisma/client';
+
+// Durable jobs (System Design 4.7, ERD Job): a job is created in the caller's transaction, so it
+// exists exactly when the business change it belongs to is committed. A plain function over the
+// caller's transaction client; the time is database time (ADR-0001). The worker's JobRunner
+// claims and runs the jobs.
+
+/**
+ * Identifiers only (ERD Job): a plain, flat object whose every key is a short name (a letter,
+ * then letters and digits, at most 40 characters) and whose every value is a UUID.
+ */
+export type JobPayload = Readonly<Record<string, string>>;
+
+export interface EnqueueJobInput {
+  readonly type: JobType;
+  readonly payload: JobPayload;
+  /** Stable for one logical effect, built from identifiers only: 1 to 200 characters. */
+  readonly idempotencyKey: string;
+  /** How many times the job may run before it is DEAD: an integer from 1 to 2 147 483 647. */
+  readonly maxAttempts: number;
+}
+
+export interface EnqueuedJob {
+  readonly id: string;
+  /** False when a job with this idempotency key already existed; `id` is then that job's. */
+  readonly created: boolean;
+}
+
+export const MAX_IDEMPOTENCY_KEY_LENGTH = 200;
+
+/** The largest value the max_attempts column holds (a PostgreSQL integer). */
+const MAX_ATTEMPTS_LIMIT = 2_147_483_647;
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** JSON.stringify stores a plain object's own values, never what a toJSON returns. */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) return false;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/** A payload key is a short name such as authTokenId, never data. */
+const PAYLOAD_KEY = /^[a-z][A-Za-z0-9]{0,39}$/;
+
+// An email address or a link is neither a key name nor a UUID, and a token is not a UUID, so
+// none can reach a payload through here. The messages name the field, never a value.
+function assertValid(input: EnqueueJobInput): void {
+  // Checked as unknown values: callers that bypass the types must not reach the table either.
+  const payload: unknown = input.payload;
+  const idempotencyKey: unknown = input.idempotencyKey;
+  const { maxAttempts } = input;
+  // Not an array, a URL, a Date or a class instance: what is stored is what is checked here.
+  if (!isPlainObject(payload)) {
+    throw new TypeError('A job payload must be a plain object of identifiers.');
+  }
+  for (const [key, value] of Object.entries(payload)) {
+    if (!PAYLOAD_KEY.test(key)) {
+      throw new TypeError('A job payload key must be a short name of letters and digits.');
+    }
+    if (typeof value !== 'string' || !UUID.test(value)) {
+      throw new TypeError('A job payload holds identifiers only: every value must be a UUID.');
+    }
+  }
+  if (
+    typeof idempotencyKey !== 'string' ||
+    idempotencyKey.length < 1 ||
+    idempotencyKey.length > MAX_IDEMPOTENCY_KEY_LENGTH
+  ) {
+    throw new RangeError(
+      `A job idempotency key must be a string of 1 to ${String(MAX_IDEMPOTENCY_KEY_LENGTH)} characters.`,
+    );
+  }
+  // Above the column's range PostgreSQL would reject the INSERT and abort the caller's
+  // transaction.
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > MAX_ATTEMPTS_LIMIT) {
+    throw new RangeError(
+      `A job needs maxAttempts as an integer from 1 to ${String(MAX_ATTEMPTS_LIMIT)}.`,
+    );
+  }
+}
+
+/**
+ * Inserts a PENDING job that is due at once (runAfter = now()) in the caller's transaction. A
+ * second call with the same idempotency key keeps the existing job and returns its ID with
+ * `created: false`; its type and payload are not compared. Invalid input throws before any SQL.
+ */
+export async function enqueueJob(
+  tx: Prisma.TransactionClient,
+  input: EnqueueJobInput,
+): Promise<EnqueuedJob> {
+  assertValid(input);
+  const id = uuidv7();
+  const inserted = await tx.$queryRaw<{ id: string }[]>`
+    INSERT INTO jobs (id, type, payload, status, idempotency_key, run_after, max_attempts)
+    VALUES (${id}::uuid, ${input.type}::job_type, ${JSON.stringify(input.payload)}::jsonb,
+            'PENDING', ${input.idempotencyKey}, now(), ${input.maxAttempts}::integer)
+    ON CONFLICT (idempotency_key) DO NOTHING
+    RETURNING id`;
+  if (inserted.length > 0) return { id, created: true };
+  const [existing] = await tx.$queryRaw<{ id: string }[]>`
+    SELECT id FROM jobs WHERE idempotency_key = ${input.idempotencyKey}`;
+  if (existing === undefined) throw new Error('The job with this idempotency key disappeared.');
+  return { id: existing.id, created: false };
+}
+
+// Here and not in the handler's file: a service that enqueues the job loads no SMTP transport.
+
+/** How often a SEND_EMAIL job may run before it is DEAD. */
+export const SEND_EMAIL_MAX_ATTEMPTS = 8;
+
+/** The job that emails the token `authTokenId`; enqueue it in the transaction that issues it. */
+export function authEmailJob(authTokenId: string): EnqueueJobInput {
+  return {
+    type: 'SEND_EMAIL',
+    payload: { authTokenId },
+    idempotencyKey: `send-email:${authTokenId}`,
+    maxAttempts: SEND_EMAIL_MAX_ATTEMPTS,
+  };
+}
