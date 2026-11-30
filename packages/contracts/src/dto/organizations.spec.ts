@@ -1,0 +1,170 @@
+// Imported through the package entry, so the test also proves every name is exported.
+import {
+  createOrganizationRequestSchema,
+  idParamSchema,
+  organizationMemberSchema,
+  organizationSchema,
+  PAGE_LIMIT,
+  pageQuerySchema,
+  TEXT_LIMITS,
+  updateOrganizationRequestSchema,
+} from '../index.js';
+
+const GRINNING_FACE = '\u{1F600}'; // one code point, two UTF-16 code units
+const ID = '0190a5f2-7c3b-7d4e-8f00-000000000001';
+const TIME = '2026-11-30T15:00:00.000Z';
+
+describe('createOrganizationRequestSchema', () => {
+  it('trims the name and the description', () => {
+    expect(
+      createOrganizationRequestSchema.parse({ name: '  Acme  ', description: '  Builds  ' }),
+    ).toEqual({ name: 'Acme', description: 'Builds' });
+  });
+
+  it('leaves an absent description absent and turns a blank one into null', () => {
+    expect(createOrganizationRequestSchema.parse({ name: 'Acme' })).toEqual({ name: 'Acme' });
+    expect(createOrganizationRequestSchema.parse({ name: 'Acme', description: ' \n ' })).toEqual({
+      name: 'Acme',
+      description: null,
+    });
+  });
+
+  it('counts the name in code points, after trimming', () => {
+    const longest = GRINNING_FACE.repeat(TEXT_LIMITS.organizationName);
+    expect(createOrganizationRequestSchema.parse({ name: ` ${longest} ` }).name).toBe(longest);
+    expect(
+      createOrganizationRequestSchema.safeParse({ name: `${longest}${GRINNING_FACE}` }).success,
+    ).toBe(false);
+  });
+
+  it('counts the description in code points', () => {
+    const longest = GRINNING_FACE.repeat(TEXT_LIMITS.organizationDescription);
+    expect(
+      createOrganizationRequestSchema.parse({ name: 'Acme', description: longest }).description,
+    ).toBe(longest);
+    expect(
+      createOrganizationRequestSchema.safeParse({ name: 'Acme', description: `${longest}x` })
+        .success,
+    ).toBe(false);
+  });
+
+  it.each([[''], ['   '], [undefined], [null], [7]])('rejects the name %p', (name) => {
+    expect(createOrganizationRequestSchema.safeParse({ name }).success).toBe(false);
+  });
+
+  it('rejects a null character, which PostgreSQL text cannot store', () => {
+    expect(createOrganizationRequestSchema.safeParse({ name: 'A\u0000B' }).success).toBe(false);
+    expect(
+      createOrganizationRequestSchema.safeParse({ name: 'A', description: 'A\u0000B' }).success,
+    ).toBe(false);
+  });
+
+  it('rejects null as a description and an unknown key', () => {
+    expect(
+      createOrganizationRequestSchema.safeParse({ name: 'A', description: null }).success,
+    ).toBe(false);
+    const result = createOrganizationRequestSchema.safeParse({ name: 'A', organizationId: ID });
+    expect(result.error?.issues[0]?.code).toBe('unrecognized_keys');
+  });
+});
+
+describe('updateOrganizationRequestSchema', () => {
+  it('takes either field alone and null to clear the description', () => {
+    expect(updateOrganizationRequestSchema.parse({ name: ' New ' })).toEqual({ name: 'New' });
+    expect(updateOrganizationRequestSchema.parse({ description: null })).toEqual({
+      description: null,
+    });
+    expect(updateOrganizationRequestSchema.parse({ description: '  ' })).toEqual({
+      description: null,
+    });
+  });
+
+  it('rejects an empty body, a blank or null name and an unknown key', () => {
+    expect(updateOrganizationRequestSchema.safeParse({}).success).toBe(false);
+    expect(updateOrganizationRequestSchema.safeParse({ name: '  ' }).success).toBe(false);
+    expect(updateOrganizationRequestSchema.safeParse({ name: null }).success).toBe(false);
+    expect(updateOrganizationRequestSchema.safeParse({ name: 'A', id: ID }).success).toBe(false);
+  });
+});
+
+describe('pageQuerySchema', () => {
+  it('defaults the limit and takes a cursor', () => {
+    expect(pageQuerySchema.parse({})).toEqual({ limit: PAGE_LIMIT.default });
+    expect(pageQuerySchema.parse({ limit: '1', cursor: ID })).toEqual({ limit: 1, cursor: ID });
+    expect(pageQuerySchema.parse({ limit: String(PAGE_LIMIT.max) }).limit).toBe(PAGE_LIMIT.max);
+  });
+
+  it.each([
+    ['0'],
+    [String(PAGE_LIMIT.max + 1)],
+    ['-1'],
+    ['1.5'],
+    [' 5'],
+    [''],
+    ['1e2'],
+    [['1', '2']],
+  ])('rejects the limit %p', (limit) => {
+    expect(pageQuerySchema.safeParse({ limit }).success).toBe(false);
+  });
+
+  it('rejects a malformed cursor and an unknown key', () => {
+    expect(pageQuerySchema.safeParse({ cursor: 'abc' }).success).toBe(false);
+    expect(pageQuerySchema.safeParse({ page: '2' }).success).toBe(false);
+  });
+});
+
+describe('idParamSchema', () => {
+  it('takes a UUID and rejects anything else', () => {
+    expect(idParamSchema.parse(ID)).toBe(ID);
+    expect(idParamSchema.safeParse('1').success).toBe(false);
+  });
+});
+
+describe('organization models', () => {
+  const membership = {
+    id: ID,
+    role: 'OWNER',
+    status: 'ACTIVE',
+    joinedAt: TIME,
+    deactivatedAt: null,
+  };
+  const organization = {
+    id: ID,
+    name: 'Acme',
+    description: null,
+    createdAt: TIME,
+    updatedAt: TIME,
+    membership,
+  };
+  const member = {
+    id: ID,
+    userId: ID,
+    name: 'Fake Member',
+    email: 'fake.member@example.com',
+    role: 'MEMBER',
+    status: 'DEACTIVATED',
+    joinedAt: TIME,
+    deactivatedAt: TIME,
+  };
+
+  it('accept the contract fields', () => {
+    expect(organizationSchema.parse(organization)).toEqual(organization);
+    expect(organizationMemberSchema.parse(member)).toEqual(member);
+  });
+
+  it('reject an unknown field, also inside the membership', () => {
+    expect(organizationSchema.safeParse({ ...organization, extra: 1 }).success).toBe(false);
+    expect(
+      organizationSchema.safeParse({ ...organization, membership: { ...membership, userId: ID } })
+        .success,
+    ).toBe(false);
+    expect(organizationMemberSchema.safeParse({ ...member, endReason: null }).success).toBe(false);
+  });
+
+  it('reject an ended status and a missing member field', () => {
+    expect(organizationMemberSchema.safeParse({ ...member, status: 'ENDED' }).success).toBe(false);
+    const withoutEmail: Partial<typeof member> = { ...member };
+    delete withoutEmail.email;
+    expect(organizationMemberSchema.safeParse(withoutEmail).success).toBe(false);
+  });
+});

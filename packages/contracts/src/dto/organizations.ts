@@ -1,0 +1,54 @@
+import { z } from 'zod';
+import { limitedText, TEXT_LIMITS } from '../text.js';
+
+/**
+ * Request schemas of the organization routes. Bodies and queries are strict objects: an unknown
+ * key fails. No request names an organization in its body; the organization comes from the path.
+ */
+
+/** Page size of every governance list: 50 when absent, at most 100. */
+export const PAGE_LIMIT = Object.freeze({ default: 50, max: 100 } as const);
+
+/** A path ID, such as `:organizationId`. A malformed ID is a validation failure, not a 404. */
+export const idParamSchema = z.uuid();
+
+const organizationNameSchema = limitedText(TEXT_LIMITS.organizationName).min(1);
+
+// The column allows null and has no nonblank check; blank text says nothing, so it is stored null.
+const organizationDescriptionSchema = limitedText(TEXT_LIMITS.organizationDescription).transform(
+  (text) => (text === '' ? null : text),
+);
+
+/** `POST /organizations`. An absent description is stored null. */
+export const createOrganizationRequestSchema = z.strictObject({
+  name: organizationNameSchema,
+  description: organizationDescriptionSchema.optional(),
+});
+export type CreateOrganizationRequest = z.output<typeof createOrganizationRequestSchema>;
+
+/** `PATCH /organizations/:organizationId`: at least one field; `description: null` clears it. */
+export const updateOrganizationRequestSchema = z
+  .strictObject({
+    name: organizationNameSchema.optional(),
+    description: organizationDescriptionSchema.nullable().optional(),
+  })
+  .refine((body) => body.name !== undefined || body.description !== undefined, {
+    message: 'At least one field is required',
+  });
+export type UpdateOrganizationRequest = z.output<typeof updateOrganizationRequestSchema>;
+
+/**
+ * The query of a cursor-paginated list. `limit` is a decimal integer from 1 to PAGE_LIMIT.max.
+ * `cursor` is the `nextCursor` of the previous page, opaque to clients; one that does not belong
+ * to the list is refused by the route.
+ */
+export const pageQuerySchema = z.strictObject({
+  limit: z
+    .string()
+    .regex(/^[0-9]{1,4}$/)
+    .transform(Number)
+    .pipe(z.number().int().min(1).max(PAGE_LIMIT.max))
+    .default(PAGE_LIMIT.default),
+  cursor: z.uuid().optional(),
+});
+export type PageQuery = z.output<typeof pageQuerySchema>;

@@ -10,6 +10,7 @@ import { RateLimitGuard, RateLimitInterceptor, RateLimitModule } from './common/
 import { LoggerModule } from './common/logging/logger.module';
 import { ZodValidationPipe } from './common/validation/zod-validation.pipe';
 import { IdentityModule } from './modules/identity/identity.module';
+import { OrganizationsModule } from './modules/organizations/organizations.module';
 import { SessionGuard } from './modules/identity/session.guard';
 
 // Global guards and interceptors run in the order they are registered: origin check, per-IP
@@ -22,6 +23,7 @@ import { SessionGuard } from './modules/identity/session.guard';
     HealthModule,
     RateLimitModule,
     IdentityModule,
+    OrganizationsModule,
   ],
   providers: [
     { provide: APP_PIPE, useClass: ZodValidationPipe },
