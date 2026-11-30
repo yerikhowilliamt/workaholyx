@@ -9,8 +9,12 @@ import { limitedText, TEXT_LIMITS } from '../text.js';
 /** Page size of every governance list: 50 when absent, at most 100. */
 export const PAGE_LIMIT = Object.freeze({ default: 50, max: 100 } as const);
 
-/** A path ID, such as `:organizationId`. A malformed ID is a validation failure, not a 404. */
-export const idParamSchema = z.uuid();
+/**
+ * A path ID, such as `:organizationId`, lower-cased: UUIDs are case-insensitive (RFC 9562), and
+ * stored IDs and the lock helper use the lower-case form. A malformed ID is a validation failure,
+ * not a 404.
+ */
+export const idParamSchema = z.uuid().toLowerCase();
 
 const organizationNameSchema = limitedText(TEXT_LIMITS.organizationName).min(1);
 
@@ -49,6 +53,6 @@ export const pageQuerySchema = z.strictObject({
     .transform(Number)
     .pipe(z.number().int().min(1).max(PAGE_LIMIT.max))
     .default(PAGE_LIMIT.default),
-  cursor: z.uuid().optional(),
+  cursor: idParamSchema.optional(),
 });
 export type PageQuery = z.output<typeof pageQuerySchema>;

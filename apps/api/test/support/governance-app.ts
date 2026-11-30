@@ -19,6 +19,7 @@ import {
   type Account,
   api,
   cookie,
+  recordSecret,
   setupAccountsApp,
   testDb,
   verifiedAccount,
@@ -66,8 +67,8 @@ export function as(token: string) {
   };
 }
 
-/** A name no other test uses, so a log line can be searched for it. */
-export const uniqueName = (): string => `Organization ${uuidv7()}`;
+/** A name no other test uses, recorded as a value no log line may hold (expectNoSecretLogged). */
+export const uniqueName = (): string => recordSecret(`Organization ${uuidv7()}`);
 
 const organizationEnvelope = successEnvelopeSchema(organizationSchema);
 

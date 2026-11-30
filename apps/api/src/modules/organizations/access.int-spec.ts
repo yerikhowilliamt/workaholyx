@@ -74,8 +74,8 @@ async function answer(call: Promise<unknown>): Promise<string> {
   }
 }
 
-// The organization-scope rows of the authorization matrix: read needs an active member, update
-// and the member list need an active owner.
+// Reading an organization needs an active member; updating it and listing its members need an
+// active owner. No current episode answers 404, a DEACTIVATED one 403.
 const EXPECTED: Record<State, { member: string; owner: string; isOwner: boolean }> = {
   none: { member: 'NOT_FOUND', owner: 'NOT_FOUND', isOwner: false },
   ended: { member: 'NOT_FOUND', owner: 'NOT_FOUND', isOwner: false },

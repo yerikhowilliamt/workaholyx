@@ -1,5 +1,5 @@
 // The organization routes through HTTP on real PostgreSQL: creation in one transaction (FR-03),
-// the organization rows of the authorization matrix for every caller state, the tenant boundary,
+// the answer to every caller state (no current episode 404, DEACTIVATED 403), the tenant boundary,
 // cursor pages, the update's authority read under the organization row lock (System Design
 // §4.8.3), the rate limits and the log events.
 import {
@@ -24,6 +24,7 @@ import {
   expectError,
   expectFields,
   expectLimited,
+  expectNoSecretLogged,
   expectOrganization,
   fixtureClient,
   INFO,
@@ -45,6 +46,19 @@ jest.setTimeout(30_000);
 setupGovernanceApp();
 
 const pageOfOrganizations = paginatedEnvelopeSchema(organizationSchema);
+/** Every field of an organization log line: IDs and an outcome, nothing a user typed. */
+const LOG_FIELDS = [
+  'event',
+  'level',
+  'msg',
+  'organizationId',
+  'outcome',
+  'pid',
+  'requestId',
+  'service',
+  'time',
+  'userId',
+].sort();
 const pageOfMembers = paginatedEnvelopeSchema(organizationMemberSchema);
 
 /** The items and the cursor meta of a page, after checking the envelope against the contract. */
@@ -83,6 +97,49 @@ async function storedName(organizationId: string): Promise<string | undefined> {
   const [row] = await testDb().prisma.$queryRaw<{ name: string }[]>`
     SELECT name FROM organizations WHERE id = ${organizationId}::uuid`;
   return row?.name;
+}
+
+async function setJoinedAt(episodeId: string | null, time: string): Promise<void> {
+  await fixtureClient().query('UPDATE organization_memberships SET joined_at = $1 WHERE id = $2', [
+    time,
+    episodeId,
+  ]);
+}
+
+/**
+ * Rewrites the rows from the highest ID down, so their physical order is the reverse of their ID
+ * order: a list that sorted equal join times by anything but the ID would page them wrongly.
+ */
+async function rewriteInReverse(episodeIds: readonly (string | null)[]): Promise<void> {
+  for (const id of [...episodeIds].reverse()) {
+    await fixtureClient().query(
+      'UPDATE organization_memberships SET joined_at = joined_at WHERE id = $1',
+      [id],
+    );
+  }
+}
+
+/** The item IDs of every page of a list, following `nextCursor` until the last page. */
+async function walk(token: string, path: string, limit: number): Promise<string[][]> {
+  const pages: string[][] = [];
+  let cursor: string | null = null;
+  for (;;) {
+    const query: Record<string, string> = { limit: String(limit) };
+    if (cursor !== null) query.cursor = cursor;
+    const response = await as(token).get(path).query(query);
+    const page =
+      path === '/organizations'
+        ? expectPage(response, pageOfOrganizations)
+        : expectPage(response, pageOfMembers);
+    expect(page.limit).toBe(limit);
+    pages.push(page.items.map((item) => item.id));
+    if (!page.hasMore) {
+      expect(page.nextCursor).toBeNull();
+      return pages;
+    }
+    expect(pages.length).toBeLessThan(20);
+    cursor = page.nextCursor;
+  }
 }
 
 /** Every request of one route, by the caller's session token and an organization ID. */
@@ -163,6 +220,7 @@ describe('POST /organizations', () => {
 
     const lines = logged('organization.create', mark);
     expect(lines).toHaveLength(1);
+    expect(Object.keys(lines[0] ?? {}).sort()).toEqual(LOG_FIELDS);
     expect(lines[0]).toMatchObject({
       level: INFO,
       outcome: 'OK',
@@ -315,55 +373,65 @@ describe('GET /organizations', () => {
   it('pages with a cursor in join order, by microseconds a Date cannot hold, then by ID', async () => {
     const caller = await verifiedAccount();
     const client = fixtureClient();
-    const organizations: string[] = [];
-    for (let index = 0; index < 5; index += 1) organizations.push(await insertOrganization(client));
-    // Three episodes in one millisecond (only the microseconds differ) and two with an equal time,
-    // inserted against their ID order.
+    // Three episodes in one millisecond (only the microseconds differ), then six with one time.
     const times = [
       '2026-11-30 10:00:00.000300+00',
       '2026-11-30 10:00:00.000100+00',
       '2026-11-30 10:00:00.000200+00',
-      '2026-11-30 11:00:00+00',
-      '2026-11-30 11:00:00+00',
+      ...Array<string>(6).fill('2026-11-30 11:00:00+00'),
     ];
+    const organizations: string[] = [];
     const episodes: string[] = [];
-    for (const [index, organizationId] of organizations.entries()) {
-      episodes.push(
-        await insertOrganizationMembership(client, { organizationId, userId: caller.userId }),
-      );
-      await client.query('UPDATE organization_memberships SET joined_at = $1 WHERE id = $2', [
-        times[index],
-        episodes[index],
-      ]);
+    for (const time of times) {
+      const organizationId = await insertOrganization(client);
+      organizations.push(organizationId);
+      const episodeId = await insertOrganizationMembership(client, {
+        organizationId,
+        userId: caller.userId,
+      });
+      episodes.push(episodeId);
+      await setJoinedAt(episodeId, time);
     }
-    const expected = [
+    await rewriteInReverse(episodes.slice(3));
+    const pages = await walk(caller.token, '/organizations', 2);
+    expect(pages.map((page) => page.length)).toEqual([2, 2, 2, 2, 1]);
+    expect(pages.flat()).toEqual([
       organizations[1],
       organizations[2],
       organizations[0],
-      organizations[3],
-      organizations[4],
-    ];
+      ...organizations.slice(3),
+    ]);
+  });
 
-    const seen: string[] = [];
-    let cursor: string | null = null;
-    for (let pageNumber = 0; pageNumber < 5; pageNumber += 1) {
-      const query: Record<string, string> = { limit: '2' };
-      if (cursor !== null) query.cursor = cursor;
-      const page = expectPage(
-        await as(caller.token).get('/organizations').query(query),
-        pageOfOrganizations,
-      );
-      seen.push(...page.items.map((item) => item.id));
-      expect(page.limit).toBe(2);
-      cursor = page.nextCursor;
-      if (!page.hasMore) {
-        expect(page.items).toHaveLength(1);
-        expect(cursor).toBeNull();
-        break;
-      }
-      expect(cursor).toBe(page.items.at(-1)?.membership.id);
-    }
-    expect(seen).toEqual(expected);
+  it('takes the cursor in upper case and after its episode ended', async () => {
+    const caller = await verifiedAccount();
+    const first = expectOrganization(
+      await as(caller.token).post('/organizations').send({ name: uniqueName() }),
+      201,
+    );
+    const second = expectOrganization(
+      await as(caller.token).post('/organizations').send({ name: uniqueName() }),
+      201,
+    );
+    const cursor = first.membership.id;
+    const next = expectPage(
+      await as(caller.token)
+        .get('/organizations')
+        .query({ limit: '1', cursor: cursor.toUpperCase() }),
+      pageOfOrganizations,
+    );
+    expect(next.items.map((item) => item.id)).toEqual([second.id]);
+    // The episode behind the cursor ends between two pages: the next page still follows it.
+    await fixtureClient().query(
+      `UPDATE organization_memberships SET status = 'ENDED', end_reason = 'LEFT', ended_at = now()
+        WHERE id = $1`,
+      [cursor],
+    );
+    const after = expectPage(
+      await as(caller.token).get('/organizations').query({ limit: '1', cursor }),
+      pageOfOrganizations,
+    );
+    expect(after.items.map((item) => item.id)).toEqual([second.id]);
   });
 
   it('answers 400 for a limit above the maximum, a malformed cursor and a cursor not in the list', async () => {
@@ -393,7 +461,8 @@ describe('GET /organizations', () => {
   });
 });
 
-// The organization-scope rows of the authorization matrix for read, update and the member list.
+// Who may read, update and list members: no current episode answers 404, a DEACTIVATED one 403;
+// an active MEMBER only reads; an active OWNER does all three.
 const MATRIX: Record<keyof typeof ROUTES, Record<ActorState, [number, string]>> = {
   read: {
     none: [404, 'NOT_FOUND'],
@@ -433,6 +502,11 @@ describe.each(Object.keys(ROUTES) as (keyof typeof ROUTES)[])('%s', (routeName) 
       expectError(response, code as 'NOT_FOUND' | 'FORBIDDEN', status);
       expect(await storedName(organization.id)).toBe(nameBefore);
     }
+  });
+
+  it('answers an upper-case ID as the same ID', async () => {
+    const { owner, organization } = await ownedOrganization();
+    expect((await route(owner.token, organization.id.toUpperCase())).status).toBe(200);
   });
 
   it('answers 404 to the owner of another organization', async () => {
@@ -484,15 +558,16 @@ describe('PATCH /organizations/:organizationId', () => {
       200,
     );
     expect(updated).toMatchObject({ id: organization.id, name, description: 'About us' });
-    expect(Date.parse(updated.updatedAt)).toBeGreaterThanOrEqual(
-      Date.parse(organization.updatedAt),
-    );
+    const [stamps] = await testDb().prisma.$queryRaw<{ moved: boolean }[]>`
+      SELECT updated_at > created_at AS moved FROM organizations WHERE id = ${organization.id}::uuid`;
+    expect(stamps?.moved).toBe(true);
     const cleared = expectOrganization(
       await as(owner.token).patch(`/organizations/${organization.id}`).send({ description: null }),
       200,
     );
     expect(cleared).toMatchObject({ name, description: null });
     const lines = logged('organization.update', mark);
+    for (const line of lines) expect(Object.keys(line).sort()).toEqual(LOG_FIELDS);
     expect(
       lines.map((line) => [line.level, line.outcome, line.userId, line.organizationId]),
     ).toEqual([
@@ -500,6 +575,34 @@ describe('PATCH /organizations/:organizationId', () => {
       [INFO, 'OK', owner.userId, organization.id],
     ]);
     expect(JSON.stringify(lines)).not.toContain(name);
+  });
+
+  it('keeps the description when only the name changes, and the name when only the description does', async () => {
+    const owner = await verifiedAccount();
+    const organization = expectOrganization(
+      await as(owner.token)
+        .post('/organizations')
+        .send({ name: uniqueName(), description: 'Kept' }),
+      201,
+    );
+    const name = uniqueName();
+    expect(
+      expectOrganization(
+        await as(owner.token).patch(`/organizations/${organization.id}`).send({ name }),
+        200,
+      ),
+    ).toMatchObject({ name, description: 'Kept' });
+    expect(
+      expectOrganization(
+        await as(owner.token)
+          .patch(`/organizations/${organization.id}`)
+          .send({ description: 'New' }),
+        200,
+      ),
+    ).toMatchObject({ name, description: 'New' });
+    const [stored] = await testDb().prisma.$queryRaw<{ name: string; description: string }[]>`
+      SELECT name, description FROM organizations WHERE id = ${organization.id}::uuid`;
+    expect(stored).toEqual({ name, description: 'New' });
   });
 
   it('logs a refusal with its code', async () => {
@@ -540,8 +643,18 @@ describe('PATCH /organizations/:organizationId', () => {
       },
     });
     expectOrganization(await ROUTES.update(owner.token, organization.id), 200);
+    // A stranger's refusal is decided under the same lock: there is no check before it.
+    const stranger = await verifiedAccount();
+    expectError(await ROUTES.update(stranger.token, organization.id), 'NOT_FOUND', 404);
+    const lock = {
+      level: 'organization',
+      table: 'organizations',
+      ids: [organization.id],
+      mode: 'UPDATE',
+    };
     expect(locks.map(({ level, table, ids, mode }) => ({ level, table, ids, mode }))).toEqual([
-      { level: 'organization', table: 'organizations', ids: [organization.id], mode: 'UPDATE' },
+      lock,
+      lock,
     ]);
   });
 
@@ -606,6 +719,50 @@ describe('GET /organizations/:organizationId/members', () => {
     expect(page.items.every((item) => item.name.length > 0)).toBe(true);
   });
 
+  it('orders by join time, then by ID, across pages', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const late = await actorIn(organization.id, 'member');
+    // Episodes inserted in the reverse order of their users, so neither the user order nor the
+    // physical order matches the episode ID order the list must use for equal times.
+    const users: string[] = [];
+    for (let index = 0; index < 6; index += 1) users.push((await verifiedAccount()).userId);
+    const tied: string[] = [];
+    for (const userId of users.reverse()) {
+      tied.push(
+        await insertOrganizationMembership(fixtureClient(), {
+          organizationId: organization.id,
+          userId,
+        }),
+      );
+    }
+    await setJoinedAt(organization.membership.id, '2026-11-30 09:00:00+00');
+    await setJoinedAt(late.episodeId, '2026-11-30 12:00:00+00');
+    for (const id of tied) await setJoinedAt(id, '2026-11-30 10:00:00+00');
+    await rewriteInReverse(tied);
+
+    const pages = await walk(owner.token, `/organizations/${organization.id}/members`, 2);
+    expect(pages.flat()).toEqual([organization.membership.id, ...tied, late.episodeId]);
+  });
+
+  it('checks the caller before the cursor', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const member = await actorIn(organization.id, 'member');
+    const stranger = await verifiedAccount();
+    const path = `/organizations/${organization.id}/members`;
+    const other = await ownedOrganization();
+    for (const cursor of [organization.membership.id, other.organization.membership.id]) {
+      expectError(await as(stranger.token).get(path).query({ cursor }), 'NOT_FOUND', 404);
+      expectError(await as(member.token).get(path).query({ cursor }), 'FORBIDDEN', 403);
+    }
+    expect(
+      (
+        await as(owner.token)
+          .get(path)
+          .query({ cursor: member.episodeId ?? '' })
+      ).status,
+    ).toBe(200);
+  });
+
   it('pages with a cursor and refuses a cursor of another organization', async () => {
     const { owner, organization } = await ownedOrganization();
     const members = [
@@ -620,6 +777,12 @@ describe('GET /organizations/:organizationId/members', () => {
       organization.membership.id,
       members[0]?.episodeId,
     ]);
+    // The episode behind the cursor ends between two pages: the next page still follows it.
+    await fixtureClient().query(
+      `UPDATE organization_memberships SET status = 'ENDED', end_reason = 'REMOVED', ended_at = now()
+        WHERE id = $1`,
+      [members[0]?.episodeId],
+    );
     const last = expectPage(
       await as(owner.token)
         .get(path)
@@ -637,4 +800,8 @@ describe('GET /organizations/:organizationId/members', () => {
     expectFields(await as(owner.token).get(path).query({ limit: '101' }), ['query.limit']);
     expectFields(await as(owner.token).get(path).query({ cursor: 'abc' }), ['query.cursor']);
   });
+});
+
+it('never logs an email address, an organization name, a password, a token or a cookie', () => {
+  expectNoSecretLogged();
 });

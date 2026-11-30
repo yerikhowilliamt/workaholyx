@@ -91,6 +91,10 @@ describe('pageQuerySchema', () => {
   it('defaults the limit and takes a cursor', () => {
     expect(pageQuerySchema.parse({})).toEqual({ limit: PAGE_LIMIT.default });
     expect(pageQuerySchema.parse({ limit: '1', cursor: ID })).toEqual({ limit: 1, cursor: ID });
+    expect(pageQuerySchema.parse({ cursor: ID.toUpperCase() })).toEqual({
+      limit: PAGE_LIMIT.default,
+      cursor: ID,
+    });
     expect(pageQuerySchema.parse({ limit: String(PAGE_LIMIT.max) }).limit).toBe(PAGE_LIMIT.max);
   });
 
@@ -116,6 +120,7 @@ describe('pageQuerySchema', () => {
 describe('idParamSchema', () => {
   it('takes a UUID and rejects anything else', () => {
     expect(idParamSchema.parse(ID)).toBe(ID);
+    expect(idParamSchema.parse(ID.toUpperCase())).toBe(ID);
     expect(idParamSchema.safeParse('1').success).toBe(false);
   });
 });
