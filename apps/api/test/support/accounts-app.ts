@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import type { CallHandler, ExecutionContext, NestInterceptor } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import {
@@ -15,6 +16,7 @@ import {
   successEnvelopeSchema,
 } from '@workaholyx/contracts';
 import type { JWTVerifyGetKey } from 'jose';
+import { catchError, type Observable, throwError } from 'rxjs';
 import request, { type Response } from 'supertest';
 import { z } from 'zod';
 import { AppModule } from '../../src/app.module';
@@ -76,6 +78,38 @@ const transcript: string[] = [];
 /** Every value no log line may hold: email addresses, passwords, tokens. */
 const secrets: string[] = [PASSWORD, WRONG_PASSWORD, NEW_PASSWORD, OTHER_PASSWORD];
 
+/** The raw exception of each failed response, by response object, as class and code only. */
+const failures = new WeakMap<object, Record<string, string | undefined>>();
+
+const classOf = (value: unknown): string =>
+  value instanceof Error ? value.constructor.name : typeof value;
+
+/** A Prisma error's `code`, or a driver adapter cause's `kind`; never a message. */
+function codeOf(value: unknown): string | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const { code, kind } = value as { code?: unknown; kind?: unknown };
+  if (typeof code === 'string') return code;
+  return typeof kind === 'string' ? kind : undefined;
+}
+
+/** Records what a route handler threw, then rethrows it unchanged to the exception filter. */
+class FailureRecorder implements NestInterceptor {
+  intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
+    return next.handle().pipe(
+      catchError((error: unknown) => {
+        const cause = error instanceof Error ? error.cause : undefined;
+        failures.set(context.switchToHttp().getResponse<object>(), {
+          class: classOf(error),
+          code: codeOf(error),
+          causeClass: cause === undefined ? undefined : classOf(cause),
+          causeCode: codeOf(cause),
+        });
+        return throwError(() => error);
+      }),
+    );
+  }
+}
+
 /**
  * Registers the Jest hooks that start the application, reset the limits and clean up. The
  * Google routes exist only with `google: true`, which sets a fake client ID; in both cases the
@@ -108,9 +142,11 @@ export function setupAccountsApp({ google = false }: { google?: boolean } = {}):
       .compile();
     app = module.createNestApplication<NestExpressApplication>({ logger });
     configureApp(app, config);
+    app.useGlobalInterceptors(new FailureRecorder());
     await app.listen(0, PEER);
-    // A 500 carries only a generic envelope, so its cause is printed from this request's error
-    // lines. It prints and asserts nothing, and also prints for a test that expects the 500.
+    // A 500 carries a generic envelope and its log line names only the error type, so this prints
+    // the running test, the raw exception's class and code (never its message) and the request's
+    // error lines. It asserts nothing, and also prints for a test that expects the 500.
     app.getHttpServer().on('request', (_req: IncomingMessage, res: ServerResponse) => {
       res.on('finish', () => {
         if (res.statusCode < 500) return;
@@ -118,8 +154,14 @@ export function setupAccountsApp({ google = false }: { google?: boolean } = {}):
         const lines = transcript
           .map((line) => z.looseObject({ level: z.number() }).parse(JSON.parse(line)))
           .filter((line) => line.requestId === requestId && line.level >= ERROR);
+        const failure = failures.get(res) ?? 'none recorded: thrown outside the route handler';
         console.error(
-          `HTTP ${String(res.statusCode)}, request ${String(requestId)}, error lines:\n${lines.map((line) => JSON.stringify(line)).join('\n')}`,
+          [
+            `HTTP ${String(res.statusCode)} in "${expect.getState().currentTestName ?? 'a hook'}", request ${String(requestId)}`,
+            `exception: ${JSON.stringify(failure)}`,
+            'error lines:',
+            ...lines.map((line) => JSON.stringify(line)),
+          ].join('\n'),
         );
       });
     });
