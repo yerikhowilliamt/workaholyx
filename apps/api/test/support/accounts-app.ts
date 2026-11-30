@@ -3,6 +3,7 @@
 // accounts made through the API, tokens derived from their rows, and the PostgreSQL views a
 // concurrency test needs. Call setupAccountsApp() once at the top of a spec.
 import { createHash } from 'node:crypto';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
@@ -24,6 +25,7 @@ import { configureApp } from '../../src/common/http/configure-app';
 import { RateLimiter } from '../../src/common/http/rate-limit';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { ApiLogger, createJsonLogger } from '../../src/common/logging/logger.module';
+import { REQUEST_ID_HEADER } from '../../src/common/middleware/request-id.middleware';
 import { deriveEmailedToken } from '../../src/common/tokens/emailed-tokens';
 import type { EmailedAuthTokenPurpose } from '../../src/modules/identity/auth-tokens';
 import { GOOGLE_KEY_SET } from '../../src/modules/identity/google-id-token';
@@ -49,6 +51,7 @@ export const NEW_PASSWORD = 'fake-new-password-0003';
 export const OTHER_PASSWORD = 'fake-other-password-0004';
 export const INFO = 30;
 export const WARN = 40;
+const ERROR = 50;
 
 const PEER = '127.0.0.1';
 const COOKIE_NAME = '__Host-workaholyx-session';
@@ -106,6 +109,20 @@ export function setupAccountsApp({ google = false }: { google?: boolean } = {}):
     app = module.createNestApplication<NestExpressApplication>({ logger });
     configureApp(app, config);
     await app.listen(0, PEER);
+    // A 500 carries only a generic envelope, so its cause is printed from this request's error
+    // lines. It prints and asserts nothing, and also prints for a test that expects the 500.
+    app.getHttpServer().on('request', (_req: IncomingMessage, res: ServerResponse) => {
+      res.on('finish', () => {
+        if (res.statusCode < 500) return;
+        const requestId = res.getHeader(REQUEST_ID_HEADER);
+        const lines = transcript
+          .map((line) => z.looseObject({ level: z.number() }).parse(JSON.parse(line)))
+          .filter((line) => line.requestId === requestId && line.level >= ERROR);
+        console.error(
+          `HTTP ${String(res.statusCode)}, request ${String(requestId)}, error lines:\n${lines.map((line) => JSON.stringify(line)).join('\n')}`,
+        );
+      });
+    });
   });
 
   // Every request comes from one address, so each test starts after every window has ended.
