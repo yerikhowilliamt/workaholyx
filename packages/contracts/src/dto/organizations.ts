@@ -43,8 +43,9 @@ export type UpdateOrganizationRequest = z.output<typeof updateOrganizationReques
 
 /**
  * The query of a cursor-paginated list. `limit` is a decimal integer from 1 to PAGE_LIMIT.max.
- * `cursor` is the `nextCursor` of the previous page, opaque to clients; one that does not belong
- * to the list is refused by the route.
+ * `cursor` is the `nextCursor` of the previous page, opaque to clients. The route accepts any
+ * row of the list's scope as a cursor, also one that has left the list since (an ended episode),
+ * so paging goes on when a row changes between pages; any other cursor is refused.
  */
 export const pageQuerySchema = z.strictObject({
   limit: z

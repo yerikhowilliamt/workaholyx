@@ -70,6 +70,9 @@ export function as(token: string) {
 /** A name no other test uses, recorded as a value no log line may hold (expectNoSecretLogged). */
 export const uniqueName = (): string => recordSecret(`Organization ${uuidv7()}`);
 
+/** A description no other test uses, recorded as a value no log line may hold. */
+export const uniqueDescription = (): string => recordSecret(`Description ${uuidv7()}`);
+
 const organizationEnvelope = successEnvelopeSchema(organizationSchema);
 
 /** The organization of a successful response, after checking the envelope against the contract. */

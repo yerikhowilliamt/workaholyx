@@ -35,6 +35,7 @@ import {
   ownedOrganization,
   setupGovernanceApp,
   testDb,
+  uniqueDescription,
   uniqueName,
   useTransactionHooks,
   verifiedAccount,
@@ -232,13 +233,14 @@ describe('POST /organizations', () => {
 
   it('stores the description trimmed', async () => {
     const creator = await verifiedAccount();
+    const description = uniqueDescription();
     const organization = expectOrganization(
       await as(creator.token)
         .post('/organizations')
-        .send({ name: uniqueName(), description: '  Builds things  ' }),
+        .send({ name: uniqueName(), description: `  ${description}  ` }),
       201,
     );
-    expect(organization.description).toBe('Builds things');
+    expect(organization.description).toBe(description);
   });
 
   it('commits nothing when the transaction fails before COMMIT', async () => {
@@ -551,13 +553,14 @@ describe('PATCH /organizations/:organizationId', () => {
     const { owner, organization } = await ownedOrganization();
     const mark = logMark();
     const name = uniqueName();
+    const description = uniqueDescription();
     const updated = expectOrganization(
       await as(owner.token)
         .patch(`/organizations/${organization.id}`)
-        .send({ name: ` ${name} `, description: 'About us' }),
+        .send({ name: ` ${name} `, description }),
       200,
     );
-    expect(updated).toMatchObject({ id: organization.id, name, description: 'About us' });
+    expect(updated).toMatchObject({ id: organization.id, name, description });
     const [stamps] = await testDb().prisma.$queryRaw<{ moved: boolean }[]>`
       SELECT updated_at > created_at AS moved FROM organizations WHERE id = ${organization.id}::uuid`;
     expect(stamps?.moved).toBe(true);
@@ -579,10 +582,10 @@ describe('PATCH /organizations/:organizationId', () => {
 
   it('keeps the description when only the name changes, and the name when only the description does', async () => {
     const owner = await verifiedAccount();
+    const kept = uniqueDescription();
+    const changed = uniqueDescription();
     const organization = expectOrganization(
-      await as(owner.token)
-        .post('/organizations')
-        .send({ name: uniqueName(), description: 'Kept' }),
+      await as(owner.token).post('/organizations').send({ name: uniqueName(), description: kept }),
       201,
     );
     const name = uniqueName();
@@ -591,18 +594,18 @@ describe('PATCH /organizations/:organizationId', () => {
         await as(owner.token).patch(`/organizations/${organization.id}`).send({ name }),
         200,
       ),
-    ).toMatchObject({ name, description: 'Kept' });
+    ).toMatchObject({ name, description: kept });
     expect(
       expectOrganization(
         await as(owner.token)
           .patch(`/organizations/${organization.id}`)
-          .send({ description: 'New' }),
+          .send({ description: changed }),
         200,
       ),
-    ).toMatchObject({ name, description: 'New' });
+    ).toMatchObject({ name, description: changed });
     const [stored] = await testDb().prisma.$queryRaw<{ name: string; description: string }[]>`
       SELECT name, description FROM organizations WHERE id = ${organization.id}::uuid`;
-    expect(stored).toEqual({ name, description: 'New' });
+    expect(stored).toEqual({ name, description: changed });
   });
 
   it('logs a refusal with its code', async () => {
@@ -802,6 +805,6 @@ describe('GET /organizations/:organizationId/members', () => {
   });
 });
 
-it('never logs an email address, an organization name, a password, a token or a cookie', () => {
+it('never logs an email address, an organization name or description, a password, a token or a cookie', () => {
   expectNoSecretLogged();
 });
