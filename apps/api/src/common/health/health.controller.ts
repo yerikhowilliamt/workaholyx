@@ -1,4 +1,5 @@
 import { Controller, Get, Res } from '@nestjs/common';
+import { Public } from '../http/route-access';
 import { ApiLogger } from '../logging/logger.module';
 import { HealthService } from './health.service';
 
@@ -14,6 +15,7 @@ interface ProbeResponse {
  * envelope: with an injected response and no passthrough, Nest sends nothing from the return
  * value, and the global envelope interceptor's output is discarded.
  */
+@Public()
 @Controller('health')
 export class HealthController {
   constructor(

@@ -55,6 +55,8 @@ RUN pnpm --filter @workaholyx/api build
 # Production dependencies, installed for the target platform so a native dependency would fail
 # here and not in production. Install scripts are skipped: the runtime needs none (the Prisma
 # client is already generated and compiled into dist).
+# "@workaholyx/api..." also installs the production dependencies of the workspace packages the API
+# depends on, so packages/contracts/node_modules exists for the contracts build to resolve zod.
 FROM ${NODE_IMAGE} AS prod-deps
 ENV HUSKY=0 \
     COREPACK_ENABLE_DOWNLOAD_PROMPT=0
@@ -65,7 +67,7 @@ COPY packages/contracts/package.json packages/contracts/
 COPY apps/api/package.json apps/api/
 RUN --mount=type=cache,id=workaholyx-pnpm-store,target=/root/.local/share/pnpm/store \
     --mount=type=cache,id=workaholyx-pnpm-metadata,target=/root/.cache/pnpm \
-    pnpm install --frozen-lockfile --prod --ignore-scripts --filter @workaholyx/api
+    pnpm install --frozen-lockfile --prod --ignore-scripts --filter "@workaholyx/api..."
 
 # Migration executor dependencies: the production set above, a link to the Prisma CLI and the schema
 # engine for the target platform. This stage and the next are built only with --target migrate.
@@ -111,9 +113,12 @@ ENV NODE_ENV=production
 WORKDIR /app/apps/api
 COPY --from=prod-deps /app/node_modules /app/node_modules
 COPY --from=prod-deps /app/apps/api/node_modules ./node_modules
-# The workspace link to the contracts package resolves to this folder. The API imports it
-# type-only, so no contracts code is loaded at runtime.
+# The workspace link to the contracts package resolves to this folder, and the API loads the
+# contracts build at runtime. Node resolves the link to its real path, so the build finds zod in
+# the package's own node_modules, not in the API's.
 COPY packages/contracts/package.json /app/packages/contracts/
+COPY --from=prod-deps /app/packages/contracts/node_modules /app/packages/contracts/node_modules
+COPY --from=build /app/packages/contracts/dist /app/packages/contracts/dist
 COPY apps/api/package.json ./
 COPY --from=build /app/apps/api/dist ./dist
 USER node

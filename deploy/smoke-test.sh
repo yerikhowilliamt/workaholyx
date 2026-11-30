@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Local smoke test of the production stack (compose.yml with compose.local.yml), before any host
 # exists. It builds both images for the native platform, starts the stack as the project
-# workaholyx-ec2-smoke in the deploy order (PostgreSQL, migrate, then the rest), checks routing,
-# published ports, health, request IDs, probe logging, graceful stop and database durability, and on
-# every exit removes that project with its volumes. Needs docker with Compose v2, jq, curl and git;
-# binds host ports 80, 443 and 127.0.0.1:3000 while it runs. Exits 0 only if every check passed.
+# workaholyx-ec2-smoke in the deploy order (PostgreSQL, migrate, then the rest), checks the static
+# settings of compose.yml, routing, published ports, health, the API's own routes, startup
+# failures, request IDs, probe logging, the environment the API and worker get, worker memory,
+# graceful stop and database durability, and on every exit removes that project with its volumes.
+# Needs docker with Compose v2, jq, curl and git; binds host ports 80, 443 and 127.0.0.1:3000 while
+# it runs. Exits 0 only if every check passed.
 # Runs under bash 3.2 (macOS) and bash 5.
 set -euo pipefail
 
@@ -20,6 +22,10 @@ readonly UUID_V4='^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 readonly UUID_V7='^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
 readonly CLIENT_ID=client-supplied-id-0001
 readonly WORKER_HEALTHCHECK='["CMD-SHELL","test -n \"$(find /tmp/workaholyx-worker-ready -mmin -0.5)\""]'
+# Fake emailed-token key ring: version 1, base64url of "workaholyx-smoke-token-key-1-not-a-secret".
+readonly TOKEN_KEYS=1:d29ya2Fob2x5eC1zbW9rZS10b2tlbi1rZXktMS1ub3QtYS1zZWNyZXQ
+# The same key with base64 padding, which the API refuses.
+readonly BAD_TOKEN_KEYS=${TOKEN_KEYS}==
 readonly MIGRATIONS_SQL="SELECT count(*) || ' ' || coalesce(md5(string_agg(id || ':' || finished_at::text, ',' ORDER BY id)), '-') FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL"
 
 failures=0
@@ -151,11 +157,37 @@ POSTGRES_PASSWORD=smokeDbPasswordNotSecret0001
 SITE_ADDRESS=localhost
 S3_REGION=us-east-1
 S3_BUCKET_ATTACHMENTS=workaholyx-attachments-smoke
+EMAILED_TOKEN_KEYS=$TOKEN_KEYS
 EOF
 name=$(compose config --format json | jq -r '.name')
 [ "$name" = "$PROJECT" ] || die "the effective project name is $name, not $PROJECT"
 compose config --quiet
 owns_project=1
+
+section "K0 static settings of compose.yml (production file alone; names and numbers only)"
+# The model holds the fake password and key, so it stays in a variable and is never printed.
+static=$(docker compose -p "$PROJECT" -f "$DEPLOY_DIR/compose.yml" --env-file "$tmp/smoke.env" \
+  --profile migrate config --format json)
+model() { jq -r "$1" <<<"$static"; }
+names=$(model '[.services | to_entries[] | select(.key == "api" or .key == "worker" or .key == "migrate")
+  | "\(.key)=\(.value.environment | keys | join(","))"] | sort | join(" ")')
+check "environment names: $names" [ "$names" = "api=DATABASE_URL,EMAILED_TOKEN_KEYS,NODE_ENV,PUBLIC_ORIGIN,S3_BUCKET_ATTACHMENTS,S3_REGION,TRUSTED_PROXY_ADDRESSES migrate=DATABASE_URL worker=DATABASE_URL,EMAILED_TOKEN_KEYS,NODE_ENV,PUBLIC_ORIGIN,S3_BUCKET_ATTACHMENTS,S3_REGION" ]
+origins=$(model '[.services.api.environment.PUBLIC_ORIGIN, .services.worker.environment.PUBLIC_ORIGIN] | join(" ")')
+check "PUBLIC_ORIGIN of api and worker: $origins" [ "$origins" = "https://localhost https://localhost" ]
+same=$(model '[.services.api.environment.EMAILED_TOKEN_KEYS, .services.worker.environment.EMAILED_TOKEN_KEYS]
+  | map(. == "'"$TOKEN_KEYS"'") | join(" ")')
+check "EMAILED_TOKEN_KEYS of api and worker equal the env file's (not printed): $same" [ "$same" = "true true" ]
+members=$(model '[.services | to_entries[] | .key as $service | (.value.networks // {} | keys[]) | "\(.):\($service)"]
+  | sort | join(" ")')
+check "network members: $members" [ "$members" = "db:api db:migrate db:postgres db:worker edge:api edge:caddy egress:worker" ]
+edge=$(model '"caddy \(.services.caddy.networks.edge.ipv4_address) in \(.networks.edge.ipam.config[0].subnet), dynamic \(.networks.edge.ipam.config[0].ip_range), db internal \(.networks.db.internal)"')
+check "$edge" [ "$edge" = "caddy 10.250.0.10 in 10.250.0.0/24, dynamic 10.250.0.128/25, db internal true" ]
+hardened=$(model '[.services | to_entries[] | select(.value.read_only == true) | "\(.key):\(.value.tmpfs | join(","))"] | sort | join(" ")')
+check "read-only root with a /tmp tmpfs: $hardened" [ "$hardened" = "api:/tmp:size=16m,mode=1777 worker:/tmp:size=16m,mode=1777" ]
+limits=$(model '[.services | to_entries[] | "\(.key)=\(.value.mem_limit)"] | sort | join(" ")')
+check "memory limits in bytes: $limits" [ "$limits" = "api=402653184 caddy=134217728 migrate=402653184 postgres=536870912 worker=268435456" ]
+logging=$(model '[.services[] | .logging | "\(.driver) \(.options["max-size"]) \(.options["max-file"])"] | unique | join(" | ")')
+check "logging of every service: $logging" [ "$logging" = "json-file 10m 3" ]
 
 section "Start in the deploy order: PostgreSQL, migrate, then caddy, api and worker"
 up_wait 120 postgres
@@ -179,7 +211,8 @@ check "HEAD https://localhost/health/live: $status" [ "$status" = 200 ]
 section "K2 everything else: 404 from Caddy, never reaching the API"
 before=$(api_info_count)
 # The last three are not /health/live but clean to it, or match it ignoring case.
-for target in "GET /health/ready" "GET /" "GET /smoke-unknown-path" "POST /health/live" \
+for target in "GET /health/ready" "GET /" "GET /smoke-unknown-path" "POST /auth/login" \
+  "POST /auth/register" "GET /me" "POST /me/google-link/start" "POST /health/live" \
   "GET /HEALTH/LIVE" "GET /health//live" "GET /health/ready/..%2flive"; do
   request blocked -X "${target%% *}" "https://localhost${target#* }"
   server=$(header blocked server)
@@ -220,17 +253,101 @@ api_hosts=$(jq -r '[.[] | select(.Service == "api") | (.Publishers // [])[] | se
   | .URL] | unique | join(" ")' <<<"$ps_json")
 check "api is published on $api_hosts only" [ "$api_hosts" = 127.0.0.1 ]
 # Docker's port bindings are the host's only way in; a TCP probe of 127.0.0.1:5432 would not tell
-# this PostgreSQL from one installed on the host. `port` prints ":0" for an unpublished port.
+# this PostgreSQL from one installed on the host. For an unpublished port `port` prints ":0"
+# (Engine 29) or fails with "no port 5432/tcp ..." (Engine 25); the bindings are {} either way.
+unpublished() { [ "$1" = "{}" ] && { [ "$2" = ":0" ] || [[ $2 == *"no port 5432"* ]]; }; }
 postgres_port=$(compose port postgres 5432 2>&1 || true)
 bindings=$(docker inspect --format '{{json .HostConfig.PortBindings}}' "$(compose ps -q postgres)")
 check "PostgreSQL is unreachable from the host: port bindings $bindings, docker compose port postgres 5432: $postgres_port" \
-  [ "$bindings $postgres_port" = "{} :0" ]
+  unpublished "$bindings" "$postgres_port"
 
 section "K5 /health/ready on 127.0.0.1:3000"
 request ready http://127.0.0.1:3000/health/ready
 ready=$(jq -c '{status, database: .checks.database.status, storage: .checks.storage.status}' "$tmp/ready.body" 2>/dev/null || true)
 check "GET http://127.0.0.1:3000/health/ready: $status $ready" \
   [ "$status $ready" = '200 {"status":"ready","database":"up","storage":"up"}' ]
+
+section "K11 the API's own routes on 127.0.0.1:3000"
+# envelope <name>: status, code and the sorted field paths of that response's JSON body (an error
+# that names no field has field null, which is left out).
+envelope() { jq -c '{status, code, fields: ([.errors[]?.field | strings] | sort)}' "$tmp/$1.body" 2>/dev/null || true; }
+request login -X POST -H 'Content-Type: application/json' --data '{}' http://127.0.0.1:3000/auth/login
+check "POST /auth/login {}: $status $(envelope login)" \
+  [ "$status $(envelope login)" = '400 {"status":400,"code":"VALIDATION_ERROR","fields":["body.email","body.password"]}' ]
+# The origin check compares with PUBLIC_ORIGIN, so these two show the value the API received.
+request own-origin -X POST -H 'Origin: https://localhost' -H 'Content-Type: application/json' --data '{}' \
+  http://127.0.0.1:3000/auth/login
+check "POST /auth/login from Origin https://localhost (PUBLIC_ORIGIN): $status" [ "$status" = 400 ]
+request other-origin -X POST -H 'Origin: https://smoke-other-origin.invalid' -H 'Content-Type: application/json' \
+  --data '{}' http://127.0.0.1:3000/auth/login
+check "POST /auth/login from another origin: $status $(envelope other-origin)" \
+  [ "$status $(envelope other-origin)" = '403 {"status":403,"code":"FORBIDDEN","fields":[]}' ]
+request me http://127.0.0.1:3000/me
+check "GET /me without a session: $status $(envelope me)" \
+  [ "$status $(envelope me)" = '401 {"status":401,"code":"UNAUTHENTICATED","fields":[]}' ]
+# No GOOGLE_CLIENT_ID in this environment: the Google routes are off.
+request google -X POST -H 'Content-Type: application/json' --data '{}' http://127.0.0.1:3000/auth/google
+check "POST /auth/google without GOOGLE_CLIENT_ID: $status $(envelope google)" \
+  [ "$status $(envelope google)" = '404 {"status":404,"code":"NOT_FOUND","fields":[]}' ]
+
+section "K12 jose loads in the runtime image"
+# jose is an ES module that the compiled CommonJS loads with require(); the API would not start
+# without it, and this names the cause directly.
+verifier=$(compose exec -T api node -e \
+  "process.stdout.write(typeof require('./dist/modules/identity/google-id-token.js').verifyGoogleIdToken)" \
+  2>/dev/null || true)
+check "the compiled Google verifier loads: verifyGoogleIdToken is a $verifier" [ "$verifier" = function ]
+
+section "K13 the worker sends no email in this environment"
+disabled=$(compose logs --no-color --no-log-prefix worker 2>/dev/null |
+  jq -cR 'fromjson? | select(type == "object" and .event == "email.disabled")' | wc -l | tr -d ' ')
+check "email.disabled lines in the worker log (no SMTP_URL): $disabled" [ "$disabled" = 1 ]
+
+section "K14 and K15 a startup failure stops the API and the worker with a JSON log line only"
+# bounded <stdout file> <stderr file> <command...>: runs the command and sets $code to its exit
+# code; a command still running after 60 s is stopped and reported.
+bounded() {
+  local out=$1 err=$2 pid waited=0
+  shift 2
+  "$@" >"$out" 2>"$err" &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 60 ]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    code="still running after 60 s"
+  else
+    code=0
+    wait "$pid" || code=$?
+  fi
+}
+# Straight from the image with no network, so stdout and stderr stay apart: a startup error must
+# reach stdout as JSON, never Node's own output with the stack and the cause on stderr.
+readonly UNREACHABLE_DB=postgresql://workaholyx:smokeUnreachableNotSecret@127.0.0.1:1/workaholyx
+# start_failing <check name> <entry> <key ring> <problem prefix> <text that must not appear>
+start_failing() {
+  local base="$tmp/$1-$2" lines other stderr leaked
+  bounded "$base.out" "$base.err" docker run --rm --network none -e "DATABASE_URL=$UNREACHABLE_DB" \
+    -e S3_REGION=us-east-1 -e S3_BUCKET_ATTACHMENTS=workaholyx-attachments-smoke \
+    -e PUBLIC_ORIGIN=https://localhost -e "EMAILED_TOKEN_KEYS=$3" "$API_IMAGE" node "dist/$2.js"
+  lines=$(jq -cR --arg prefix "$4" 'fromjson? | select(type == "object" and .msg == "startup.failed")
+    | select(.problem | startswith($prefix))' "$base.out" | wc -l | tr -d ' ')
+  other=$(jq -cR 'fromjson? // "not json" | select(type != "object")' "$base.out" | wc -l | tr -d ' ')
+  stderr=$(wc -l <"$base.err" | tr -d ' ')
+  leaked=$(cat "$base.out" "$base.err" | grep -cF "$5" || true)
+  check "$1 dist/$2.js: exit $code, startup.failed lines \"$4...\" $lines, lines that are not JSON $other, stderr lines $stderr, secret text $leaked" \
+    [ "$code $((lines > 0)) $other $stderr $leaked" = "1 1 0 0 0" ]
+}
+for entry in main worker; do
+  # K14: the padded key ring; the message names the variable, never a part of the key.
+  start_failing K14 "$entry" "$BAD_TOKEN_KEYS" "Invalid environment: EMAILED_TOKEN_KEYS (invalid: " \
+    "${TOKEN_KEYS:10:20}"
+  # K15: a valid key ring and no database.
+  start_failing K15 "$entry" "$TOKEN_KEYS" "Cannot connect to the database: " smokeUnreachableNotSecret
+done
 
 section "K6 the API adopts Caddy's request ID"
 request id-caddy https://localhost/health/live
@@ -268,6 +385,9 @@ done
 last_exit=$(docker inspect "$worker_id" | jq '.[0].State.Health.Log[-1].ExitCode')
 check "readiness file refreshed (mtime $first to $latest), last worker healthcheck exit $last_exit" \
   [ "$((latest > first)) $last_exit" = "1 0" ]
+worker_memory=$(docker stats --no-stream --format '{{.MemUsage}} ({{.MemPerc}})' "$worker_id")
+echo "worker memory after start: $worker_memory (docker stats --no-stream --format '{{.MemUsage}} ({{.MemPerc}})' <worker>)"
+check "worker memory against its 256 MiB limit: $worker_memory" matches "$worker_memory" '^[0-9.]+[KMG]i?B / 256MiB \('
 echo "memory (informational; limits are initial values):"
 # shellcheck disable=SC2046 # one argument per container ID
 docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}' $(compose ps -q)

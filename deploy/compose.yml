@@ -4,7 +4,8 @@
 #   docker compose --env-file app.env up -d --wait postgres
 #   docker compose --env-file app.env --profile migrate run --rm -T --no-deps migrate   (stop if it fails)
 #   docker compose --env-file app.env up -d --wait caddy api worker
-# `docker compose config` prints the interpolated password; use `config --quiet` on the host.
+# `docker compose config` prints the interpolated password and token keys; use `config --quiet`
+# on the host.
 # compose.local.yml turns this file into the local smoke test (smoke-test.sh).
 name: workaholyx-ec2
 
@@ -26,11 +27,19 @@ x-database-url: &database-url postgresql://workaholyx:${POSTGRES_PASSWORD:?see a
 # commit moves its tag.
 x-api-image: &api-image ghcr.io/yerikhowilliamt/workaholyx-api:${RELEASE_SHA:?see app.env.example}@${API_DIGEST:?see app.env.example}
 
+# API and worker validate the same environment, so both get every variable. Not set here, on
+# purpose: SMTP_URL and MAIL_FROM (no email provider: the worker sends no email and email jobs
+# wait) and GOOGLE_CLIENT_ID (no Google client: the Google routes answer 404). With a client ID
+# the API would also need outbound HTTPS to www.googleapis.com for Google's signing keys.
 x-app-environment: &app-environment
   NODE_ENV: production
   DATABASE_URL: *database-url
   S3_REGION: ${S3_REGION:?see app.env.example}
   S3_BUCKET_ATTACHMENTS: ${S3_BUCKET_ATTACHMENTS:?see app.env.example}
+  # The web app's origin: email links and the origin check of state-changing requests.
+  PUBLIC_ORIGIN: https://${SITE_ADDRESS:?see app.env.example}
+  # A secret: emailed-token derivation keys, rendered by deploy.sh from Parameter Store.
+  EMAILED_TOKEN_KEYS: ${EMAILED_TOKEN_KEYS:?see app.env.example}
 
 services:
   caddy:

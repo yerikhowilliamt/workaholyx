@@ -4,7 +4,13 @@ import { Test } from '@nestjs/testing';
 import { AppModule } from '../../app.module';
 import { HttpExceptionFilter } from '../http/exception.filter';
 import { RequestValidationException } from '../validation/zod-validation.pipe';
-import { ApiLogger, apiLogger, createJsonLogger, LoggerModule } from './logger.module';
+import {
+  ApiLogger,
+  apiLogger,
+  createJsonLogger,
+  LoggerModule,
+  StartupError,
+} from './logger.module';
 import { REDACTED, REDACTED_FIELDS, redactLogLine } from './redaction';
 
 function capture() {
@@ -293,6 +299,42 @@ describe('structured logging and redaction (real Pino output)', () => {
     });
     expect(captured.records()[3]).toMatchObject({ error: { type: 'TypeError' } });
     expect(captured.records()[4]).toMatchObject({ level: 60 });
+  });
+
+  it('writes the message of a StartupError only, never its stack or cause', () => {
+    const captured = capture();
+    const text =
+      'Invalid environment: EMAILED_TOKEN_KEYS (invalid: entry 1 key is shorter than 32 bytes)';
+    const startup = new StartupError(text, { cause: new Error('fake_startup_cause_not_secret') });
+    // The same text in a plain Error, and a plain Error that only carries the class's name.
+    const plain = new Error(text);
+    const impostor = new Error('fake_impostor_text_not_secret');
+    impostor.name = 'StartupError';
+    captured.adapter.error(startup, 'ExceptionHandler');
+    captured.adapter.error(plain, 'ExceptionHandler');
+    captured.adapter.error(impostor, 'ExceptionHandler');
+
+    const records = captured.records() as Record<string, unknown>[];
+    expect(records).toHaveLength(3);
+    expect(records[0]).toEqual({
+      level: 50,
+      time: expect.any(String) as unknown,
+      service: 'workaholyx-api',
+      pid: process.pid,
+      context: 'ExceptionHandler',
+      problem: text,
+      msg: 'startup.failed',
+    });
+    const redacted = { type: 'Error', message: REDACTED, stack: REDACTED, cause: REDACTED };
+    expect(records[1]).toMatchObject({ error: redacted, msg: 'nest.error' });
+    expect(records[2]).toMatchObject({ error: redacted, msg: 'nest.error' });
+    // The text appears once, on the StartupError's line; the stack would repeat it.
+    expect(captured.output().split(text)).toHaveLength(2);
+    absent(captured.output(), [
+      'fake_startup_cause_not_secret',
+      'fake_impostor_text_not_secret',
+      'redaction.spec',
+    ]);
   });
 
   it('exports the same injectable logger used by API bootstrap and is imported by AppModule', async () => {

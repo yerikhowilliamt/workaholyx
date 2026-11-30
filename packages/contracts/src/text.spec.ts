@@ -1,4 +1,30 @@
-import { codePointLength, limitedText } from './text.js';
+import { codePointLength, limitedText, TEXT_LIMITS } from './text.js';
+
+describe('TEXT_LIMITS', () => {
+  it('equals the text limits of System Design §6.2 and is frozen', () => {
+    // Transcribed from the §6.2 row "Text limits (Unicode code points)", not from text.ts.
+    expect(TEXT_LIMITS).toStrictEqual({
+      cardTitle: 200,
+      cardDescription: 10_000,
+      workSummary: 5_000,
+      revisionReason: 5_000,
+      cancellationReason: 5_000,
+      disputeReason: 5_000,
+      expectedOutcome: 5_000,
+      decisionReason: 5_000,
+      comment: 5_000,
+      organizationName: 100,
+      workspaceName: 100,
+      boardName: 100,
+      organizationDescription: 1_000,
+      workspaceDescription: 1_000,
+      boardDescription: 1_000,
+      userName: 100,
+      statusDisplayLabel: 40,
+    });
+    expect(Object.isFrozen(TEXT_LIMITS)).toBe(true);
+  });
+});
 
 // U+1D49C MATHEMATICAL SCRIPT CAPITAL A: one code point, two UTF-16 code units.
 const SCRIPT_A = '\u{1D49C}';
@@ -65,6 +91,22 @@ describe('limitedText', () => {
     const nonblank = limitedText(5).min(1);
     expect(nonblank.safeParse('   ').success).toBe(false);
     expect(nonblank.safeParse('  x  ')).toEqual({ success: true, data: 'x' });
+  });
+
+  it.each([
+    ['inside the text', 'a\u0000b'],
+    ['as the whole text', '\u0000'],
+  ])('rejects a null character %s with one custom issue', (_case, text) => {
+    const result = limitedText(5).safeParse(text);
+
+    expect(result.success).toBe(false);
+    expect(result.error?.issues).toEqual([
+      expect.objectContaining({
+        code: 'custom',
+        message: 'Text must not contain a null character',
+        path: [],
+      }),
+    ]);
   });
 
   it('rejects a value that is not a string', () => {

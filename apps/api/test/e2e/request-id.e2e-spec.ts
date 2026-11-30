@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { AppModule } from '../../src/app.module';
 import { AppConfig, parseEnvironment } from '../../src/common/config/config.module';
 import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
+import { Public } from '../../src/common/http/route-access';
 import { ApiLogger, createJsonLogger } from '../../src/common/logging/logger.module';
 import { registerRequestId } from '../../src/common/middleware/request-id.middleware';
 import { connectTestDatabase, type TestDatabase, workerKey } from '../integration/database';
@@ -33,6 +34,7 @@ const gates = {
 };
 
 // Only this test module knows this controller. Production AppModule has no endpoints yet.
+@Public()
 @Controller('request-id-test')
 class RequestIdTestController {
   constructor(private readonly logger: ApiLogger) {}
