@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { CallHandler, ExecutionContext, NestInterceptor } from '@nestjs/common';
+import type { ArgumentsHost } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import {
@@ -16,7 +16,6 @@ import {
   successEnvelopeSchema,
 } from '@workaholyx/contracts';
 import type { JWTVerifyGetKey } from 'jose';
-import { catchError, type Observable, throwError } from 'rxjs';
 import request, { type Response } from 'supertest';
 import { z } from 'zod';
 import { AppModule } from '../../src/app.module';
@@ -24,6 +23,7 @@ import { AppConfig, parseEnvironment } from '../../src/common/config/config.modu
 import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
 import { type TransactionHooks, setTransactionHooks } from '../../src/common/database/transaction';
 import { configureApp } from '../../src/common/http/configure-app';
+import { HttpExceptionFilter } from '../../src/common/http/exception.filter';
 import { RateLimiter } from '../../src/common/http/rate-limit';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { ApiLogger, createJsonLogger } from '../../src/common/logging/logger.module';
@@ -74,6 +74,7 @@ let barrier: Barrier | undefined;
 /** When set, the Google key set throws it, as an unreachable key endpoint does. */
 let keySetFailure: Error | undefined;
 let restoreHooks: (() => void) | undefined;
+let restoreFilter: (() => void) | undefined;
 const transcript: string[] = [];
 /** Every value no log line may hold: email addresses, passwords, tokens. */
 const secrets: string[] = [PASSWORD, WRONG_PASSWORD, NEW_PASSWORD, OTHER_PASSWORD];
@@ -92,22 +93,34 @@ function codeOf(value: unknown): string | undefined {
   return typeof kind === 'string' ? kind : undefined;
 }
 
-/** Records what a route handler threw, then rethrows it unchanged to the exception filter. */
-class FailureRecorder implements NestInterceptor {
-  intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
-    return next.handle().pipe(
-      catchError((error: unknown) => {
-        const cause = error instanceof Error ? error.cause : undefined;
-        failures.set(context.switchToHttp().getResponse<object>(), {
-          class: classOf(error),
-          code: codeOf(error),
-          causeClass: cause === undefined ? undefined : classOf(cause),
-          causeCode: codeOf(cause),
-        });
-        return throwError(() => error);
-      }),
-    );
-  }
+/**
+ * Wraps the exception filter so every exception it answers, from a guard as much as from a route
+ * handler, is recorded as class and code before the real filter runs. It is installed before the
+ * application starts because Nest binds the filter's `catch` when it builds each route's context.
+ * Returns the function that puts the real `catch` back.
+ */
+function recordFailures(): () => void {
+  const realCatch = Object.getOwnPropertyDescriptor(HttpExceptionFilter.prototype, 'catch')
+    ?.value as HttpExceptionFilter['catch'];
+  HttpExceptionFilter.prototype.catch = function (
+    this: HttpExceptionFilter,
+    exception: unknown,
+    host: ArgumentsHost,
+  ): void {
+    if (host.getType() === 'http') {
+      const cause = exception instanceof Error ? exception.cause : undefined;
+      failures.set(host.switchToHttp().getResponse<object>(), {
+        class: classOf(exception),
+        code: codeOf(exception),
+        causeClass: cause === undefined ? undefined : classOf(cause),
+        causeCode: codeOf(cause),
+      });
+    }
+    realCatch.call(this, exception, host);
+  };
+  return () => {
+    HttpExceptionFilter.prototype.catch = realCatch;
+  };
 }
 
 /**
@@ -140,13 +153,14 @@ export function setupAccountsApp({ google = false }: { google?: boolean } = {}):
       .overrideProvider(GOOGLE_KEY_SET)
       .useValue(await failableKeySet())
       .compile();
+    restoreFilter = recordFailures();
     app = module.createNestApplication<NestExpressApplication>({ logger });
     configureApp(app, config);
-    app.useGlobalInterceptors(new FailureRecorder());
     await app.listen(0, PEER);
     // A 500 carries a generic envelope and its log line names only the error type, so this prints
-    // the running test, the raw exception's class and code (never its message) and the request's
-    // error lines. It asserts nothing, and also prints for a test that expects the 500.
+    // the running test, the class and code (never the message) of the exception the filter
+    // answered, from a guard or a route handler, and the request's error lines. It asserts
+    // nothing, and also prints for a test that expects the 500.
     app.getHttpServer().on('request', (_req: IncomingMessage, res: ServerResponse) => {
       res.on('finish', () => {
         if (res.statusCode < 500) return;
@@ -154,7 +168,7 @@ export function setupAccountsApp({ google = false }: { google?: boolean } = {}):
         const lines = transcript
           .map((line) => z.looseObject({ level: z.number() }).parse(JSON.parse(line)))
           .filter((line) => line.requestId === requestId && line.level >= ERROR);
-        const failure = failures.get(res) ?? 'none recorded: thrown outside the route handler';
+        const failure = failures.get(res) ?? 'none recorded: the exception filter did not answer';
         console.error(
           [
             `HTTP ${String(res.statusCode)} in "${expect.getState().currentTestName ?? 'a hook'}", request ${String(requestId)}`,
@@ -183,6 +197,8 @@ export function setupAccountsApp({ google = false }: { google?: boolean } = {}):
 
   afterAll(async () => {
     await app.close();
+    restoreFilter?.();
+    restoreFilter = undefined;
     await db.disconnect();
   });
 }
