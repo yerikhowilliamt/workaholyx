@@ -2,7 +2,8 @@
 // readers for the PostgreSQL catalog. Schema tests insert rows with SQL and check what PostgreSQL
 // itself reports: the SQLSTATE and the constraint name (or the trigger's message) of a rejected
 // write, and the shape of the migrated schema. Raw `pg` is used because with Prisma's driver
-// adapter the SQLSTATE is nested and the constraint name is not reliable (ERR-003).
+// adapter the SQLSTATE is nested (in `meta.driverAdapterError.cause.originalCode`) and the
+// constraint name is not reliable.
 //
 //   let db: TestDatabase;
 //   let schema: SchemaSession;

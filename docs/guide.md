@@ -20,6 +20,7 @@ Workaholyx is a real-time Kanban app. The backend is a NestJS API and worker on 
 12. [Adding a module](#12-adding-a-module)
 13. [Changes that need the project owner's approval](#13-changes-that-need-the-project-owners-approval)
 14. [Troubleshooting](#14-troubleshooting)
+15. [Comments](#15-comments)
 
 ## 1. Setup
 
@@ -629,3 +630,16 @@ Two more rules apply to all changes:
 | Two stacks, one host | Compose names the project `workaholyx`, so a second checkout reuses the first one's containers and volumes. Stop the first with `docker compose down`, or set `COMPOSE_PROJECT_NAME` and different ports. |
 
 **Source:** the error messages in `apps/api/src/common/config`, `apps/api/src/common/database/prisma.service.ts` and `apps/api/test/integration/global-setup.ts`; `apps/api/test/support/mailpit.ts`; `docker-compose.yml`.
+
+## 15. Comments
+
+A comment says what the code cannot say for itself.
+
+- **Explain why, not what.** A reason, a constraint, a trap, or where the rule comes from (`system-design.md` §4.8.3, `erd.md` §5.2, an ADR, an RFC). A comment that repeats the line below it is deleted.
+- **Document a contract where the signature does not state it.** An exported function, class or type gets a `/** ... */` comment when its name and types do not already tell what it guarantees, what it returns and when it fails. A file that sets a pattern, such as a helper or a test harness, starts with a header comment, with a usage example where one helps.
+- **No history and no dead code.** How the code came to be belongs in the commit message. Commented-out code is removed.
+- **A reference must open for a reader of this repository.** Sections of the PRD, System Design, ERD and ADRs, and their IDs (`FR-11`, `D-21`, `Q-18`, `V-09`), are fine. A private note, a ticket or a review ID is not: state the fact itself.
+- **A phase or task ID** such as `B1.5` may mark where something was introduced. It is the ID at the end of that commit's subject, so `git log --grep "(B1.5)"` finds it.
+- **A deliberate shortcut** is marked `shortcut: <the limit>, <when to upgrade>`, so `grep` finds every one.
+
+**Source:** the header comments of `apps/api/src/common/database/transaction.ts` and `apps/api/test/support/barrier.ts` (a file header with a usage example); `apps/api/src/modules/jobs/job-runner.ts` (a marked shortcut).

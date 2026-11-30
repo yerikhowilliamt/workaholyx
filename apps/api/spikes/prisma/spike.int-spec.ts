@@ -1,4 +1,4 @@
-// B0.9 persistence spike: proves the ten Prisma capabilities of the micro-task against real
+// B0.9 persistence spike: proves the ten Prisma capabilities the design needs against real
 // PostgreSQL. It creates a scratch database and a shadow database, and drops both afterwards.
 // Run with `pnpm --filter @workaholyx/api spike:prisma` (Compose stack up, DATABASE_URL set).
 import { execFile } from 'node:child_process';
@@ -37,7 +37,7 @@ function databaseUrl(name: string): string {
 const SPIKE_URL = databaseUrl(DB_NAME);
 const SHADOW_URL = databaseUrl(SHADOW_DB_NAME);
 
-/** Optional evidence trail for the handoff (JSON lines); off unless SPIKE_EVIDENCE_FILE is set. */
+/** Optional evidence trail (JSON lines); off unless SPIKE_EVIDENCE_FILE is set. */
 function evidence(label: string, data: unknown): void {
   const file = process.env.SPIKE_EVIDENCE_FILE;
   if (file) appendFileSync(file, `${JSON.stringify({ label, data })}\n`);
