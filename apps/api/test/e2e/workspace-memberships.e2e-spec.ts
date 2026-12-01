@@ -1247,28 +1247,37 @@ describe('details of the record', () => {
 
   it('the list orders equal join times by ID, also across pages', async () => {
     const { owner, organization, workspaceId, workspaceOwner } = await ownedWorkspace();
-    const tied = [
-      episodeOf(await workspaceActorIn(workspaceId, organization.id, 'workspace member')),
-      episodeOf(await workspaceActorIn(workspaceId, organization.id, 'workspace member')),
-    ].sort();
-    await fixtureClient().query(
-      'UPDATE workspace_memberships SET joined_at = $2 WHERE id = ANY($1::uuid[])',
-      [tied, new Date('2030-01-01T00:00:00.000Z')],
-    );
+    const tied: string[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      tied.push(
+        episodeOf(await workspaceActorIn(workspaceId, organization.id, 'workspace member')),
+      );
+    }
+    tied.sort();
+    // One join time for all five, written from the highest ID down, so the order the rows were
+    // written in is the reverse of the ID order.
+    for (const id of [...tied].reverse()) {
+      await fixtureClient().query(
+        `UPDATE workspace_memberships
+            SET joined_at = (SELECT joined_at FROM workspace_memberships WHERE id = $2)
+          WHERE id = $1`,
+        [id, tied.at(-1)],
+      );
+    }
     const path = membersPath(workspaceId);
 
     expect(expectPage(await as(owner.token).get(path)).items.map((item) => item.id)).toEqual([
       workspaceOwner.workspaceEpisodeId,
       ...tied,
     ]);
-    const first = expectPage(await as(owner.token).get(path).query({ limit: '2' }));
-    expect(first.nextCursor).toBe(tied[0]);
-    const last = expectPage(
+    const firstPage = expectPage(await as(owner.token).get(path).query({ limit: '3' }));
+    expect(firstPage.nextCursor).toBe(tied[1]);
+    const lastPage = expectPage(
       await as(owner.token)
         .get(path)
-        .query({ limit: '2', cursor: first.nextCursor ?? '' }),
+        .query({ limit: '3', cursor: firstPage.nextCursor ?? '' }),
     );
-    expect(last.items.map((item) => item.id)).toEqual([tied[1]]);
+    expect(lastPage.items.map((item) => item.id)).toEqual(tied.slice(2));
   });
 });
 
