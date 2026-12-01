@@ -257,10 +257,15 @@ describe('a request body', () => {
   it.each([...COMMANDS, 'leave'] as const)('is ignored by %s', async (command) => {
     const { owner, organization } = await ownedOrganization();
     const other = await ownedOrganization();
-    const subject = await actorIn(
-      organization.id,
-      command === 'leave' ? 'member' : SUBJECT_STATE[command],
-    );
+    // A MEMBER for every command, so a role taken from the body would show.
+    const subject = await actorIn(organization.id, 'member');
+    if (command === 'reactivate') {
+      await fixtureClient().query(
+        `UPDATE organization_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+          WHERE id = $1`,
+        [subject.episodeId],
+      );
+    }
     const bystander = await actorIn(organization.id, 'member');
     const body = {
       status: 'ENDED',
@@ -282,13 +287,12 @@ describe('a request body', () => {
             .post(`/organizations/${organization.id}/members/${episodeOf(subject)}/${command}`)
             .send(body),
         ),
-      ).toMatchObject({ id: subject.episodeId, status: RESULT_STATUS[command] });
+      ).toMatchObject({ id: subject.episodeId, role: 'MEMBER', status: RESULT_STATUS[command] });
     }
 
     expect(await episodesOf(organization.id, subject.userId)).toEqual([
       expect.objectContaining({
-        role:
-          command === 'leave' ? 'MEMBER' : SUBJECT_STATE[command] === 'member' ? 'MEMBER' : 'OWNER',
+        role: 'MEMBER',
         status: command === 'leave' ? 'ENDED' : RESULT_STATUS[command],
       }),
     ]);
