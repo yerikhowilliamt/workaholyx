@@ -7,7 +7,10 @@
 //   const { owner, organization } = await ownedOrganization();
 //   const member = await actorIn(organization.id, 'deactivated');
 //   expectError(await as(member.token).get(`/organizations/${organization.id}`), 'FORBIDDEN', 403);
+//   const before = await organizationSnapshot(organization.id);
 import {
+  type AdministeredMember,
+  administeredMemberSchema,
   type Invitation,
   type InvitationAcceptance,
   invitationAcceptanceSchema,
@@ -290,4 +293,75 @@ export function eventsOf(organizationMembershipId: string): Promise<MembershipEv
       FROM membership_events
      WHERE organization_membership_id = ${organizationMembershipId}::uuid
      ORDER BY occurred_at, id`;
+}
+
+/** The events of a workspace episode, oldest first. */
+export function workspaceEventsOf(workspaceMembershipId: string): Promise<MembershipEventRow[]> {
+  return testDb().prisma.$queryRaw<MembershipEventRow[]>`
+    SELECT event_type::text AS "eventType", actor_user_id AS "actorUserId",
+           invitation_id AS "invitationId"
+      FROM membership_events
+     WHERE workspace_membership_id = ${workspaceMembershipId}::uuid
+     ORDER BY occurred_at, id`;
+}
+
+/** A workspace membership episode as committed. */
+export interface WorkspaceEpisodeRow {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly organizationId: string;
+  readonly role: string;
+  readonly reviewerEligible: boolean;
+  readonly status: string;
+  readonly endReason: string | null;
+  readonly deactivatedAt: Date | null;
+  readonly endedAt: Date | null;
+}
+
+/** Every workspace episode of the user, in any organization, in ID order. */
+export function workspaceEpisodesOf(userId: string): Promise<WorkspaceEpisodeRow[]> {
+  return testDb().prisma.$queryRaw<WorkspaceEpisodeRow[]>`
+    SELECT id, workspace_id AS "workspaceId", organization_id AS "organizationId",
+           role::text AS role, reviewer_eligible AS "reviewerEligible", status::text AS status,
+           end_reason::text AS "endReason", deactivated_at AS "deactivatedAt",
+           ended_at AS "endedAt"
+      FROM workspace_memberships WHERE user_id = ${userId}::uuid
+     ORDER BY id`;
+}
+
+/**
+ * Every row a governance command of the organization could write, as JSON, in a fixed order:
+ * the organization, its workspaces, both kinds of episode, their events and its invitations.
+ * Two snapshots are equal only if no such row changed.
+ */
+export async function organizationSnapshot(organizationId: string): Promise<unknown[]> {
+  const [row] = await testDb().prisma.$queryRaw<{ rows: unknown[] }[]>`
+    SELECT jsonb_build_array(
+      (SELECT jsonb_agg(to_jsonb(o)) FROM organizations o WHERE o.id = ${organizationId}::uuid),
+      (SELECT jsonb_agg(to_jsonb(w) ORDER BY w.id) FROM workspaces w
+        WHERE w.organization_id = ${organizationId}::uuid),
+      (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM organization_memberships m
+        WHERE m.organization_id = ${organizationId}::uuid),
+      (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM workspace_memberships m
+        WHERE m.organization_id = ${organizationId}::uuid),
+      (SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id) FROM membership_events e
+        WHERE e.organization_membership_id IN (SELECT id FROM organization_memberships
+                                                WHERE organization_id = ${organizationId}::uuid)
+           OR e.workspace_membership_id IN (SELECT id FROM workspace_memberships
+                                             WHERE organization_id = ${organizationId}::uuid)),
+      (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM invitations i
+        WHERE i.organization_id = ${organizationId}::uuid)
+    ) AS rows`;
+  if (row === undefined) throw new Error('No snapshot.');
+  return row.rows;
+}
+
+const memberEnvelope = successEnvelopeSchema(administeredMemberSchema);
+
+/** The member of a 200 administration answer, after checking the envelope against the contract. */
+export function expectMember(response: Response): AdministeredMember {
+  expect(response.status).toBe(200);
+  const body = memberEnvelope.parse(response.body);
+  expect(body).toMatchObject({ errors: null, code: 'OK', status: 200 });
+  return body.data;
 }

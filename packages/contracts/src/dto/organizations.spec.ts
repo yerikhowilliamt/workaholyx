@@ -1,6 +1,7 @@
 // Imported through the package entry, so the test also proves every name is exported.
 import {
   acceptInvitationRequestSchema,
+  administeredMemberSchema,
   createInvitationRequestSchema,
   createOrganizationRequestSchema,
   idParamSchema,
@@ -176,6 +177,39 @@ describe('organization models', () => {
     const withoutEmail: Partial<typeof member> = { ...member };
     delete withoutEmail.email;
     expect(organizationMemberSchema.safeParse(withoutEmail).success).toBe(false);
+  });
+});
+
+describe('administeredMemberSchema', () => {
+  const administered = {
+    id: ID,
+    userId: ID,
+    name: 'Fake Member',
+    email: 'fake.member@example.com',
+    role: 'OWNER',
+    status: 'ENDED',
+    joinedAt: TIME,
+    deactivatedAt: null,
+    endedAt: TIME,
+  };
+
+  it('accepts every membership status, ENDED included, with endedAt', () => {
+    for (const status of ['ACTIVE', 'DEACTIVATED', 'ENDED']) {
+      const member = { ...administered, status, endedAt: status === 'ENDED' ? TIME : null };
+      expect(administeredMemberSchema.parse(member)).toEqual(member);
+    }
+  });
+
+  it('requires endedAt and refuses an unknown field or status', () => {
+    const withoutEndedAt: Partial<typeof administered> = { ...administered };
+    delete withoutEndedAt.endedAt;
+    expect(administeredMemberSchema.safeParse(withoutEndedAt).success).toBe(false);
+    expect(
+      administeredMemberSchema.safeParse({ ...administered, endReason: 'REMOVED' }).success,
+    ).toBe(false);
+    expect(administeredMemberSchema.safeParse({ ...administered, status: 'LEFT' }).success).toBe(
+      false,
+    );
   });
 });
 

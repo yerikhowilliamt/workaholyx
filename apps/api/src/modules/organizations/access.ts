@@ -80,3 +80,44 @@ export async function isActiveOrganizationOwner(
   const episode = await currentOrganizationEpisode(db, organizationId, userId);
   return episode?.status === 'ACTIVE' && episode.role === 'OWNER';
 }
+
+/**
+ * 409 LAST_OWNER when taking the user's organization episode out of ACTIVE would leave the
+ * organization, or an ACTIVE workspace in which the user is an effective owner, without another
+ * effective active owner (FR-05, FR-08, AC-03; ERD §5.3). Effective means the workspace episode
+ * and its organization episode are both ACTIVE; an Organization Owner without an OWNER episode in
+ * the workspace does not count for it (FR-08: the rule binds Organization Owners too), and
+ * neither do pending invitations or DEACTIVATED owners. A PENDING_ACTIVATION workspace has no
+ * owner to keep (FR-06). Call it under the organization row and the affected workspace rows
+ * FOR UPDATE, before any write, so the command is rejected as a whole.
+ */
+export async function refuseLastOwner(
+  db: PolicyDb,
+  organizationId: string,
+  userId: string,
+): Promise<void> {
+  const orphaned = await db.$queryRaw<{ scope: string }[]>`
+    SELECT 'organization' AS scope
+      FROM organization_memberships m
+     WHERE m.organization_id = ${organizationId}::uuid AND m.user_id = ${userId}::uuid
+       AND m.status = 'ACTIVE' AND m.role = 'OWNER'
+       AND NOT EXISTS (
+         SELECT 1 FROM organization_memberships o
+          WHERE o.organization_id = m.organization_id AND o.user_id <> m.user_id
+            AND o.status = 'ACTIVE' AND o.role = 'OWNER')
+    UNION ALL
+    SELECT 'workspace' AS scope
+      FROM workspace_memberships w
+      JOIN organization_memberships om ON om.id = w.organization_membership_id
+      JOIN workspaces s ON s.id = w.workspace_id
+     WHERE w.organization_id = ${organizationId}::uuid AND w.user_id = ${userId}::uuid
+       AND w.status = 'ACTIVE' AND w.role = 'OWNER' AND om.status = 'ACTIVE'
+       AND s.status = 'ACTIVE'
+       AND NOT EXISTS (
+         SELECT 1 FROM workspace_memberships x
+           JOIN organization_memberships xo ON xo.id = x.organization_membership_id
+          WHERE x.workspace_id = w.workspace_id AND x.user_id <> w.user_id
+            AND x.status = 'ACTIVE' AND x.role = 'OWNER' AND xo.status = 'ACTIVE')
+     LIMIT 1`;
+  if (orphaned.length > 0) throw new ApiException('LAST_OWNER');
+}

@@ -49,6 +49,20 @@ export const organizationMemberSchema = z.strictObject({
 });
 export type OrganizationMember = z.output<typeof organizationMemberSchema>;
 
+/** ERD MembershipStatus. */
+export const membershipStatusSchema = z.enum(['ACTIVE', 'DEACTIVATED', 'ENDED']);
+export type MembershipStatus = z.output<typeof membershipStatusSchema>;
+
+/**
+ * The member an administration command acted on (remove, deactivate, reactivate), in its new
+ * state: a removed member is `ENDED` with `endedAt`, which the member list never shows.
+ */
+export const administeredMemberSchema = organizationMemberSchema.extend({
+  status: membershipStatusSchema,
+  endedAt: timestampSchema.nullable(),
+});
+export type AdministeredMember = z.output<typeof administeredMemberSchema>;
+
 /** ERD InvitationStatus. */
 export const invitationStatusSchema = z.enum([
   'PENDING',
