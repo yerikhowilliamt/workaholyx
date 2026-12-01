@@ -254,6 +254,38 @@ describe('the last effective owner of an affected workspace', () => {
     expect(await organizationSnapshot(organization.id)).toEqual(before);
   });
 
+  // Only another effective OWNER of the same workspace lifts the rule: not an ordinary member of
+  // it, not an ended owner of it, and not an effective owner of another workspace of the
+  // organization in which the subject is a co-owner.
+  const others = [
+    ['an active MEMBER of the workspace', 'member'],
+    ['an OWNER of the workspace whose episode is ENDED', 'ended'],
+    ['an effective OWNER of another workspace the subject co-owns', 'elsewhere'],
+  ] as const;
+  const otherCells = (['remove', 'leave', 'deactivate'] as const).flatMap((command) =>
+    others.map(([label, kind]) => [command, label, kind] as const),
+  );
+
+  it.each(otherCells)('%s with %s: 409 LAST_OWNER, nothing changed', async (command, _, kind) => {
+    const { owner, organization, subject, owned } = await onlyOwner();
+    const other = await actorIn(organization.id, 'member');
+    if (kind === 'elsewhere') {
+      const coOwned = await workspaceIn(organization.id);
+      await workspaceEpisode(subject, coOwned, { role: 'OWNER' });
+      await workspaceEpisode(other, coOwned, { role: 'OWNER' });
+    } else {
+      await workspaceEpisode(other, owned, {
+        role: kind === 'member' ? 'MEMBER' : 'OWNER',
+        status: kind === 'ended' ? 'ENDED' : 'ACTIVE',
+      });
+    }
+    const before = await organizationSnapshot(organization.id);
+
+    expectError(await run(command, owner.token, organization.id, subject), 'LAST_OWNER', 409);
+
+    expect(await organizationSnapshot(organization.id)).toEqual(before);
+  });
+
   it('an active Organization Owner without an OWNER episode in the workspace does not count for it', async () => {
     const { organization, subject } = await onlyOwner();
     const secondOwner = await actorIn(organization.id, 'owner');

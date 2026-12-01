@@ -7,7 +7,11 @@
 import { organizationMemberSchema, paginatedEnvelopeSchema } from '@workaholyx/contracts';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { waitUntilBlocked } from '../support/barrier';
-import { insertInvitation, insertWorkspace } from '../support/fixtures';
+import {
+  insertInvitation,
+  insertOrganizationMembership,
+  insertWorkspace,
+} from '../support/fixtures';
 import {
   accept,
   account,
@@ -192,6 +196,107 @@ describe('the authorization matrix of the administration commands', () => {
       ]).toEqual(before);
     },
   );
+});
+
+describe('the order of the checks', () => {
+  // The actor's authority is read before the subject, so a member without it learns nothing
+  // about a membership ID: missing, foreign, ended or already in the target state all answer 403.
+  const cells = COMMANDS.flatMap((command) =>
+    (['member', 'deactivated'] as const).map((state) => [command, state] as const),
+  );
+
+  it.each(cells)(
+    '%s by an actor in state %s answers 403 whatever the subject is',
+    async (command, state) => {
+      const { organization } = await ownedOrganization();
+      const other = await ownedOrganization();
+      const actor = await actorIn(organization.id, state);
+      const subjects = [
+        uuidv7(),
+        episodeOf(await actorIn(other.organization.id, SUBJECT_STATE[command])),
+        episodeOf(await actorIn(organization.id, 'ended')),
+        episodeOf(
+          await actorIn(organization.id, command === 'reactivate' ? 'member' : 'deactivated'),
+        ),
+      ];
+      const before = await organizationSnapshot(organization.id);
+
+      for (const subject of subjects) {
+        expectError(
+          await administer(actor.token, organization.id, subject, command),
+          'FORBIDDEN',
+          403,
+        );
+      }
+
+      expect(await organizationSnapshot(organization.id)).toEqual(before);
+    },
+  );
+
+  it('the only active owner deactivating their own episode answers 403, not 409, and changes nothing', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const before = await organizationSnapshot(organization.id);
+    const mark = logMark();
+
+    expectError(
+      await administer(owner.token, organization.id, organization.membership.id, 'deactivate'),
+      'FORBIDDEN',
+      403,
+    );
+
+    expect(await organizationSnapshot(organization.id)).toEqual(before);
+    expect(logged('membership.deactivate', mark)).toEqual([
+      expect.objectContaining({ level: WARN, outcome: 'FORBIDDEN' }),
+    ]);
+  });
+});
+
+describe('a request body', () => {
+  // The routes read no body: a body naming another episode, organization, status or role
+  // changes nothing about what the command does.
+  it.each([...COMMANDS, 'leave'] as const)('is ignored by %s', async (command) => {
+    const { owner, organization } = await ownedOrganization();
+    const other = await ownedOrganization();
+    const subject = await actorIn(
+      organization.id,
+      command === 'leave' ? 'member' : SUBJECT_STATE[command],
+    );
+    const bystander = await actorIn(organization.id, 'member');
+    const body = {
+      status: 'ENDED',
+      role: 'OWNER',
+      membershipId: bystander.episodeId,
+      organizationId: other.organization.id,
+    };
+    const elsewhere = await organizationSnapshot(other.organization.id);
+
+    if (command === 'leave') {
+      expectDone(
+        await as(subject.token).post(`/organizations/${organization.id}/leave`).send(body),
+        204,
+      );
+    } else {
+      expect(
+        expectMember(
+          await as(owner.token)
+            .post(`/organizations/${organization.id}/members/${episodeOf(subject)}/${command}`)
+            .send(body),
+        ),
+      ).toMatchObject({ id: subject.episodeId, status: RESULT_STATUS[command] });
+    }
+
+    expect(await episodesOf(organization.id, subject.userId)).toEqual([
+      expect.objectContaining({
+        role:
+          command === 'leave' ? 'MEMBER' : SUBJECT_STATE[command] === 'member' ? 'MEMBER' : 'OWNER',
+        status: command === 'leave' ? 'ENDED' : RESULT_STATUS[command],
+      }),
+    ]);
+    expect(await episodesOf(organization.id, bystander.userId)).toEqual([
+      expect.objectContaining({ status: 'ACTIVE', role: 'MEMBER' }),
+    ]);
+    expect(await organizationSnapshot(other.organization.id)).toEqual(elsewhere);
+  });
 });
 
 describe('POST /organizations/:organizationId/members/:membershipId/remove', () => {
@@ -484,7 +589,12 @@ async function waitsOnOrganizationRow(pid: number): Promise<boolean> {
 }
 
 describe('the pending invitations of an owner who leaves ACTIVE', () => {
-  /** Two owners; the second issued an organization and a workspace invitation, the first one. */
+  /**
+   * Two owners. The second issued, in this organization, a pending organization invitation, a
+   * pending workspace invitation, a pending one already past its expiry and a cancelled one; the
+   * first issued one pending invitation. The second is also an active owner of another
+   * organization, with a pending invitation there.
+   */
   async function invitingOwners() {
     const { owner, organization } = await ownedOrganization();
     const second = await actorIn(organization.id, 'owner');
@@ -512,7 +622,22 @@ describe('the pending invitations of an owner who leaves ACTIVE', () => {
       status: 'CANCELLED',
       closedAt: new Date(),
     });
+    const theirExpired = await insertInvitation(fixtureClient(), {
+      organizationId: organization.id,
+      inviterUserId: second.userId,
+      expiresAt: new Date(Date.now() - 60_000),
+    });
     const others = await issue(owner.token);
+    const elsewhere = (await ownedOrganization()).organization.id;
+    await insertOrganizationMembership(fixtureClient(), {
+      organizationId: elsewhere,
+      userId: second.userId,
+      role: 'OWNER',
+    });
+    const theirsElsewhere = await insertInvitation(fixtureClient(), {
+      organizationId: elsewhere,
+      inviterUserId: second.userId,
+    });
     return {
       owner,
       organization,
@@ -520,7 +645,10 @@ describe('the pending invitations of an owner who leaves ACTIVE', () => {
       theirs,
       theirWorkspaceInvitation,
       theirCancelled,
+      theirExpired,
       others,
+      elsewhere,
+      theirsElsewhere,
     };
   }
 
@@ -531,10 +659,11 @@ describe('the pending invitations of an owner who leaves ACTIVE', () => {
   }
 
   it.each(['remove', 'deactivate', 'leave'] as const)(
-    '%s marks every pending invitation of theirs INVALIDATED and leaves the others alone',
+    '%s marks every pending invitation of theirs in the organization INVALIDATED, expired ones included, and leaves the others alone, in another organization too',
     async (command) => {
       const scene = await invitingOwners();
       const token = await tokenOfInvitation(scene.theirs);
+      const elsewhere = await organizationSnapshot(scene.elsewhere);
 
       if (command === 'leave')
         expectDone(await leave(scene.second.token, scene.organization.id), 204);
@@ -553,8 +682,13 @@ describe('the pending invitations of an owner who leaves ACTIVE', () => {
         [scene.theirs]: ['INVALIDATED', true],
         [scene.theirWorkspaceInvitation]: ['INVALIDATED', true],
         [scene.theirCancelled]: ['CANCELLED', true],
+        [scene.theirExpired]: ['INVALIDATED', true],
         [scene.others]: ['PENDING', false],
       });
+      expect(await statuses(scene.elsewhere)).toEqual({
+        [scene.theirsElsewhere]: ['PENDING', false],
+      });
+      expect(await organizationSnapshot(scene.elsewhere)).toEqual(elsewhere);
       const invitee = await verifiedAccount();
       expectError(await accept(invitee.token, token), 'TOKEN_INVALID', 400);
     },
