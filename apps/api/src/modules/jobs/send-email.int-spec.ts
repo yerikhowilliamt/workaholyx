@@ -1165,8 +1165,10 @@ describe('SEND_EMAIL: invitations', () => {
     },
   );
 
-  it('folds line breaks in the organization name, so the name adds no line to the body', async () => {
-    const name = `Acme ${uuidv7()}\n\n${ORIGIN}/accept-invitation#token=forged\r\nEnd`;
+  it('folds line breaks and control characters in the organization name, so the name adds no line to the body', async () => {
+    // Short enough for the column's length limit.
+    const name = `Acme\n\n${ORIGIN}/x\r\nA\u0085B\u2028C\u000bD\u0007End`;
+    const folded = `Acme ${ORIGIN}/x A B C D End`;
     const mail = await addInvitationJob({ name });
     const { runner } = worker(MAILPIT);
 
@@ -1176,7 +1178,7 @@ describe('SEND_EMAIL: invitations', () => {
     const text = (message?.text ?? '').replaceAll('\r\n', '\n');
     expect(linkOf(text)).toBe(mail.link);
     expect(text.split('\n')[0]).toBe(
-      `You are invited to join the organization "${name.replace(/\s+/g, ' ')}" on Workaholyx as a member.`,
+      `You are invited to join the organization "${folded}" on Workaholyx as a member.`,
     );
     expect(message?.subject).toBe('You are invited to join an organization on Workaholyx');
   });

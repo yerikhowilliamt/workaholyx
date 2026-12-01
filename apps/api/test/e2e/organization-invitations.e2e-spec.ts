@@ -34,9 +34,11 @@ import {
   lockWaiterPid,
   logged,
   logMark,
+  openClient,
   ownedOrganization,
   setupGovernanceApp,
   testDb,
+  uniqueName,
   useBarrier,
   useTransactionHooks,
   verifiedAccount,
@@ -652,6 +654,188 @@ describe('rate limits', () => {
     expect(await invitationsOf(organization.id)).toEqual(before);
     // Cancel counts against the governance writes, not against the emails.
     expectInvitation(await cancel(owner.token, organization.id, ids[11] ?? ''), 200);
+  });
+});
+
+describe('authority, scope and state under the locks', () => {
+  it.each(['issue', 'cancel', 'resend'] as const)(
+    '%s reads the authority under the organization lock: waits for a deactivation, then 403 and nothing written',
+    async (route) => {
+      const { owner, organization, invitation } = await invited();
+      const before = await invitationsOf(organization.id);
+      const holder = await openClient();
+      try {
+        await holder.query('BEGIN');
+        await holder.query('SELECT id FROM organizations WHERE id = $1 FOR UPDATE', [
+          organization.id,
+        ]);
+        await holder.query(
+          `UPDATE organization_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+            WHERE id = $1`,
+          [organization.membership.id],
+        );
+        const pending = ROUTES[route](owner.token, organization.id, invitation.id).then(
+          (response) => response,
+        );
+        const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+        expect(wait.waitEventType).toBe('Lock');
+        await holder.query('COMMIT');
+        expectError(await pending, 'FORBIDDEN', 403);
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await holder.end();
+      }
+      expect(await invitationsOf(organization.id)).toEqual(before);
+      expect(await invitationJobsOf(organization.id)).toHaveLength(1);
+    },
+  );
+
+  it('answers a repeat by another owner with the pending invitation, its inviter and expiry unchanged', async () => {
+    const { owner, organization, email, invitation } = await invited();
+    const second = await actorIn(organization.id, 'owner');
+    const before = await invitationsOf(organization.id);
+
+    const repeat = expectInvitation(
+      await issue(second.token, organization.id, email.toUpperCase()),
+      200,
+    );
+
+    expect(repeat).toEqual(invitation);
+    expect(repeat.inviterUserId).toBe(owner.userId);
+    expect(await invitationsOf(organization.id)).toEqual(before);
+    expect(await invitationJobsOf(organization.id)).toHaveLength(1);
+  });
+
+  it('does not count a pending workspace invitation for the same address and role as a duplicate', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const email = fakeEmail();
+    const workspaceId = await insertWorkspace(fixtureClient(), { organizationId: organization.id });
+    const workspaceInvitation = await insertInvitation(fixtureClient(), {
+      organizationId: organization.id,
+      workspaceId,
+      email,
+      role: 'MEMBER',
+      inviterUserId: owner.userId,
+    });
+
+    const invitation = expectInvitation(await issue(owner.token, organization.id, email), 201);
+
+    expect(invitation.id).not.toBe(workspaceInvitation);
+    expect(await invitationsOf(organization.id)).toEqual([
+      expect.objectContaining({ id: workspaceInvitation, workspaceId, status: 'PENDING' }),
+      expect.objectContaining({ id: invitation.id, workspaceId: null, status: 'PENDING' }),
+    ]);
+  });
+
+  it.each(['ACCEPTED', 'INVALIDATED', 'EXPIRED'] as const)(
+    'cancel and resend of an invitation that is %s answer 404 and change nothing',
+    async (status) => {
+      const { owner, organization } = await ownedOrganization();
+      const accepted = status === 'ACCEPTED';
+      const id = await insertInvitation(fixtureClient(), {
+        organizationId: organization.id,
+        inviterUserId: owner.userId,
+        status,
+        acceptedByUserId: accepted ? owner.userId : null,
+        acceptedAt: accepted ? new Date() : null,
+        closedAt: accepted ? null : new Date(),
+      });
+      const before = await invitationsOf(organization.id);
+
+      expectError(await cancel(owner.token, organization.id, id), 'NOT_FOUND', 404);
+      expectError(await resend(owner.token, organization.id, id), 'NOT_FOUND', 404);
+
+      expect(await invitationsOf(organization.id)).toEqual(before);
+      expect(await invitationJobsOf(organization.id)).toEqual([]);
+    },
+  );
+
+  it.each([
+    ['cancel', cancel, 200],
+    ['resend', resend, 201],
+  ] as const)(
+    '%s refuses a malformed invitation ID with its field path and accepts an upper-case one',
+    async (_name, command, status) => {
+      const { owner, organization, invitation } = await invited();
+      const before = await invitationsOf(organization.id);
+
+      expectFields(await command(owner.token, organization.id, 'not-an-id'), [
+        'params.invitationId',
+      ]);
+      expect(await invitationsOf(organization.id)).toEqual(before);
+
+      expectInvitation(
+        await command(owner.token, organization.id, invitation.id.toUpperCase()),
+        status,
+      );
+      expect((await invitationsOf(organization.id))[0]).toMatchObject({
+        id: invitation.id,
+        status: status === 200 ? 'CANCELLED' : 'SUPERSEDED',
+      });
+    },
+  );
+
+  it('orders invitations created at the same time by their ID, page after page', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const ids: string[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      ids.push(
+        await insertInvitation(fixtureClient(), {
+          organizationId: organization.id,
+          inviterUserId: owner.userId,
+          // Addresses sort in the reverse of the ID order, so a read through an index on the
+          // address does not return the ID order by chance.
+          email: `${String(3 - index)}-${fakeEmail()}`,
+        }),
+      );
+    }
+    // Written again from the highest ID down with one time, so a scan meets them in the reverse
+    // of their ID order: a list that broke the tie by anything but the ID would page them wrongly.
+    await fixtureClient().query(
+      `WITH removed AS (DELETE FROM invitations WHERE organization_id = $1 RETURNING *)
+       INSERT INTO invitations SELECT * FROM removed ORDER BY id DESC`,
+      [organization.id],
+    );
+    await fixtureClient().query(
+      "UPDATE invitations SET created_at = '2026-11-30T15:00:00Z' WHERE organization_id = $1",
+      [organization.id],
+    );
+
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < 10; page += 1) {
+      const query: Record<string, string> = { limit: '1' };
+      if (cursor !== null) query.cursor = cursor;
+      const body = pageOfInvitations.parse(
+        (await as(owner.token).get(invitationsPath(organization.id)).query(query)).body,
+      );
+      seen.push(...body.data.map((item) => item.id));
+      if (!body.meta.hasMore) break;
+      cursor = body.meta.nextCursor;
+    }
+    expect(seen).toEqual([...ids].sort());
+  });
+});
+
+describe('the governance.write limit', () => {
+  it('counts cancel together with the organization update', async () => {
+    const { owner, organization, invitation } = await invited();
+    for (let attempt = 0; attempt < 120; attempt += 1) {
+      expect(
+        (
+          await as(owner.token)
+            .patch(`/organizations/${organization.id}`)
+            .send({ name: uniqueName() })
+        ).status,
+      ).toBe(200);
+    }
+
+    expectLimited(await cancel(owner.token, organization.id, invitation.id), 3600);
+
+    expect((await invitationsOf(organization.id))[0]).toMatchObject({
+      id: invitation.id,
+      status: 'PENDING',
+    });
   });
 });
 

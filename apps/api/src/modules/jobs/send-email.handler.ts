@@ -150,14 +150,16 @@ function daysText(seconds: number): string {
   return `${String(days)} day${days === 1 ? '' : 's'}`;
 }
 
-// The organization's name is text an owner typed, sent to an address that owner chose. Line
-// breaks are folded into spaces so the name cannot add lines, such as a second link, to the body.
-// The subject carries no typed text.
+// The organization's name is text an owner typed, sent to an address that owner chose. Every run
+// of whitespace or control characters (U+0085 included) becomes one space, so the name stays on
+// its own line and cannot add a line, such as a second link, to the body. A link written inside
+// the name is still sent as text: an accepted risk, as the inviter is an active owner, is
+// rate-limited and chooses the address anyway. The subject carries no typed text.
 const INVITATION_SUBJECT = 'You are invited to join an organization on Workaholyx';
 const INVITATION_PATH = '/accept-invitation';
 
 function invitationBody(organizationName: string, role: string, link: string, lifetime: string) {
-  const name = organizationName.replace(/\s+/g, ' ');
+  const name = organizationName.replace(/[\s\p{Cc}]+/gu, ' ');
   return (
     [
       `You are invited to join the organization "${name}" on Workaholyx as ${role === 'OWNER' ? 'an owner' : 'a member'}.`,
