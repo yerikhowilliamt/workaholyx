@@ -3,12 +3,13 @@
 // workspace matrix, the tenant boundary, the duplicate and expiry rules per scope (D-19, ERD §5.2),
 // the recipient checks (ALREADY_HAS_ROLE, D-24 readmission), the pending workspace (FR-06),
 // cancel and resend, the list, the locks of System Design §4.8.3, the shared rate limits and the
-// log events. Acceptance is proven in workspace-invitation-acceptance.e2e-spec.ts, the email in
+// log events, with two writers forced to queue. Acceptance is proven in workspace-invitation-acceptance.e2e-spec.ts, the email in
 // send-email.int-spec.ts.
 import { type ErrorCode, invitationSchema, paginatedEnvelopeSchema } from '@workaholyx/contracts';
 import type { Response } from 'supertest';
 import type { LockEvent } from '../../src/common/database/transaction';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
+import { waitUntilBlocked } from '../support/barrier';
 import { insertOrganizationMembership, insertWorkspaceMembership } from '../support/fixtures';
 import {
   account,
@@ -22,15 +23,20 @@ import {
   expectNoSecretLogged,
   fakeEmail,
   fixtureClient,
+  idleInTransactionPid,
   INFO,
   invitationJobsOf,
   invitationsOf,
+  lockWaiterPid,
   logged,
   logMark,
+  openClient,
   organizationSnapshot,
   ownedOrganization,
   setupGovernanceApp,
+  testDb,
   uniqueName,
+  useBarrier,
   useTransactionHooks,
   verifiedAccount,
   WARN,
@@ -259,13 +265,13 @@ describe('POST /workspaces/:workspaceId/invitations', () => {
   });
 
   it.each<[string, 'MEMBER' | 'OWNER', 'ACTIVE' | 'DEACTIVATED', 'MEMBER' | 'OWNER', number]>([
-    ['an active MEMBER, invited as MEMBER', 'MEMBER', 'ACTIVE', 'MEMBER', 409],
-    ['an active MEMBER, invited as OWNER', 'MEMBER', 'ACTIVE', 'OWNER', 201],
-    ['an active OWNER, invited as MEMBER', 'OWNER', 'ACTIVE', 'MEMBER', 409],
-    ['an active OWNER, invited as OWNER', 'OWNER', 'ACTIVE', 'OWNER', 409],
-    ['a DEACTIVATED OWNER, invited as OWNER', 'OWNER', 'DEACTIVATED', 'OWNER', 201],
+    ['an active MEMBER, invited as MEMBER: 409', 'MEMBER', 'ACTIVE', 'MEMBER', 409],
+    ['an active MEMBER, invited as OWNER: 201', 'MEMBER', 'ACTIVE', 'OWNER', 201],
+    ['an active OWNER, invited as MEMBER: 409', 'OWNER', 'ACTIVE', 'MEMBER', 409],
+    ['an active OWNER, invited as OWNER: 409', 'OWNER', 'ACTIVE', 'OWNER', 409],
+    ['a DEACTIVATED OWNER, invited as OWNER: 201', 'OWNER', 'DEACTIVATED', 'OWNER', 201],
   ])(
-    'a recipient who is %s in the workspace: %s',
+    'a recipient who is, in the workspace, %s',
     async (_case, heldRole, heldStatus, invitedRole, expected) => {
       const { organization, workspaceId, workspaceOwner } = await ownedWorkspace();
       const recipient = await verifiedAccount();
@@ -623,6 +629,8 @@ describe('who may issue, list, cancel and resend', () => {
   const REFUSED: Record<WorkspaceActorState, [ErrorCode, number] | null> = {
     none: ['NOT_FOUND', 404],
     'organization member': ['NOT_FOUND', 404],
+    'deactivated organization member': ['NOT_FOUND', 404],
+    'ended in workspace': ['NOT_FOUND', 404],
     'deactivated in workspace': ['FORBIDDEN', 403],
     'deactivated in organization': ['FORBIDDEN', 403],
     'workspace member': ['FORBIDDEN', 403],
@@ -651,22 +659,35 @@ describe('who may issue, list, cancel and resend', () => {
     expect(await invitationJobsOf(organization.id)).toHaveLength(1);
   });
 
-  it('lets an Organization Owner act whatever their own episode in the workspace', async () => {
-    const { organization, workspaceId, invitation } = await invited();
-    const organizationOwner = await actorIn(organization.id, 'owner');
-    await insertWorkspaceMembership(fixtureClient(), {
-      workspaceId,
-      organizationId: organization.id,
-      userId: organizationOwner.userId,
-      organizationMembershipId: organizationOwner.episodeId ?? '',
-      role: 'OWNER',
-      status: 'DEACTIVATED',
-      deactivatedAt: PAST,
-    });
+  it.each<['MEMBER' | 'OWNER', 'ACTIVE' | 'DEACTIVATED']>([
+    ['MEMBER', 'ACTIVE'],
+    ['MEMBER', 'DEACTIVATED'],
+    ['OWNER', 'DEACTIVATED'],
+  ])(
+    'lets an active Organization Owner whose own workspace episode is %s %s use all four routes',
+    async (role, status) => {
+      const { organization, workspaceId, workspaceOwner, invitation } = await invited();
+      const second = expectInvitation(
+        await issue(workspaceOwner.token, workspaceId, fakeEmail()),
+        201,
+      );
+      const organizationOwner = await actorIn(organization.id, 'owner');
+      await insertWorkspaceMembership(fixtureClient(), {
+        workspaceId,
+        organizationId: organization.id,
+        userId: organizationOwner.userId,
+        organizationMembershipId: organizationOwner.episodeId ?? '',
+        role,
+        status,
+        deactivatedAt: status === 'DEACTIVATED' ? PAST : null,
+      });
 
-    expect((await list(organizationOwner.token, workspaceId)).status).toBe(200);
-    expectInvitation(await cancel(organizationOwner.token, workspaceId, invitation.id), 200);
-  });
+      expectInvitation(await issue(organizationOwner.token, workspaceId, fakeEmail()), 201);
+      expect((await list(organizationOwner.token, workspaceId)).status).toBe(200);
+      expectInvitation(await cancel(organizationOwner.token, workspaceId, invitation.id), 200);
+      expectInvitation(await resend(organizationOwner.token, workspaceId, second.id), 201);
+    },
+  );
 
   it.each(Object.keys(ROUTES))(
     '%s answers 404 for an unknown workspace and for a workspace of another organization',
@@ -776,6 +797,226 @@ describe('locks', () => {
 
     expectInvitation(await issue(owner.token, workspaceId, fakeEmail(), 'MEMBER'), 201);
   });
+});
+
+describe('the order of the issue checks', () => {
+  it('answers a repeat with 403 once the recipient was removed, not with the pending invitation', async () => {
+    const { organization, workspaceId, workspaceOwner } = await ownedWorkspace();
+    const recipient = await actorIn(organization.id, 'member');
+    expectInvitation(await issue(workspaceOwner.token, workspaceId, recipient.email), 201);
+    await fixtureClient().query(
+      "UPDATE organization_memberships SET status = 'ENDED', end_reason = 'REMOVED', ended_at = now() WHERE id = $1",
+      [recipient.episodeId],
+    );
+
+    expectError(
+      await issue(workspaceOwner.token, workspaceId, recipient.email),
+      'READMISSION_NOT_ALLOWED',
+      403,
+    );
+  });
+
+  it('answers a repeat with 409 once the recipient holds the role, not with the pending invitation', async () => {
+    const { organization, workspaceId, workspaceOwner } = await ownedWorkspace();
+    const recipient = await actorIn(organization.id, 'member');
+    const invitation = expectInvitation(
+      await issue(workspaceOwner.token, workspaceId, recipient.email),
+      201,
+    );
+    await insertWorkspaceMembership(fixtureClient(), {
+      workspaceId,
+      organizationId: organization.id,
+      userId: recipient.userId,
+      organizationMembershipId: recipient.episodeId ?? '',
+      role: 'MEMBER',
+    });
+
+    expectError(
+      await issue(workspaceOwner.token, workspaceId, recipient.email),
+      'ALREADY_HAS_ROLE',
+      409,
+    );
+    expect((await pendingOf(organization.id)).map(({ id }) => id)).toEqual([invitation.id]);
+  });
+
+  it('checks authority before the pending workspace: a workspace MEMBER of a pending workspace gets 403', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const workspaceId = await workspaceIn(organization.id, owner.userId, 'PENDING_ACTIVATION');
+    const member = await workspaceActorIn(workspaceId, organization.id, 'workspace member');
+
+    expectError(await issue(member.token, workspaceId, fakeEmail(), 'MEMBER'), 'FORBIDDEN', 403);
+  });
+
+  it('checks the pending workspace before the role: a MEMBER invitation to a holder of the role gets 409 WORKSPACE_NOT_ACTIVE', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const workspaceId = await workspaceIn(organization.id, owner.userId, 'PENDING_ACTIVATION');
+    const holder = await workspaceActorIn(workspaceId, organization.id, 'workspace member');
+
+    expectError(
+      await issue(owner.token, workspaceId, holder.email, 'MEMBER'),
+      'WORKSPACE_NOT_ACTIVE',
+      409,
+    );
+  });
+
+  it.each<[string, 'MEMBER' | 'OWNER']>([
+    ['an active workspace MEMBER, invited as MEMBER', 'MEMBER'],
+    ['an active workspace OWNER, invited as OWNER', 'OWNER'],
+  ])(
+    'refuses %s with 409 also while their organization episode is DEACTIVATED',
+    async (_case, role) => {
+      const { organization, workspaceId, owner } = await ownedWorkspace();
+      const holder = await workspaceActorIn(
+        workspaceId,
+        organization.id,
+        role === 'OWNER' ? 'deactivated in organization' : 'workspace member',
+      );
+      if (role === 'MEMBER') {
+        await fixtureClient().query(
+          "UPDATE organization_memberships SET status = 'DEACTIVATED', deactivated_at = now() WHERE id = $1",
+          [holder.episodeId],
+        );
+      }
+      const before = await organizationSnapshot(organization.id);
+
+      expectError(
+        await issue(owner.token, workspaceId, holder.email, role),
+        'ALREADY_HAS_ROLE',
+        409,
+      );
+      expect(await organizationSnapshot(organization.id)).toEqual(before);
+    },
+  );
+});
+
+describe('as at organization scope', () => {
+  it('creates a second invitation for the same address with another role', async () => {
+    const { organization, workspaceId, workspaceOwner, email, invitation } = await invited();
+
+    const owned = expectInvitation(
+      await issue(workspaceOwner.token, workspaceId, email, 'OWNER'),
+      201,
+    );
+
+    expect(owned.id).not.toBe(invitation.id);
+    expect((await pendingOf(organization.id)).map(({ role, status }) => [role, status])).toEqual([
+      ['MEMBER', 'PENDING'],
+      ['OWNER', 'PENDING'],
+    ]);
+    expect(await invitationJobsOf(organization.id)).toHaveLength(2);
+  });
+
+  it('answers a resend of the superseded invitation with 404', async () => {
+    const { workspaceId, workspaceOwner, invitation } = await invited();
+    expectInvitation(await resend(workspaceOwner.token, workspaceId, invitation.id), 201);
+
+    expectError(await resend(workspaceOwner.token, workspaceId, invitation.id), 'NOT_FOUND', 404);
+  });
+
+  it('two concurrent issues for one address and role: the second waits on the organization row, then answers 200 with the same invitation', async () => {
+    const { organization, workspaceId, workspaceOwner } = await ownedWorkspace();
+    const email = fakeEmail();
+    const barrier = useBarrier();
+    const firstHolds = barrier.checkpoint('first holds the workspace row', 'afterLock', {
+      label: 'invitation.create',
+      level: 'workspace',
+    });
+
+    const first = issue(workspaceOwner.token, workspaceId, email).then((response) => response);
+    await firstHolds.reached;
+    const second = issue(workspaceOwner.token, workspaceId, email).then((response) => response);
+    const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+    expect(wait.waitEventType).toBe('Lock');
+    expect(wait.blockingPids).toEqual([await idleInTransactionPid()]);
+    firstHolds.release();
+
+    const created = expectInvitation(await first, 201);
+    expect(expectInvitation(await second, 200)).toEqual(created);
+    expect(await pendingOf(organization.id)).toEqual([
+      expect.objectContaining({ id: created.id, status: 'PENDING' }),
+    ]);
+    expect(await invitationJobsOf(organization.id)).toHaveLength(1);
+  });
+
+  it.each<['cancel' | 'resend', 'cancel' | 'resend']>([
+    ['cancel', 'resend'],
+    ['resend', 'cancel'],
+  ])(
+    "%s raced with %s: the second waits, then answers 404, and the first one's state is committed",
+    async (firstName, secondName) => {
+      const { organization, workspaceId, workspaceOwner, invitation } = await invited();
+      const commands = { cancel, resend };
+      const barrier = useBarrier();
+      const firstHolds = barrier.checkpoint('first holds the workspace row', 'afterLock', {
+        label: `invitation.${firstName}`,
+        level: 'workspace',
+      });
+
+      const first = commands[firstName](workspaceOwner.token, workspaceId, invitation.id).then(
+        (response) => response,
+      );
+      await firstHolds.reached;
+      const second = commands[secondName](workspaceOwner.token, workspaceId, invitation.id).then(
+        (response) => response,
+      );
+      const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+      expect(wait.blockingPids).toEqual([await idleInTransactionPid()]);
+      firstHolds.release();
+
+      const won = expectInvitation(await first, firstName === 'cancel' ? 200 : 201);
+      expectError(await second, 'NOT_FOUND', 404);
+      const rows = await pendingOf(organization.id);
+      if (firstName === 'cancel') {
+        expect(rows).toEqual([expect.objectContaining({ id: invitation.id, status: 'CANCELLED' })]);
+        expect(await invitationJobsOf(organization.id)).toHaveLength(1);
+      } else {
+        expect(rows).toEqual([
+          expect.objectContaining({ id: invitation.id, status: 'SUPERSEDED' }),
+          expect.objectContaining({ id: won.id, status: 'PENDING' }),
+        ]);
+        expect(await invitationJobsOf(organization.id)).toHaveLength(2);
+      }
+    },
+  );
+
+  it.each(['issue', 'cancel', 'resend'] as const)(
+    "%s reads the Workspace Owner's authority under the organization lock: waits for a deactivation, then 403 and nothing written",
+    async (route) => {
+      const { organization, workspaceId, workspaceOwner, invitation } = await invited();
+      const commands = {
+        issue: () => issue(workspaceOwner.token, workspaceId, fakeEmail()),
+        cancel: () => cancel(workspaceOwner.token, workspaceId, invitation.id),
+        resend: () => resend(workspaceOwner.token, workspaceId, invitation.id),
+      };
+      const before = await organizationSnapshot(organization.id);
+      const holder = await openClient();
+      try {
+        await holder.query('BEGIN');
+        await holder.query('SELECT id FROM organizations WHERE id = $1 FOR UPDATE', [
+          organization.id,
+        ]);
+        await holder.query(
+          `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now(),
+                  updated_at = now()
+            WHERE id = $1`,
+          [workspaceOwner.workspaceEpisodeId],
+        );
+        const pending = commands[route]().then((response) => response);
+        const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+        expect(wait.waitEventType).toBe('Lock');
+        await holder.query('COMMIT');
+        expectError(await pending, 'FORBIDDEN', 403);
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await holder.end();
+      }
+      const after = await organizationSnapshot(organization.id);
+      // Only the deactivation committed by the holder differs.
+      const invitationRows = (rows: unknown[]) => rows[5];
+      expect(invitationRows(after)).toEqual(invitationRows(before));
+      expect(await invitationJobsOf(organization.id)).toHaveLength(1);
+    },
+  );
 });
 
 describe('rate limits', () => {

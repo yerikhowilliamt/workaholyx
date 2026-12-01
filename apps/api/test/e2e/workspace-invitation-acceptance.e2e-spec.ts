@@ -11,6 +11,7 @@ import { waitUntilBlocked } from '../support/barrier';
 import {
   insertBoard,
   insertCard,
+  insertInvitation,
   insertOrganizationMembership,
   insertWorkspaceMembership,
 } from '../support/fixtures';
@@ -25,6 +26,7 @@ import {
   expectInvitation,
   expectNoSecretLogged,
   fixtureClient,
+  giveDerivedToken,
   idleInTransactionPid,
   INFO,
   lockWaiterPid,
@@ -114,11 +116,12 @@ const PENDING: InvitationState = { status: 'PENDING', acceptedByUserId: null, cl
 interface WorkspaceRow {
   readonly status: string;
   readonly activatedAt: Date | null;
+  readonly updatedAt: Date;
 }
 
 async function workspaceRow(workspaceId: string): Promise<WorkspaceRow | undefined> {
   const [row] = await testDb().prisma.$queryRaw<WorkspaceRow[]>`
-    SELECT status::text AS status, activated_at AS "activatedAt"
+    SELECT status::text AS status, activated_at AS "activatedAt", updated_at AS "updatedAt"
       FROM workspaces WHERE id = ${workspaceId}::uuid`;
   return row;
 }
@@ -311,6 +314,57 @@ describe('acceptance by a member of the organization', () => {
   });
 });
 
+describe('the order of the acceptance checks', () => {
+  it('refuses an OWNER invitation to an active workspace MEMBER whose organization episode is DEACTIVATED, before any promotion', async () => {
+    const { owner, organization, workspaceId } = await workspaceSetup();
+    const member = await workspaceActorIn(workspaceId, organization.id, 'workspace member');
+    await fixtureClient().query(
+      "UPDATE organization_memberships SET status = 'DEACTIVATED', deactivated_at = now() WHERE id = $1",
+      [member.episodeId],
+    );
+    const invitation = expectInvitation(
+      await issue(owner.token, workspaceId, member.email, 'OWNER'),
+      201,
+    );
+    const token = await tokenOfInvitation(invitation.id);
+    const before = await organizationSnapshot(organization.id);
+
+    expectError(await accept(member.token, token), 'MEMBERSHIP_DEACTIVATED', 409);
+
+    expect(await organizationSnapshot(organization.id)).toEqual(before);
+    expect(await stateOf(invitation.id)).toEqual(PENDING);
+  });
+
+  it('checks the inviter before readmission: a dead inviter and a removed recipient make the invitation INVALIDATED and the answer 400', async () => {
+    const { organization, workspaceId, workspaceOwner } = await workspaceSetup();
+    const invitee = await actorIn(organization.id, 'member');
+    const invitation = expectInvitation(
+      await issue(workspaceOwner?.token ?? '', workspaceId, invitee.email),
+      201,
+    );
+    await fixtureClient().query(
+      "UPDATE organization_memberships SET status = 'ENDED', end_reason = 'REMOVED', ended_at = now() WHERE id = $1",
+      [invitee.episodeId],
+    );
+    await fixtureClient().query(
+      "UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now() WHERE id = $1",
+      [workspaceOwner?.workspaceEpisodeId],
+    );
+
+    expectError(
+      await accept(invitee.token, await tokenOfInvitation(invitation.id)),
+      'TOKEN_INVALID',
+      400,
+    );
+
+    expect(await stateOf(invitation.id)).toEqual({
+      status: 'INVALIDATED',
+      acceptedByUserId: null,
+      closed: true,
+    });
+  });
+});
+
 describe('promotion at workspace scope (D-20, V-01)', () => {
   it('promotes an active workspace MEMBER in place: episode, joinedAt and reviewerEligible kept, one PROMOTED_TO_OWNER event, nothing else changed', async () => {
     const { owner, organization, workspaceId, workspaceOwner } = await workspaceSetup();
@@ -386,61 +440,64 @@ describe('promotion at workspace scope (D-20, V-01)', () => {
 
   it.each<[string, 'MEMBER' | 'OWNER', 'ACTIVE' | 'DEACTIVATED', 'MEMBER' | 'OWNER', ErrorCode]>([
     [
-      'a DEACTIVATED workspace MEMBER, invited as OWNER',
+      'a DEACTIVATED workspace MEMBER, invited as OWNER: 409 MEMBERSHIP_DEACTIVATED',
       'MEMBER',
       'DEACTIVATED',
       'OWNER',
       'MEMBERSHIP_DEACTIVATED',
     ],
     [
-      'a DEACTIVATED workspace OWNER, invited as OWNER',
+      'a DEACTIVATED workspace OWNER, invited as OWNER: 409 MEMBERSHIP_DEACTIVATED',
       'OWNER',
       'DEACTIVATED',
       'OWNER',
       'MEMBERSHIP_DEACTIVATED',
     ],
     [
-      'an active workspace MEMBER, invited as MEMBER',
+      'an active workspace MEMBER, invited as MEMBER: 409 ALREADY_HAS_ROLE',
       'MEMBER',
       'ACTIVE',
       'MEMBER',
       'ALREADY_HAS_ROLE',
     ],
-    ['an active workspace OWNER, invited as OWNER', 'OWNER', 'ACTIVE', 'OWNER', 'ALREADY_HAS_ROLE'],
     [
-      'an active workspace OWNER, invited as MEMBER',
+      'an active workspace OWNER, invited as OWNER: 409 ALREADY_HAS_ROLE',
+      'OWNER',
+      'ACTIVE',
+      'OWNER',
+      'ALREADY_HAS_ROLE',
+    ],
+    [
+      'an active workspace OWNER, invited as MEMBER: 409 ALREADY_HAS_ROLE',
       'OWNER',
       'ACTIVE',
       'MEMBER',
       'ALREADY_HAS_ROLE',
     ],
-  ])(
-    'answers %s with 409 %s and changes nothing',
-    async (_case, heldRole, heldStatus, invitedRole, code) => {
-      const { organization, workspaceId, owner } = await workspaceSetup();
-      const invitee = await actorIn(organization.id, 'member');
-      // Issued while the recipient holds no workspace episode, so the issue checks pass.
-      const invitation = expectInvitation(
-        await issue(owner.token, workspaceId, invitee.email, invitedRole),
-        201,
-      );
-      await insertWorkspaceMembership(fixtureClient(), {
-        workspaceId,
-        organizationId: organization.id,
-        userId: invitee.userId,
-        organizationMembershipId: invitee.episodeId ?? '',
-        role: heldRole,
-        status: heldStatus,
-        deactivatedAt: heldStatus === 'DEACTIVATED' ? PAST : null,
-      });
-      const before = await organizationSnapshot(organization.id);
+  ])('answers %s, and changes nothing', async (_case, heldRole, heldStatus, invitedRole, code) => {
+    const { organization, workspaceId, owner } = await workspaceSetup();
+    const invitee = await actorIn(organization.id, 'member');
+    // Issued while the recipient holds no workspace episode, so the issue checks pass.
+    const invitation = expectInvitation(
+      await issue(owner.token, workspaceId, invitee.email, invitedRole),
+      201,
+    );
+    await insertWorkspaceMembership(fixtureClient(), {
+      workspaceId,
+      organizationId: organization.id,
+      userId: invitee.userId,
+      organizationMembershipId: invitee.episodeId ?? '',
+      role: heldRole,
+      status: heldStatus,
+      deactivatedAt: heldStatus === 'DEACTIVATED' ? PAST : null,
+    });
+    const before = await organizationSnapshot(organization.id);
 
-      expectError(await accept(invitee.token, await tokenOfInvitation(invitation.id)), code, 409);
+    expectError(await accept(invitee.token, await tokenOfInvitation(invitation.id)), code, 409);
 
-      expect(await organizationSnapshot(organization.id)).toEqual(before);
-      expect(await stateOf(invitation.id)).toEqual(PENDING);
-    },
-  );
+    expect(await organizationSnapshot(organization.id)).toEqual(before);
+    expect(await stateOf(invitation.id)).toEqual(PENDING);
+  });
 });
 
 describe('activation of a pending workspace (FR-06, AC-04)', () => {
@@ -454,10 +511,8 @@ describe('activation of a pending workspace (FR-06, AC-04)', () => {
         expectInvitation(await issue(owner.token, workspaceId, invitee.email, 'OWNER'), 201),
       );
     }
-    expect(await workspaceRow(workspaceId)).toEqual({
-      status: 'PENDING_ACTIVATION',
-      activatedAt: null,
-    });
+    const pending = await workspaceRow(workspaceId);
+    expect(pending).toMatchObject({ status: 'PENDING_ACTIVATION', activatedAt: null });
 
     expectAcceptance(await accept(first.token, await tokenOfInvitation(invitations[0]?.id ?? '')));
 
@@ -466,6 +521,8 @@ describe('activation of a pending workspace (FR-06, AC-04)', () => {
     expect(activated?.status).toBe('ACTIVE');
     // now() is the transaction's start: equal times mean one transaction.
     expect(activated?.activatedAt).toEqual(await joinedAtOf(episode?.id ?? ''));
+    expect(activated?.updatedAt).toEqual(activated?.activatedAt);
+    expect(activated?.updatedAt).not.toEqual(pending?.updatedAt);
 
     expectAcceptance(await accept(second.token, await tokenOfInvitation(invitations[1]?.id ?? '')));
 
@@ -498,7 +555,48 @@ describe('activation of a pending workspace (FR-06, AC-04)', () => {
       409,
     );
 
-    expect(await workspaceRow(workspaceId)).toEqual({
+    expect(await workspaceRow(workspaceId)).toMatchObject({
+      status: 'PENDING_ACTIVATION',
+      activatedAt: null,
+    });
+  });
+});
+
+describe('activation branches that only fixtures reach before B4', () => {
+  it('a promotion by an OWNER invitation activates a pending workspace', async () => {
+    const { owner, organization, workspaceId } = await workspaceSetup('PENDING_ACTIVATION');
+    const member = await workspaceActorIn(workspaceId, organization.id, 'workspace member');
+    const invitation = expectInvitation(
+      await issue(owner.token, workspaceId, member.email, 'OWNER'),
+      201,
+    );
+
+    expect(
+      expectAcceptance(await accept(member.token, await tokenOfInvitation(invitation.id))),
+    ).toMatchObject({ workspaceId, role: 'OWNER', outcome: 'PROMOTED' });
+
+    const activated = await workspaceRow(workspaceId);
+    expect(activated?.status).toBe('ACTIVE');
+    expect(activated?.activatedAt).not.toBeNull();
+  });
+
+  it('a MEMBER acceptance leaves a pending workspace pending', async () => {
+    const { owner, organization, workspaceId } = await workspaceSetup('PENDING_ACTIVATION');
+    const invitee = await verifiedAccount();
+    // A fixture: issue refuses MEMBER invitations into a pending workspace.
+    const invitationId = await insertInvitation(fixtureClient(), {
+      organizationId: organization.id,
+      workspaceId,
+      email: invitee.email,
+      role: 'MEMBER',
+      inviterUserId: owner.userId,
+    });
+
+    expect(
+      expectAcceptance(await accept(invitee.token, await giveDerivedToken(invitationId))),
+    ).toMatchObject({ workspaceId, role: 'MEMBER', outcome: 'JOINED' });
+
+    expect(await workspaceRow(workspaceId)).toMatchObject({
       status: 'PENDING_ACTIVATION',
       activatedAt: null,
     });

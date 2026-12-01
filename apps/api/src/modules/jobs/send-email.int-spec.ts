@@ -5,7 +5,9 @@
 // database time, and a timeout is a value the test sets.
 import { connect, createServer, type AddressInfo, type Socket } from 'node:net';
 import { PrismaPg } from '@prisma/adapter-pg';
+import { Client } from 'pg';
 import { connectTestDatabase, type TestDatabase } from '../../../test/integration/database';
+import { insertWorkspace } from '../../../test/support/fixtures';
 import { mailpitSmtpUrl, messagesTo, oldestFirst } from '../../../test/support/mailpit';
 import { parseEnvironment } from '../../common/config/config.module';
 import { CONFIGURED_VALUES } from '../../common/config/configured-values';
@@ -1084,9 +1086,10 @@ interface InvitationJob {
 }
 
 /**
- * An organization and one pending invitation with its job, committed in one transaction, written
- * as the invitation route writes them: the verifier of the token derived from the row ID. With
- * `workspaceName`, a workspace of that name and a workspace invitation.
+ * An organization and one pending invitation with its job, the invitation and the job committed
+ * in one transaction as the invitation route writes them: the verifier of the token derived from
+ * the row ID. With `workspaceName`, a workspace of that name (the phase's `insertWorkspace`
+ * fixture, committed before) and a workspace invitation.
  */
 async function addInvitationJob(
   options: {
@@ -1104,18 +1107,24 @@ async function addInvitationJob(
   const address = `invitee-${invitationId}@example.test`;
   const token = deriveEmailedToken(keys, keys.currentVersion, 'INVITATION', invitationId);
   const workspaceName = options.workspaceName ?? null;
-  const workspaceId = workspaceName === null ? null : uuidv7();
-  const jobId = await inTransaction(async (tx) => {
-    await tx.$executeRaw`
-      INSERT INTO organizations (id, name, created_by_user_id, updated_at)
-      VALUES (${organizationId}::uuid, ${organizationName}, ${ownerId}::uuid, now())`;
-    if (workspaceId !== null) {
-      await tx.$executeRaw`
-        INSERT INTO workspaces (id, organization_id, name, status, review_required, timezone,
-                                created_by_user_id, updated_at)
-        VALUES (${workspaceId}::uuid, ${organizationId}::uuid, ${workspaceName},
-                'PENDING_ACTIVATION', true, 'UTC', ${ownerId}::uuid, now())`;
+  await prisma.$executeRaw`
+    INSERT INTO organizations (id, name, created_by_user_id, updated_at)
+    VALUES (${organizationId}::uuid, ${organizationName}, ${ownerId}::uuid, now())`;
+  let workspaceId: string | null = null;
+  if (workspaceName !== null) {
+    const client = new Client({ connectionString: db.url });
+    await client.connect();
+    try {
+      workspaceId = await insertWorkspace(client, {
+        organizationId,
+        createdByUserId: ownerId,
+        name: workspaceName,
+      });
+    } finally {
+      await client.end();
     }
+  }
+  const jobId = await inTransaction(async (tx) => {
     await tx.$executeRaw`
       INSERT INTO invitations (id, organization_id, workspace_id, email, role, inviter_user_id,
                                token_verifier, token_key_version, status, expires_at)

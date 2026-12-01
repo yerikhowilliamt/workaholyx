@@ -174,14 +174,17 @@ export async function workspaceIn(
 
 /**
  * The caller states of the workspace authorization tests: no current organization episode; an
- * organization member without a workspace episode; a workspace episode DEACTIVATED in the
- * workspace or in the organization; an effective workspace member; an effective Workspace Owner;
- * an active Organization Owner without a workspace episode; the Workspace Owner of another
- * workspace of the organization only.
+ * organization member without a workspace episode; a DEACTIVATED organization episode without a
+ * workspace episode; an organization member whose workspace episode ENDED; a workspace episode
+ * DEACTIVATED in the workspace or in the organization; an effective workspace member; an
+ * effective Workspace Owner; an active Organization Owner without a workspace episode; the
+ * Workspace Owner of another workspace of the organization only.
  */
 export type WorkspaceActorState =
   | 'none'
   | 'organization member'
+  | 'deactivated organization member'
+  | 'ended in workspace'
   | 'deactivated in workspace'
   | 'deactivated in organization'
   | 'workspace member'
@@ -191,6 +194,8 @@ export type WorkspaceActorState =
 export const WORKSPACE_ACTOR_STATES: readonly WorkspaceActorState[] = [
   'none',
   'organization member',
+  'deactivated organization member',
+  'ended in workspace',
   'deactivated in workspace',
   'deactivated in organization',
   'workspace member',
@@ -219,14 +224,18 @@ export async function workspaceActorIn(
     return { ...(await actorIn(organizationId, 'owner')), workspaceEpisodeId: null };
   }
   const created = await verifiedAccount();
+  const deactivatedInOrganization =
+    state === 'deactivated in organization' || state === 'deactivated organization member';
   const episodeId = await insertOrganizationMembership(fixtureClient(), {
     organizationId,
     userId: created.userId,
     role: 'MEMBER',
-    status: state === 'deactivated in organization' ? 'DEACTIVATED' : 'ACTIVE',
-    deactivatedAt: state === 'deactivated in organization' ? PAST : null,
+    status: deactivatedInOrganization ? 'DEACTIVATED' : 'ACTIVE',
+    deactivatedAt: deactivatedInOrganization ? PAST : null,
   });
-  if (state === 'organization member') return { ...created, episodeId, workspaceEpisodeId: null };
+  if (state === 'organization member' || state === 'deactivated organization member') {
+    return { ...created, episodeId, workspaceEpisodeId: null };
+  }
   const workspaceEpisodeId = await insertWorkspaceMembership(fixtureClient(), {
     workspaceId:
       state === 'other workspace owner'
@@ -236,13 +245,23 @@ export async function workspaceActorIn(
     userId: created.userId,
     organizationMembershipId: episodeId,
     role: state === 'workspace member' ? 'MEMBER' : 'OWNER',
-    status: state === 'deactivated in workspace' ? 'DEACTIVATED' : 'ACTIVE',
+    status:
+      state === 'deactivated in workspace'
+        ? 'DEACTIVATED'
+        : state === 'ended in workspace'
+          ? 'ENDED'
+          : 'ACTIVE',
     deactivatedAt: state === 'deactivated in workspace' ? PAST : null,
+    endReason: state === 'ended in workspace' ? 'REMOVED' : null,
+    endedAt: state === 'ended in workspace' ? PAST : null,
   });
   return {
     ...created,
     episodeId,
-    workspaceEpisodeId: state === 'other workspace owner' ? null : workspaceEpisodeId,
+    workspaceEpisodeId:
+      state === 'other workspace owner' || state === 'ended in workspace'
+        ? null
+        : workspaceEpisodeId,
   };
 }
 
