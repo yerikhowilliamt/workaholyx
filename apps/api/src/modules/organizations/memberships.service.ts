@@ -415,19 +415,22 @@ export class MembershipsService {
 
 /**
  * Locks the workspace's organization row, then the workspace row, FOR UPDATE (System Design
- * §4.8.3); 404 NOT_FOUND for an unknown workspace. The workspace is read without a lock first,
- * only to learn its organization, which never changes.
+ * §4.8.3), and returns the workspace as read under those locks; 404 NOT_FOUND for an unknown
+ * workspace. The first read takes no lock and only learns the organization, which never changes:
+ * a pending workspace may be activated before the locks are taken.
  */
 async function lockWorkspace(
   { tx, lockRows }: TransactionContext,
   workspaceId: string,
   target: LogTarget,
 ): Promise<WorkspaceRef> {
-  const workspace = await findWorkspace(tx, workspaceId);
-  if (workspace === null) throw new ApiException('NOT_FOUND');
-  target.organizationId = workspace.organizationId;
-  await lockRows('organization', 'organizations', [workspace.organizationId], 'UPDATE');
-  await lockRows('workspace', 'workspaces', [workspace.id], 'UPDATE');
+  const found = await findWorkspace(tx, workspaceId);
+  if (found === null) throw new ApiException('NOT_FOUND');
+  target.organizationId = found.organizationId;
+  await lockRows('organization', 'organizations', [found.organizationId], 'UPDATE');
+  await lockRows('workspace', 'workspaces', [found.id], 'UPDATE');
+  const workspace = await findWorkspace(tx, found.id);
+  if (workspace === null) throw new Error('The workspace disappeared under its lock.');
   return workspace;
 }
 

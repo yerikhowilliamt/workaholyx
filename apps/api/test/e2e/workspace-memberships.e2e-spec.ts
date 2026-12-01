@@ -38,6 +38,7 @@ import {
   lockWaiterPid,
   logged,
   logMark,
+  openClient,
   organizationSnapshot,
   ownedOrganization,
   setupGovernanceApp,
@@ -284,8 +285,10 @@ describe('the authorization matrix', () => {
       }
       const before = await organizationSnapshot(organization.id);
 
-      // A DEACTIVATED Workspace Owner is refused for its status already; the Organization Owner
-      // passes the authority check, so only the own-episode rule refuses it.
+      // Both answers are 403 for every command. For reactivate both own episodes are DEACTIVATED, so
+      // the Workspace Owner is refused for its status as well; that the Organization Owner's
+      // authority survives such an episode is proven in "an active Organization Owner whose own
+      // workspace episode is DEACTIVATED".
       expectError(
         await administer(self.token, workspaceId, episodeOf(self), command),
         'FORBIDDEN',
@@ -1028,6 +1031,244 @@ describe('validation, session and verification', () => {
     expectPage(await as(owner.token).get(membersPath(workspaceId)));
 
     expect(await organizationSnapshot(organization.id)).toEqual(before);
+  });
+});
+
+describe('an active Organization Owner whose own workspace episode is DEACTIVATED', () => {
+  it.each(['MEMBER', 'OWNER'] as const)(
+    'with a %s episode reads the list and administers other members, and cannot leave',
+    async (role) => {
+      const { organization, workspaceId } = await ownedWorkspace();
+      const organizationOwner = await actorIn(organization.id, 'owner');
+      const ownEpisode = await joinWorkspace(workspaceId, organization.id, organizationOwner, role);
+      await fixtureClient().query(
+        `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now(),
+                updated_at = now() WHERE id = $1`,
+        [ownEpisode],
+      );
+      const member = await workspaceActorIn(workspaceId, organization.id, 'workspace member');
+
+      expect(
+        expectPage(await as(organizationOwner.token).get(membersPath(workspaceId))).items.map(
+          (item) => item.id,
+        ),
+      ).toContain(ownEpisode);
+      for (const command of ['deactivate', 'reactivate', 'remove'] as const) {
+        expect(
+          expectWorkspaceMember(
+            await administer(organizationOwner.token, workspaceId, episodeOf(member), command),
+          ),
+        ).toMatchObject({ status: RESULT_STATUS[command] });
+      }
+      expectError(await leave(organizationOwner.token, workspaceId), 'FORBIDDEN', 403);
+      expect(await workspaceEpisode(ownEpisode)).toMatchObject({ status: 'DEACTIVATED' });
+    },
+  );
+});
+
+describe('authority and the target are read under the locks', () => {
+  /**
+   * Holds the organization row in a raw transaction, sends `request`, shows it waiting on that
+   * row, runs `change` in the holding transaction and commits it: the command then reads the
+   * changed rows.
+   */
+  async function whileWaiting(
+    organizationId: string,
+    request: () => Promise<Response>,
+    change: (holder: Awaited<ReturnType<typeof openClient>>) => Promise<unknown>,
+  ): Promise<Response> {
+    const holder = await openClient();
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT id FROM organizations WHERE id = $1 FOR UPDATE', [organizationId]);
+      const pending = request().then((response) => response);
+      const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+      expect(wait.blockingPids).toEqual([await idleInTransactionPid()]);
+      await change(holder);
+      await holder.query('COMMIT');
+      return await pending;
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      await holder.end();
+    }
+  }
+
+  const deactivateEpisode = (id: string) => (holder: Awaited<ReturnType<typeof openClient>>) =>
+    holder.query(
+      `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now(),
+              updated_at = now() WHERE id = $1`,
+      [id],
+    );
+
+  it('a Workspace Owner deactivated while the command waits answers 403 and changes nothing', async () => {
+    const { organization, workspaceId, workspaceOwner } = await ownedWorkspace();
+    await workspaceActorIn(workspaceId, organization.id, 'workspace owner');
+    const member = await workspaceActorIn(workspaceId, organization.id, 'workspace member');
+
+    const response = await whileWaiting(
+      organization.id,
+      () => administer(workspaceOwner.token, workspaceId, episodeOf(member), 'deactivate'),
+      deactivateEpisode(episodeOf(workspaceOwner)),
+    );
+
+    expectError(response, 'FORBIDDEN', 403);
+    expect(await workspaceEpisode(episodeOf(member))).toMatchObject({ status: 'ACTIVE' });
+    expect(await workspaceEventsOf(episodeOf(member))).toEqual([]);
+  });
+
+  it('a target deactivated while the command waits answers 409 MEMBERSHIP_STATE_CONFLICT with no event', async () => {
+    const { owner, organization, workspaceId } = await ownedWorkspace();
+    const member = await workspaceActorIn(workspaceId, organization.id, 'workspace member');
+
+    const response = await whileWaiting(
+      organization.id,
+      () => administer(owner.token, workspaceId, episodeOf(member), 'deactivate'),
+      deactivateEpisode(episodeOf(member)),
+    );
+
+    expectError(response, 'MEMBERSHIP_STATE_CONFLICT', 409);
+    expect(await workspaceEventsOf(episodeOf(member))).toEqual([]);
+  });
+});
+
+describe('the order of the checks', () => {
+  it("the actor's own episode answers 403 before the state check and the last-owner rule", async () => {
+    // The only effective owner: deactivate and remove would be LAST_OWNER, reactivate a conflict.
+    const { organization, workspaceId, workspaceOwner } = await ownedWorkspace();
+    const before = await organizationSnapshot(organization.id);
+
+    for (const command of COMMANDS) {
+      expectError(
+        await administer(workspaceOwner.token, workspaceId, episodeOf(workspaceOwner), command),
+        'FORBIDDEN',
+        403,
+      );
+    }
+
+    expect(await organizationSnapshot(organization.id)).toEqual(before);
+  });
+
+  it("the actor's authority answers before the target: a workspace member on an unknown episode gets 403", async () => {
+    const { organization, workspaceId } = await ownedWorkspace();
+    const member = await workspaceActorIn(workspaceId, organization.id, 'workspace member');
+
+    for (const command of COMMANDS) {
+      expectError(await administer(member.token, workspaceId, uuidv7(), command), 'FORBIDDEN', 403);
+    }
+  });
+});
+
+describe('the last-owner boundaries', () => {
+  it('the only effective owner who is also an Organization Owner cannot leave', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const workspaceId = await workspaceIn(organization.id, owner.userId);
+    const ownEpisode = await joinWorkspace(
+      workspaceId,
+      organization.id,
+      { userId: owner.userId, episodeId: organization.membership.id },
+      'OWNER',
+    );
+    const before = await organizationSnapshot(organization.id);
+
+    expectError(await leave(owner.token, workspaceId), 'LAST_OWNER', 409);
+
+    expect(await organizationSnapshot(organization.id)).toEqual(before);
+    expect(await effectiveOwners(workspaceId)).toEqual([ownEpisode]);
+  });
+
+  it('an OWNER episode that is not effective is not protected: the only one is removed', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const workspaceId = await workspaceIn(organization.id, owner.userId);
+    const ineffective = await workspaceActorIn(
+      workspaceId,
+      organization.id,
+      'deactivated in organization',
+    );
+
+    expect(
+      expectWorkspaceMember(
+        await administer(owner.token, workspaceId, episodeOf(ineffective), 'remove'),
+      ),
+    ).toMatchObject({ status: 'ENDED', role: 'OWNER', organizationStatus: 'DEACTIVATED' });
+  });
+});
+
+describe('details of the record', () => {
+  it('remove and leave advance updated_at', async () => {
+    const { owner, organization, workspaceId } = await ownedWorkspace();
+    const removed = await workspaceActorIn(workspaceId, organization.id, 'workspace member');
+    const leaving = await workspaceActorIn(workspaceId, organization.id, 'workspace member');
+    const past = new Date('2026-11-01T00:00:00.000Z');
+    await fixtureClient().query(
+      'UPDATE workspace_memberships SET updated_at = $2 WHERE id = ANY($1::uuid[])',
+      [[episodeOf(removed), episodeOf(leaving)], past],
+    );
+
+    expectWorkspaceMember(await administer(owner.token, workspaceId, episodeOf(removed), 'remove'));
+    expectDone(await leave(leaving.token, workspaceId), 204);
+
+    for (const actor of [removed, leaving]) {
+      const episode = await workspaceEpisode(episodeOf(actor));
+      expect(episode.status).toBe('ENDED');
+      expect(episode.updatedAt.getTime()).toBeGreaterThan(past.getTime());
+    }
+  });
+
+  it('the log line of an unknown workspace names no organization', async () => {
+    const { owner } = await ownedWorkspace();
+    const workspaceId = uuidv7();
+    const membershipId = uuidv7();
+    const mark = logMark();
+
+    for (const command of COMMANDS) {
+      expectError(
+        await administer(owner.token, workspaceId, membershipId, command),
+        'NOT_FOUND',
+        404,
+      );
+    }
+    expectError(await leave(owner.token, workspaceId), 'NOT_FOUND', 404);
+
+    for (const event of [
+      ...COMMANDS.map((command) => `membership.${command}`),
+      'membership.leave',
+    ]) {
+      const lines = logged(event, mark);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).not.toHaveProperty('organizationId');
+      expect(lines[0]).toMatchObject({
+        level: WARN,
+        outcome: 'NOT_FOUND',
+        userId: owner.userId,
+        workspaceId,
+      });
+    }
+  });
+
+  it('the list orders equal join times by ID, also across pages', async () => {
+    const { owner, organization, workspaceId, workspaceOwner } = await ownedWorkspace();
+    const tied = [
+      episodeOf(await workspaceActorIn(workspaceId, organization.id, 'workspace member')),
+      episodeOf(await workspaceActorIn(workspaceId, organization.id, 'workspace member')),
+    ].sort();
+    await fixtureClient().query(
+      'UPDATE workspace_memberships SET joined_at = $2 WHERE id = ANY($1::uuid[])',
+      [tied, new Date('2030-01-01T00:00:00.000Z')],
+    );
+    const path = membersPath(workspaceId);
+
+    expect(expectPage(await as(owner.token).get(path)).items.map((item) => item.id)).toEqual([
+      workspaceOwner.workspaceEpisodeId,
+      ...tied,
+    ]);
+    const first = expectPage(await as(owner.token).get(path).query({ limit: '2' }));
+    expect(first.nextCursor).toBe(tied[0]);
+    const last = expectPage(
+      await as(owner.token)
+        .get(path)
+        .query({ limit: '2', cursor: first.nextCursor ?? '' }),
+    );
+    expect(last.items.map((item) => item.id)).toEqual([tied[1]]);
   });
 });
 
