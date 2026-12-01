@@ -913,6 +913,29 @@ describe('GET /me/invitations', () => {
     }
   });
 
+  it('lists an invitation of the inviting organization to an active OWNER of that organization', async () => {
+    const { owner, organization, invitee, token } = await invited('OWNER');
+    // Issued before the promotion: issue refuses an address that already holds the role.
+    const memberInvitation = expectInvitation(
+      await issue(owner.token, organization.id, invitee.email, 'MEMBER'),
+      201,
+    );
+    expectAcceptance(await accept(invitee.token, token));
+    expect(await episodesOf(organization.id, invitee.userId)).toEqual([
+      expect.objectContaining({ role: 'OWNER', status: 'ACTIVE' }),
+    ]);
+
+    const page = pageOfMine.parse((await as(invitee.token).get('/me/invitations')).body);
+
+    expect(page.data).toEqual([
+      expect.objectContaining({
+        id: memberInvitation.id,
+        organization: { id: organization.id, name: organization.name },
+        role: 'MEMBER',
+      }),
+    ]);
+  });
+
   it('orders invitations created at the same time by their ID, page after page', async () => {
     const invitee = await verifiedAccount();
     const organizationIds: string[] = [];
