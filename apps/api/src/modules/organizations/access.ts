@@ -88,18 +88,22 @@ export async function isActiveOrganizationOwner(
  * and its organization episode are both ACTIVE; an Organization Owner without an OWNER episode in
  * the workspace does not count for it (FR-08: the rule binds Organization Owners too), and
  * neither do pending invitations or DEACTIVATED owners. A PENDING_ACTIVATION workspace has no
- * owner to keep (FR-06). Call it under the organization row and the affected workspace rows
- * FOR UPDATE, before any write, so the command is rejected as a whole.
+ * owner to keep (FR-06). With `workspaceId`, only the user's workspace episode in that workspace
+ * is leaving ACTIVE: that workspace alone is checked, and the organization is not. Call it under
+ * the organization row and the affected workspace rows FOR UPDATE, before any write, so the
+ * command is rejected as a whole.
  */
 export async function refuseLastOwner(
   db: PolicyDb,
   organizationId: string,
   userId: string,
+  workspaceId: string | null = null,
 ): Promise<void> {
   const orphaned = await db.$queryRaw<{ scope: string }[]>`
     SELECT 'organization' AS scope
       FROM organization_memberships m
-     WHERE m.organization_id = ${organizationId}::uuid AND m.user_id = ${userId}::uuid
+     WHERE ${workspaceId}::uuid IS NULL
+       AND m.organization_id = ${organizationId}::uuid AND m.user_id = ${userId}::uuid
        AND m.status = 'ACTIVE' AND m.role = 'OWNER'
        AND NOT EXISTS (
          SELECT 1 FROM organization_memberships o
@@ -111,6 +115,7 @@ export async function refuseLastOwner(
       JOIN organization_memberships om ON om.id = w.organization_membership_id
       JOIN workspaces s ON s.id = w.workspace_id
      WHERE w.organization_id = ${organizationId}::uuid AND w.user_id = ${userId}::uuid
+       AND (${workspaceId}::uuid IS NULL OR w.workspace_id = ${workspaceId}::uuid)
        AND w.status = 'ACTIVE' AND w.role = 'OWNER' AND om.status = 'ACTIVE'
        AND s.status = 'ACTIVE'
        AND NOT EXISTS (
@@ -197,10 +202,31 @@ export async function canAdministerWorkspace(
  * organization episode, or without a current workspace episode and no Organization Owner grant;
  * 403 FORBIDDEN for a DEACTIVATED episode at either level or a MEMBER role.
  */
-export async function requireWorkspaceAdministrator(
+export function requireWorkspaceAdministrator(
   db: PolicyDb,
   workspace: WorkspaceRef,
   userId: string,
+): Promise<void> {
+  return requireWorkspaceRole(db, workspace, userId, 'OWNER');
+}
+
+/**
+ * Whether the user may read the workspace (FR-10): an effective member of any role, or an active
+ * Organization Owner without joining it. The wrong-actor answers of requireWorkspaceAdministrator.
+ */
+export function requireWorkspaceMember(
+  db: PolicyDb,
+  workspace: WorkspaceRef,
+  userId: string,
+): Promise<void> {
+  return requireWorkspaceRole(db, workspace, userId, 'MEMBER');
+}
+
+async function requireWorkspaceRole(
+  db: PolicyDb,
+  workspace: WorkspaceRef,
+  userId: string,
+  least: Role,
 ): Promise<void> {
   const organizationEpisode = await currentOrganizationEpisode(
     db,
@@ -214,7 +240,7 @@ export async function requireWorkspaceAdministrator(
   if (episode.status !== 'ACTIVE' || episode.organizationStatus !== 'ACTIVE') {
     throw new ApiException('FORBIDDEN');
   }
-  if (episode.role !== 'OWNER') throw new ApiException('FORBIDDEN');
+  if (least === 'OWNER' && episode.role !== 'OWNER') throw new ApiException('FORBIDDEN');
 }
 
 /**

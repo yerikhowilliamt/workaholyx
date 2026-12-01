@@ -12,6 +12,8 @@
 import {
   type AdministeredMember,
   administeredMemberSchema,
+  type AdministeredWorkspaceMember,
+  administeredWorkspaceMemberSchema,
   type Invitation,
   type InvitationAcceptance,
   invitationAcceptanceSchema,
@@ -480,6 +482,16 @@ const memberEnvelope = successEnvelopeSchema(administeredMemberSchema);
 export function expectMember(response: Response): AdministeredMember {
   expect(response.status).toBe(200);
   const body = memberEnvelope.parse(response.body);
+  expect(body).toMatchObject({ errors: null, code: 'OK', status: 200 });
+  return body.data;
+}
+
+const workspaceMemberEnvelope = successEnvelopeSchema(administeredWorkspaceMemberSchema);
+
+/** The member of a 200 workspace administration answer, checked against the contract. */
+export function expectWorkspaceMember(response: Response): AdministeredWorkspaceMember {
+  expect(response.status).toBe(200);
+  const body = workspaceMemberEnvelope.parse(response.body);
   expect(body).toMatchObject({ errors: null, code: 'OK', status: 200 });
   return body.data;
 }

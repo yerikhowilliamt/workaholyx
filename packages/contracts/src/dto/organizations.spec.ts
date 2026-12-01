@@ -2,6 +2,7 @@
 import {
   acceptInvitationRequestSchema,
   administeredMemberSchema,
+  administeredWorkspaceMemberSchema,
   createInvitationRequestSchema,
   createOrganizationRequestSchema,
   idParamSchema,
@@ -14,6 +15,7 @@ import {
   pageQuerySchema,
   TEXT_LIMITS,
   updateOrganizationRequestSchema,
+  workspaceMemberSchema,
 } from '../index.js';
 
 const GRINNING_FACE = '\u{1F600}'; // one code point, two UTF-16 code units
@@ -210,6 +212,64 @@ describe('administeredMemberSchema', () => {
     expect(administeredMemberSchema.safeParse({ ...administered, status: 'LEFT' }).success).toBe(
       false,
     );
+  });
+});
+
+describe('workspaceMemberSchema', () => {
+  const member = {
+    id: ID,
+    userId: ID,
+    name: 'Fake Member',
+    role: 'MEMBER',
+    status: 'ACTIVE',
+    organizationStatus: 'DEACTIVATED',
+    joinedAt: TIME,
+    deactivatedAt: null,
+  };
+
+  it('accepts a current episode with the status of its organization episode', () => {
+    expect(workspaceMemberSchema.parse(member)).toEqual(member);
+  });
+
+  it('refuses an email address, an ENDED status and a missing organization status', () => {
+    expect(
+      workspaceMemberSchema.safeParse({ ...member, email: 'fake.member@example.com' }).success,
+    ).toBe(false);
+    expect(workspaceMemberSchema.safeParse({ ...member, status: 'ENDED' }).success).toBe(false);
+    const withoutOrganizationStatus: Partial<typeof member> = { ...member };
+    delete withoutOrganizationStatus.organizationStatus;
+    expect(workspaceMemberSchema.safeParse(withoutOrganizationStatus).success).toBe(false);
+  });
+});
+
+describe('administeredWorkspaceMemberSchema', () => {
+  const administered = {
+    id: ID,
+    userId: ID,
+    name: 'Fake Member',
+    role: 'OWNER',
+    status: 'ENDED',
+    organizationStatus: 'ACTIVE',
+    joinedAt: TIME,
+    deactivatedAt: null,
+    endedAt: TIME,
+  };
+
+  it('accepts every membership status, ENDED included, with endedAt', () => {
+    for (const status of ['ACTIVE', 'DEACTIVATED', 'ENDED']) {
+      const member = { ...administered, status, endedAt: status === 'ENDED' ? TIME : null };
+      expect(administeredWorkspaceMemberSchema.parse(member)).toEqual(member);
+    }
+  });
+
+  it('requires endedAt, and the organization episode is never ENDED', () => {
+    const withoutEndedAt: Partial<typeof administered> = { ...administered };
+    delete withoutEndedAt.endedAt;
+    expect(administeredWorkspaceMemberSchema.safeParse(withoutEndedAt).success).toBe(false);
+    expect(
+      administeredWorkspaceMemberSchema.safeParse({ ...administered, organizationStatus: 'ENDED' })
+        .success,
+    ).toBe(false);
   });
 });
 

@@ -63,6 +63,33 @@ export const administeredMemberSchema = organizationMemberSchema.extend({
 });
 export type AdministeredMember = z.output<typeof administeredMemberSchema>;
 
+/**
+ * One current episode of a workspace's member list; `id` is the workspace episode's ID. Every
+ * effective member reads the list, so it carries no email address. `status` is the workspace
+ * episode's own; the role is effective only while `organizationStatus` is `ACTIVE` as well.
+ */
+export const workspaceMemberSchema = z.strictObject({
+  id: z.uuid(),
+  userId: z.uuid(),
+  name: z.string().min(1),
+  role: roleSchema,
+  status: currentMembershipStatusSchema,
+  organizationStatus: currentMembershipStatusSchema,
+  joinedAt: timestampSchema,
+  deactivatedAt: timestampSchema.nullable(),
+});
+export type WorkspaceMember = z.output<typeof workspaceMemberSchema>;
+
+/**
+ * The workspace member a command acted on (remove, deactivate, reactivate), in its new state. The
+ * organization episode stays current, since a workspace command never ends it.
+ */
+export const administeredWorkspaceMemberSchema = workspaceMemberSchema.extend({
+  status: membershipStatusSchema,
+  endedAt: timestampSchema.nullable(),
+});
+export type AdministeredWorkspaceMember = z.output<typeof administeredWorkspaceMemberSchema>;
+
 /** ERD InvitationStatus. */
 export const invitationStatusSchema = z.enum([
   'PENDING',

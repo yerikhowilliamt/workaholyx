@@ -97,7 +97,7 @@ function toMember(row: MemberRow): OrganizationMember {
 
 /** A paged list: its table, the table's alias in the list's query, and the time that orders it. */
 export interface CursorList {
-  readonly table: 'organization_memberships' | 'invitations';
+  readonly table: 'organization_memberships' | 'workspace_memberships' | 'invitations';
   readonly alias: 'm' | 'i';
   readonly time: 'joined_at' | 'created_at';
 }

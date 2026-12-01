@@ -5,7 +5,7 @@ import {
   WorkspaceInvitationsController,
 } from './invitations.controller';
 import { InvitationsService } from './invitations.service';
-import { MembershipsController } from './memberships.controller';
+import { MembershipsController, WorkspaceMembershipsController } from './memberships.controller';
 import { MembershipsService } from './memberships.service';
 import { OrganizationsController } from './organizations.controller';
 import { OrganizationsService } from './organizations.service';
@@ -18,6 +18,7 @@ import { OrganizationsService } from './organizations.service';
     WorkspaceInvitationsController,
     InvitationAcceptanceController,
     MembershipsController,
+    WorkspaceMembershipsController,
   ],
   providers: [OrganizationsService, InvitationsService, MembershipsService],
 })
