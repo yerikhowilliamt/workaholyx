@@ -2,6 +2,7 @@ import { parseEnvironment } from '../config/config.module';
 import {
   deriveCurrentEmailedToken,
   deriveEmailedToken,
+  isEmailedTokenFormat,
   tokenVerifier,
   type TokenKeyRing,
 } from './emailed-tokens';
@@ -113,5 +114,26 @@ describe('emailed tokens', () => {
     expect(() => deriveEmailedToken(keys, 1, 'EMAIL_VERIFICATION', 'not-a-uuid')).toThrow(
       new TypeError('Emailed token row ID is not a UUID.'),
     );
+  });
+
+  it('accepts every derived token as the token format and nothing of another shape', () => {
+    const keys = ring([[1, KEY_1]]);
+    for (const purpose of ['EMAIL_VERIFICATION', 'PASSWORD_RESET', 'INVITATION'] as const) {
+      expect(isEmailedTokenFormat(deriveEmailedToken(keys, 1, purpose, ROW_ID))).toBe(true);
+    }
+    const token = 'Xpfo8sUzoSTQqwdyNikgOQLAW4J4AfQfZ6zYgI2fB50';
+    expect(isEmailedTokenFormat(token)).toBe(true);
+    for (const other of [
+      token.slice(1),
+      `${token}A`,
+      `${token.slice(1)}=`,
+      `${token.slice(1)}+`,
+      `${token.slice(1)}/`,
+      ` ${token.slice(1)}`,
+      `${token}\n`,
+      '',
+    ]) {
+      expect(isEmailedTokenFormat(other)).toBe(false);
+    }
   });
 });

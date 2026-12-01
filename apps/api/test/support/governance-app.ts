@@ -8,13 +8,17 @@
 //   const member = await actorIn(organization.id, 'deactivated');
 //   expectError(await as(member.token).get(`/organizations/${organization.id}`), 'FORBIDDEN', 403);
 import {
+  type Invitation,
+  invitationSchema,
   type Organization,
   organizationSchema,
   successEnvelopeSchema,
 } from '@workaholyx/contracts';
 import { Client } from 'pg';
 import type { Response } from 'supertest';
+import { parseEnvironment } from '../../src/common/config/config.module';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
+import { deriveEmailedToken } from '../../src/common/tokens/emailed-tokens';
 import {
   type Account,
   api,
@@ -23,6 +27,7 @@ import {
   setupAccountsApp,
   testDb,
   verifiedAccount,
+  verifierOf,
 } from './accounts-app';
 import { insertOrganizationMembership } from './fixtures';
 
@@ -133,4 +138,74 @@ export async function actorIn(organizationId: string, state: ActorState): Promis
     deactivatedAt: state === 'deactivated' ? PAST : null,
   });
   return { ...created, episodeId };
+}
+
+const invitationEnvelope = successEnvelopeSchema(invitationSchema);
+
+/** The invitation of a successful response, after checking the envelope against the contract. */
+export function expectInvitation(response: Response, status: 200 | 201): Invitation {
+  expect(response.status).toBe(status);
+  const body = invitationEnvelope.parse(response.body);
+  expect(body).toMatchObject({ errors: null, code: 'OK', status });
+  return body.data;
+}
+
+/** An invitation row as committed, with its times compared in the database. */
+export interface InvitationRow {
+  readonly id: string;
+  readonly email: string;
+  readonly role: string;
+  readonly status: string;
+  readonly workspaceId: string | null;
+  readonly inviterUserId: string;
+  readonly replacesInvitationId: string | null;
+  readonly keyVersion: number;
+  /** Whether the stored verifier is the SHA-256 of the token derived from the row. */
+  readonly verifierMatches: boolean;
+  readonly expiresAt: Date;
+  /** `expires_at - created_at`, in seconds. */
+  readonly lifetimeSeconds: number;
+  readonly closed: boolean;
+}
+
+/** The invitations of an organization, oldest first. Each derived token is recorded as a secret. */
+export async function invitationsOf(organizationId: string): Promise<InvitationRow[]> {
+  const rows = await testDb().prisma.$queryRaw<
+    (Omit<InvitationRow, 'verifierMatches'> & {
+      verifier: Uint8Array;
+    })[]
+  >`
+    SELECT id, email::text AS email, role::text AS role, status::text AS status,
+           workspace_id AS "workspaceId", inviter_user_id AS "inviterUserId",
+           replaces_invitation_id AS "replacesInvitationId", token_key_version AS "keyVersion",
+           token_verifier AS verifier, expires_at AS "expiresAt",
+           extract(epoch FROM expires_at - created_at)::int AS "lifetimeSeconds",
+           closed_at IS NOT NULL AS closed
+      FROM invitations WHERE organization_id = ${organizationId}::uuid
+     ORDER BY created_at, id`;
+  return rows.map(({ verifier, ...row }) => ({
+    ...row,
+    verifierMatches: Buffer.from(verifier).equals(verifierOf(invitationToken(row))),
+  }));
+}
+
+/** The token derived from an invitation row with its key version, recorded as a secret. */
+export function invitationToken(row: { readonly id: string; readonly keyVersion: number }): string {
+  const keys = parseEnvironment(process.env).emailedTokenKeys;
+  return recordSecret(deriveEmailedToken(keys, row.keyVersion, 'INVITATION', row.id));
+}
+
+export interface InvitationJob {
+  readonly payload: unknown;
+  readonly idempotencyKey: string;
+  readonly maxAttempts: number;
+}
+
+/** The SEND_EMAIL jobs of an organization's invitations, in invitation order. */
+export async function invitationJobsOf(organizationId: string): Promise<InvitationJob[]> {
+  return testDb().prisma.$queryRaw<InvitationJob[]>`
+    SELECT j.payload, j.idempotency_key AS "idempotencyKey", j.max_attempts AS "maxAttempts"
+      FROM jobs j JOIN invitations i ON i.id = (j.payload ->> 'invitationId')::uuid
+     WHERE j.type = 'SEND_EMAIL' AND i.organization_id = ${organizationId}::uuid
+     ORDER BY i.created_at, i.id`;
 }

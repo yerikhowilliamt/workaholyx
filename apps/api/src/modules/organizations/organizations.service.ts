@@ -47,7 +47,7 @@ interface MemberRow {
   readonly deactivatedAt: Date | null;
 }
 
-type Page<T> = ReturnType<typeof cursorPage<T>>;
+export type Page<T> = ReturnType<typeof cursorPage<T>>;
 
 /**
  * The organizations in which `userId` has a current episode, with that episode, matching
@@ -95,30 +95,47 @@ function toMember(row: MemberRow): OrganizationMember {
   };
 }
 
+/** A paged list: its table, the table's alias in the list's query, and the time that orders it. */
+export interface CursorList {
+  readonly table: 'organization_memberships' | 'invitations';
+  readonly alias: 'm' | 'i';
+  readonly time: 'joined_at' | 'created_at';
+}
+
+const MEMBERSHIPS: CursorList = {
+  table: 'organization_memberships',
+  alias: 'm',
+  time: 'joined_at',
+};
+
 /**
- * The keyset condition of a page: rows after the cursor's episode. The cursor is an episode ID
- * and its position is read in the database, so the microseconds of `joined_at`, which a
- * JavaScript Date drops, still decide the order. A cursor outside `scope` is a 400.
+ * The keyset condition of a page: rows after the cursor's row, ordered by `list.time` then ID.
+ * The cursor is a row ID and its position is read in the database, so the microseconds of the
+ * time, which a JavaScript Date drops, still decide the order. A cursor outside `scope` (written
+ * with the list's alias) is a 400.
  */
-async function afterCursor(
+export async function afterCursor(
   db: PolicyDb,
+  list: CursorList,
   cursor: string | undefined,
   scope: Prisma.Sql,
 ): Promise<Prisma.Sql> {
   if (cursor === undefined) return Prisma.sql`TRUE`;
+  // Identifiers from the closed CursorList type, never from a request.
+  const [table, alias, time] = [list.table, list.alias, list.time].map((name) => Prisma.raw(name));
   const found = await db.$queryRaw<{ id: string }[]>`
-    SELECT id FROM organization_memberships m WHERE m.id = ${cursor}::uuid AND ${scope}`;
+    SELECT id FROM ${table} ${alias} WHERE ${alias}.id = ${cursor}::uuid AND ${scope}`;
   if (found.length === 0) {
     throw new RequestValidationException([
       { code: 'VALIDATION_ERROR', field: 'query.cursor', message: 'Unknown cursor' },
     ]);
   }
-  return Prisma.sql`(m.joined_at, m.id) > (
-    SELECT joined_at, id FROM organization_memberships WHERE id = ${cursor}::uuid)`;
+  return Prisma.sql`(${alias}.${time}, ${alias}.id) > (
+    SELECT ${time}, id FROM ${table} WHERE id = ${cursor}::uuid)`;
 }
 
 /** One row more than the limit is read; it only says whether another page exists. */
-function toPage<R, T>(
+export function toPage<R, T>(
   rows: R[],
   limit: number,
   cursorOf: (row: R) => string,
@@ -182,6 +199,7 @@ export class OrganizationsService {
   async listMine(userId: string, query: PageQuery): Promise<Page<Organization>> {
     const after = await afterCursor(
       this.prisma,
+      MEMBERSHIPS,
       query.cursor,
       Prisma.sql`m.user_id = ${userId}::uuid`,
     );
@@ -258,6 +276,7 @@ export class OrganizationsService {
     await requireOrganizationOwner(this.prisma, organizationId, userId);
     const after = await afterCursor(
       this.prisma,
+      MEMBERSHIPS,
       query.cursor,
       Prisma.sql`m.organization_id = ${organizationId}::uuid`,
     );

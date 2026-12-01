@@ -7,9 +7,9 @@ import type { PrismaClient } from '../../generated/prisma/client';
 import type { EmailedAuthTokenPurpose } from '../identity/auth-tokens';
 import { JOB_ERROR_CODE, type JobHandler, type JobResult } from './job-runner';
 
-// The SEND_EMAIL job for auth tokens (System Design 4.7, D-21): the payload holds the token
-// row's ID and nothing else. The worker reads the row, derives the token again with the row's
-// key version and sends a plain-text email over SMTP. A job can run more than once (a worker
+// The SEND_EMAIL job for auth tokens and invitations (System Design 4.7, D-21): the payload holds
+// the token row's or the invitation's ID and nothing else. The worker reads the row, derives the
+// token again with the row's key version and sends a plain-text email over SMTP. A job can run more than once (a worker
 // that dies after the server accepted the message and before the result is recorded), so the
 // same job always sends the same link with the same Message-ID; it never issues a token and
 // never moves an expiry. No token, link or address reaches a log line or the job row: the
@@ -17,9 +17,9 @@ import { JOB_ERROR_CODE, type JobHandler, type JobResult } from './job-runner';
 
 /** The handler's last_error codes. `retry` runs the job again; `dead` ends it at once. */
 export const SEND_EMAIL_CODE = Object.freeze({
-  /** dead: the payload is not exactly { authTokenId: <UUID> }. */
+  /** dead: the payload is not exactly { authTokenId: <UUID> } or exactly { invitationId: <UUID> }. */
   PAYLOAD_INVALID: 'EMAIL_PAYLOAD_INVALID',
-  /** dead: no such token row. */
+  /** dead: no such token row or invitation (an invitation row holds its own token). */
   TOKEN_NOT_FOUND: 'EMAIL_TOKEN_NOT_FOUND',
   /** dead: the token's purpose is never emailed (GOOGLE_LINK). */
   PURPOSE_NOT_EMAILED: 'EMAIL_PURPOSE_NOT_EMAILED',
@@ -144,15 +144,45 @@ const EMAILS: Readonly<Record<EmailedAuthTokenPurpose, EmailText>> = {
   },
 };
 
+/** `604800` is "7 days". */
+function daysText(seconds: number): string {
+  const days = Math.round(seconds / 86_400);
+  return `${String(days)} day${days === 1 ? '' : 's'}`;
+}
+
+// The organization's name is text an owner typed, sent to an address that owner chose. Line
+// breaks are folded into spaces so the name cannot add lines, such as a second link, to the body.
+// The subject carries no typed text.
+const INVITATION_SUBJECT = 'You are invited to join an organization on Workaholyx';
+const INVITATION_PATH = '/accept-invitation';
+
+function invitationBody(organizationName: string, role: string, link: string, lifetime: string) {
+  const name = organizationName.replace(/\s+/g, ' ');
+  return (
+    [
+      `You are invited to join the organization "${name}" on Workaholyx as ${role === 'OWNER' ? 'an owner' : 'a member'}.`,
+      'Open this link to accept the invitation:',
+      link,
+      `Sign in or create an account with this email address to accept it. The invitation expires ${lifetime} after it was sent.`,
+      'If you did not expect this invitation, you can ignore this email.',
+    ].join('\n\n') + '\n'
+  );
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** The token row ID of a payload that is exactly { authTokenId: <UUID> }. */
-function authTokenIdOf(payload: unknown): string | undefined {
+type Target = { readonly authTokenId: string } | { readonly invitationId: string };
+
+/** The row a payload names when it is exactly { authTokenId: <UUID> } or { invitationId: <UUID> }. */
+function targetOf(payload: unknown): Target | undefined {
   if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return undefined;
-  const id = (payload as { authTokenId?: unknown }).authTokenId;
-  return Object.keys(payload).length === 1 && typeof id === 'string' && UUID.test(id)
-    ? id
-    : undefined;
+  const entries = Object.entries(payload);
+  if (entries.length !== 1) return undefined;
+  const [key, id] = entries[0] ?? [];
+  if (typeof id !== 'string' || !UUID.test(id)) return undefined;
+  if (key === 'authTokenId') return { authTokenId: id };
+  if (key === 'invitationId') return { invitationId: id };
+  return undefined;
 }
 
 type Failure = Exclude<JobResult, { outcome: 'succeeded' }>;
@@ -214,6 +244,21 @@ interface TokenRow {
   readonly email: string;
 }
 
+interface InvitationRow {
+  readonly status: string;
+  readonly expired: boolean;
+  readonly keyVersion: number;
+  readonly email: string;
+  readonly role: string;
+  readonly organizationName: string;
+}
+
+/** What to send, or why nothing is sent (`skip`, the job succeeds), or the failure. */
+type Message =
+  | { readonly to: string; readonly subject: string; readonly text: string }
+  | { readonly skip: string }
+  | Failure;
+
 /**
  * The SEND_EMAIL handler. One transport for the process, without a pool: every send opens its
  * own connection and closes it, so nothing is left to close on shutdown.
@@ -226,10 +271,10 @@ export function createSendEmailHandler(dependencies: SendEmailDependencies): Job
   // The sender's domain: the same on every worker, so a job keeps one Message-ID.
   const messageIdDomain = from.slice(from.lastIndexOf('@') + 1);
 
-  return async (job) => {
-    const authTokenId = authTokenIdOf(job.payload);
-    if (authTokenId === undefined) return dead(SEND_EMAIL_CODE.PAYLOAD_INVALID);
+  const ring = config.env.emailedTokenKeys;
+  const hasKey = (version: number): boolean => ring.keys.some((key) => key.version === version);
 
+  async function authTokenMessage(authTokenId: string): Promise<Message> {
     // Validity in database time (ADR-0001), the same comparison as consumeAuthToken. The
     // foreign key keeps the user, so a missing row is a missing token.
     const [row] = await prisma.$queryRaw<TokenRow[]>`
@@ -240,37 +285,69 @@ export function createSendEmailHandler(dependencies: SendEmailDependencies): Job
        WHERE t.id = ${authTokenId}::uuid`;
     if (row === undefined) return dead(SEND_EMAIL_CODE.TOKEN_NOT_FOUND);
     if (!Object.hasOwn(EMAILS, row.purpose)) return dead(SEND_EMAIL_CODE.PURPOSE_NOT_EMAILED);
+    if (row.consumed) return { skip: 'TOKEN_CONSUMED' };
+    if (row.expired) return { skip: 'TOKEN_EXPIRED' };
+    if (!hasKey(row.keyVersion)) return dead(SEND_EMAIL_CODE.TOKEN_KEY_MISSING);
     const purpose = row.purpose as EmailedAuthTokenPurpose;
     const email = EMAILS[purpose];
+    const token = deriveEmailedToken(ring, row.keyVersion, purpose, authTokenId);
+    const link = `${config.env.publicOrigin}${email.path}#token=${token}`;
+    return {
+      to: row.email,
+      subject: email.subject,
+      text: email.body(link, lifetimeText(email.lifetimeSeconds(config.values.tokens))),
+    };
+  }
 
-    const ids = { jobId: job.id, authTokenId };
-    if (row.consumed || row.expired) {
+  // The same order as for a token: validity before the key version, so an invitation that can no
+  // longer be accepted is skipped even when its key left the ring.
+  async function invitationMessage(invitationId: string): Promise<Message> {
+    const [row] = await prisma.$queryRaw<InvitationRow[]>`
+      SELECT i.status::text AS status, i.expires_at <= now() AS expired,
+             i.token_key_version AS "keyVersion", i.email::text AS email, i.role::text AS role,
+             o.name AS "organizationName"
+        FROM invitations i JOIN organizations o ON o.id = i.organization_id
+       WHERE i.id = ${invitationId}::uuid`;
+    if (row === undefined) return dead(SEND_EMAIL_CODE.TOKEN_NOT_FOUND);
+    if (row.status !== 'PENDING') return { skip: 'INVITATION_NOT_PENDING' };
+    if (row.expired) return { skip: 'INVITATION_EXPIRED' };
+    if (!hasKey(row.keyVersion)) return dead(SEND_EMAIL_CODE.TOKEN_KEY_MISSING);
+    const token = deriveEmailedToken(ring, row.keyVersion, 'INVITATION', invitationId);
+    const link = `${config.env.publicOrigin}${INVITATION_PATH}#token=${token}`;
+    const lifetime = daysText(config.values.tokens.invitationSeconds);
+    return {
+      to: row.email,
+      subject: INVITATION_SUBJECT,
+      text: invitationBody(row.organizationName, row.role, link, lifetime),
+    };
+  }
+
+  return async (job) => {
+    const target = targetOf(job.payload);
+    if (target === undefined) return dead(SEND_EMAIL_CODE.PAYLOAD_INVALID);
+    const message =
+      'authTokenId' in target
+        ? await authTokenMessage(target.authTokenId)
+        : await invitationMessage(target.invitationId);
+    if ('outcome' in message) return message;
+
+    const ids = { jobId: job.id, ...target };
+    if ('skip' in message) {
       logger.write(
         'info',
-        {
-          event: 'email.skipped',
-          ...ids,
-          reason: row.consumed ? 'TOKEN_CONSUMED' : 'TOKEN_EXPIRED',
-        },
+        { event: 'email.skipped', ...ids, reason: message.skip },
         'Email not sent: its token is no longer valid',
       );
       return { outcome: 'succeeded' };
     }
 
-    const ring = config.env.emailedTokenKeys;
-    if (!ring.keys.some((key) => key.version === row.keyVersion)) {
-      return dead(SEND_EMAIL_CODE.TOKEN_KEY_MISSING);
-    }
-    const token = deriveEmailedToken(ring, row.keyVersion, purpose, authTokenId);
-    const link = `${config.env.publicOrigin}${email.path}#token=${token}`;
-
     try {
       await transport.sendMail({
         // Address objects: a string would be parsed as a list of addresses.
         from: { name: '', address: from },
-        to: { name: '', address: row.email },
-        subject: email.subject,
-        text: email.body(link, lifetimeText(email.lifetimeSeconds(config.values.tokens))),
+        to: { name: '', address: message.to },
+        subject: message.subject,
+        text: message.text,
         messageId: `<send-email.${job.id}@${messageIdDomain}>`,
         signal: AbortSignal.timeout(timeouts.sendMs),
       });

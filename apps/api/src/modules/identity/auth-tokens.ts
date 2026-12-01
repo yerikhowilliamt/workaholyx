@@ -1,7 +1,11 @@
 import type { Environment } from '../../common/config/config.module';
 import type { ConfiguredValues } from '../../common/config/configured-values';
 import { uuidv7 } from '../../common/ids/uuidv7';
-import { deriveCurrentEmailedToken, tokenVerifier } from '../../common/tokens/emailed-tokens';
+import {
+  deriveCurrentEmailedToken,
+  isEmailedTokenFormat,
+  tokenVerifier,
+} from '../../common/tokens/emailed-tokens';
 import { Prisma } from '../../generated/prisma/client';
 
 // Auth tokens (ERD AuthToken): purpose-bound, expiring, single-use, stored only as verifiers.
@@ -27,9 +31,6 @@ export interface IssuedGoogleLinkToken extends IssuedAuthToken {
   /** The Google nonce of the linking attempt. */
   readonly token: string;
 }
-
-// A derived token: 32 HMAC bytes in unpadded base64url.
-const TOKEN_FORMAT = /^[A-Za-z0-9_-]{43}$/;
 
 function lifetimeSeconds(config: AuthTokenConfig, purpose: AuthTokenPurpose): number {
   const { tokens } = config.values;
@@ -102,7 +103,7 @@ export async function consumeAuthToken(
   purpose: AuthTokenPurpose,
   userId?: string,
 ): Promise<string | null> {
-  if (!TOKEN_FORMAT.test(token)) return null;
+  if (!isEmailedTokenFormat(token)) return null;
   const owner = userId === undefined ? Prisma.empty : Prisma.sql`AND user_id = ${userId}::uuid`;
   const [row] = await tx.$queryRaw<{ userId: string }[]>`
     UPDATE auth_tokens SET consumed_at = now()

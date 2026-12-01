@@ -1,7 +1,9 @@
 // Imported through the package entry, so the test also proves every name is exported.
 import {
+  createInvitationRequestSchema,
   createOrganizationRequestSchema,
   idParamSchema,
+  invitationSchema,
   organizationMemberSchema,
   organizationSchema,
   PAGE_LIMIT,
@@ -171,5 +173,51 @@ describe('organization models', () => {
     const withoutEmail: Partial<typeof member> = { ...member };
     delete withoutEmail.email;
     expect(organizationMemberSchema.safeParse(withoutEmail).success).toBe(false);
+  });
+});
+
+describe('createInvitationRequestSchema', () => {
+  it('trims and lower-cases the address and keeps the role', () => {
+    expect(
+      createInvitationRequestSchema.parse({ email: '  Ana@Example.TEST ', role: 'OWNER' }),
+    ).toEqual({ email: 'ana@example.test', role: 'OWNER' });
+  });
+
+  it('refuses a missing or invalid address, an unknown role and any other key', () => {
+    for (const body of [
+      { role: 'MEMBER' },
+      { email: 'not-an-address', role: 'MEMBER' },
+      { email: 'ana@example.test' },
+      { email: 'ana@example.test', role: 'ADMIN' },
+      { email: 'ana@example.test', role: 'MEMBER', workspaceId: ID },
+      { email: 'ana@example.test', role: 'MEMBER', organizationId: ID },
+    ]) {
+      expect(createInvitationRequestSchema.safeParse(body).success).toBe(false);
+    }
+  });
+});
+
+describe('invitationSchema', () => {
+  const invitation = {
+    id: ID,
+    email: 'ana@example.test',
+    role: 'MEMBER',
+    status: 'PENDING',
+    inviterUserId: ID,
+    expiresAt: TIME,
+    createdAt: TIME,
+  };
+
+  it('accepts an invitation in every ERD status', () => {
+    expect(invitationSchema.parse(invitation)).toEqual(invitation);
+    for (const status of ['ACCEPTED', 'CANCELLED', 'SUPERSEDED', 'INVALIDATED', 'EXPIRED']) {
+      expect(invitationSchema.safeParse({ ...invitation, status }).success).toBe(true);
+    }
+    expect(invitationSchema.safeParse({ ...invitation, status: 'OPEN' }).success).toBe(false);
+  });
+
+  it('is strict, so a token or a verifier in a response fails it', () => {
+    expect(invitationSchema.safeParse({ ...invitation, token: 'x' }).success).toBe(false);
+    expect(invitationSchema.safeParse({ ...invitation, tokenVerifier: 'x' }).success).toBe(false);
   });
 });

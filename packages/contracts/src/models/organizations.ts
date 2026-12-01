@@ -48,3 +48,29 @@ export const organizationMemberSchema = z.strictObject({
   deactivatedAt: timestampSchema.nullable(),
 });
 export type OrganizationMember = z.output<typeof organizationMemberSchema>;
+
+/** ERD InvitationStatus. */
+export const invitationStatusSchema = z.enum([
+  'PENDING',
+  'ACCEPTED',
+  'CANCELLED',
+  'SUPERSEDED',
+  'INVALIDATED',
+  'EXPIRED',
+]);
+export type InvitationStatus = z.output<typeof invitationStatusSchema>;
+
+/**
+ * An invitation as its organization's owners see it: issue, cancel, resend and each list item.
+ * The token is never part of it; it reaches only the invited address, by email.
+ */
+export const invitationSchema = z.strictObject({
+  id: z.uuid(),
+  email: z.string().min(1),
+  role: roleSchema,
+  status: invitationStatusSchema,
+  inviterUserId: z.uuid(),
+  expiresAt: timestampSchema,
+  createdAt: timestampSchema,
+});
+export type Invitation = z.output<typeof invitationSchema>;

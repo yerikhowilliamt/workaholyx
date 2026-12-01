@@ -1,5 +1,7 @@
 import { z } from 'zod';
+import { roleSchema } from '../models/organizations.js';
 import { limitedText, TEXT_LIMITS } from '../text.js';
+import { emailSchema } from './identity.js';
 
 /**
  * Request schemas of the organization routes. Bodies and queries are strict objects: an unknown
@@ -57,3 +59,13 @@ export const pageQuerySchema = z.strictObject({
   cursor: idParamSchema.optional(),
 });
 export type PageQuery = z.output<typeof pageQuerySchema>;
+
+/**
+ * `POST /organizations/:organizationId/invitations`. The address is trimmed and lower-cased as at
+ * registration; the stored column is case-insensitive as well.
+ */
+export const createInvitationRequestSchema = z.strictObject({
+  email: emailSchema,
+  role: roleSchema,
+});
+export type CreateInvitationRequest = z.output<typeof createInvitationRequestSchema>;
