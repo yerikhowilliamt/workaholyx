@@ -9,7 +9,10 @@ import type { LockEvent } from '../../src/common/database/transaction';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { waitUntilBlocked } from '../support/barrier';
 import {
+  insertBoard,
+  insertCard,
   insertInvitation,
+  insertOrganization,
   insertOrganizationMembership,
   insertWorkspace,
   insertWorkspaceMembership,
@@ -37,6 +40,7 @@ import {
   lockWaiterPid,
   logged,
   logMark,
+  openClient,
   ownedOrganization,
   setupGovernanceApp,
   testDb,
@@ -251,17 +255,60 @@ describe('POST /invitations/accept', () => {
     const before = await stored();
     const episodes = await episodesOf(organization.id, invitee.userId);
 
+    // Usability is checked before the address: a dead link held by another account answers the
+    // same 400, never the 403 that would tell a dead invitation from an unknown token.
+    const other = await verifiedAccount();
     const bodies: Record<string, unknown> = {};
     for (const [name, token] of Object.entries(tokens)) {
-      const response = await accept(invitee.token, token);
-      expectError(response, 'TOKEN_INVALID', 400);
-      bodies[name] = response.body;
+      for (const [holder, sessionToken] of [
+        ['invitee', invitee.token],
+        ['other', other.token],
+      ]) {
+        const response = await accept(sessionToken ?? '', token);
+        expectError(response, 'TOKEN_INVALID', 400);
+        bodies[`${name} by ${holder ?? ''}`] = response.body;
+      }
     }
 
-    for (const body of Object.values(bodies)) expect(body).toEqual(bodies.unknown);
+    expect(Object.keys(bodies)).toHaveLength(12);
+    for (const body of Object.values(bodies)) expect(body).toEqual(bodies['unknown by invitee']);
     // An expired PENDING row stays as it is: only an issue marks it EXPIRED (ERD §5.2).
     expect(await stored()).toEqual(before);
     expect(await episodesOf(organization.id, invitee.userId)).toEqual(episodes);
+    expect(await episodesOf(organization.id, other.userId)).toEqual([]);
+  });
+
+  it('checks the address before the inviter: another account gets 403 and leaves the invitation PENDING', async () => {
+    const { organization, invitee, invitation, token } = await invited();
+    const other = await verifiedAccount();
+    await fixtureClient().query(
+      "UPDATE organization_memberships SET status = 'DEACTIVATED', deactivated_at = now() WHERE id = $1",
+      [organization.membership.id],
+    );
+
+    expectError(await accept(other.token, token), 'INVITATION_EMAIL_MISMATCH', 403);
+    expect(await stateOf(invitation.id)).toEqual(PENDING);
+
+    expectError(await accept(invitee.token, token), 'TOKEN_INVALID', 400);
+    expect(await stateOf(invitation.id)).toMatchObject({ status: 'INVALIDATED', closed: true });
+  });
+
+  it('checks the inviter before the episode: a dead inviter and a DEACTIVATED recipient invalidate', async () => {
+    const { organization, invitee, invitation, token } = await invited('OWNER');
+    await insertOrganizationMembership(fixtureClient(), {
+      organizationId: organization.id,
+      userId: invitee.userId,
+      role: 'MEMBER',
+      status: 'DEACTIVATED',
+      deactivatedAt: new Date(),
+    });
+    await fixtureClient().query(
+      "UPDATE organization_memberships SET status = 'ENDED', end_reason = 'REMOVED', ended_at = now() WHERE id = $1",
+      [organization.membership.id],
+    );
+
+    expectError(await accept(invitee.token, token), 'TOKEN_INVALID', 400);
+    expect(await stateOf(invitation.id)).toMatchObject({ status: 'INVALIDATED', closed: true });
   });
 
   it('refuses a body outside the contract with field paths and changes nothing', async () => {
@@ -308,15 +355,20 @@ describe('POST /invitations/accept', () => {
     expect(await episodesOf(organization.id, unverified.userId)).toEqual([]);
   });
 
-  it('promotes an active MEMBER in place: same episode, one PROMOTED_TO_OWNER event, workspace episodes untouched', async () => {
+  it('promotes an active MEMBER in place: same episode, one PROMOTED_TO_OWNER event, workspace episodes and assignments untouched', async () => {
     const { owner, organization } = await ownedOrganization();
     const member = await actorIn(organization.id, 'member');
+    const workspaceIds: string[] = [];
     for (const [role, reviewerEligible] of [
       ['MEMBER', true],
       ['OWNER', false],
     ] as const) {
+      const workspaceId = await insertWorkspace(fixtureClient(), {
+        organizationId: organization.id,
+      });
+      workspaceIds.push(workspaceId);
       await insertWorkspaceMembership(fixtureClient(), {
-        workspaceId: await insertWorkspace(fixtureClient(), { organizationId: organization.id }),
+        workspaceId,
         organizationId: organization.id,
         organizationMembershipId: member.episodeId ?? '',
         userId: member.userId,
@@ -324,16 +376,40 @@ describe('POST /invitations/accept', () => {
         reviewerEligible,
       });
     }
+    // V-01: the member's assignments, as assignee on one card and reviewer on another.
+    const boardId = await insertBoard(fixtureClient(), {
+      workspaceId: workspaceIds[0] ?? '',
+      createdByUserId: owner.userId,
+    });
+    await insertCard(fixtureClient(), {
+      boardId,
+      assigneeUserId: member.userId,
+      createdByUserId: owner.userId,
+    });
+    await insertCard(fixtureClient(), {
+      boardId,
+      assigneeUserId: owner.userId,
+      reviewerUserId: member.userId,
+      createdByUserId: owner.userId,
+    });
     const workspaceEpisodes = () =>
       testDb().prisma.$queryRaw`
         SELECT * FROM workspace_memberships WHERE user_id = ${member.userId}::uuid ORDER BY id`;
+    const assignments = () =>
+      testDb().prisma.$queryRaw<unknown[]>`
+        SELECT * FROM cards
+         WHERE assignee_user_id = ${member.userId}::uuid OR reviewer_user_id = ${member.userId}::uuid
+         ORDER BY id`;
     const workspaceBefore = await workspaceEpisodes();
     expect(workspaceBefore).toHaveLength(2);
+    const assignmentsBefore = await assignments();
+    expect(assignmentsBefore).toHaveLength(2);
     const [before] = await episodesOf(organization.id, member.userId);
     const invitation = expectInvitation(
       await issue(owner.token, organization.id, member.email, 'OWNER'),
       201,
     );
+    const mark = logMark();
 
     expect(
       expectAcceptance(await accept(member.token, await tokenOfInvitation(invitation.id))),
@@ -351,10 +427,20 @@ describe('POST /invitations/accept', () => {
       { eventType: 'PROMOTED_TO_OWNER', actorUserId: member.userId, invitationId: invitation.id },
     ]);
     expect(await workspaceEpisodes()).toEqual(workspaceBefore);
+    expect(await assignments()).toEqual(assignmentsBefore);
     expect(await stateOf(invitation.id)).toMatchObject({
       status: 'ACCEPTED',
       acceptedByUserId: member.userId,
     });
+    expect(logged('invitation.accept', mark)).toMatchObject([
+      {
+        level: INFO,
+        outcome: 'PROMOTED',
+        userId: member.userId,
+        organizationId: organization.id,
+        invitationId: invitation.id,
+      },
+    ]);
   });
 
   it('answers a DEACTIVATED episode with 409 MEMBERSHIP_DEACTIVATED, then accepts after a reactivation', async () => {
@@ -372,10 +458,14 @@ describe('POST /invitations/accept', () => {
       201,
     );
     const token = await tokenOfInvitation(invitation.id);
+    const mark = logMark();
 
     expectError(await accept(invitee.token, token), 'MEMBERSHIP_DEACTIVATED', 409);
     expect(await stateOf(invitation.id)).toEqual(PENDING);
     expect(await eventsOf(episodeId)).toEqual([]);
+    expect(logged('invitation.accept', mark)).toMatchObject([
+      { level: WARN, outcome: 'MEMBERSHIP_DEACTIVATED', invitationId: invitation.id },
+    ]);
 
     await fixtureClient().query(
       "UPDATE organization_memberships SET status = 'ACTIVE', deactivated_at = NULL WHERE id = $1",
@@ -414,12 +504,16 @@ describe('POST /invitations/accept', () => {
         status: 'ACTIVE',
       });
       const before = await episodesOf(organization.id, invitee.userId);
+      const mark = logMark();
 
       expectError(await accept(invitee.token, token), 'ALREADY_HAS_ROLE', 409);
 
       expect(await stateOf(invitation.id)).toEqual(PENDING);
       expect(await episodesOf(organization.id, invitee.userId)).toEqual(before);
       expect(await eventsOf(episodeId)).toEqual([]);
+      expect(logged('invitation.accept', mark)).toMatchObject([
+        { level: WARN, outcome: 'ALREADY_HAS_ROLE', invitationId: invitation.id },
+      ]);
     },
   );
 
@@ -491,21 +585,38 @@ describe('POST /invitations/accept', () => {
     expect(episodes[1]?.id).not.toBe(ended?.id);
   });
 
-  it('answers the token of a workspace invitation with 400 until workspace acceptance exists', async () => {
+  it('answers the token of a workspace invitation with 400 before any lock, until workspace acceptance exists', async () => {
     const { owner, organization } = await ownedOrganization();
     const invitee = await verifiedAccount();
-    const invitationId = await insertInvitation(fixtureClient(), {
-      organizationId: organization.id,
-      workspaceId: await insertWorkspace(fixtureClient(), { organizationId: organization.id }),
-      email: invitee.email,
-      role: 'OWNER',
-      inviterUserId: owner.userId,
+    // The second inviter is no Organization Owner: a check of the organization inviter must not
+    // reach a workspace invitation and mark it INVALIDATED.
+    const ended = await actorIn(organization.id, 'ended');
+    const invitationIds: string[] = [];
+    for (const inviterUserId of [owner.userId, ended.userId]) {
+      invitationIds.push(
+        await insertInvitation(fixtureClient(), {
+          organizationId: organization.id,
+          workspaceId: await insertWorkspace(fixtureClient(), { organizationId: organization.id }),
+          email: invitee.email,
+          role: 'OWNER',
+          inviterUserId,
+        }),
+      );
+    }
+    const locks: LockEvent[] = [];
+    useTransactionHooks({
+      beforeLock: (event) => {
+        if (event.label === 'invitation.accept') locks.push(event);
+      },
     });
-    const token = await giveDerivedToken(invitationId);
 
-    expectError(await accept(invitee.token, token), 'TOKEN_INVALID', 400);
+    for (const invitationId of invitationIds) {
+      const token = await giveDerivedToken(invitationId);
+      expectError(await accept(invitee.token, token), 'TOKEN_INVALID', 400);
+      expect(await stateOf(invitationId)).toEqual(PENDING);
+    }
 
-    expect(await stateOf(invitationId)).toEqual(PENDING);
+    expect(locks).toEqual([]);
     expect(await episodesOf(organization.id, invitee.userId)).toEqual([]);
   });
 
@@ -614,6 +725,58 @@ describe('acceptance under concurrency', () => {
   });
 });
 
+describe('authority and episode read under the organization lock', () => {
+  it.each(['inviter', 'recipient'] as const)(
+    'waits while another transaction deactivates the %s under the organization row, then answers from the committed state',
+    async (changed) => {
+      const { owner, organization } = await ownedOrganization();
+      const member = await actorIn(organization.id, 'member');
+      const invitation = expectInvitation(
+        await issue(owner.token, organization.id, member.email, 'OWNER'),
+        201,
+      );
+      const token = await tokenOfInvitation(invitation.id);
+      const holder = await openClient();
+      try {
+        await holder.query('BEGIN');
+        const { rows } = await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+        await holder.query('SELECT id FROM organizations WHERE id = $1 FOR UPDATE', [
+          organization.id,
+        ]);
+        await holder.query(
+          `UPDATE organization_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+            WHERE id = $1`,
+          [changed === 'inviter' ? organization.membership.id : member.episodeId],
+        );
+        const pending = accept(member.token, token).then((response) => response);
+        const waiter = await lockWaiterPid();
+        const wait = await waitUntilBlocked(testDb().prisma, waiter);
+        expect(wait.blockingPids).toEqual([rows[0]?.pid]);
+        expect(await waitsOnOrganizationRow(waiter)).toBe(true);
+        await holder.query('COMMIT');
+
+        if (changed === 'inviter') {
+          expectError(await pending, 'TOKEN_INVALID', 400);
+          expect(await stateOf(invitation.id)).toMatchObject({
+            status: 'INVALIDATED',
+            closed: true,
+          });
+        } else {
+          expectError(await pending, 'MEMBERSHIP_DEACTIVATED', 409);
+          expect(await stateOf(invitation.id)).toEqual(PENDING);
+        }
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await holder.end();
+      }
+      expect(await episodesOf(organization.id, member.userId)).toEqual([
+        expect.objectContaining({ id: member.episodeId, role: 'MEMBER' }),
+      ]);
+      expect(await eventsOf(member.episodeId ?? '')).toEqual([]);
+    },
+  );
+});
+
 describe('GET /me/invitations', () => {
   it("lists the pending, unexpired organization invitations of the caller's address only, with the organization's name", async () => {
     const invitee = await verifiedAccount();
@@ -719,6 +882,77 @@ describe('GET /me/invitations', () => {
     expectFields(await as(caller.token).get('/me/invitations?limit=101'), ['query.limit']);
   });
 
+  it('lists the invitation whatever episode the caller holds: DEACTIVATED, active MEMBER, active OWNER', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const deactivated = await verifiedAccount();
+    await insertOrganizationMembership(fixtureClient(), {
+      organizationId: organization.id,
+      userId: deactivated.userId,
+      role: 'MEMBER',
+      status: 'DEACTIVATED',
+      deactivatedAt: new Date(),
+    });
+    const member = await actorIn(organization.id, 'member');
+    // An active OWNER of another organization, invited into this one.
+    const otherOwner = (await ownedOrganization()).owner;
+    const cases = [
+      [deactivated, 'OWNER'],
+      [member, 'OWNER'],
+      [otherOwner, 'MEMBER'],
+    ] as const;
+
+    for (const [caller, role] of cases) {
+      const invitation = expectInvitation(
+        await issue(owner.token, organization.id, caller.email, role),
+        201,
+      );
+      const page = pageOfMine.parse((await as(caller.token).get('/me/invitations')).body);
+      expect(page.data.map(({ id, role: listed }) => [id, listed])).toEqual([
+        [invitation.id, role],
+      ]);
+    }
+  });
+
+  it('orders invitations created at the same time by their ID, page after page', async () => {
+    const invitee = await verifiedAccount();
+    const organizationIds: string[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      organizationIds.push(await insertOrganization(fixtureClient()));
+    }
+    // Organizations sort in the reverse of the invitations' ID order, so a read through the
+    // pending-invitation index, which starts with the organization, does not return the ID order
+    // by chance.
+    const ids: string[] = [];
+    for (const organizationId of organizationIds.reverse()) {
+      ids.push(await insertInvitation(fixtureClient(), { organizationId, email: invitee.email }));
+    }
+    // Written again from the highest ID down with one time, so a scan meets them in the reverse
+    // of their ID order: a list that broke the tie by anything but the ID would page them wrongly.
+    await fixtureClient().query(
+      `WITH removed AS (DELETE FROM invitations WHERE id = ANY($1::uuid[]) RETURNING *)
+       INSERT INTO invitations SELECT * FROM removed ORDER BY id DESC`,
+      [ids],
+    );
+    await fixtureClient().query(
+      "UPDATE invitations SET created_at = '2026-11-30T15:00:00Z' WHERE id = ANY($1::uuid[])",
+      [ids],
+    );
+
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < 10; page += 1) {
+      const query: Record<string, string> = { limit: '1' };
+      if (cursor !== null) query.cursor = cursor;
+      const body = pageOfMine.parse(
+        (await as(invitee.token).get('/me/invitations').query(query)).body,
+      );
+      seen.push(...body.data.map((item) => item.id));
+      if (!body.meta.hasMore) break;
+      cursor = body.meta.nextCursor;
+    }
+    expect(seen).toEqual([...ids].sort());
+  });
+
   it('answers 401 without a session and 403 to an unverified account', async () => {
     expectError(await api().get('/me/invitations'), 'UNAUTHENTICATED', 401);
     const unverified = await account(fakeEmail());
@@ -736,6 +970,9 @@ describe('the invitations.accept limit', () => {
     expectLimited(await accept(invitee.token, token), 600);
 
     expect(await stateOf(invitation.id)).toEqual(PENDING);
+    // The counter is the account's, not the address's: every e2e request comes from one IP.
+    const other = await verifiedAccount();
+    expectError(await accept(other.token, UNKNOWN_TOKEN), 'TOKEN_INVALID', 400);
   });
 });
 
