@@ -211,7 +211,8 @@ export interface WorkspaceActor extends Actor {
 
 /**
  * A verified account in `state` towards the workspace, its episodes inserted as fixtures. A
- * DEACTIVATED workspace episode is an OWNER one, so the role cannot make up for the status.
+ * DEACTIVATED episode, in the workspace or in the organization, is an OWNER one, so the role
+ * cannot make up for the status.
  */
 export async function workspaceActorIn(
   workspaceId: string,
@@ -229,7 +230,8 @@ export async function workspaceActorIn(
   const episodeId = await insertOrganizationMembership(fixtureClient(), {
     organizationId,
     userId: created.userId,
-    role: 'MEMBER',
+    // A DEACTIVATED organization episode is an OWNER one: the role must not make up for the status.
+    role: deactivatedInOrganization ? 'OWNER' : 'MEMBER',
     status: deactivatedInOrganization ? 'DEACTIVATED' : 'ACTIVE',
     deactivatedAt: deactivatedInOrganization ? PAST : null,
   });
