@@ -1,9 +1,12 @@
 import { Body, Controller, Get, HttpCode, Param, Post, Query, Res } from '@nestjs/common';
 import {
+  type AcceptInvitationRequest,
+  acceptInvitationRequestSchema,
   type CreateInvitationRequest,
   createInvitationRequestSchema,
   idParamSchema,
   type Invitation,
+  type InvitationAcceptance,
   type PageQuery,
   pageQuerySchema,
 } from '@workaholyx/contracts';
@@ -22,6 +25,17 @@ export const INVITATION_SEND_LIMIT: RateLimitOptions = {
   by: 'account',
   limit: 30,
   windowSeconds: 3600,
+};
+
+/**
+ * One counter per account for invitation acceptance, at organization and at workspace scope.
+ * Every such route uses this object; the same name with other values stops the application.
+ */
+export const INVITATION_ACCEPT_LIMIT: RateLimitOptions = {
+  name: 'invitations.accept',
+  by: 'account',
+  limit: 20,
+  windowSeconds: 600,
 };
 
 interface StatusTarget {
@@ -79,5 +93,32 @@ export class InvitationsController {
     @Param('invitationId', { schema: idParamSchema }) invitationId: string,
   ): Promise<Invitation> {
     return this.invitations.resend(session.userId, organizationId, invitationId);
+  }
+}
+
+/**
+ * The invited person's routes: accept by the emailed token, and list the pending invitations of
+ * the caller's own address. Neither names an organization: the token or the address decides it.
+ */
+@Controller()
+export class InvitationAcceptanceController {
+  constructor(private readonly invitations: InvitationsService) {}
+
+  @Post('invitations/accept')
+  @HttpCode(200)
+  @RateLimit(INVITATION_ACCEPT_LIMIT)
+  accept(
+    @CurrentUser() session: FoundSession,
+    @Body({ schema: acceptInvitationRequestSchema }) input: AcceptInvitationRequest,
+  ): Promise<InvitationAcceptance> {
+    return this.invitations.accept(session.userId, input);
+  }
+
+  @Get('me/invitations')
+  listMine(
+    @CurrentUser() session: FoundSession,
+    @Query({ schema: pageQuerySchema }) query: PageQuery,
+  ): ReturnType<InvitationsService['listMine']> {
+    return this.invitations.listMine(session.userId, query);
   }
 }

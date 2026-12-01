@@ -1,9 +1,12 @@
 // Imported through the package entry, so the test also proves every name is exported.
 import {
+  acceptInvitationRequestSchema,
   createInvitationRequestSchema,
   createOrganizationRequestSchema,
   idParamSchema,
+  invitationAcceptanceSchema,
   invitationSchema,
+  myInvitationSchema,
   organizationMemberSchema,
   organizationSchema,
   PAGE_LIMIT,
@@ -219,5 +222,75 @@ describe('invitationSchema', () => {
   it('is strict, so a token or a verifier in a response fails it', () => {
     expect(invitationSchema.safeParse({ ...invitation, token: 'x' }).success).toBe(false);
     expect(invitationSchema.safeParse({ ...invitation, tokenVerifier: 'x' }).success).toBe(false);
+  });
+});
+
+describe('acceptInvitationRequestSchema', () => {
+  const token = 'A'.repeat(42) + '_';
+
+  it('keeps a 43-character base64url token as it is', () => {
+    expect(acceptInvitationRequestSchema.parse({ token })).toEqual({ token });
+  });
+
+  it('refuses a token of another form, a missing token and any other key', () => {
+    for (const body of [
+      {},
+      { token: token.slice(1) },
+      { token: `${token}A` },
+      { token: ` ${token.slice(1)}` },
+      { token: `${token.slice(1)}=` },
+      { token: `${token.slice(1)}+` },
+      { token, organizationId: ID },
+      { token, workspaceId: ID },
+    ]) {
+      expect(acceptInvitationRequestSchema.safeParse(body).success).toBe(false);
+    }
+  });
+});
+
+describe('invitationAcceptanceSchema', () => {
+  const acceptance = { organizationId: ID, workspaceId: null, role: 'OWNER', outcome: 'PROMOTED' };
+
+  it('accepts both outcomes and a workspace or null', () => {
+    expect(invitationAcceptanceSchema.parse(acceptance)).toEqual(acceptance);
+    expect(invitationAcceptanceSchema.safeParse({ ...acceptance, outcome: 'JOINED' }).success).toBe(
+      true,
+    );
+    expect(invitationAcceptanceSchema.safeParse({ ...acceptance, workspaceId: ID }).success).toBe(
+      true,
+    );
+  });
+
+  it('refuses another outcome and any other field', () => {
+    expect(invitationAcceptanceSchema.safeParse({ ...acceptance, outcome: 'OK' }).success).toBe(
+      false,
+    );
+    expect(invitationAcceptanceSchema.safeParse({ ...acceptance, episodeId: ID }).success).toBe(
+      false,
+    );
+  });
+});
+
+describe('myInvitationSchema', () => {
+  const mine = {
+    id: ID,
+    organization: { id: ID, name: 'Acme' },
+    role: 'MEMBER',
+    expiresAt: TIME,
+    createdAt: TIME,
+  };
+
+  it('accepts a pending invitation with its organization', () => {
+    expect(myInvitationSchema.parse(mine)).toEqual(mine);
+  });
+
+  it('is strict, so a token, an inviter or an address fails it', () => {
+    for (const extra of [{ token: 'x' }, { inviterUserId: ID }, { email: 'ana@example.test' }]) {
+      expect(myInvitationSchema.safeParse({ ...mine, ...extra }).success).toBe(false);
+    }
+    expect(
+      myInvitationSchema.safeParse({ ...mine, organization: { ...mine.organization, slug: 'a' } })
+        .success,
+    ).toBe(false);
   });
 });

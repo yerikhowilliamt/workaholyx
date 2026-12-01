@@ -74,3 +74,29 @@ export const invitationSchema = z.strictObject({
   createdAt: timestampSchema,
 });
 export type Invitation = z.output<typeof invitationSchema>;
+
+/**
+ * The answer of `POST /invitations/accept`: the scope granted, the role, and whether the caller
+ * joined (a new episode) or was promoted in their current episode (D-20). `workspaceId` is null
+ * for an organization invitation.
+ */
+export const invitationAcceptanceSchema = z.strictObject({
+  organizationId: z.uuid(),
+  workspaceId: z.uuid().nullable(),
+  role: roleSchema,
+  outcome: z.enum(['JOINED', 'PROMOTED']),
+});
+export type InvitationAcceptance = z.output<typeof invitationAcceptanceSchema>;
+
+/**
+ * A pending invitation for the caller's own address (`GET /me/invitations`). It carries no token
+ * and no inviter: the invitation is accepted from the emailed link only.
+ */
+export const myInvitationSchema = z.strictObject({
+  id: z.uuid(),
+  organization: z.strictObject({ id: z.uuid(), name: z.string().min(1) }),
+  role: roleSchema,
+  expiresAt: timestampSchema,
+  createdAt: timestampSchema,
+});
+export type MyInvitation = z.output<typeof myInvitationSchema>;

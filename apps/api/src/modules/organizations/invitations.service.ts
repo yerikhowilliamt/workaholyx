@@ -1,8 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import type {
+  AcceptInvitationRequest,
   CreateInvitationRequest,
   Invitation,
+  InvitationAcceptance,
   InvitationStatus,
+  MyInvitation,
   PageQuery,
   Role,
 } from '@workaholyx/contracts';
@@ -12,10 +15,18 @@ import { runInTransaction, type TransactionContext } from '../../common/database
 import { ApiException } from '../../common/http/exception.filter';
 import { uuidv7 } from '../../common/ids/uuidv7';
 import { ApiLogger } from '../../common/logging/logger.module';
-import { deriveCurrentEmailedToken, tokenVerifier } from '../../common/tokens/emailed-tokens';
+import {
+  deriveCurrentEmailedToken,
+  isEmailedTokenFormat,
+  tokenVerifier,
+} from '../../common/tokens/emailed-tokens';
 import { Prisma } from '../../generated/prisma/client';
 import { enqueueJob, invitationEmailJob } from '../jobs/job-queue';
-import { requireOrganizationOwner } from './access';
+import {
+  currentOrganizationEpisode,
+  isActiveOrganizationOwner,
+  requireOrganizationOwner,
+} from './access';
 import { afterCursor, type CursorList, type Page, toPage } from './organizations.service';
 
 // Organization invitations (PRD FR-02, FR-05; ERD Invitation; System Design §8.1). Every write
@@ -35,6 +46,20 @@ interface InvitationRow {
   readonly expiresAt: Date;
   readonly createdAt: Date;
 }
+
+interface MyInvitationRow {
+  readonly id: string;
+  readonly organizationId: string;
+  readonly organizationName: string;
+  readonly role: Role;
+  readonly expiresAt: Date;
+  readonly createdAt: Date;
+}
+
+/** What an acceptance committed: a grant, or the INVALIDATED mark of a dead inviter (answers 400). */
+type AcceptResult =
+  | { readonly kind: 'granted'; readonly acceptance: InvitationAcceptance }
+  | { readonly kind: 'invalidated' };
 
 interface CurrentRow extends InvitationRow {
   /** Past `expires_at` in database time (ADR-0001). */
@@ -65,6 +90,16 @@ function toInvitation(row: InvitationRow): Invitation {
     role: row.role,
     status: row.status,
     inviterUserId: row.inviterUserId,
+    expiresAt: row.expiresAt.toISOString(),
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+function toMyInvitation(row: MyInvitationRow): MyInvitation {
+  return {
+    id: row.id,
+    organization: { id: row.organizationId, name: row.organizationName },
+    role: row.role,
     expiresAt: row.expiresAt.toISOString(),
     createdAt: row.createdAt.toISOString(),
   };
@@ -174,6 +209,107 @@ export class InvitationsService {
   }
 
   /**
+   * Accepts an organization invitation by its emailed token (FR-02, D-20). Every dead token
+   * (unknown, not PENDING, expired) answers the same 400 TOKEN_INVALID, so the answer says nothing
+   * about the invitation. Checks, in order, under the organization row and then the invitation row
+   * FOR UPDATE: usable; the caller's address is the invited one (403); the inviter is still an
+   * active OWNER, otherwise the invitation becomes invalid (FR-02): the INVALIDATED mark commits
+   * and the answer is 400; then the caller's current episode: none joins, an ACTIVE MEMBER with an
+   * OWNER invitation is promoted in place, DEACTIVATED answers 409 MEMBERSHIP_DEACTIVATED,
+   * anything else 409 ALREADY_HAS_ROLE. Both 409s leave the invitation PENDING.
+   */
+  async accept(userId: string, input: AcceptInvitationRequest): Promise<InvitationAcceptance> {
+    const event = 'invitation.accept';
+    let target: { invitationId?: string; organizationId?: string } = {};
+    let result: AcceptResult;
+    try {
+      result = await runInTransaction(
+        this.prisma,
+        async ({ tx, lockRows }): Promise<AcceptResult> => {
+          if (!isEmailedTokenFormat(input.token)) throw new ApiException('TOKEN_INVALID');
+          // Unlocked: only to learn which organization row to lock first (System Design §4.8.3).
+          // No route accepts a workspace invitation yet, so its token is dead here.
+          const [found] = await tx.$queryRaw<{ id: string; organizationId: string }[]>`
+            SELECT id, organization_id AS "organizationId" FROM invitations
+             WHERE token_verifier = ${tokenVerifier(input.token)} AND workspace_id IS NULL`;
+          if (found === undefined) throw new ApiException('TOKEN_INVALID');
+          const { id: invitationId, organizationId } = found;
+          target = { invitationId, organizationId };
+          await lockRows('organization', 'organizations', [organizationId], 'UPDATE');
+          await lockRows('entity', 'invitations', [invitationId], 'UPDATE');
+          // Read again under the locks: a cancel, resend or acceptance may have committed since.
+          const invitation = await currentRow(tx, invitationId);
+          if (invitation.status !== 'PENDING' || invitation.expired) {
+            throw new ApiException('TOKEN_INVALID');
+          }
+          const [caller] = await tx.$queryRaw<{ invited: boolean }[]>`
+            SELECT email = ${invitation.email}::citext AS invited FROM users
+             WHERE id = ${userId}::uuid`;
+          if (caller?.invited !== true) throw new ApiException('INVITATION_EMAIL_MISMATCH');
+          if (!(await isActiveOrganizationOwner(tx, organizationId, invitation.inviterUserId))) {
+            await tx.$executeRaw`
+              UPDATE invitations SET status = 'INVALIDATED', closed_at = now()
+               WHERE id = ${invitationId}::uuid`;
+            return { kind: 'invalidated' };
+          }
+          const outcome = await grant(tx, organizationId, userId, invitation);
+          await tx.$executeRaw`
+            UPDATE invitations
+               SET status = 'ACCEPTED', accepted_by_user_id = ${userId}::uuid, accepted_at = now()
+             WHERE id = ${invitationId}::uuid`;
+          return {
+            kind: 'granted',
+            acceptance: { organizationId, workspaceId: null, role: invitation.role, outcome },
+          };
+        },
+        { label: event },
+      );
+    } catch (error: unknown) {
+      if (error instanceof ApiException) {
+        this.logger.write(
+          'warn',
+          { event, outcome: error.code, userId, ...target },
+          'Invitation action',
+        );
+      }
+      throw error;
+    }
+    if (result.kind === 'invalidated') {
+      this.logger.write(
+        'warn',
+        { event, outcome: 'INVALIDATED', userId, ...target },
+        'Invitation action',
+      );
+      throw new ApiException('TOKEN_INVALID');
+    }
+    this.logger.write(
+      'info',
+      { event, outcome: result.acceptance.outcome, userId, ...target },
+      'Invitation action',
+    );
+    return result.acceptance;
+  }
+
+  /**
+   * A page of the pending, unexpired organization invitations addressed to the caller's own
+   * email, with the organization's name (ERD Q-16). Any invitation to that address is a valid
+   * cursor. No lock.
+   */
+  async listMine(userId: string, query: PageQuery): Promise<Page<MyInvitation>> {
+    const scope = Prisma.sql`i.email = (SELECT email FROM users WHERE id = ${userId}::uuid)
+      AND i.workspace_id IS NULL`;
+    const after = await afterCursor(this.prisma, INVITATIONS, query.cursor, scope);
+    const rows = await this.prisma.$queryRaw<MyInvitationRow[]>`
+      SELECT i.id, o.id AS "organizationId", o.name AS "organizationName", i.role::text AS role,
+             i.expires_at AS "expiresAt", i.created_at AS "createdAt"
+        FROM invitations i JOIN organizations o ON o.id = i.organization_id
+       WHERE ${scope} AND i.status = 'PENDING' AND i.expires_at > now() AND ${after}
+       ORDER BY i.created_at, i.id
+       LIMIT ${query.limit + 1}`;
+    return toPage(rows, query.limit, (row) => row.id, toMyInvitation);
+  }
+
+  /**
    * Inserts a PENDING invitation that expires `tokens.invitationSeconds` after the database's
    * now(), and its email job, in the caller's transaction. The verifier is of the token derived
    * from the new row's ID with the current key.
@@ -257,6 +393,47 @@ async function refuseRoleHolder(
      WHERE m.organization_id = ${organizationId}::uuid AND u.email = ${email}::citext
        AND m.status = 'ACTIVE' AND (m.role = 'OWNER' OR m.role = ${role}::role)`;
   if (holders.length > 0) throw new ApiException('ALREADY_HAS_ROLE');
+}
+
+/**
+ * Grants the invited role by the caller's current episode (D-20, ERD Invitation): none creates
+ * an episode naming the invitation, with a JOINED event; an ACTIVE MEMBER with an OWNER
+ * invitation is promoted in the same row, with a PROMOTED_TO_OWNER event naming the invitation,
+ * and its workspace episodes are not touched. An ended episode is never revived: a new row is the
+ * new episode.
+ */
+async function grant(
+  tx: Prisma.TransactionClient,
+  organizationId: string,
+  userId: string,
+  invitation: InvitationRow,
+): Promise<InvitationAcceptance['outcome']> {
+  const episode = await currentOrganizationEpisode(tx, organizationId, userId);
+  if (episode === null) {
+    const membershipId = uuidv7();
+    await tx.$executeRaw`
+      INSERT INTO organization_memberships (id, organization_id, user_id, role, status,
+                                            accepted_invitation_id, joined_at)
+      VALUES (${membershipId}::uuid, ${organizationId}::uuid, ${userId}::uuid,
+              ${invitation.role}::role, 'ACTIVE', ${invitation.id}::uuid, now())`;
+    await tx.$executeRaw`
+      INSERT INTO membership_events (id, organization_membership_id, actor_user_id, event_type,
+                                     occurred_at)
+      VALUES (${uuidv7()}::uuid, ${membershipId}::uuid, ${userId}::uuid, 'JOINED', now())`;
+    return 'JOINED';
+  }
+  if (episode.status === 'DEACTIVATED') throw new ApiException('MEMBERSHIP_DEACTIVATED');
+  if (episode.role !== 'MEMBER' || invitation.role !== 'OWNER') {
+    throw new ApiException('ALREADY_HAS_ROLE');
+  }
+  await tx.$executeRaw`
+    UPDATE organization_memberships SET role = 'OWNER' WHERE id = ${episode.id}::uuid`;
+  await tx.$executeRaw`
+    INSERT INTO membership_events (id, organization_membership_id, actor_user_id, event_type,
+                                   invitation_id, occurred_at)
+    VALUES (${uuidv7()}::uuid, ${episode.id}::uuid, ${userId}::uuid, 'PROMOTED_TO_OWNER',
+            ${invitation.id}::uuid, now())`;
+  return 'PROMOTED';
 }
 
 async function currentRow(tx: Prisma.TransactionClient, invitationId: string): Promise<CurrentRow> {

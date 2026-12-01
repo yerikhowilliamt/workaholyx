@@ -9,6 +9,8 @@
 //   expectError(await as(member.token).get(`/organizations/${organization.id}`), 'FORBIDDEN', 403);
 import {
   type Invitation,
+  type InvitationAcceptance,
+  invitationAcceptanceSchema,
   invitationSchema,
   type Organization,
   organizationSchema,
@@ -18,7 +20,11 @@ import { Client } from 'pg';
 import type { Response } from 'supertest';
 import { parseEnvironment } from '../../src/common/config/config.module';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
-import { deriveEmailedToken } from '../../src/common/tokens/emailed-tokens';
+import {
+  deriveCurrentEmailedToken,
+  deriveEmailedToken,
+  tokenVerifier,
+} from '../../src/common/tokens/emailed-tokens';
 import {
   type Account,
   api,
@@ -208,4 +214,80 @@ export async function invitationJobsOf(organizationId: string): Promise<Invitati
       FROM jobs j JOIN invitations i ON i.id = (j.payload ->> 'invitationId')::uuid
      WHERE j.type = 'SEND_EMAIL' AND i.organization_id = ${organizationId}::uuid
      ORDER BY i.created_at, i.id`;
+}
+
+/** `POST /invitations/accept` with the session of `sessionToken`. */
+export const accept = (sessionToken: string, invitationToken: string) =>
+  as(sessionToken).post('/invitations/accept').send({ token: invitationToken });
+
+const acceptanceEnvelope = successEnvelopeSchema(invitationAcceptanceSchema);
+
+/** The acceptance of a 200 response, after checking the envelope against the contract. */
+export function expectAcceptance(response: Response): InvitationAcceptance {
+  expect(response.status).toBe(200);
+  const body = acceptanceEnvelope.parse(response.body);
+  expect(body).toMatchObject({ errors: null, code: 'OK', status: 200 });
+  return body.data;
+}
+
+/** The token of a stored invitation, derived with its key version, recorded as a secret. */
+export async function tokenOfInvitation(invitationId: string): Promise<string> {
+  const [row] = await testDb().prisma.$queryRaw<{ id: string; keyVersion: number }[]>`
+    SELECT id, token_key_version AS "keyVersion" FROM invitations WHERE id = ${invitationId}::uuid`;
+  if (row === undefined) throw new Error('No such invitation.');
+  return invitationToken(row);
+}
+
+/**
+ * Gives an invitation inserted as a fixture (whose verifier is random) the verifier of its derived
+ * token with the current key, and returns that token, recorded as a secret.
+ */
+export async function giveDerivedToken(invitationId: string): Promise<string> {
+  const keys = parseEnvironment(process.env).emailedTokenKeys;
+  const { version, token } = deriveCurrentEmailedToken(keys, 'INVITATION', invitationId);
+  await fixtureClient().query(
+    'UPDATE invitations SET token_verifier = $1, token_key_version = $2 WHERE id = $3',
+    [tokenVerifier(token), version, invitationId],
+  );
+  return recordSecret(token);
+}
+
+/** An organization membership episode as committed. */
+export interface EpisodeRow {
+  readonly id: string;
+  readonly role: string;
+  readonly status: string;
+  readonly endReason: string | null;
+  readonly acceptedInvitationId: string | null;
+  readonly joinedAt: Date;
+  readonly deactivatedAt: Date | null;
+  readonly endedAt: Date | null;
+}
+
+/** Every organization episode of the user in the organization, oldest first. */
+export function episodesOf(organizationId: string, userId: string): Promise<EpisodeRow[]> {
+  return testDb().prisma.$queryRaw<EpisodeRow[]>`
+    SELECT id, role::text AS role, status::text AS status, end_reason::text AS "endReason",
+           accepted_invitation_id AS "acceptedInvitationId", joined_at AS "joinedAt",
+           deactivated_at AS "deactivatedAt", ended_at AS "endedAt"
+      FROM organization_memberships
+     WHERE organization_id = ${organizationId}::uuid AND user_id = ${userId}::uuid
+     ORDER BY created_at, id`;
+}
+
+/** A membership event as committed. */
+export interface MembershipEventRow {
+  readonly eventType: string;
+  readonly actorUserId: string;
+  readonly invitationId: string | null;
+}
+
+/** The events of an organization episode, oldest first. */
+export function eventsOf(organizationMembershipId: string): Promise<MembershipEventRow[]> {
+  return testDb().prisma.$queryRaw<MembershipEventRow[]>`
+    SELECT event_type::text AS "eventType", actor_user_id AS "actorUserId",
+           invitation_id AS "invitationId"
+      FROM membership_events
+     WHERE organization_membership_id = ${organizationMembershipId}::uuid
+     ORDER BY occurred_at, id`;
 }

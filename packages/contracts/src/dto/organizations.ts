@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { roleSchema } from '../models/organizations.js';
 import { limitedText, TEXT_LIMITS } from '../text.js';
-import { emailSchema } from './identity.js';
+import { emailedTokenSchema, emailSchema } from './identity.js';
 
 /**
  * Request schemas of the organization routes. Bodies and queries are strict objects: an unknown
@@ -69,3 +69,10 @@ export const createInvitationRequestSchema = z.strictObject({
   role: roleSchema,
 });
 export type CreateInvitationRequest = z.output<typeof createInvitationRequestSchema>;
+
+/**
+ * `POST /invitations/accept`. The token is the one emailed to the invited address; nothing else
+ * is accepted, so the body cannot name an organization or a workspace.
+ */
+export const acceptInvitationRequestSchema = z.strictObject({ token: emailedTokenSchema });
+export type AcceptInvitationRequest = z.output<typeof acceptInvitationRequestSchema>;
