@@ -152,9 +152,9 @@ function daysText(seconds: number): string {
 
 // The organization's name is text an owner typed, sent to an address that owner chose. Every run
 // of whitespace or control characters (U+0085 included) becomes one space, so the name stays on
-// its own line and cannot add a line, such as a second link, to the body. A link written inside
-// the name is still sent as text: an accepted risk, as the inviter is an active owner, is
-// rate-limited and chooses the address anyway. The subject carries no typed text.
+// the line where the template puts it and cannot add a line, such as a second link, to the body.
+// A link written inside the name is still sent as text: an accepted risk, as the inviter is an
+// active owner, is rate-limited and chooses the address anyway. The subject carries no typed text.
 const INVITATION_SUBJECT = 'You are invited to join an organization on Workaholyx';
 const INVITATION_PATH = '/accept-invitation';
 
