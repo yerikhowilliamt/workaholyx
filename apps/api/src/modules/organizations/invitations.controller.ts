@@ -13,7 +13,7 @@ import {
 import { RateLimit, type RateLimitOptions } from '../../common/http/rate-limit';
 import { CurrentUser } from '../identity/session.guard';
 import type { FoundSession } from '../identity/sessions';
-import { InvitationsService } from './invitations.service';
+import { type IssuedInvitation, InvitationsService } from './invitations.service';
 import { GOVERNANCE_WRITE_LIMIT } from './organizations.controller';
 
 /**
@@ -42,6 +42,12 @@ interface StatusTarget {
   status(code: number): unknown;
 }
 
+/** The issued invitation; 200 instead of 201 when it is the pending one that already existed. */
+function issued({ invitation, created }: IssuedInvitation, response: StatusTarget): Invitation {
+  if (!created) response.status(200);
+  return invitation;
+}
+
 /** Organization invitations: issue, list, cancel, resend. Every route needs a verified session. */
 @Controller('organizations/:organizationId/invitations')
 export class InvitationsController {
@@ -56,22 +62,20 @@ export class InvitationsController {
     @Body({ schema: createInvitationRequestSchema }) input: CreateInvitationRequest,
     @Res({ passthrough: true }) response: StatusTarget,
   ): Promise<Invitation> {
-    const { invitation, created } = await this.invitations.issue(
-      session.userId,
-      organizationId,
-      input,
+    return issued(
+      await this.invitations.issue(session.userId, { organizationId }, input),
+      response,
     );
-    if (!created) response.status(200);
-    return invitation;
   }
 
+  /** The organization's pending invitations, its workspace invitations included. */
   @Get()
   list(
     @CurrentUser() session: FoundSession,
     @Param('organizationId', { schema: idParamSchema }) organizationId: string,
     @Query({ schema: pageQuerySchema }) query: PageQuery,
   ): ReturnType<InvitationsService['list']> {
-    return this.invitations.list(session.userId, organizationId, query);
+    return this.invitations.list(session.userId, { organizationId }, query);
   }
 
   @Post(':invitationId/cancel')
@@ -82,7 +86,7 @@ export class InvitationsController {
     @Param('organizationId', { schema: idParamSchema }) organizationId: string,
     @Param('invitationId', { schema: idParamSchema }) invitationId: string,
   ): Promise<Invitation> {
-    return this.invitations.cancel(session.userId, organizationId, invitationId);
+    return this.invitations.cancel(session.userId, { organizationId }, invitationId);
   }
 
   @Post(':invitationId/resend')
@@ -92,7 +96,58 @@ export class InvitationsController {
     @Param('organizationId', { schema: idParamSchema }) organizationId: string,
     @Param('invitationId', { schema: idParamSchema }) invitationId: string,
   ): Promise<Invitation> {
-    return this.invitations.resend(session.userId, organizationId, invitationId);
+    return this.invitations.resend(session.userId, { organizationId }, invitationId);
+  }
+}
+
+/**
+ * Workspace invitations: issue, list, cancel, resend, for an effective Workspace Owner or an
+ * active Organization Owner (FR-07). The same limits as at organization scope (one counter each).
+ */
+@Controller('workspaces/:workspaceId/invitations')
+export class WorkspaceInvitationsController {
+  constructor(private readonly invitations: InvitationsService) {}
+
+  /** 201 with a new invitation, or 200 with the pending one that already exists (D-19). */
+  @Post()
+  @RateLimit(INVITATION_SEND_LIMIT)
+  async issue(
+    @CurrentUser() session: FoundSession,
+    @Param('workspaceId', { schema: idParamSchema }) workspaceId: string,
+    @Body({ schema: createInvitationRequestSchema }) input: CreateInvitationRequest,
+    @Res({ passthrough: true }) response: StatusTarget,
+  ): Promise<Invitation> {
+    return issued(await this.invitations.issue(session.userId, { workspaceId }, input), response);
+  }
+
+  @Get()
+  list(
+    @CurrentUser() session: FoundSession,
+    @Param('workspaceId', { schema: idParamSchema }) workspaceId: string,
+    @Query({ schema: pageQuerySchema }) query: PageQuery,
+  ): ReturnType<InvitationsService['list']> {
+    return this.invitations.list(session.userId, { workspaceId }, query);
+  }
+
+  @Post(':invitationId/cancel')
+  @HttpCode(200)
+  @RateLimit(GOVERNANCE_WRITE_LIMIT)
+  cancel(
+    @CurrentUser() session: FoundSession,
+    @Param('workspaceId', { schema: idParamSchema }) workspaceId: string,
+    @Param('invitationId', { schema: idParamSchema }) invitationId: string,
+  ): Promise<Invitation> {
+    return this.invitations.cancel(session.userId, { workspaceId }, invitationId);
+  }
+
+  @Post(':invitationId/resend')
+  @RateLimit(INVITATION_SEND_LIMIT)
+  resend(
+    @CurrentUser() session: FoundSession,
+    @Param('workspaceId', { schema: idParamSchema }) workspaceId: string,
+    @Param('invitationId', { schema: idParamSchema }) invitationId: string,
+  ): Promise<Invitation> {
+    return this.invitations.resend(session.userId, { workspaceId }, invitationId);
   }
 }
 

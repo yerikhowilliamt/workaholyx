@@ -1079,15 +1079,22 @@ interface InvitationJob {
   readonly jobId: string;
   readonly address: string;
   readonly organizationName: string;
+  readonly workspaceName: string | null;
   readonly link: string;
 }
 
 /**
  * An organization and one pending invitation with its job, committed in one transaction, written
- * as the invitation route writes them: the verifier of the token derived from the row ID.
+ * as the invitation route writes them: the verifier of the token derived from the row ID. With
+ * `workspaceName`, a workspace of that name and a workspace invitation.
  */
 async function addInvitationJob(
-  options: { role?: 'OWNER' | 'MEMBER'; name?: string; keys?: TokenKeyRing } = {},
+  options: {
+    role?: 'OWNER' | 'MEMBER';
+    name?: string;
+    workspaceName?: string;
+    keys?: TokenKeyRing;
+  } = {},
 ): Promise<InvitationJob> {
   const { userId: ownerId } = await addUser();
   const keys = options.keys ?? environment.emailedTokenKeys;
@@ -1096,21 +1103,36 @@ async function addInvitationJob(
   const organizationName = options.name ?? `Organization ${organizationId}`;
   const address = `invitee-${invitationId}@example.test`;
   const token = deriveEmailedToken(keys, keys.currentVersion, 'INVITATION', invitationId);
+  const workspaceName = options.workspaceName ?? null;
+  const workspaceId = workspaceName === null ? null : uuidv7();
   const jobId = await inTransaction(async (tx) => {
     await tx.$executeRaw`
       INSERT INTO organizations (id, name, created_by_user_id, updated_at)
       VALUES (${organizationId}::uuid, ${organizationName}, ${ownerId}::uuid, now())`;
+    if (workspaceId !== null) {
+      await tx.$executeRaw`
+        INSERT INTO workspaces (id, organization_id, name, status, review_required, timezone,
+                                created_by_user_id, updated_at)
+        VALUES (${workspaceId}::uuid, ${organizationId}::uuid, ${workspaceName},
+                'PENDING_ACTIVATION', true, 'UTC', ${ownerId}::uuid, now())`;
+    }
     await tx.$executeRaw`
-      INSERT INTO invitations (id, organization_id, email, role, inviter_user_id, token_verifier,
-                               token_key_version, status, expires_at)
-      VALUES (${invitationId}::uuid, ${organizationId}::uuid, ${address},
+      INSERT INTO invitations (id, organization_id, workspace_id, email, role, inviter_user_id,
+                               token_verifier, token_key_version, status, expires_at)
+      VALUES (${invitationId}::uuid, ${organizationId}::uuid, ${workspaceId}::uuid, ${address},
               ${options.role ?? 'MEMBER'}::role, ${ownerId}::uuid, ${tokenVerifier(token)},
               ${keys.currentVersion}, 'PENDING', now() + interval '7 days')`;
     return (await enqueueJob(tx, invitationEmailJob(invitationId))).id;
   });
   const link = `${ORIGIN}/accept-invitation#token=${token}`;
-  leakTerms.push(address, token, link, organizationName);
-  return { invitationId, jobId, address, organizationName, link };
+  leakTerms.push(
+    address,
+    token,
+    link,
+    organizationName,
+    ...(workspaceName === null ? [] : [workspaceName]),
+  );
+  return { invitationId, jobId, address, organizationName, workspaceName, link };
 }
 
 async function invitationVerifier(invitationId: string): Promise<Buffer> {
@@ -1183,6 +1205,50 @@ describe('SEND_EMAIL: invitations', () => {
     expect(message?.subject).toBe('You are invited to join an organization on Workaholyx');
   });
 
+  it.each<['OWNER' | 'MEMBER', string]>([
+    ['OWNER', 'an owner'],
+    ['MEMBER', 'a member'],
+  ])(
+    'sends the %s workspace invitation naming the workspace and its organization, under the workspace subject',
+    async (role, roleText) => {
+      const mail = await addInvitationJob({ role, workspaceName: `Workspace ${uuidv7()}` });
+      const { runner } = worker(MAILPIT);
+
+      expect(await runner.runOnce()).toBe(1);
+
+      expect(await job(mail.jobId)).toMatchObject({ status: 'SUCCEEDED', attempts: 1 });
+      const messages = await messagesTo(mail.address);
+      expect(messages).toMatchObject([
+        { to: [mail.address], subject: 'You are invited to join a workspace on Workaholyx' },
+      ]);
+      const text = (messages[0]?.text ?? '').replaceAll('\r\n', '\n').trimEnd();
+      expect(text).toBe(
+        [
+          `You are invited to join the workspace "${mail.workspaceName ?? ''}" of the organization "${mail.organizationName}" on Workaholyx as ${roleText}.`,
+          'Open this link to accept the invitation:',
+          mail.link,
+          'Sign in or create an account with this email address to accept it. The invitation expires 7 days after it was sent.',
+          'If you did not expect this invitation, you can ignore this email.',
+        ].join('\n\n'),
+      );
+    },
+  );
+
+  it('folds line breaks and control characters in the workspace name as in the organization name', async () => {
+    const workspaceName = `Design\n\n${ORIGIN}/x\r\nA\u0085B\u2028C\u000bD\u0007End`;
+    const mail = await addInvitationJob({ name: 'Acme\nCorp', workspaceName });
+    const { runner } = worker(MAILPIT);
+
+    expect(await runner.runOnce()).toBe(1);
+
+    const [message] = await messagesTo(mail.address);
+    const text = (message?.text ?? '').replaceAll('\r\n', '\n');
+    expect(linkOf(text)).toBe(mail.link);
+    expect(text.split('\n')[0]).toBe(
+      `You are invited to join the workspace "Design ${ORIGIN}/x A B C D End" of the organization "Acme Corp" on Workaholyx as a member.`,
+    );
+  });
+
   it('stores a payload of the invitation ID and nothing else', async () => {
     const mail = await addInvitationJob();
 
@@ -1195,35 +1261,41 @@ describe('SEND_EMAIL: invitations', () => {
     expect((await job(mail.jobId)).payload).toEqual({ invitationId: mail.invitationId });
   });
 
-  it('sends the identical invitation again when the worker loses its lease after the server accepted the message', async () => {
-    const mail = await addInvitationJob();
-    const second = worker(MAILPIT);
-    const first = worker(MAILPIT);
-    let acceptedBeforeReclaim = -1;
-    const crashing = runnerFor(async (claimed) => {
-      const result = await first.handler(claimed);
-      acceptedBeforeReclaim = (await messagesTo(mail.address)).length;
-      await expireLease(mail.jobId);
-      await second.runner.runOnce();
-      return result;
-    }, first.log);
-    const verifier = await invitationVerifier(mail.invitationId);
+  it.each([
+    ['an organization', undefined],
+    ['a workspace', 'Workspace retried'],
+  ])(
+    'sends the identical %s invitation again when the worker loses its lease after the server accepted the message',
+    async (_scope, workspaceName) => {
+      const mail = await addInvitationJob({ workspaceName });
+      const second = worker(MAILPIT);
+      const first = worker(MAILPIT);
+      let acceptedBeforeReclaim = -1;
+      const crashing = runnerFor(async (claimed) => {
+        const result = await first.handler(claimed);
+        acceptedBeforeReclaim = (await messagesTo(mail.address)).length;
+        await expireLease(mail.jobId);
+        await second.runner.runOnce();
+        return result;
+      }, first.log);
+      const verifier = await invitationVerifier(mail.invitationId);
 
-    expect(await crashing.runOnce()).toBe(1);
+      expect(await crashing.runOnce()).toBe(1);
 
-    expect(acceptedBeforeReclaim).toBe(1);
-    expect(first.log.events('job.lease_lost')).toMatchObject([{ jobId: mail.jobId }]);
-    expect(await job(mail.jobId)).toMatchObject({ status: 'SUCCEEDED', attempts: 2 });
-    const messages = await messagesTo(mail.address);
-    expect(messages).toHaveLength(2);
-    const [original, repeated] = messages;
-    expect(linkOf(original?.text ?? '')).toBe(mail.link);
-    expect(linkOf(repeated?.text ?? '')).toBe(mail.link);
-    expect(repeated?.text).toBe(original?.text);
-    expect(repeated?.messageId).toBe(original?.messageId);
-    // No new token: the row is the one the first send derived from.
-    expect(await invitationVerifier(mail.invitationId)).toEqual(verifier);
-  });
+      expect(acceptedBeforeReclaim).toBe(1);
+      expect(first.log.events('job.lease_lost')).toMatchObject([{ jobId: mail.jobId }]);
+      expect(await job(mail.jobId)).toMatchObject({ status: 'SUCCEEDED', attempts: 2 });
+      const messages = await messagesTo(mail.address);
+      expect(messages).toHaveLength(2);
+      const [original, repeated] = messages;
+      expect(linkOf(original?.text ?? '')).toBe(mail.link);
+      expect(linkOf(repeated?.text ?? '')).toBe(mail.link);
+      expect(repeated?.text).toBe(original?.text);
+      expect(repeated?.messageId).toBe(original?.messageId);
+      // No new token: the row is the one the first send derived from.
+      expect(await invitationVerifier(mail.invitationId)).toEqual(verifier);
+    },
+  );
 
   it.each<[string, string, (id: string) => Promise<unknown>]>([
     [

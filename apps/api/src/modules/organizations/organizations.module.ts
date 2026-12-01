@@ -1,5 +1,9 @@
 import { Module } from '@nestjs/common';
-import { InvitationAcceptanceController, InvitationsController } from './invitations.controller';
+import {
+  InvitationAcceptanceController,
+  InvitationsController,
+  WorkspaceInvitationsController,
+} from './invitations.controller';
 import { InvitationsService } from './invitations.service';
 import { MembershipsController } from './memberships.controller';
 import { MembershipsService } from './memberships.service';
@@ -11,6 +15,7 @@ import { OrganizationsService } from './organizations.service';
   controllers: [
     OrganizationsController,
     InvitationsController,
+    WorkspaceInvitationsController,
     InvitationAcceptanceController,
     MembershipsController,
   ],

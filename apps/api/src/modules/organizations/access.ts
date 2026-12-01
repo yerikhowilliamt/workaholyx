@@ -121,3 +121,124 @@ export async function refuseLastOwner(
      LIMIT 1`;
   if (orphaned.length > 0) throw new ApiException('LAST_OWNER');
 }
+
+// Workspace scope (FR-07, FR-09, FR-10). A workspace role is effective only while the workspace
+// episode and its organization episode are both ACTIVE (ERD WorkspaceMembership). An active
+// Organization Owner holds the workspace's administration without a workspace episode, whatever
+// episode of their own the workspace holds. Wrong actor: no current organization episode, or no
+// current workspace episode without that grant, answers 404, so the workspace's existence is not
+// shown outside it; a DEACTIVATED episode at either level, or a role that is not enough, answers
+// 403.
+
+/** A workspace and the organization it belongs to; `organizationId` never changes. */
+export interface WorkspaceRef {
+  readonly id: string;
+  readonly organizationId: string;
+  readonly name: string;
+  readonly status: 'PENDING_ACTIVATION' | 'ACTIVE';
+}
+
+/** The workspace, or null when there is none. Unlocked: only to learn which rows to lock. */
+export async function findWorkspace(
+  db: PolicyDb,
+  workspaceId: string,
+): Promise<WorkspaceRef | null> {
+  const rows = await db.$queryRaw<WorkspaceRef[]>`
+    SELECT id, organization_id AS "organizationId", name, status::text AS status
+      FROM workspaces WHERE id = ${workspaceId}::uuid`;
+  return rows[0] ?? null;
+}
+
+/** A current (not ENDED) workspace episode with the status of its organization episode. */
+export interface WorkspaceEpisode {
+  readonly id: string;
+  readonly role: Role;
+  readonly status: 'ACTIVE' | 'DEACTIVATED';
+  readonly organizationStatus: 'ACTIVE' | 'DEACTIVATED';
+}
+
+/** The user's current episode in the workspace, or null (at most one: ERD §5.2). */
+export async function currentWorkspaceEpisode(
+  db: PolicyDb,
+  workspaceId: string,
+  userId: string,
+): Promise<WorkspaceEpisode | null> {
+  const rows = await db.$queryRaw<WorkspaceEpisode[]>`
+    SELECT w.id, w.role::text AS role, w.status::text AS status,
+           o.status::text AS "organizationStatus"
+      FROM workspace_memberships w
+      JOIN organization_memberships o ON o.id = w.organization_membership_id
+     WHERE w.workspace_id = ${workspaceId}::uuid AND w.user_id = ${userId}::uuid
+       AND w.status <> 'ENDED'`;
+  return rows[0] ?? null;
+}
+
+/**
+ * Whether the user may administer the workspace's invitations and memberships now: an active
+ * Organization Owner, or an effective Workspace Owner of this workspace (FR-07, FR-09). Used at
+ * acceptance to check the inviter's authority again (FR-02).
+ */
+export async function canAdministerWorkspace(
+  db: PolicyDb,
+  workspace: WorkspaceRef,
+  userId: string,
+): Promise<boolean> {
+  if (await isActiveOrganizationOwner(db, workspace.organizationId, userId)) return true;
+  const episode = await currentWorkspaceEpisode(db, workspace.id, userId);
+  return (
+    episode?.role === 'OWNER' &&
+    episode.status === 'ACTIVE' &&
+    episode.organizationStatus === 'ACTIVE'
+  );
+}
+
+/**
+ * As canAdministerWorkspace, with the wrong-actor answers: 404 NOT_FOUND without a current
+ * organization episode, or without a current workspace episode and no Organization Owner grant;
+ * 403 FORBIDDEN for a DEACTIVATED episode at either level or a MEMBER role.
+ */
+export async function requireWorkspaceAdministrator(
+  db: PolicyDb,
+  workspace: WorkspaceRef,
+  userId: string,
+): Promise<void> {
+  const organizationEpisode = await currentOrganizationEpisode(
+    db,
+    workspace.organizationId,
+    userId,
+  );
+  if (organizationEpisode === null) throw new ApiException('NOT_FOUND');
+  if (organizationEpisode.status === 'ACTIVE' && organizationEpisode.role === 'OWNER') return;
+  const episode = await currentWorkspaceEpisode(db, workspace.id, userId);
+  if (episode === null) throw new ApiException('NOT_FOUND');
+  if (episode.status !== 'ACTIVE' || episode.organizationStatus !== 'ACTIVE') {
+    throw new ApiException('FORBIDDEN');
+  }
+  if (episode.role !== 'OWNER') throw new ApiException('FORBIDDEN');
+}
+
+/**
+ * 403 READMISSION_NOT_ALLOWED when the recipient has no current organization episode, their
+ * latest ended one (ERD Q-18) ended as REMOVED, and the inviter is not an active Organization
+ * Owner (D-24, ERD §5.3). Checked at workspace invitation issue, resend and acceptance under the
+ * organization row lock. A recipient without an account (`recipientUserId` null), who left, or
+ * who was never a member passes.
+ */
+export async function refuseReadmission(
+  db: PolicyDb,
+  organizationId: string,
+  recipientUserId: string | null,
+  inviterUserId: string,
+): Promise<void> {
+  if (recipientUserId === null) return;
+  if (await currentOrganizationEpisode(db, organizationId, recipientUserId)) return;
+  const [latest] = await db.$queryRaw<{ endReason: string }[]>`
+    SELECT end_reason::text AS "endReason" FROM organization_memberships
+     WHERE organization_id = ${organizationId}::uuid AND user_id = ${recipientUserId}::uuid
+       AND status = 'ENDED'
+     ORDER BY ended_at DESC, id DESC
+     LIMIT 1`;
+  if (latest?.endReason !== 'REMOVED') return;
+  if (await isActiveOrganizationOwner(db, organizationId, inviterUserId)) return;
+  throw new ApiException('READMISSION_NOT_ALLOWED');
+}

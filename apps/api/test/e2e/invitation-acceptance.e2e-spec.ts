@@ -34,7 +34,6 @@ import {
   expectOrganization,
   fakeEmail,
   fixtureClient,
-  giveDerivedToken,
   idleInTransactionPid,
   INFO,
   lockWaiterPid,
@@ -585,41 +584,6 @@ describe('POST /invitations/accept', () => {
     expect(episodes[1]?.id).not.toBe(ended?.id);
   });
 
-  it('answers the token of a workspace invitation with 400 before any lock, until workspace acceptance exists', async () => {
-    const { owner, organization } = await ownedOrganization();
-    const invitee = await verifiedAccount();
-    // The second inviter is no Organization Owner: a check of the organization inviter must not
-    // reach a workspace invitation and mark it INVALIDATED.
-    const ended = await actorIn(organization.id, 'ended');
-    const invitationIds: string[] = [];
-    for (const inviterUserId of [owner.userId, ended.userId]) {
-      invitationIds.push(
-        await insertInvitation(fixtureClient(), {
-          organizationId: organization.id,
-          workspaceId: await insertWorkspace(fixtureClient(), { organizationId: organization.id }),
-          email: invitee.email,
-          role: 'OWNER',
-          inviterUserId,
-        }),
-      );
-    }
-    const locks: LockEvent[] = [];
-    useTransactionHooks({
-      beforeLock: (event) => {
-        if (event.label === 'invitation.accept') locks.push(event);
-      },
-    });
-
-    for (const invitationId of invitationIds) {
-      const token = await giveDerivedToken(invitationId);
-      expectError(await accept(invitee.token, token), 'TOKEN_INVALID', 400);
-      expect(await stateOf(invitationId)).toEqual(PENDING);
-    }
-
-    expect(locks).toEqual([]);
-    expect(await episodesOf(organization.id, invitee.userId)).toEqual([]);
-  });
-
   it('takes the organization row, then the invitation row', async () => {
     const { organization, invitee, invitation, token } = await invited();
     const locks: LockEvent[] = [];
@@ -778,7 +742,7 @@ describe('authority and episode read under the organization lock', () => {
 });
 
 describe('GET /me/invitations', () => {
-  it("lists the pending, unexpired organization invitations of the caller's address only, with the organization's name", async () => {
+  it("lists the pending, unexpired invitations of the caller's address only, with the organization's name and a workspace invitation's workspace", async () => {
     const invitee = await verifiedAccount();
     const other = await verifiedAccount();
     const expected: unknown[] = [];
@@ -792,6 +756,7 @@ describe('GET /me/invitations', () => {
       expected.push({
         id: invitation.id,
         organization: { id: organization.id, name: organization.name },
+        workspace: null,
         role,
         expiresAt: invitation.expiresAt,
         createdAt: invitation.createdAt,
@@ -810,11 +775,34 @@ describe('GET /me/invitations', () => {
     expected.push({
       id: upper,
       organization: { id: organization.id, name: organization.name },
+      workspace: null,
       role: 'MEMBER',
       expiresAt: upperRow?.expiresAt.toISOString(),
       createdAt: upperRow?.createdAt.toISOString(),
     });
-    // Left out: cancelled, expired and workspace invitations to the same address.
+    // A workspace invitation to the same address is listed with its workspace.
+    const workspaceId = await insertWorkspace(fixtureClient(), {
+      organizationId: organization.id,
+      name: 'Listed Workspace',
+    });
+    const scoped = await insertInvitation(fixtureClient(), {
+      organizationId: organization.id,
+      workspaceId,
+      email: invitee.email,
+      inviterUserId: owner.userId,
+    });
+    const [scopedRow] = await testDb().prisma.$queryRaw<{ expiresAt: Date; createdAt: Date }[]>`
+      SELECT expires_at AS "expiresAt", created_at AS "createdAt" FROM invitations
+       WHERE id = ${scoped}::uuid`;
+    expected.push({
+      id: scoped,
+      organization: { id: organization.id, name: organization.name },
+      workspace: { id: workspaceId, name: 'Listed Workspace' },
+      role: 'MEMBER',
+      expiresAt: scopedRow?.expiresAt.toISOString(),
+      createdAt: scopedRow?.createdAt.toISOString(),
+    });
+    // Left out: cancelled and expired invitations to the same address.
     {
       const dead = await ownedOrganization();
       const cancelled = expectInvitation(
@@ -830,14 +818,6 @@ describe('GET /me/invitations', () => {
         "UPDATE invitations SET expires_at = now() - interval '1 second' WHERE id = $1",
         [expired.id],
       );
-      await insertInvitation(fixtureClient(), {
-        organizationId: dead.organization.id,
-        workspaceId: await insertWorkspace(fixtureClient(), {
-          organizationId: dead.organization.id,
-        }),
-        email: invitee.email,
-        inviterUserId: dead.owner.userId,
-      });
     }
 
     const page = pageOfMine.parse((await as(invitee.token).get('/me/invitations')).body);

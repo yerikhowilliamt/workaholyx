@@ -74,12 +74,18 @@ export const invitationStatusSchema = z.enum([
 ]);
 export type InvitationStatus = z.output<typeof invitationStatusSchema>;
 
+/** The workspace a workspace invitation grants; null for an organization invitation. */
+export const invitedWorkspaceSchema = z.strictObject({ id: z.uuid(), name: z.string().min(1) });
+export type InvitedWorkspace = z.output<typeof invitedWorkspaceSchema>;
+
 /**
- * An invitation as its organization's owners see it: issue, cancel, resend and each list item.
- * The token is never part of it; it reaches only the invited address, by email.
+ * An invitation as its administrators see it: issue, cancel, resend and each list item, at
+ * organization and at workspace scope. The token is never part of it; it reaches only the invited
+ * address, by email.
  */
 export const invitationSchema = z.strictObject({
   id: z.uuid(),
+  workspace: invitedWorkspaceSchema.nullable(),
   email: z.string().min(1),
   role: roleSchema,
   status: invitationStatusSchema,
@@ -91,8 +97,9 @@ export type Invitation = z.output<typeof invitationSchema>;
 
 /**
  * The answer of `POST /invitations/accept`: the scope granted, the role, and whether the caller
- * joined (a new episode) or was promoted in their current episode (D-20). `workspaceId` is null
- * for an organization invitation.
+ * joined (a new episode) or was promoted in their current episode of that scope (D-20).
+ * `workspaceId` is null for an organization invitation; for a workspace invitation the outcome is
+ * the workspace episode's, also when an organization episode was created with it (D-15).
  */
 export const invitationAcceptanceSchema = z.strictObject({
   organizationId: z.uuid(),
@@ -109,6 +116,7 @@ export type InvitationAcceptance = z.output<typeof invitationAcceptanceSchema>;
 export const myInvitationSchema = z.strictObject({
   id: z.uuid(),
   organization: z.strictObject({ id: z.uuid(), name: z.string().min(1) }),
+  workspace: invitedWorkspaceSchema.nullable(),
   role: roleSchema,
   expiresAt: timestampSchema,
   createdAt: timestampSchema,

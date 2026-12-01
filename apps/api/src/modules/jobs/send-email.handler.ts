@@ -150,19 +150,32 @@ function daysText(seconds: number): string {
   return `${String(days)} day${days === 1 ? '' : 's'}`;
 }
 
-// The organization's name is text an owner typed, sent to an address that owner chose. Every run
-// of whitespace or control characters (U+0085 included) becomes one space, so the name stays on
-// the line where the template puts it and cannot add a line, such as a second link, to the body.
-// A link written inside the name is still sent as text: an accepted risk, as the inviter is an
-// active owner, is rate-limited and chooses the address anyway. The subject carries no typed text.
+// The organization's and the workspace's names are text an administrator typed, sent to an
+// address that administrator chose. Every run of whitespace or control characters (U+0085
+// included) becomes one space, so a name stays on the line where the template puts it and cannot
+// add a line, such as a second link, to the body. A link written inside a name is still sent as
+// text: an accepted risk, as the inviter is an active owner, is rate-limited and chooses the
+// address anyway. The subjects carry no typed text.
 const INVITATION_SUBJECT = 'You are invited to join an organization on Workaholyx';
+const WORKSPACE_INVITATION_SUBJECT = 'You are invited to join a workspace on Workaholyx';
 const INVITATION_PATH = '/accept-invitation';
 
-function invitationBody(organizationName: string, role: string, link: string, lifetime: string) {
-  const name = organizationName.replace(/[\s\p{Cc}]+/gu, ' ');
+const oneLine = (name: string): string => name.replace(/[\s\p{Cc}]+/gu, ' ');
+
+function invitationBody(
+  organizationName: string,
+  workspaceName: string | null,
+  role: string,
+  link: string,
+  lifetime: string,
+) {
+  const scope =
+    workspaceName === null
+      ? `the organization "${oneLine(organizationName)}"`
+      : `the workspace "${oneLine(workspaceName)}" of the organization "${oneLine(organizationName)}"`;
   return (
     [
-      `You are invited to join the organization "${name}" on Workaholyx as ${role === 'OWNER' ? 'an owner' : 'a member'}.`,
+      `You are invited to join ${scope} on Workaholyx as ${role === 'OWNER' ? 'an owner' : 'a member'}.`,
       'Open this link to accept the invitation:',
       link,
       `Sign in or create an account with this email address to accept it. The invitation expires ${lifetime} after it was sent.`,
@@ -253,6 +266,7 @@ interface InvitationRow {
   readonly email: string;
   readonly role: string;
   readonly organizationName: string;
+  readonly workspaceName: string | null;
 }
 
 /** What to send, or why nothing is sent (`skip`, the job succeeds), or the failure. */
@@ -307,8 +321,9 @@ export function createSendEmailHandler(dependencies: SendEmailDependencies): Job
     const [row] = await prisma.$queryRaw<InvitationRow[]>`
       SELECT i.status::text AS status, i.expires_at <= now() AS expired,
              i.token_key_version AS "keyVersion", i.email::text AS email, i.role::text AS role,
-             o.name AS "organizationName"
+             o.name AS "organizationName", w.name AS "workspaceName"
         FROM invitations i JOIN organizations o ON o.id = i.organization_id
+        LEFT JOIN workspaces w ON w.id = i.workspace_id
        WHERE i.id = ${invitationId}::uuid`;
     if (row === undefined) return dead(SEND_EMAIL_CODE.TOKEN_NOT_FOUND);
     if (row.status !== 'PENDING') return { skip: 'INVITATION_NOT_PENDING' };
@@ -319,8 +334,8 @@ export function createSendEmailHandler(dependencies: SendEmailDependencies): Job
     const lifetime = daysText(config.values.tokens.invitationSeconds);
     return {
       to: row.email,
-      subject: INVITATION_SUBJECT,
-      text: invitationBody(row.organizationName, row.role, link, lifetime),
+      subject: row.workspaceName === null ? INVITATION_SUBJECT : WORKSPACE_INVITATION_SUBJECT,
+      text: invitationBody(row.organizationName, row.workspaceName, row.role, link, lifetime),
     };
   }
 

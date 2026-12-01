@@ -237,6 +237,7 @@ describe('createInvitationRequestSchema', () => {
 describe('invitationSchema', () => {
   const invitation = {
     id: ID,
+    workspace: null,
     email: 'ana@example.test',
     role: 'MEMBER',
     status: 'PENDING',
@@ -251,6 +252,21 @@ describe('invitationSchema', () => {
       expect(invitationSchema.safeParse({ ...invitation, status }).success).toBe(true);
     }
     expect(invitationSchema.safeParse({ ...invitation, status: 'OPEN' }).success).toBe(false);
+  });
+
+  it('names the workspace of a workspace invitation, and requires the field', () => {
+    const scoped = { ...invitation, workspace: { id: ID, name: 'Design' } };
+    expect(invitationSchema.parse(scoped)).toEqual(scoped);
+    const withoutWorkspace: Partial<typeof invitation> = { ...invitation };
+    delete withoutWorkspace.workspace;
+    for (const wrong of [
+      withoutWorkspace,
+      { ...invitation, workspace: { id: ID } },
+      { ...invitation, workspace: { id: ID, name: '' } },
+      { ...invitation, workspace: { id: ID, name: 'Design', status: 'ACTIVE' } },
+    ]) {
+      expect(invitationSchema.safeParse(wrong).success).toBe(false);
+    }
   });
 
   it('is strict, so a token or a verifier in a response fails it', () => {
@@ -309,13 +325,19 @@ describe('myInvitationSchema', () => {
   const mine = {
     id: ID,
     organization: { id: ID, name: 'Acme' },
+    workspace: null,
     role: 'MEMBER',
     expiresAt: TIME,
     createdAt: TIME,
   };
 
-  it('accepts a pending invitation with its organization', () => {
+  it('accepts a pending invitation with its organization, and its workspace if any', () => {
     expect(myInvitationSchema.parse(mine)).toEqual(mine);
+    const scoped = { ...mine, workspace: { id: ID, name: 'Design' } };
+    expect(myInvitationSchema.parse(scoped)).toEqual(scoped);
+    const withoutWorkspace: Partial<typeof mine> = { ...mine };
+    delete withoutWorkspace.workspace;
+    expect(myInvitationSchema.safeParse(withoutWorkspace).success).toBe(false);
   });
 
   it('is strict, so a token, an inviter or an address fails it', () => {
@@ -324,6 +346,10 @@ describe('myInvitationSchema', () => {
     }
     expect(
       myInvitationSchema.safeParse({ ...mine, organization: { ...mine.organization, slug: 'a' } })
+        .success,
+    ).toBe(false);
+    expect(
+      myInvitationSchema.safeParse({ ...mine, workspace: { id: ID, name: 'Design', slug: 'a' } })
         .success,
     ).toBe(false);
   });

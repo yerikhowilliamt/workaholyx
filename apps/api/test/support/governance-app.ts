@@ -1,7 +1,8 @@
 // Shared setup of the governance e2e specs (organizations, memberships, invitations), on top of
 // the account setup: verified accounts with a session, organizations created through the API,
-// the other actors of an organization as row fixtures, and raw connections for fixtures and for
-// a transaction a test holds open. Call setupGovernanceApp() once at the top of a spec.
+// workspaces and the other actors of an organization or a workspace as row fixtures, and raw
+// connections for fixtures and for a transaction a test holds open. Call setupGovernanceApp()
+// once at the top of a spec.
 //
 //   setupGovernanceApp();
 //   const { owner, organization } = await ownedOrganization();
@@ -38,7 +39,11 @@ import {
   verifiedAccount,
   verifierOf,
 } from './accounts-app';
-import { insertOrganizationMembership } from './fixtures';
+import {
+  insertOrganizationMembership,
+  insertWorkspace,
+  insertWorkspaceMembership,
+} from './fixtures';
 
 export * from './accounts-app';
 
@@ -147,6 +152,98 @@ export async function actorIn(organizationId: string, state: ActorState): Promis
     deactivatedAt: state === 'deactivated' ? PAST : null,
   });
   return { ...created, episodeId };
+}
+
+/**
+ * A workspace of the organization inserted as a fixture, created by `createdByUserId`, who gets
+ * no workspace episode from it (FR-06). An ACTIVE one has `activatedAt`.
+ */
+export async function workspaceIn(
+  organizationId: string,
+  createdByUserId: string,
+  status: 'ACTIVE' | 'PENDING_ACTIVATION' = 'ACTIVE',
+): Promise<string> {
+  return insertWorkspace(fixtureClient(), {
+    organizationId,
+    createdByUserId,
+    name: recordSecret(`Workspace ${uuidv7()}`),
+    status,
+    activatedAt: status === 'ACTIVE' ? PAST : null,
+  });
+}
+
+/**
+ * The caller states of the workspace authorization tests: no current organization episode; an
+ * organization member without a workspace episode; a workspace episode DEACTIVATED in the
+ * workspace or in the organization; an effective workspace member; an effective Workspace Owner;
+ * an active Organization Owner without a workspace episode; the Workspace Owner of another
+ * workspace of the organization only.
+ */
+export type WorkspaceActorState =
+  | 'none'
+  | 'organization member'
+  | 'deactivated in workspace'
+  | 'deactivated in organization'
+  | 'workspace member'
+  | 'workspace owner'
+  | 'organization owner'
+  | 'other workspace owner';
+export const WORKSPACE_ACTOR_STATES: readonly WorkspaceActorState[] = [
+  'none',
+  'organization member',
+  'deactivated in workspace',
+  'deactivated in organization',
+  'workspace member',
+  'workspace owner',
+  'organization owner',
+  'other workspace owner',
+];
+
+export interface WorkspaceActor extends Actor {
+  /** The current episode in the workspace, or null. */
+  readonly workspaceEpisodeId: string | null;
+}
+
+/**
+ * A verified account in `state` towards the workspace, its episodes inserted as fixtures. A
+ * DEACTIVATED workspace episode is an OWNER one, so the role cannot make up for the status.
+ */
+export async function workspaceActorIn(
+  workspaceId: string,
+  organizationId: string,
+  state: WorkspaceActorState,
+): Promise<WorkspaceActor> {
+  if (state === 'none')
+    return { ...(await actorIn(organizationId, 'none')), workspaceEpisodeId: null };
+  if (state === 'organization owner') {
+    return { ...(await actorIn(organizationId, 'owner')), workspaceEpisodeId: null };
+  }
+  const created = await verifiedAccount();
+  const episodeId = await insertOrganizationMembership(fixtureClient(), {
+    organizationId,
+    userId: created.userId,
+    role: 'MEMBER',
+    status: state === 'deactivated in organization' ? 'DEACTIVATED' : 'ACTIVE',
+    deactivatedAt: state === 'deactivated in organization' ? PAST : null,
+  });
+  if (state === 'organization member') return { ...created, episodeId, workspaceEpisodeId: null };
+  const workspaceEpisodeId = await insertWorkspaceMembership(fixtureClient(), {
+    workspaceId:
+      state === 'other workspace owner'
+        ? await workspaceIn(organizationId, created.userId)
+        : workspaceId,
+    organizationId,
+    userId: created.userId,
+    organizationMembershipId: episodeId,
+    role: state === 'workspace member' ? 'MEMBER' : 'OWNER',
+    status: state === 'deactivated in workspace' ? 'DEACTIVATED' : 'ACTIVE',
+    deactivatedAt: state === 'deactivated in workspace' ? PAST : null,
+  });
+  return {
+    ...created,
+    episodeId,
+    workspaceEpisodeId: state === 'other workspace owner' ? null : workspaceEpisodeId,
+  };
 }
 
 const invitationEnvelope = successEnvelopeSchema(invitationSchema);

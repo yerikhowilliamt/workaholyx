@@ -61,7 +61,8 @@ export const pageQuerySchema = z.strictObject({
 export type PageQuery = z.output<typeof pageQuerySchema>;
 
 /**
- * `POST /organizations/:organizationId/invitations`. The address is trimmed and lower-cased as at
+ * `POST /organizations/:organizationId/invitations` and `POST /workspaces/:workspaceId/invitations`.
+ * The address is trimmed and lower-cased as at
  * registration; the stored column is case-insensitive as well.
  */
 export const createInvitationRequestSchema = z.strictObject({
@@ -71,8 +72,9 @@ export const createInvitationRequestSchema = z.strictObject({
 export type CreateInvitationRequest = z.output<typeof createInvitationRequestSchema>;
 
 /**
- * `POST /invitations/accept`. The token is the one emailed to the invited address; nothing else
- * is accepted, so the body cannot name an organization or a workspace.
+ * `POST /invitations/accept`, for an organization or a workspace invitation. The token is the one
+ * emailed to the invited address; nothing else is accepted, so the body cannot name an
+ * organization or a workspace: the invitation row decides the scope.
  */
 export const acceptInvitationRequestSchema = z.strictObject({ token: emailedTokenSchema });
 export type AcceptInvitationRequest = z.output<typeof acceptInvitationRequestSchema>;

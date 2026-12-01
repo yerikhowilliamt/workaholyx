@@ -518,7 +518,7 @@ describe('cancel and resend', () => {
 });
 
 describe('GET /organizations/:organizationId/invitations', () => {
-  it('pages the pending, unexpired invitations of this organization only, oldest first', async () => {
+  it('pages the pending, unexpired invitations of this organization only, its workspace invitations included, oldest first', async () => {
     const { owner, organization } = await ownedOrganization();
     const ids: string[] = [];
     for (let index = 0; index < 5; index += 1) {
@@ -533,8 +533,11 @@ describe('GET /organizations/:organizationId/invitations', () => {
     ];
     expectInvitation(await cancel(owner.token, organization.id, cancelled), 200);
     await expireInvitation(expired);
-    const workspaceId = await insertWorkspace(fixtureClient(), { organizationId: organization.id });
-    await insertInvitation(fixtureClient(), {
+    const workspaceId = await insertWorkspace(fixtureClient(), {
+      organizationId: organization.id,
+      name: 'Listed Workspace',
+    });
+    const scoped = await insertInvitation(fixtureClient(), {
       organizationId: organization.id,
       workspaceId,
       inviterUserId: owner.userId,
@@ -547,18 +550,22 @@ describe('GET /organizations/:organizationId/invitations', () => {
     );
     expect(first).toMatchObject({ status: 200, code: 'OK', errors: null });
     expect(first.data.map((item) => item.id)).toEqual([kept1, kept2]);
+    expect(first.data.map((item) => item.workspace)).toEqual([null, null]);
     expect(first.meta).toEqual({ nextCursor: kept2, hasMore: true, limit: 2 });
     const second = pageOfInvitations.parse(
       (await as(owner.token).get(path).query({ limit: '2', cursor: kept2 })).body,
     );
-    expect(second.data.map((item) => item.id)).toEqual([kept3]);
+    expect(second.data.map((item) => [item.id, item.workspace])).toEqual([
+      [kept3, null],
+      [scoped, { id: workspaceId, name: 'Listed Workspace' }],
+    ]);
     expect(second.meta).toEqual({ nextCursor: null, hasMore: false, limit: 2 });
 
     // A row of this list's scope that has left the list is still a cursor; another's is not.
     const afterCancelled = pageOfInvitations.parse(
       (await as(owner.token).get(path).query({ cursor: cancelled })).body,
     );
-    expect(afterCancelled.data.map((item) => item.id)).toEqual([kept2, kept3]);
+    expect(afterCancelled.data.map((item) => item.id)).toEqual([kept2, kept3, scoped]);
     expectFields(await as(owner.token).get(path).query({ cursor: other.invitation.id }), [
       'query.cursor',
     ]);
