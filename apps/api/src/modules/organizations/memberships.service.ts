@@ -15,6 +15,7 @@ import { uuidv7 } from '../../common/ids/uuidv7';
 import { ApiLogger } from '../../common/logging/logger.module';
 import { Prisma } from '../../generated/prisma/client';
 import {
+  clockAfterLocks,
   currentOrganizationEpisode,
   currentWorkspaceEpisode,
   findWorkspace,
@@ -175,9 +176,10 @@ export class MembershipsService {
       target.membershipId = episode.id;
       if (episode.status !== 'ACTIVE') throw new ApiException('FORBIDDEN');
       await lockWorkspaces(tx, lockRows, organizationId, userId);
+      const at = await clockAfterLocks(tx);
       await refuseLastOwner(tx, organizationId, userId);
-      await endEpisode(tx, organizationId, episode.id, userId, 'LEFT', userId);
-      await invalidateInvitations(tx, organizationId, userId);
+      await endEpisode(tx, organizationId, episode.id, userId, 'LEFT', userId, at);
+      await invalidateInvitations(tx, organizationId, userId, at);
     });
   }
 
@@ -211,18 +213,34 @@ export class MembershipsService {
           throw new ApiException('MEMBERSHIP_STATE_CONFLICT');
         }
         await lockWorkspaces(tx, lockRows, organizationId, subject.userId);
+        const at = await clockAfterLocks(tx);
         if (command === 'reactivate') {
           await tx.$executeRaw`
             UPDATE organization_memberships SET status = 'ACTIVE', deactivated_at = NULL
              WHERE id = ${membershipId}::uuid`;
-          await insertEvent(tx, 'organization_membership_id', membershipId, actorId, 'REACTIVATED');
+          await insertEvent(
+            tx,
+            'organization_membership_id',
+            membershipId,
+            actorId,
+            'REACTIVATED',
+            at,
+          );
         } else {
           await refuseLastOwner(tx, organizationId, subject.userId);
           if (command === 'remove') {
-            await endEpisode(tx, organizationId, membershipId, subject.userId, 'REMOVED', actorId);
+            await endEpisode(
+              tx,
+              organizationId,
+              membershipId,
+              subject.userId,
+              'REMOVED',
+              actorId,
+              at,
+            );
           } else {
             await tx.$executeRaw`
-              UPDATE organization_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+              UPDATE organization_memberships SET status = 'DEACTIVATED', deactivated_at = ${at}
                WHERE id = ${membershipId}::uuid`;
             await insertEvent(
               tx,
@@ -230,9 +248,10 @@ export class MembershipsService {
               membershipId,
               actorId,
               'DEACTIVATED',
+              at,
             );
           }
-          await invalidateInvitations(tx, organizationId, subject.userId);
+          await invalidateInvitations(tx, organizationId, subject.userId, at);
         }
         const [row] = await tx.$queryRaw<MemberRow[]>`
           SELECT m.id, m.user_id AS "userId", u.name, u.email::text AS email,
@@ -321,9 +340,10 @@ export class MembershipsService {
         throw new ApiException('FORBIDDEN');
       }
       await lockRows('entity', 'workspace_memberships', [episode.id], 'UPDATE');
+      const at = await clockAfterLocks(tx);
       await refuseLastOwner(tx, workspace.organizationId, userId, workspaceId);
-      await endWorkspaceEpisode(tx, episode.id, 'LEFT', userId);
-      await invalidateWorkspaceInvitations(tx, workspace, userId);
+      await endWorkspaceEpisode(tx, episode.id, 'LEFT', userId, at);
+      await invalidateWorkspaceInvitations(tx, workspace, userId, at);
     });
   }
 
@@ -356,24 +376,32 @@ export class MembershipsService {
         throw new ApiException('MEMBERSHIP_STATE_CONFLICT');
       }
       await lockRows('entity', 'workspace_memberships', [membershipId], 'UPDATE');
+      const at = await clockAfterLocks(tx);
       if (command === 'reactivate') {
         await tx.$executeRaw`
           UPDATE workspace_memberships
-             SET status = 'ACTIVE', deactivated_at = NULL, updated_at = now()
+             SET status = 'ACTIVE', deactivated_at = NULL, updated_at = ${at}
            WHERE id = ${membershipId}::uuid`;
-        await insertEvent(tx, 'workspace_membership_id', membershipId, actorId, 'REACTIVATED');
+        await insertEvent(tx, 'workspace_membership_id', membershipId, actorId, 'REACTIVATED', at);
       } else {
         await refuseLastOwner(tx, workspace.organizationId, subject.userId, workspaceId);
         if (command === 'remove') {
-          await endWorkspaceEpisode(tx, membershipId, 'REMOVED', actorId);
+          await endWorkspaceEpisode(tx, membershipId, 'REMOVED', actorId, at);
         } else {
           await tx.$executeRaw`
             UPDATE workspace_memberships
-               SET status = 'DEACTIVATED', deactivated_at = now(), updated_at = now()
+               SET status = 'DEACTIVATED', deactivated_at = ${at}, updated_at = ${at}
              WHERE id = ${membershipId}::uuid`;
-          await insertEvent(tx, 'workspace_membership_id', membershipId, actorId, 'DEACTIVATED');
+          await insertEvent(
+            tx,
+            'workspace_membership_id',
+            membershipId,
+            actorId,
+            'DEACTIVATED',
+            at,
+          );
         }
-        await invalidateWorkspaceInvitations(tx, workspace, subject.userId);
+        await invalidateWorkspaceInvitations(tx, workspace, subject.userId, at);
       }
       const [row] = await tx.$queryRaw<WorkspaceMemberRow[]>`
         SELECT ${WORKSPACE_MEMBER_COLUMNS}
@@ -440,13 +468,14 @@ async function endWorkspaceEpisode(
   membershipId: string,
   reason: 'REMOVED' | 'LEFT',
   actorId: string,
+  at: Prisma.Sql,
 ): Promise<void> {
   await tx.$executeRaw`
     UPDATE workspace_memberships
-       SET status = 'ENDED', end_reason = ${reason}::membership_end_reason, ended_at = now(),
-           updated_at = now()
+       SET status = 'ENDED', end_reason = ${reason}::membership_end_reason, ended_at = ${at},
+           updated_at = ${at}
      WHERE id = ${membershipId}::uuid`;
-  await insertEvent(tx, 'workspace_membership_id', membershipId, actorId, reason);
+  await insertEvent(tx, 'workspace_membership_id', membershipId, actorId, reason, at);
 }
 
 /**
@@ -461,10 +490,11 @@ async function invalidateWorkspaceInvitations(
   tx: Prisma.TransactionClient,
   workspace: WorkspaceRef,
   userId: string,
+  at: Prisma.Sql,
 ): Promise<void> {
   if (await isActiveOrganizationOwner(tx, workspace.organizationId, userId)) return;
   await tx.$executeRaw`
-    UPDATE invitations SET status = 'INVALIDATED', closed_at = now()
+    UPDATE invitations SET status = 'INVALIDATED', closed_at = ${at}
      WHERE workspace_id = ${workspace.id}::uuid AND inviter_user_id = ${userId}::uuid
        AND status = 'PENDING'`;
 }
@@ -505,21 +535,22 @@ async function endEpisode(
   userId: string,
   reason: 'REMOVED' | 'LEFT',
   actorId: string,
+  at: Prisma.Sql,
 ): Promise<void> {
   await tx.$executeRaw`
     UPDATE organization_memberships
-       SET status = 'ENDED', end_reason = ${reason}::membership_end_reason, ended_at = now()
+       SET status = 'ENDED', end_reason = ${reason}::membership_end_reason, ended_at = ${at}
      WHERE id = ${membershipId}::uuid`;
-  await insertEvent(tx, 'organization_membership_id', membershipId, actorId, reason);
+  await insertEvent(tx, 'organization_membership_id', membershipId, actorId, reason, at);
   const ended = await tx.$queryRaw<{ id: string }[]>`
     UPDATE workspace_memberships
-       SET status = 'ENDED', end_reason = 'ORGANIZATION_ENDED', ended_at = now(),
-           updated_at = now()
+       SET status = 'ENDED', end_reason = 'ORGANIZATION_ENDED', ended_at = ${at},
+           updated_at = ${at}
      WHERE organization_id = ${organizationId}::uuid AND user_id = ${userId}::uuid
        AND status <> 'ENDED'
     RETURNING id`;
   for (const { id } of ended.sort((a, b) => a.id.localeCompare(b.id))) {
-    await insertEvent(tx, 'workspace_membership_id', id, actorId, 'ENDED_BY_ORGANIZATION');
+    await insertEvent(tx, 'workspace_membership_id', id, actorId, 'ENDED_BY_ORGANIZATION', at);
   }
 }
 
@@ -529,13 +560,14 @@ async function insertEvent(
   episodeId: string,
   actorId: string,
   type: 'DEACTIVATED' | 'REACTIVATED' | 'REMOVED' | 'LEFT' | 'ENDED_BY_ORGANIZATION',
+  at: Prisma.Sql,
 ): Promise<void> {
   // The column name comes from the closed union above, never from a request.
   await tx.$executeRaw`
     INSERT INTO membership_events (id, ${Prisma.raw(episode)}, actor_user_id, event_type,
-                                   occurred_at)
+                                   occurred_at, created_at)
     VALUES (${uuidv7()}::uuid, ${episodeId}::uuid, ${actorId}::uuid,
-            ${type}::membership_event_type, now())`;
+            ${type}::membership_event_type, ${at}, ${at})`;
 }
 
 /**
@@ -548,9 +580,10 @@ async function invalidateInvitations(
   tx: Prisma.TransactionClient,
   organizationId: string,
   userId: string,
+  at: Prisma.Sql,
 ): Promise<void> {
   await tx.$executeRaw`
-    UPDATE invitations SET status = 'INVALIDATED', closed_at = now()
+    UPDATE invitations SET status = 'INVALIDATED', closed_at = ${at}
      WHERE organization_id = ${organizationId}::uuid AND inviter_user_id = ${userId}::uuid
        AND status = 'PENDING'`;
 }

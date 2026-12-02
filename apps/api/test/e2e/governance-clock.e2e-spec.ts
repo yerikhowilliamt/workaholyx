@@ -8,6 +8,7 @@
 import type { Client } from 'pg';
 import type { Response } from 'supertest';
 import { waitUntilBlocked } from '../support/barrier';
+import { insertInvitation } from '../support/fixtures';
 import { Prisma } from '../../src/generated/prisma/client';
 import {
   accept,
@@ -16,8 +17,11 @@ import {
   expectAcceptance,
   expectError,
   expectInvitation,
+  expectMember,
   expectOrganization,
+  expectWorkspaceMember,
   fakeEmail,
+  fixtureClient,
   lockWaiterPid,
   openClient,
   ownedOrganization,
@@ -409,5 +413,148 @@ describe('acceptance at workspace scope', () => {
       heldUntil,
       rowStamps('workspaces', workspaceId, ['activated_at', 'updated_at']),
     );
+  });
+});
+
+/**
+ * A member of the organization with an ACTIVE workspace episode and a pending invitation of
+ * that workspace they issued, which a command that takes their episode out of ACTIVE marks
+ * INVALIDATED.
+ */
+async function subjectIn(organizationId: string, ownerUserId: string) {
+  const workspaceId = await workspaceIn(organizationId, ownerUserId);
+  const subject = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
+  const invitationId = await insertInvitation(fixtureClient(), {
+    organizationId,
+    workspaceId,
+    inviterUserId: subject.userId,
+  });
+  return {
+    workspaceId,
+    subject,
+    episodeId: subject.episodeId ?? '',
+    workspaceEpisodeId: subject.workspaceEpisodeId ?? '',
+    invitationId,
+  };
+}
+
+describe('organization membership commands', () => {
+  it.each(['remove', 'leave'] as const)(
+    'stamps a %s, its cascade and its invalidation after the organization lock it waited for',
+    async (command) => {
+      const { owner, organization } = await ownedOrganization();
+      const { subject, episodeId, workspaceEpisodeId, invitationId } = await subjectIn(
+        organization.id,
+        owner.userId,
+      );
+      const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+        command === 'remove'
+          ? as(owner.token).post(`/organizations/${organization.id}/members/${episodeId}/remove`)
+          : as(subject.token).post(`/organizations/${organization.id}/leave`),
+      );
+      if (command === 'remove') expectMember(response);
+      else expect(response.status).toBe(204);
+      await expectStampedAfter(heldUntil, [
+        ...rowStamps('organization_memberships', episodeId, ['ended_at']),
+        ...eventStamps(
+          'organization_membership_id',
+          episodeId,
+          command === 'remove' ? 'REMOVED' : 'LEFT',
+        ),
+        ...rowStamps('workspace_memberships', workspaceEpisodeId, ['ended_at', 'updated_at']),
+        ...eventStamps('workspace_membership_id', workspaceEpisodeId, 'ENDED_BY_ORGANIZATION'),
+        ...rowStamps('invitations', invitationId, ['closed_at']),
+      ]);
+    },
+  );
+
+  it('stamps a deactivation and its invalidation after the organization lock it waited for', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const { episodeId, invitationId } = await subjectIn(organization.id, owner.userId);
+    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+      as(owner.token).post(`/organizations/${organization.id}/members/${episodeId}/deactivate`),
+    );
+    expectMember(response);
+    await expectStampedAfter(heldUntil, [
+      ...rowStamps('organization_memberships', episodeId, ['deactivated_at']),
+      ...eventStamps('organization_membership_id', episodeId, 'DEACTIVATED'),
+      ...rowStamps('invitations', invitationId, ['closed_at']),
+    ]);
+  });
+
+  it('stamps a reactivation after the organization lock it waited for', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const { episodeId } = await subjectIn(organization.id, owner.userId);
+    const path = `/organizations/${organization.id}/members/${episodeId}`;
+    expectMember(await as(owner.token).post(`${path}/deactivate`));
+    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+      as(owner.token).post(`${path}/reactivate`),
+    );
+    expectMember(response);
+    await expectStampedAfter(
+      heldUntil,
+      eventStamps('organization_membership_id', episodeId, 'REACTIVATED'),
+    );
+  });
+});
+
+describe('workspace membership commands', () => {
+  it.each(['remove', 'leave'] as const)(
+    'stamps a %s and its invalidation after the organization lock it waited for',
+    async (command) => {
+      const { owner, organization } = await ownedOrganization();
+      const { workspaceId, subject, workspaceEpisodeId, invitationId } = await subjectIn(
+        organization.id,
+        owner.userId,
+      );
+      const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+        command === 'remove'
+          ? as(owner.token).post(`/workspaces/${workspaceId}/members/${workspaceEpisodeId}/remove`)
+          : as(subject.token).post(`/workspaces/${workspaceId}/leave`),
+      );
+      if (command === 'remove') expectWorkspaceMember(response);
+      else expect(response.status).toBe(204);
+      await expectStampedAfter(heldUntil, [
+        ...rowStamps('workspace_memberships', workspaceEpisodeId, ['ended_at', 'updated_at']),
+        ...eventStamps(
+          'workspace_membership_id',
+          workspaceEpisodeId,
+          command === 'remove' ? 'REMOVED' : 'LEFT',
+        ),
+        ...rowStamps('invitations', invitationId, ['closed_at']),
+      ]);
+    },
+  );
+
+  it('stamps a deactivation and its invalidation after the organization lock it waited for', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const { workspaceId, workspaceEpisodeId, invitationId } = await subjectIn(
+      organization.id,
+      owner.userId,
+    );
+    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+      as(owner.token).post(`/workspaces/${workspaceId}/members/${workspaceEpisodeId}/deactivate`),
+    );
+    expectWorkspaceMember(response);
+    await expectStampedAfter(heldUntil, [
+      ...rowStamps('workspace_memberships', workspaceEpisodeId, ['deactivated_at', 'updated_at']),
+      ...eventStamps('workspace_membership_id', workspaceEpisodeId, 'DEACTIVATED'),
+      ...rowStamps('invitations', invitationId, ['closed_at']),
+    ]);
+  });
+
+  it('stamps a reactivation after the organization lock it waited for', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const { workspaceId, workspaceEpisodeId } = await subjectIn(organization.id, owner.userId);
+    const path = `/workspaces/${workspaceId}/members/${workspaceEpisodeId}`;
+    expectWorkspaceMember(await as(owner.token).post(`${path}/deactivate`));
+    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+      as(owner.token).post(`${path}/reactivate`),
+    );
+    expectWorkspaceMember(response);
+    await expectStampedAfter(heldUntil, [
+      ...rowStamps('workspace_memberships', workspaceEpisodeId, ['updated_at']),
+      ...eventStamps('workspace_membership_id', workspaceEpisodeId, 'REACTIVATED'),
+    ]);
   });
 });
