@@ -24,6 +24,7 @@ import { Prisma } from '../../generated/prisma/client';
 import { enqueueJob, invitationEmailJob } from '../jobs/job-queue';
 import {
   canAdministerWorkspace,
+  clockAfterLocks,
   currentOrganizationEpisode,
   currentWorkspaceEpisode,
   findWorkspace,
@@ -188,15 +189,16 @@ export class InvitationsService {
         SELECT i.id FROM invitations i
          WHERE ${scopeOf(scope)} AND i.email = ${input.email}::citext
            AND i.role = ${input.role}::role AND i.status = 'PENDING'`;
+      if (pending !== undefined) await lockRows('entity', 'invitations', [pending.id], 'UPDATE');
+      const at = await clockAfterLocks(tx);
       if (pending !== undefined) {
-        await lockRows('entity', 'invitations', [pending.id], 'UPDATE');
-        const existing = await currentRow(tx, pending.id);
+        const existing = await currentRow(tx, pending.id, at);
         if (!existing.expired) return { invitation: toInvitation(existing), created: false };
         await tx.$executeRaw`
-          UPDATE invitations SET status = 'EXPIRED', closed_at = now()
+          UPDATE invitations SET status = 'EXPIRED', closed_at = ${at}
            WHERE id = ${pending.id}::uuid`;
       }
-      const created = await this.insert(tx, scope, userId, input, null);
+      const created = await this.insert(tx, scope, userId, input, null, at);
       return { invitation: toInvitation(created), created: true };
     });
   }
@@ -209,9 +211,9 @@ export class InvitationsService {
       ref,
       async (context, target) => {
         const scope = await openScope(context, userId, ref, target);
-        await lockPending(context, scope, invitationId);
+        const { at } = await lockPending(context, scope, invitationId);
         const [row] = await context.tx.$queryRaw<InvitationRow[]>`
-          UPDATE invitations AS i SET status = 'CANCELLED', closed_at = now()
+          UPDATE invitations AS i SET status = 'CANCELLED', closed_at = ${at}
            WHERE i.id = ${invitationId}::uuid
           RETURNING ${COLUMNS}`;
         if (row === undefined) throw new Error('The cancelled invitation was not read back.');
@@ -236,14 +238,14 @@ export class InvitationsService {
       async (context, target) => {
         const { tx } = context;
         const scope = await openScope(context, userId, ref, target);
-        const old = await lockPending(context, scope, invitationId);
+        const { invitation: old, at } = await lockPending(context, scope, invitationId);
         await refuseRoleHolder(tx, scope, old.email, old.role);
         await refuseReadmissionOf(tx, scope, old.email, userId);
         // Before the insert: one PENDING row per address, scope and role (ERD §5.2).
         await tx.$executeRaw`
-          UPDATE invitations SET status = 'SUPERSEDED', closed_at = now()
+          UPDATE invitations SET status = 'SUPERSEDED', closed_at = ${at}
            WHERE id = ${invitationId}::uuid`;
-        const created = await this.insert(tx, scope, userId, old, invitationId);
+        const created = await this.insert(tx, scope, userId, old, invitationId, at);
         return { invitation: toInvitation(created), created: true };
       },
       invitationId,
@@ -303,8 +305,9 @@ export class InvitationsService {
             if (workspace === null) throw new Error('The workspace disappeared under its lock.');
           }
           await lockRows('entity', 'invitations', [invitationId], 'UPDATE');
+          const at = await clockAfterLocks(tx);
           // Read again under the locks: a cancel, resend or acceptance may have committed since.
-          const invitation = await currentRow(tx, invitationId);
+          const invitation = await currentRow(tx, invitationId, at);
           if (invitation.status !== 'PENDING' || invitation.expired) {
             throw new ApiException('TOKEN_INVALID');
           }
@@ -318,7 +321,7 @@ export class InvitationsService {
               : await canAdministerWorkspace(tx, workspace, invitation.inviterUserId);
           if (!inviterMayGrant) {
             await tx.$executeRaw`
-              UPDATE invitations SET status = 'INVALIDATED', closed_at = now()
+              UPDATE invitations SET status = 'INVALIDATED', closed_at = ${at}
                WHERE id = ${invitationId}::uuid`;
             return { kind: 'invalidated' };
           }
@@ -328,11 +331,11 @@ export class InvitationsService {
           }
           const outcome =
             workspace === null
-              ? await grant(tx, organizationId, userId, invitation)
-              : await grantWorkspace(tx, workspace, userId, invitation);
+              ? await grant(tx, organizationId, userId, invitation, at)
+              : await grantWorkspace(tx, workspace, userId, invitation, at);
           await tx.$executeRaw`
             UPDATE invitations
-               SET status = 'ACCEPTED', accepted_by_user_id = ${userId}::uuid, accepted_at = now()
+               SET status = 'ACCEPTED', accepted_by_user_id = ${userId}::uuid, accepted_at = ${at}
              WHERE id = ${invitationId}::uuid`;
           return {
             kind: 'granted',
@@ -388,9 +391,9 @@ export class InvitationsService {
   }
 
   /**
-   * Inserts a PENDING invitation of the scope that expires `tokens.invitationSeconds` after the
-   * database's now(), and its email job, in the caller's transaction. The verifier is of the token
-   * derived from the new row's ID with the current key.
+   * Inserts a PENDING invitation of the scope created at `at` that expires
+   * `tokens.invitationSeconds` after it (FR-02), and its email job, in the caller's transaction.
+   * The verifier is of the token derived from the new row's ID with the current key.
    */
   private async insert(
     tx: Prisma.TransactionClient,
@@ -398,6 +401,7 @@ export class InvitationsService {
     inviterUserId: string,
     target: { readonly email: string; readonly role: Role },
     replacesInvitationId: string | null,
+    at: Prisma.Sql,
   ): Promise<InvitationRow> {
     const id = uuidv7();
     const keys = this.config.env.emailedTokenKeys;
@@ -405,12 +409,12 @@ export class InvitationsService {
     const [row] = await tx.$queryRaw<InvitationRow[]>`
       INSERT INTO invitations AS i (id, organization_id, workspace_id, email, role,
                                     inviter_user_id, token_verifier, token_key_version, status,
-                                    expires_at, replaces_invitation_id)
+                                    expires_at, replaces_invitation_id, created_at)
       VALUES (${id}::uuid, ${scope.organizationId}::uuid, ${scope.workspace?.id ?? null}::uuid,
               ${target.email}::citext, ${target.role}::role, ${inviterUserId}::uuid,
               ${tokenVerifier(token)}, ${version}, 'PENDING',
-              now() + ${this.config.values.tokens.invitationSeconds}::integer * interval '1 second',
-              ${replacesInvitationId}::uuid)
+              ${at} + ${this.config.values.tokens.invitationSeconds}::integer * interval '1 second',
+              ${replacesInvitationId}::uuid, ${at})
       RETURNING ${COLUMNS}`;
     if (row === undefined) throw new Error('Inserting an invitation returned no row.');
     await enqueueJob(tx, invitationEmailJob(id));
@@ -551,17 +555,18 @@ async function joinOrganization(
   userId: string,
   role: Role,
   invitationId: string,
+  at: Prisma.Sql,
 ): Promise<string> {
   const membershipId = uuidv7();
   await tx.$executeRaw`
     INSERT INTO organization_memberships (id, organization_id, user_id, role, status,
-                                          accepted_invitation_id, joined_at)
+                                          accepted_invitation_id, joined_at, created_at)
     VALUES (${membershipId}::uuid, ${organizationId}::uuid, ${userId}::uuid, ${role}::role,
-            'ACTIVE', ${invitationId}::uuid, now())`;
+            'ACTIVE', ${invitationId}::uuid, ${at}, ${at})`;
   await tx.$executeRaw`
     INSERT INTO membership_events (id, organization_membership_id, actor_user_id, event_type,
-                                   occurred_at)
-    VALUES (${uuidv7()}::uuid, ${membershipId}::uuid, ${userId}::uuid, 'JOINED', now())`;
+                                   occurred_at, created_at)
+    VALUES (${uuidv7()}::uuid, ${membershipId}::uuid, ${userId}::uuid, 'JOINED', ${at}, ${at})`;
   return membershipId;
 }
 
@@ -576,10 +581,11 @@ async function grant(
   organizationId: string,
   userId: string,
   invitation: InvitationRow,
+  at: Prisma.Sql,
 ): Promise<InvitationAcceptance['outcome']> {
   const episode = await currentOrganizationEpisode(tx, organizationId, userId);
   if (episode === null) {
-    await joinOrganization(tx, organizationId, userId, invitation.role, invitation.id);
+    await joinOrganization(tx, organizationId, userId, invitation.role, invitation.id, at);
     return 'JOINED';
   }
   if (episode.status === 'DEACTIVATED') throw new ApiException('MEMBERSHIP_DEACTIVATED');
@@ -590,9 +596,9 @@ async function grant(
     UPDATE organization_memberships SET role = 'OWNER' WHERE id = ${episode.id}::uuid`;
   await tx.$executeRaw`
     INSERT INTO membership_events (id, organization_membership_id, actor_user_id, event_type,
-                                   invitation_id, occurred_at)
+                                   invitation_id, occurred_at, created_at)
     VALUES (${uuidv7()}::uuid, ${episode.id}::uuid, ${userId}::uuid, 'PROMOTED_TO_OWNER',
-            ${invitation.id}::uuid, now())`;
+            ${invitation.id}::uuid, ${at}, ${at})`;
   return 'PROMOTED';
 }
 
@@ -608,6 +614,7 @@ async function grantWorkspace(
   workspace: WorkspaceRef,
   userId: string,
   invitation: InvitationRow,
+  at: Prisma.Sql,
 ): Promise<InvitationAcceptance['outcome']> {
   const organizationEpisode = await currentOrganizationEpisode(
     tx,
@@ -619,7 +626,7 @@ async function grantWorkspace(
   }
   const organizationMembershipId =
     organizationEpisode?.id ??
-    (await joinOrganization(tx, workspace.organizationId, userId, 'MEMBER', invitation.id));
+    (await joinOrganization(tx, workspace.organizationId, userId, 'MEMBER', invitation.id, at));
   const episode = await currentWorkspaceEpisode(tx, workspace.id, userId);
   let outcome: InvitationAcceptance['outcome'];
   if (episode === null) {
@@ -627,14 +634,15 @@ async function grantWorkspace(
     await tx.$executeRaw`
       INSERT INTO workspace_memberships (id, workspace_id, organization_id, user_id,
                                          organization_membership_id, role, status,
-                                         accepted_invitation_id, joined_at, updated_at)
+                                         accepted_invitation_id, joined_at, updated_at,
+                                         created_at)
       VALUES (${membershipId}::uuid, ${workspace.id}::uuid, ${workspace.organizationId}::uuid,
               ${userId}::uuid, ${organizationMembershipId}::uuid, ${invitation.role}::role,
-              'ACTIVE', ${invitation.id}::uuid, now(), now())`;
+              'ACTIVE', ${invitation.id}::uuid, ${at}, ${at}, ${at})`;
     await tx.$executeRaw`
       INSERT INTO membership_events (id, workspace_membership_id, actor_user_id, event_type,
-                                     occurred_at)
-      VALUES (${uuidv7()}::uuid, ${membershipId}::uuid, ${userId}::uuid, 'JOINED', now())`;
+                                     occurred_at, created_at)
+      VALUES (${uuidv7()}::uuid, ${membershipId}::uuid, ${userId}::uuid, 'JOINED', ${at}, ${at})`;
     outcome = 'JOINED';
   } else {
     if (episode.status === 'DEACTIVATED') throw new ApiException('MEMBERSHIP_DEACTIVATED');
@@ -642,26 +650,31 @@ async function grantWorkspace(
       throw new ApiException('ALREADY_HAS_ROLE');
     }
     await tx.$executeRaw`
-      UPDATE workspace_memberships SET role = 'OWNER', updated_at = now()
+      UPDATE workspace_memberships SET role = 'OWNER', updated_at = ${at}
        WHERE id = ${episode.id}::uuid`;
     await tx.$executeRaw`
       INSERT INTO membership_events (id, workspace_membership_id, actor_user_id, event_type,
-                                     invitation_id, occurred_at)
+                                     invitation_id, occurred_at, created_at)
       VALUES (${uuidv7()}::uuid, ${episode.id}::uuid, ${userId}::uuid, 'PROMOTED_TO_OWNER',
-              ${invitation.id}::uuid, now())`;
+              ${invitation.id}::uuid, ${at}, ${at})`;
     outcome = 'PROMOTED';
   }
   if (invitation.role === 'OWNER' && workspace.status === 'PENDING_ACTIVATION') {
     await tx.$executeRaw`
-      UPDATE workspaces SET status = 'ACTIVE', activated_at = now(), updated_at = now()
+      UPDATE workspaces SET status = 'ACTIVE', activated_at = ${at}, updated_at = ${at}
        WHERE id = ${workspace.id}::uuid`;
   }
   return outcome;
 }
 
-async function currentRow(tx: Prisma.TransactionClient, invitationId: string): Promise<CurrentRow> {
+/** The invitation, expired when `at`, the write's time, has reached its expiry. */
+async function currentRow(
+  tx: Prisma.TransactionClient,
+  invitationId: string,
+  at: Prisma.Sql,
+): Promise<CurrentRow> {
   const [row] = await tx.$queryRaw<CurrentRow[]>`
-    SELECT ${COLUMNS}, i.expires_at <= now() AS expired
+    SELECT ${COLUMNS}, i.expires_at <= ${at} AS expired
       FROM invitations i WHERE i.id = ${invitationId}::uuid`;
   if (row === undefined) throw new Error('The invitation disappeared under its lock.');
   return row;
@@ -669,19 +682,21 @@ async function currentRow(tx: Prisma.TransactionClient, invitationId: string): P
 
 /**
  * Locks the invitation `invitationId` of the scope and returns it while it is PENDING and
- * unexpired; anything else, another scope's included, is 404. The row is found before it is
- * locked, so no other scope's row is ever locked here.
+ * unexpired, with the write's time read after that last lock; anything else, another scope's
+ * included, is 404. The row is found before it is locked, so no other scope's row is ever
+ * locked here.
  */
 async function lockPending(
   { tx, lockRows }: TransactionContext,
   scope: Scope,
   invitationId: string,
-): Promise<CurrentRow> {
+): Promise<{ invitation: CurrentRow; at: Prisma.Sql }> {
   const [found] = await tx.$queryRaw<{ id: string }[]>`
     SELECT i.id FROM invitations i WHERE i.id = ${invitationId}::uuid AND ${scopeOf(scope)}`;
   if (found === undefined) throw new ApiException('NOT_FOUND');
   await lockRows('entity', 'invitations', [invitationId], 'UPDATE');
-  const row = await currentRow(tx, invitationId);
-  if (row.status !== 'PENDING' || row.expired) throw new ApiException('NOT_FOUND');
-  return row;
+  const at = await clockAfterLocks(tx);
+  const invitation = await currentRow(tx, invitationId, at);
+  if (invitation.status !== 'PENDING' || invitation.expired) throw new ApiException('NOT_FOUND');
+  return { invitation, at };
 }
