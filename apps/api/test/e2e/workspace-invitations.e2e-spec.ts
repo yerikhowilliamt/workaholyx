@@ -1,6 +1,6 @@
 // The workspace invitation routes through HTTP on real PostgreSQL: issue by an effective
-// Workspace Owner or an active Organization Owner (FR-07), the answer to every caller state of the
-// workspace matrix, the tenant boundary, the duplicate and expiry rules per scope (D-19, ERD §5.2),
+// Workspace Owner or an active Organization Owner (FR-07), the answer to every caller state (404
+// without a current episode in reach, 403 for a DEACTIVATED one or a MEMBER), the tenant boundary, the duplicate and expiry rules per scope (D-19, ERD §5.2),
 // the recipient checks (ALREADY_HAS_ROLE, D-24 readmission), the pending workspace (FR-06),
 // cancel and resend, the list, the locks of System Design §4.8.3, the shared rate limits and the
 // log events, with two writers forced to queue. Acceptance is proven in workspace-invitation-acceptance.e2e-spec.ts, the email in

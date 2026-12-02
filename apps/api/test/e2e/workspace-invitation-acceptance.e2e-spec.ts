@@ -32,6 +32,7 @@ import {
   lockWaiterPid,
   logged,
   logMark,
+  openClient,
   organizationSnapshot,
   ownedOrganization,
   setupGovernanceApp,
@@ -686,6 +687,41 @@ describe("the inviter's authority checked again (FR-02)", () => {
     },
   );
 
+  it.each([
+    ['who came back to this workspace as a MEMBER', 'this'],
+    ['who owns another workspace only', 'other'],
+  ] as const)(
+    'marks the invitation of a Workspace Owner %s INVALIDATED, commits the mark and answers 400',
+    async (_case, workspace) => {
+      const { owner, organization, workspaceId, issuer, invitee, invitation, token } =
+        await invitedToWorkspace();
+      const workspaceIssuer = issuer as Awaited<ReturnType<typeof workspaceActorIn>>;
+      // A role is never lowered in place: the OWNER episode ends and a new one begins.
+      await fixtureClient().query(
+        `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'LEFT', ended_at = now()
+          WHERE id = $1`,
+        [workspaceIssuer.workspaceEpisodeId],
+      );
+      await insertWorkspaceMembership(fixtureClient(), {
+        workspaceId:
+          workspace === 'this' ? workspaceId : await workspaceIn(organization.id, owner.userId),
+        userId: workspaceIssuer.userId,
+        organizationMembershipId: workspaceIssuer.episodeId ?? '',
+        role: workspace === 'this' ? 'MEMBER' : 'OWNER',
+      });
+
+      expectError(await accept(invitee.token, token), 'TOKEN_INVALID', 400);
+
+      expect(await stateOf(invitation.id)).toEqual({
+        status: 'INVALIDATED',
+        acceptedByUserId: null,
+        closed: true,
+      });
+      expect(await episodesOf(organization.id, invitee.userId)).toEqual([]);
+      expect(await workspaceEpisodesOf(invitee.userId)).toEqual([]);
+    },
+  );
+
   it('accepts the invitation of a former Workspace Owner who is an active Organization Owner now', async () => {
     const { workspaceId, issuer, invitee, token } = await invitedToWorkspace();
     const workspaceIssuer = issuer as Awaited<ReturnType<typeof workspaceActorIn>>;
@@ -748,6 +784,36 @@ describe('locks and concurrency', () => {
       { level: 'workspace', table: 'workspaces', ids: [workspaceId], mode: 'UPDATE' },
       { level: 'entity', table: 'invitations', ids: [invitation.id], mode: 'UPDATE' },
     ]);
+  });
+
+  it("reads the inviter's authority under the organization lock: a deactivation committed while the acceptance waits makes it 400 and INVALIDATED", async () => {
+    const { organization, issuer, invitee, invitation, token } = await invitedToWorkspace();
+    const holder = await openClient();
+    try {
+      await holder.query('BEGIN');
+      const { rows } = await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      await holder.query('SELECT id FROM organizations WHERE id = $1 FOR UPDATE', [
+        organization.id,
+      ]);
+      const pending = accept(invitee.token, token).then((response) => response);
+      const waiter = await lockWaiterPid();
+      const wait = await waitUntilBlocked(testDb().prisma, waiter);
+      expect(wait.blockingPids).toEqual([rows[0]?.pid]);
+      expect(await waitsOnOrganizationRow(waiter)).toBe(true);
+      await holder.query(
+        `UPDATE organization_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+          WHERE id = $1`,
+        [(issuer as Awaited<ReturnType<typeof workspaceActorIn>>).episodeId],
+      );
+      await holder.query('COMMIT');
+      expectError(await pending, 'TOKEN_INVALID', 400);
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      await holder.end();
+    }
+    expect(await stateOf(invitation.id)).toMatchObject({ status: 'INVALIDATED', closed: true });
+    expect(await episodesOf(organization.id, invitee.userId)).toEqual([]);
+    expect(await workspaceEpisodesOf(invitee.userId)).toEqual([]);
   });
 
   it('cancel first, acceptance second: the acceptance waits on the organization row, then answers 400', async () => {
