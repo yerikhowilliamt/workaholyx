@@ -23,8 +23,10 @@ const moduleNameMapper = {
 };
 
 const config: Config = {
-  // shortcut: half the CPUs keeps the workers' heaps out of swap on an 8 GB machine running the
-  // Compose stack; CI's two CPUs still give one worker. Revisit on a machine with more memory.
+  // shortcut: on an 8 GB machine running the Compose stack, seven workers showed GC stalls of
+  // several seconds while the machine swapped, and one run failed two tests; runs with four were
+  // green. Swap with four workers was not measured. CI's runner gives one worker. Revisit on a
+  // machine with more memory.
   maxWorkers: '50%',
   projects: [
     {
