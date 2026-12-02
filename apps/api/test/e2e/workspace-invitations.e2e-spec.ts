@@ -614,6 +614,51 @@ describe('GET /workspaces/:workspaceId/invitations', () => {
     expect(page.data).toEqual([invitation]);
     expect(page.data[0]?.workspace).toEqual({ id: workspaceId, name });
   });
+
+  it('refuses a malformed workspace ID, cursor or limit with its field path', async () => {
+    const { owner, organization, workspaceId, workspaceOwner } = await invited();
+    const sibling = await workspaceIn(organization.id, owner.userId);
+    const foreign = expectInvitation(await issue(owner.token, sibling, fakeEmail()), 201);
+    const path = invitationsPath(workspaceId);
+
+    expectFields(await list(workspaceOwner.token, 'not-a-uuid'), ['params.workspaceId']);
+    expectFields(await as(workspaceOwner.token).get(path).query({ cursor: 'not-an-id' }), [
+      'query.cursor',
+    ]);
+    expectFields(await as(workspaceOwner.token).get(path).query({ cursor: foreign.id }), [
+      'query.cursor',
+    ]);
+    expectFields(await as(workspaceOwner.token).get(path).query({ limit: '101' }), ['query.limit']);
+  });
+});
+
+describe('cancel and resend with malformed IDs', () => {
+  it.each([
+    ['cancel', cancel, 200],
+    ['resend', resend, 201],
+  ] as const)(
+    '%s refuses a malformed workspace or invitation ID with its field path and accepts an upper-case one',
+    async (_name, command, status) => {
+      const { organization, workspaceId, workspaceOwner, invitation } = await invited();
+      const before = await pendingOf(organization.id);
+
+      expectFields(await command(workspaceOwner.token, workspaceId, 'not-an-id'), [
+        'params.invitationId',
+      ]);
+      expectFields(await command(workspaceOwner.token, 'not-a-uuid', invitation.id), [
+        'params.workspaceId',
+      ]);
+      expect(await pendingOf(organization.id)).toEqual(before);
+
+      expectInvitation(
+        await command(workspaceOwner.token, workspaceId, invitation.id.toUpperCase()),
+        status,
+      );
+      expect(
+        (await invitationsOf(organization.id)).find((row) => row.id === invitation.id),
+      ).toMatchObject({ status: status === 200 ? 'CANCELLED' : 'SUPERSEDED' });
+    },
+  );
 });
 
 describe('who may issue, list, cancel and resend', () => {
