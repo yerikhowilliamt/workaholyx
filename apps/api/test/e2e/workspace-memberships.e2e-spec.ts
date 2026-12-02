@@ -1,6 +1,7 @@
 // Workspace membership administration through HTTP on real PostgreSQL: the member list (FR-10),
 // remove, deactivate, reactivate and leave at workspace scope (FR-08, FR-09), the answer to every
-// caller state of the workspace matrix, the tenant boundary, the last effective Workspace Owner
+// caller state (404 without a current episode in reach, 403 for a DEACTIVATED one or a MEMBER),
+// the tenant boundary, the last effective Workspace Owner
 // (FR-08, AC-03) with two concurrent departures (V-01), independent reactivation through the API
 // (AC-26), the pending invitations of an owner whose workspace episode leaves ACTIVE, the locks of
 // System Design §4.8.3, the rate limit and the log events.
@@ -189,7 +190,7 @@ async function waitsOnOrganizationRow(pid: number): Promise<boolean> {
   return row?.waits === true;
 }
 
-describe('the authorization matrix', () => {
+describe('who may read and administer the workspace, and the answer for every other caller', () => {
   // A current workspace episode that is DEACTIVATED, or whose role is not enough, answers 403; any
   // other refused caller has no current workspace episode and answers 404.
   const answerOf = (state: WorkspaceActorState, allowed: readonly WorkspaceActorState[]) =>
@@ -1129,6 +1130,34 @@ describe('authority and the target are read under the locks', () => {
     expectError(response, 'MEMBERSHIP_STATE_CONFLICT', 409);
     expect(await workspaceEventsOf(episodeOf(member))).toEqual([]);
   });
+
+  it.each(['workspace', 'organization'] as const)(
+    'leave: a caller whose %s episode is deactivated while the leave waits answers 403, and the workspace episode does not end',
+    async (level) => {
+      const { organization, workspaceId } = await ownedWorkspace();
+      const member = await workspaceActorIn(workspaceId, organization.id, 'workspace member');
+
+      const response = await whileWaiting(
+        organization.id,
+        () => leave(member.token, workspaceId),
+        level === 'workspace'
+          ? deactivateEpisode(episodeOf(member))
+          : (holder) =>
+              holder.query(
+                `UPDATE organization_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+                  WHERE id = $1`,
+                [member.episodeId],
+              ),
+      );
+
+      expectError(response, 'FORBIDDEN', 403);
+      expect(await workspaceEpisode(episodeOf(member))).toMatchObject({
+        status: level === 'workspace' ? 'DEACTIVATED' : 'ACTIVE',
+        endReason: null,
+      });
+      expect(await workspaceEventsOf(episodeOf(member))).toEqual([]);
+    },
+  );
 });
 
 describe('the order of the checks', () => {
