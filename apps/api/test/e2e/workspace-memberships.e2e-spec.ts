@@ -1158,6 +1158,30 @@ describe('authority and the target are read under the locks', () => {
       expect(await workspaceEventsOf(episodeOf(member))).toEqual([]);
     },
   );
+
+  it('leave: a caller removed from the workspace while the leave waits answers 404, and the end reason stays REMOVED', async () => {
+    const { organization, workspaceId } = await ownedWorkspace();
+    const member = await workspaceActorIn(workspaceId, organization.id, 'workspace member');
+
+    const response = await whileWaiting(
+      organization.id,
+      () => leave(member.token, workspaceId),
+      (holder) =>
+        holder.query(
+          `UPDATE workspace_memberships
+              SET status = 'ENDED', end_reason = 'REMOVED', ended_at = now(), updated_at = now()
+            WHERE id = $1`,
+          [episodeOf(member)],
+        ),
+    );
+
+    expectError(response, 'NOT_FOUND', 404);
+    expect(await workspaceEpisode(episodeOf(member))).toMatchObject({
+      status: 'ENDED',
+      endReason: 'REMOVED',
+    });
+    expect(await workspaceEventsOf(episodeOf(member))).toEqual([]);
+  });
 });
 
 describe('the order of the checks', () => {
