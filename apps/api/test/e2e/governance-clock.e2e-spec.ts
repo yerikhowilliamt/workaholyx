@@ -1,10 +1,12 @@
 // The time of every governance write through HTTP on real PostgreSQL: each write path is sent
-// while a raw transaction holds the organization row FOR UPDATE, is proven to wait on it, and
-// every timestamp it writes must be later than the holder's clock_timestamp() read just before
-// COMMIT. now() is the transaction start, earlier than the wait, so a path stamped with it fails.
+// while a raw transaction holds the organization row FOR UPDATE, is proven to wait on it, and is
+// held there until its transaction is HOLD_MS old by the database clock. Every timestamp it
+// writes must then be more than MARGIN_MS after its transaction began: now() is that start, so a
+// path stamped with it fails every time. The margins are database-clock comparisons, never
+// sleeps, and are wide because the wall clock of a loaded test host can step back (21 ms seen).
 //
-//   const { response, heldUntil } = await whileOrganizationHeld(organizationId, () => request);
-//   await expectStampedAfter(heldUntil, [['closed_at', Prisma.sql`SELECT closed_at FROM ...`]]);
+//   const { response, waitedFrom } = await whileOrganizationHeld(organizationId, () => request);
+//   await expectStampedAfter(waitedFrom, [['closed_at', Prisma.sql`SELECT closed_at FROM ...`]]);
 import type { Client } from 'pg';
 import type { Response } from 'supertest';
 import { waitUntilBlocked } from '../support/barrier';
@@ -39,21 +41,39 @@ jest.setTimeout(30_000);
 
 setupGovernanceApp();
 
+/** How long a waiting write is held, by the database clock. */
+const HOLD_MS = 300;
+/** How far after its transaction start a held write's timestamps must be. */
+const MARGIN_MS = 150;
+
 interface Held {
   readonly response: Response;
-  /** The holder's clock_timestamp() just before its COMMIT, as text (microseconds kept). */
-  readonly heldUntil: string;
+  /** The waiting transaction's start (its now()), as text: microseconds kept. */
+  readonly waitedFrom: string;
+}
+
+/** Polls PostgreSQL until its clock is at least `ms` past `since`; the query is the evidence. */
+async function untilDatabaseClockPasses(since: string, ms: number): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const [row] = await testDb().prisma.$queryRaw<{ passed: boolean }[]>`
+      SELECT clock_timestamp() - ${since}::timestamptz >= make_interval(secs => ${ms / 1000})
+             AS passed`;
+    if (row?.passed === true) return;
+    if (Date.now() > deadline) throw new Error('The database clock never passed the mark.');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 }
 
 /**
  * Holds the organization row FOR UPDATE in a raw transaction, sends `request`, proves with
- * waitUntilBlocked that it waits behind the holder, runs `change` in the holder, reads the
- * holder's clock and commits.
+ * waitUntilBlocked that it waits behind the holder, keeps it waiting until its transaction is
+ * HOLD_MS old, runs `change` in the holder and commits.
  */
 async function whileOrganizationHeld(
   organizationId: string,
   request: () => PromiseLike<Response>,
-  change?: (holder: Client) => Promise<unknown>,
+  change?: (holder: Client, waitedFrom: string) => Promise<unknown>,
 ): Promise<Held> {
   const holder = await openClient();
   try {
@@ -61,14 +81,16 @@ async function whileOrganizationHeld(
     const { rows: self } = await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
     await holder.query('SELECT id FROM organizations WHERE id = $1 FOR UPDATE', [organizationId]);
     const pending = Promise.resolve(request());
-    const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+    const waiter = await lockWaiterPid();
+    const wait = await waitUntilBlocked(testDb().prisma, waiter);
     expect(wait.blockingPids).toEqual([self[0]?.pid]);
-    await change?.(holder);
-    const { rows: clock } = await holder.query<{ at: string }>(
-      'SELECT clock_timestamp()::text AS at',
-    );
+    const [start] = await testDb().prisma.$queryRaw<{ at: string }[]>`
+      SELECT xact_start::text AS at FROM pg_stat_activity WHERE pid = ${waiter}`;
+    const waitedFrom = start?.at ?? '';
+    await untilDatabaseClockPasses(waitedFrom, HOLD_MS);
+    await change?.(holder, waitedFrom);
     await holder.query('COMMIT');
-    return { response: await pending, heldUntil: clock[0]?.at ?? '' };
+    return { response: await pending, waitedFrom };
   } finally {
     await holder.query('ROLLBACK').catch(() => undefined);
     await holder.end();
@@ -78,27 +100,40 @@ async function whileOrganizationHeld(
 /** A named scalar query that reads one timestamp the path wrote. */
 type Stamp = readonly [name: string, query: Prisma.Sql];
 
-/** Every stamp is present and later than `heldUntil`; a missing one counts as earlier. */
-async function expectStampedAfter(heldUntil: string, stamps: readonly Stamp[]): Promise<void> {
+/**
+ * Every stamp is present and more than MARGIN_MS after `waitedFrom`; a missing one counts as
+ * earlier. A stamp that is not is reported with both values, so a failure shows by how much.
+ */
+async function expectStampedAfter(waitedFrom: string, stamps: readonly Stamp[]): Promise<void> {
   const values = Prisma.join(
     stamps.map(([name, query]) => Prisma.sql`(${name}::text, (${query}))`),
   );
-  const rows = await testDb().prisma.$queryRaw<{ name: string; after: boolean | null }[]>`
-    SELECT name, at > ${heldUntil}::timestamptz AS after
+  const rows = await testDb().prisma.$queryRaw<
+    { name: string; after: boolean | null; at: string | null }[]
+  >`
+    SELECT name,
+           at - ${waitedFrom}::timestamptz > make_interval(secs => ${MARGIN_MS / 1000}) AS after,
+           at::text AS at
       FROM (VALUES ${values}) AS s(name, at)`;
-  expect(Object.fromEntries(rows.map((row) => [row.name, row.after === true]))).toEqual(
-    Object.fromEntries(stamps.map(([name]) => [name, true])),
-  );
+  expect(
+    Object.fromEntries(
+      rows.map((row) => [
+        row.name,
+        row.after === true ||
+          `${row.at ?? 'missing'} is not ${String(MARGIN_MS)} ms after ${waitedFrom}`,
+      ]),
+    ),
+  ).toEqual(Object.fromEntries(stamps.map(([name]) => [name, true])));
 }
 
 describe('organization metadata', () => {
   it('stamps an update after the organization lock it waited for', async () => {
     const { owner, organization } = await ownedOrganization();
-    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+    const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
       as(owner.token).patch(`/organizations/${organization.id}`).send({ name: uniqueName() }),
     );
     expectOrganization(response, 200);
-    await expectStampedAfter(heldUntil, [
+    await expectStampedAfter(waitedFrom, [
       [
         'organizations.updated_at',
         Prisma.sql`SELECT updated_at FROM organizations WHERE id = ${organization.id}::uuid`,
@@ -158,12 +193,12 @@ const issueInWorkspace = (token: string, workspaceId: string, email: string, rol
 describe('invitations', () => {
   it('stamps an issue after the organization lock it waited for, and it expires exactly seven days after its creation', async () => {
     const { owner, organization } = await ownedOrganization();
-    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+    const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
       issue(owner.token, organization.id, fakeEmail()),
     );
     const invitation = expectInvitation(response, 201);
     await expectStampedAfter(
-      heldUntil,
+      waitedFrom,
       rowStamps('invitations', invitation.id, ['created_at', 'expires_at']),
     );
     const [row] = await testDb().prisma.$queryRaw<{ exact: boolean }[]>`
@@ -180,11 +215,11 @@ describe('invitations', () => {
       UPDATE invitations
          SET created_at = now() - interval '8 days', expires_at = now() - interval '1 day'
        WHERE id = ${old.id}::uuid`;
-    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+    const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
       issue(owner.token, organization.id, email),
     );
     const replacement = expectInvitation(response, 201);
-    await expectStampedAfter(heldUntil, [
+    await expectStampedAfter(waitedFrom, [
       ...rowStamps('invitations', old.id, ['closed_at']),
       ...rowStamps('invitations', replacement.id, ['created_at', 'expires_at']),
     ]);
@@ -196,21 +231,21 @@ describe('invitations', () => {
       await issue(owner.token, organization.id, fakeEmail()),
       201,
     );
-    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+    const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
       as(owner.token).post(`/organizations/${organization.id}/invitations/${invitation.id}/cancel`),
     );
     expectInvitation(response, 200);
-    await expectStampedAfter(heldUntil, rowStamps('invitations', invitation.id, ['closed_at']));
+    await expectStampedAfter(waitedFrom, rowStamps('invitations', invitation.id, ['closed_at']));
   });
 
   it('stamps a resend, the superseded row and its replacement, after the organization lock it waited for', async () => {
     const { owner, organization } = await ownedOrganization();
     const old = expectInvitation(await issue(owner.token, organization.id, fakeEmail()), 201);
-    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+    const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
       as(owner.token).post(`/organizations/${organization.id}/invitations/${old.id}/resend`),
     );
     const replacement = expectInvitation(response, 201);
-    await expectStampedAfter(heldUntil, [
+    await expectStampedAfter(waitedFrom, [
       ...rowStamps('invitations', old.id, ['closed_at']),
       ...rowStamps('invitations', replacement.id, ['created_at', 'expires_at']),
     ]);
@@ -226,12 +261,12 @@ describe('acceptance at organization scope', () => {
       201,
     );
     const token = await tokenOfInvitation(invitation.id);
-    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+    const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
       accept(invitee.token, token),
     );
     expect(expectAcceptance(response).outcome).toBe('JOINED');
     const episodeId = await organizationEpisodeId(organization.id, invitee.userId);
-    await expectStampedAfter(heldUntil, [
+    await expectStampedAfter(waitedFrom, [
       ...rowStamps('invitations', invitation.id, ['accepted_at']),
       ...rowStamps('organization_memberships', episodeId, ['joined_at', 'created_at']),
       ...eventStamps('organization_membership_id', episodeId, 'JOINED'),
@@ -246,11 +281,11 @@ describe('acceptance at organization scope', () => {
       201,
     );
     const token = await tokenOfInvitation(invitation.id);
-    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+    const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
       accept(member.token, token),
     );
     expect(expectAcceptance(response).outcome).toBe('PROMOTED');
-    await expectStampedAfter(heldUntil, [
+    await expectStampedAfter(waitedFrom, [
       ...rowStamps('invitations', invitation.id, ['accepted_at']),
       ...eventStamps('organization_membership_id', member.episodeId ?? '', 'PROMOTED_TO_OWNER'),
     ]);
@@ -265,7 +300,7 @@ describe('acceptance at organization scope', () => {
       201,
     );
     const token = await tokenOfInvitation(invitation.id);
-    const { response, heldUntil } = await whileOrganizationHeld(
+    const { response, waitedFrom } = await whileOrganizationHeld(
       organization.id,
       () => accept(invitee.token, token),
       (holder) =>
@@ -276,7 +311,7 @@ describe('acceptance at organization scope', () => {
         ),
     );
     expectError(response, 'TOKEN_INVALID', 400);
-    await expectStampedAfter(heldUntil, rowStamps('invitations', invitation.id, ['closed_at']));
+    await expectStampedAfter(waitedFrom, rowStamps('invitations', invitation.id, ['closed_at']));
   });
 
   it('answers 400 to an acceptance during whose wait the invitation expired', async () => {
@@ -290,10 +325,13 @@ describe('acceptance at organization scope', () => {
     const { response } = await whileOrganizationHeld(
       organization.id,
       () => accept(invitee.token, token),
-      (holder) =>
-        holder.query('UPDATE invitations SET expires_at = clock_timestamp() WHERE id = $1', [
-          invitation.id,
-        ]),
+      // Between the acceptance's transaction start and the time it takes after the lock.
+      (holder, waitedFrom) =>
+        holder.query(
+          `UPDATE invitations SET expires_at = $2::timestamptz + make_interval(secs => $3)
+            WHERE id = $1`,
+          [invitation.id, waitedFrom, MARGIN_MS / 1000],
+        ),
     );
     expectError(response, 'TOKEN_INVALID', 400);
     const [row] = await testDb().prisma.$queryRaw<{ status: string }[]>`
@@ -330,6 +368,12 @@ describe('acceptance at organization scope', () => {
     expect(
       expectAcceptance(await accept(invitee.token, await tokenOfInvitation(asMember.id))).outcome,
     ).toBe('JOINED');
+    const [joined] = await testDb().prisma.$queryRaw<{ at: string }[]>`
+      SELECT joined_at::text AS at FROM organization_memberships
+       WHERE organization_id = ${organization.id}::uuid AND user_id = ${invitee.userId}::uuid`;
+    // The held acceptance began before the join; it goes on only well after it by the database
+    // clock, so a step back of the clock cannot reorder the two.
+    await untilDatabaseClockPasses(joined?.at ?? '', MARGIN_MS);
     ownerAcceptance.release();
     expect(expectAcceptance(await promoting).outcome).toBe('PROMOTED');
 
@@ -356,13 +400,13 @@ describe('acceptance at workspace scope', () => {
       201,
     );
     const token = await tokenOfInvitation(invitation.id);
-    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+    const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
       accept(invitee.token, token),
     );
     expect(expectAcceptance(response).outcome).toBe('JOINED');
     const organizationEpisode = await organizationEpisodeId(organization.id, invitee.userId);
     const workspaceEpisode = await workspaceEpisodeId(workspaceId, invitee.userId);
-    await expectStampedAfter(heldUntil, [
+    await expectStampedAfter(waitedFrom, [
       ...rowStamps('invitations', invitation.id, ['accepted_at']),
       ...rowStamps('organization_memberships', organizationEpisode, ['joined_at', 'created_at']),
       ...eventStamps('organization_membership_id', organizationEpisode, 'JOINED'),
@@ -384,12 +428,12 @@ describe('acceptance at workspace scope', () => {
       201,
     );
     const token = await tokenOfInvitation(invitation.id);
-    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+    const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
       accept(member.token, token),
     );
     expect(expectAcceptance(response).outcome).toBe('PROMOTED');
     const episodeId = member.workspaceEpisodeId ?? '';
-    await expectStampedAfter(heldUntil, [
+    await expectStampedAfter(waitedFrom, [
       ...rowStamps('invitations', invitation.id, ['accepted_at']),
       ...rowStamps('workspace_memberships', episodeId, ['updated_at']),
       ...eventStamps('workspace_membership_id', episodeId, 'PROMOTED_TO_OWNER'),
@@ -405,12 +449,12 @@ describe('acceptance at workspace scope', () => {
       201,
     );
     const token = await tokenOfInvitation(invitation.id);
-    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+    const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
       accept(invitee.token, token),
     );
     expect(expectAcceptance(response).outcome).toBe('JOINED');
     await expectStampedAfter(
-      heldUntil,
+      waitedFrom,
       rowStamps('workspaces', workspaceId, ['activated_at', 'updated_at']),
     );
   });
@@ -447,14 +491,14 @@ describe('organization membership commands', () => {
         organization.id,
         owner.userId,
       );
-      const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+      const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
         command === 'remove'
           ? as(owner.token).post(`/organizations/${organization.id}/members/${episodeId}/remove`)
           : as(subject.token).post(`/organizations/${organization.id}/leave`),
       );
       if (command === 'remove') expectMember(response);
       else expect(response.status).toBe(204);
-      await expectStampedAfter(heldUntil, [
+      await expectStampedAfter(waitedFrom, [
         ...rowStamps('organization_memberships', episodeId, ['ended_at']),
         ...eventStamps(
           'organization_membership_id',
@@ -471,11 +515,11 @@ describe('organization membership commands', () => {
   it('stamps a deactivation and its invalidation after the organization lock it waited for', async () => {
     const { owner, organization } = await ownedOrganization();
     const { episodeId, invitationId } = await subjectIn(organization.id, owner.userId);
-    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+    const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
       as(owner.token).post(`/organizations/${organization.id}/members/${episodeId}/deactivate`),
     );
     expectMember(response);
-    await expectStampedAfter(heldUntil, [
+    await expectStampedAfter(waitedFrom, [
       ...rowStamps('organization_memberships', episodeId, ['deactivated_at']),
       ...eventStamps('organization_membership_id', episodeId, 'DEACTIVATED'),
       ...rowStamps('invitations', invitationId, ['closed_at']),
@@ -487,12 +531,12 @@ describe('organization membership commands', () => {
     const { episodeId } = await subjectIn(organization.id, owner.userId);
     const path = `/organizations/${organization.id}/members/${episodeId}`;
     expectMember(await as(owner.token).post(`${path}/deactivate`));
-    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+    const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
       as(owner.token).post(`${path}/reactivate`),
     );
     expectMember(response);
     await expectStampedAfter(
-      heldUntil,
+      waitedFrom,
       eventStamps('organization_membership_id', episodeId, 'REACTIVATED'),
     );
   });
@@ -507,14 +551,14 @@ describe('workspace membership commands', () => {
         organization.id,
         owner.userId,
       );
-      const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+      const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
         command === 'remove'
           ? as(owner.token).post(`/workspaces/${workspaceId}/members/${workspaceEpisodeId}/remove`)
           : as(subject.token).post(`/workspaces/${workspaceId}/leave`),
       );
       if (command === 'remove') expectWorkspaceMember(response);
       else expect(response.status).toBe(204);
-      await expectStampedAfter(heldUntil, [
+      await expectStampedAfter(waitedFrom, [
         ...rowStamps('workspace_memberships', workspaceEpisodeId, ['ended_at', 'updated_at']),
         ...eventStamps(
           'workspace_membership_id',
@@ -532,11 +576,11 @@ describe('workspace membership commands', () => {
       organization.id,
       owner.userId,
     );
-    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+    const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
       as(owner.token).post(`/workspaces/${workspaceId}/members/${workspaceEpisodeId}/deactivate`),
     );
     expectWorkspaceMember(response);
-    await expectStampedAfter(heldUntil, [
+    await expectStampedAfter(waitedFrom, [
       ...rowStamps('workspace_memberships', workspaceEpisodeId, ['deactivated_at', 'updated_at']),
       ...eventStamps('workspace_membership_id', workspaceEpisodeId, 'DEACTIVATED'),
       ...rowStamps('invitations', invitationId, ['closed_at']),
@@ -548,11 +592,11 @@ describe('workspace membership commands', () => {
     const { workspaceId, workspaceEpisodeId } = await subjectIn(organization.id, owner.userId);
     const path = `/workspaces/${workspaceId}/members/${workspaceEpisodeId}`;
     expectWorkspaceMember(await as(owner.token).post(`${path}/deactivate`));
-    const { response, heldUntil } = await whileOrganizationHeld(organization.id, () =>
+    const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
       as(owner.token).post(`${path}/reactivate`),
     );
     expectWorkspaceMember(response);
-    await expectStampedAfter(heldUntil, [
+    await expectStampedAfter(waitedFrom, [
       ...rowStamps('workspace_memberships', workspaceEpisodeId, ['updated_at']),
       ...eventStamps('workspace_membership_id', workspaceEpisodeId, 'REACTIVATED'),
     ]);
