@@ -103,6 +103,7 @@ type Stamp = readonly [name: string, query: Prisma.Sql];
 /**
  * Every stamp is present and more than MARGIN_MS after `waitedFrom`; a missing one counts as
  * earlier. A stamp that is not is reported with both values, so a failure shows by how much.
+ * Every stamp but an expiry is the same value: a write reads the clock once.
  */
 async function expectStampedAfter(waitedFrom: string, stamps: readonly Stamp[]): Promise<void> {
   const values = Prisma.join(
@@ -124,6 +125,10 @@ async function expectStampedAfter(waitedFrom: string, stamps: readonly Stamp[]):
       ]),
     ),
   ).toEqual(Object.fromEntries(stamps.map(([name]) => [name, true])));
+  const times = await testDb().prisma.$queryRaw<{ at: string }[]>`
+    SELECT DISTINCT at::text AS at FROM (VALUES ${values}) AS s(name, at)
+     WHERE name NOT LIKE '%.expires_at'`;
+  expect(times).toHaveLength(1);
 }
 
 describe('organization metadata', () => {
