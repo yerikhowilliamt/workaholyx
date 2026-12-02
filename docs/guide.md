@@ -80,7 +80,7 @@ apps/api/                 NestJS 12: one codebase, two entrypoints
   src/app.module.ts       root module of the API
   src/worker.module.ts    root module of the worker
   src/common/             what every module uses (see below)
-  src/modules/            business modules: identity, jobs
+  src/modules/            business modules: identity, jobs, organizations
   src/generated/          Prisma client, generated, ignored by git
   prisma/                 schema.prisma and migrations
   test/                   integration and e2e tests, and test support code
@@ -115,10 +115,13 @@ Business modules go in `apps/api/src/modules/<module>/` (service, controller, ga
 | --- | --- |
 | `identity` | Passwords (`passwords.ts`), sessions (`sessions.ts`), emailed and Google-link tokens (`auth-tokens.ts`), the global `SessionGuard` and `@CurrentUser()`, Google ID token verification (`google-id-token.ts`), `AccountsService`, `GoogleService` and the one `AccountsController` (section 8) |
 | `jobs` | The durable job queue (`enqueueJob`), the worker's `JobRunner` and the `SEND_EMAIL` handler (section 10) |
+| `organizations` | Organizations, invitations and memberships at organization and workspace scope: the access policy (`access.ts`), `OrganizationsService`, `InvitationsService` and `MembershipsService`, and six controllers: `OrganizationsController`, `InvitationsController`, `WorkspaceInvitationsController`, `InvitationAcceptanceController`, `MembershipsController` and `WorkspaceMembershipsController` (section 8). Workspaces are not created here yet; tests insert them as fixtures |
 
 ### `packages/contracts`
 
 Zod schemas and their inferred types: the envelope, the cursor pagination meta, the error codes and items, and reusable rules such as `limitedText(max)`, which counts Unicode code points after trimming. Request and response schemas of each module go here too, so the frontend can import the same package later. Its `exports` give TypeScript the source (`src/index.ts`) and Node the build (`dist/index.js`, which the API's `build` script makes first); the API and the worker load that build at runtime, and the image copies it.
+
+The organization request schemas are in `src/dto/organizations.ts` (`idParamSchema`, a path UUID lower-cased, so a malformed ID is a 400 and not a 404; `pageQuerySchema`, `limit` 1 to 100, default 50, and an opaque `cursor`; `createOrganizationRequestSchema`, `updateOrganizationRequestSchema`, `createInvitationRequestSchema`, `acceptInvitationRequestSchema`) and the models in `src/models/organizations.ts`.
 
 The identity request schemas are in `src/dto/identity.ts` (`registerRequestSchema`, `loginRequestSchema`, `googleCredentialRequestSchema`, `emailVerificationConfirmRequestSchema`, `passwordResetRequestSchema`, `passwordResetConfirmRequestSchema`, `addPasswordRequestSchema`, `changePasswordRequestSchema`; strict objects, so an unknown field is a 400) and the models in `src/models/identity.ts` (`currentUserSchema`, `googleLinkStartSchema`). Their rules:
 
@@ -240,7 +243,7 @@ The runtime image carries no Prisma schema engine and cannot run `migrate`. A de
 | --- | --- | --- | --- |
 | `unit` | `apps/api/src/**/*.spec.ts` | No | Pure logic: validation pipe, lock-order rules, redaction, UUIDv7, config |
 | `integration` | `apps/api/test/integration/**/*.int-spec.ts`, `apps/api/src/**/*.int-spec.ts` | PostgreSQL, MinIO, Mailpit | Database guarantees, transactions, health, worker readiness, tokens and sessions, the job runner, email delivery |
-| `e2e` | `apps/api/test/e2e/**/*.e2e-spec.ts` | PostgreSQL, MinIO | The real `AppModule` over HTTP: envelope, request ID, HTTP setup, origin check and rate limits, the account and Google routes |
+| `e2e` | `apps/api/test/e2e/**/*.e2e-spec.ts` | PostgreSQL, MinIO | The real `AppModule` over HTTP: envelope, request ID, HTTP setup, origin check and rate limits, the account and Google routes, the organization, invitation and membership routes |
 | `contracts` | `packages/contracts/src/**/*.spec.ts` | No | Zod schemas and rules |
 
 The integration and e2e projects read the root `.env` (the database, S3, `PUBLIC_ORIGIN`, `EMAILED_TOKEN_KEYS` and `SMTP_URL`), so `cp .env.example .env` and `docker compose up -d` (wait until the services are healthy) come first.
@@ -248,6 +251,7 @@ The integration and e2e projects read the root `.env` (the database, S3, `PUBLIC
 ### Test helpers for identity, jobs and email
 
 - **Accounts.** `test/support/accounts-app.ts`: `setupAccountsApp({ google })` starts the real `AppModule` with a fixed `PUBLIC_ORIGIN`, captured log lines, the barrier and fake passwords; it clears `GOOGLE_CLIENT_ID` unless `google: true` sets a fake one, so a developer's `.env` cannot change a test. Accounts and sessions: `account()` registers through the API (email not verified), `verifiedAccount()`, `markVerified(userId)`, `googleOnlyUser()`, `signIn(email, password)`, `newSession(email)` (signs in and returns the token) and `extraSession(userId)` (one more session made directly). Tokens and state: `latestToken`, `expireToken`, `unknownToken`, `accountState`, `liveSessions`, `isRevoked`. Logs: `logged(event)`, `outcomes(event, from)` and `expectNoSecretLogged()`. Anything else a test needs is made with the B2 functions (`createSession`, `issueAuthToken`) or one raw `INSERT`: `test/support/fixtures.ts` has no fixture for credentials, Google identities, tokens or sessions.
+- **Governance.** `test/support/governance-app.ts` builds on the accounts helpers (it re-exports them); a spec calls `setupGovernanceApp()` once at its top, and the comment at the top of the file has an example. Organizations are created through the API (`ownedOrganization()`); every other actor and every workspace is a row fixture written through `fixtureClient()`: `actorIn(organizationId, state)` for the organization states `ACTOR_STATES` (none, ended, deactivated, member, owner), `workspaceIn(...)` for a workspace (B3 has no route that creates one), `workspaceActorIn(...)` for the workspace states `WORKSPACE_ACTOR_STATES` (a DEACTIVATED episode in those states is an OWNER one, so the role cannot make up for the status). Requests: `as(token).get/post/patch`. Invitations: `invitationsOf`, `invitationJobsOf`, `invitationToken`, `tokenOfInvitation`, `giveDerivedToken` (for an invitation inserted as a fixture) and `accept(sessionToken, invitationToken)`. State: `episodesOf`, `workspaceEpisodesOf`, `eventsOf`, `workspaceEventsOf`, and `organizationSnapshot(organizationId)`, every row a governance command could write, so a refused command can be shown to have written nothing. Responses are parsed against the contracts with `expectOrganization`, `expectInvitation`, `expectAcceptance`, `expectMember` and `expectWorkspaceMember`. `uniqueName()` and `uniqueDescription()` are recorded as secrets, so `expectNoSecretLogged()` fails if one reaches a log line. `openClient()` gives a raw connection for a transaction a test holds open.
 - **Google.** `test/support/google-id-tokens.ts` signs ID tokens with an RSA key made at load (`signGoogleIdToken`, `localGoogleKeySet`) and serves a key set that fails on purpose (`serveGoogleKeySet`: 500, an invalid key set, no answer). The `GOOGLE_KEY_SET` provider is always replaced by a local key set: no test calls Google.
 - **Mailpit.** `test/support/mailpit.ts` reads what Mailpit received through its HTTP API: `messagesTo(recipient)` returns each message with `raw`, the message as received (every header, then the body). Jest workers share one Mailpit, so a test reads only its own unique recipient and never deletes a message.
 - **SMTP faults.** The email tests inject faults instead of stopping a service: a closed port, a server that accepts and never answers, scripted SMTP answers (a 4xx, a 5xx to `RCPT TO`, `530`), and a worker that loses its lease after the server accepted a message.
@@ -282,7 +286,7 @@ What a test may claim depends on what it ran against:
 
 Test files that exercise a failing dependency do it without stopping a Compose service: PostgreSQL loss is simulated with `ALTER DATABASE ... ALLOW_CONNECTIONS false` plus `pg_terminate_backend`, then restored.
 
-**Source:** `apps/api/jest.config.ts`, `apps/api/test/integration/global-setup.ts`, `global-teardown.ts`, `database.ts`, `apps/api/test/support/` (`schema.ts`, `fixtures.ts`, `accounts-app.ts`, `google-id-tokens.ts`, `mailpit.ts`), `apps/api/test/integration/schema/`, `system-design.md` §9.2.
+**Source:** `apps/api/jest.config.ts`, `apps/api/test/integration/global-setup.ts`, `global-teardown.ts`, `database.ts`, `apps/api/test/support/` (`schema.ts`, `fixtures.ts`, `accounts-app.ts`, `governance-app.ts`, `google-id-tokens.ts`, `mailpit.ts`), `apps/api/test/integration/schema/`, `system-design.md` §9.2.
 
 ## 7. The barrier helper
 
@@ -316,7 +320,7 @@ Every JSON response from the API has the same shape (defined in `packages/contra
 ```
 
 - `status` repeats the HTTP status.
-- `code` is `OK` on success, otherwise a stable error code from `ERROR_HTTP_STATUS` in `packages/contracts/src/errors.ts`. Generic: `VALIDATION_ERROR` (400), `UNAUTHENTICATED` (401), `FORBIDDEN` (403), `NOT_FOUND` (404), `INTERNAL_ERROR` (500). Identity: `INVALID_CREDENTIALS` (401), `EMAIL_NOT_VERIFIED` and `PASSWORD_RESET_REQUIRED` (403), `TOKEN_INVALID` (400), `EMAIL_ALREADY_REGISTERED`, `EMAIL_ALREADY_VERIFIED`, `PASSWORD_ALREADY_SET`, `PASSWORD_NOT_SET`, `GOOGLE_ALREADY_LINKED` and `GOOGLE_ACCOUNT_IN_USE` (409), `RATE_LIMITED` (429).
+- `code` is `OK` on success, otherwise a stable error code from `ERROR_HTTP_STATUS` in `packages/contracts/src/errors.ts`. Generic: `VALIDATION_ERROR` (400), `UNAUTHENTICATED` (401), `FORBIDDEN` (403), `NOT_FOUND` (404), `INTERNAL_ERROR` (500). Identity: `INVALID_CREDENTIALS` (401), `EMAIL_NOT_VERIFIED` and `PASSWORD_RESET_REQUIRED` (403), `TOKEN_INVALID` (400), `EMAIL_ALREADY_REGISTERED`, `EMAIL_ALREADY_VERIFIED`, `PASSWORD_ALREADY_SET`, `PASSWORD_NOT_SET`, `GOOGLE_ALREADY_LINKED` and `GOOGLE_ACCOUNT_IN_USE` (409), `RATE_LIMITED` (429). Governance: `INVITATION_EMAIL_MISMATCH` and `READMISSION_NOT_ALLOWED` (403), `LAST_OWNER`, `ALREADY_HAS_ROLE`, `MEMBERSHIP_DEACTIVATED`, `MEMBERSHIP_STATE_CONFLICT` and `WORKSPACE_NOT_ACTIVE` (409).
 - `errors` is `null` on success, or an array of `{ code, field, message }`. `data` is `null` on failure.
 - `meta` appears only on paginated lists: `{ nextCursor, hasMore, limit }`. Pagination is cursor-based, with no page number or total.
 - The request ID is the `X-Request-Id` response header, never an envelope field. Socket events and file downloads do not use the envelope.
@@ -392,7 +396,46 @@ Every route below also gives 400 `VALIDATION_ERROR` (with field paths), 403 `FOR
 
 **Google.** The API verifies a Google ID token itself (`jose`, RS256 only, Google's published keys, both issuer forms, the audience equal to `GOOGLE_CLIENT_ID`, expiry with no clock tolerance); a key endpoint failure is a 500, not a 401. A link binds the token's `nonce` to a `GOOGLE_LINK` token of the signed-in user. Without `GOOGLE_CLIENT_ID` the three Google routes answer 404 `NOT_FOUND` after the global checks (origin, per-IP limit, session) and before the body is validated; a body that is not JSON still gets 400. Sign-up sets the email as verified only when Google is authoritative for it (`email_verified` true and a `@gmail.com` address or an `hd` claim); otherwise it sends a verification email. Known limits, open design questions: a stolen session can link the thief's Google account, and the link survives a password reset (there is no unlinking); an account made by Google sign-up has no password, so a password reset cannot recover it.
 
-**Source:** `apps/api/src/common/http/`, `apps/api/src/common/validation/zod-validation.pipe.ts`, `apps/api/src/common/database/transaction.ts`, `apps/api/src/modules/identity/`, `packages/contracts/src/`, `system-design.md` §4.6, §4.8.3, §6.2, §7.1 and §8.1.
+### Organization, invitation and membership routes
+
+Every route needs a verified session (401, then 403 `EMAIL_NOT_VERIFIED`) and also gives 400 `VALIDATION_ERROR`, 403 `FORBIDDEN` (origin) and 429 `RATE_LIMITED` where it has a limit. The organization or workspace comes from the path, never from a body; a path ID that is not a UUID is a 400 with the field `params.<name>`, and an ID of another organization or workspace is a 404. Lists are cursor pages (`?limit=` 1 to 100, default 50, `?cursor=`).
+
+| Route | Who | Success |
+| --- | --- | --- |
+| `POST /organizations` | any verified user | 201, the organization; the caller is its `OWNER` |
+| `GET /organizations` | any verified user | 200, a page of the organizations where the caller has a current (`ACTIVE` or `DEACTIVATED`) episode, each with the caller's membership |
+| `GET /organizations/:organizationId` | organization member | 200, the organization and the caller's membership |
+| `PATCH /organizations/:organizationId` | Organization Owner | 200, the organization (name, description; `description: null` clears it) |
+| `GET /organizations/:organizationId/members` | Organization Owner | 200, a page of current episodes with name and email |
+| `POST /organizations/:organizationId/invitations` | Organization Owner | 201, a new invitation, or 200 with the pending one for the same address and role |
+| `GET /organizations/:organizationId/invitations` | Organization Owner | 200, a page of the pending invitations of the organization and its workspaces |
+| `POST /organizations/:organizationId/invitations/:invitationId/cancel` | Organization Owner | 200, the invitation `CANCELLED` |
+| `POST /organizations/:organizationId/invitations/:invitationId/resend` | Organization Owner | 201, the replacement; the old one `SUPERSEDED` |
+| `POST /workspaces/:workspaceId/invitations` (and `GET`, `…/cancel`, `…/resend`) | Workspace administrator | As the organization routes, for this workspace's invitations only |
+| `POST /invitations/accept` | the invited address, verified | 200 `{ organizationId, workspaceId, role, outcome }`, `outcome` `JOINED` (a new episode) or `PROMOTED` (`MEMBER` to `OWNER` in the current episode) |
+| `GET /me/invitations` | any verified user | 200, a page of pending invitations to the caller's own address, without token or inviter |
+| `POST /organizations/:organizationId/members/:membershipId/remove` (`deactivate`, `reactivate`) | Organization Owner | 200, the member in its new state (`ENDED`, `DEACTIVATED`, `ACTIVE`) |
+| `POST /organizations/:organizationId/leave` | organization member | 204 |
+| `GET /workspaces/:workspaceId/members` | workspace reader | 200, a page of current workspace episodes, with name and no email |
+| `POST /workspaces/:workspaceId/members/:membershipId/remove` (`deactivate`, `reactivate`) | Workspace administrator | 200, the workspace member in its new state |
+| `POST /workspaces/:workspaceId/leave` | workspace member | 204 |
+
+**Who may act, and the wrong-actor answers** (`access.ts`):
+
+- **Organization member** or **Organization Owner:** an `ACTIVE` episode, with the `OWNER` role for an owner. No current episode (never a member, or ended): 404 `NOT_FOUND`, so the organization's existence is not revealed. A `DEACTIVATED` episode, or a `MEMBER` where an owner is needed: 403 `FORBIDDEN`.
+- **Workspace administrator:** an active Organization Owner, or an effective Workspace Owner (an `OWNER` workspace episode that is `ACTIVE`, with an `ACTIVE` organization episode). **Workspace reader:** an effective workspace member of any role, or an active Organization Owner without joining. No current organization episode, or no workspace episode and no Organization Owner grant: 404. A `DEACTIVATED` episode at either level, or a `MEMBER` where an administrator is needed: 403. Being Workspace Owner of another workspace of the same organization grants nothing.
+- **Commands on a member:** the target episode must be current in the path's scope (404 otherwise); acting on one's own episode is 403 (leave instead); a target already in the asked state is 409 `MEMBERSHIP_STATE_CONFLICT`. Leave with no current episode is 404, with a `DEACTIVATED` one 403.
+- **Last owner:** a command or leave that would leave the organization, or an `ACTIVE` workspace, without another effective active owner is 409 `LAST_OWNER`. Pending invitations and `DEACTIVATED` owners do not count; a workspace that is still `PENDING_ACTIVATION` has no owner to keep.
+- **Cascade:** removing or leaving an organization episode ends every current workspace episode of that user in the organization (`ENDED_BY_ORGANIZATION`); deactivating it leaves the workspace episodes as they are, but none is effective while the organization episode is `DEACTIVATED`. A workspace command never changes the organization episode.
+- **Invitations of an inviter who lost authority** become `INVALIDATED` in the same transaction, which is final: a reactivation restores none. Remove, deactivate or leave at organization scope: every pending invitation the user issued in the organization, workspace invitations included. At workspace scope: the user's pending invitations of that workspace only, and none if the user is an active Organization Owner.
+
+**Invitations.** Issue refuses 409 `ALREADY_HAS_ROLE` when the address already holds an `ACTIVE` episode of the scope with that role or `OWNER`, and 409 `WORKSPACE_NOT_ACTIVE` for a `MEMBER` invitation to a workspace that is still `PENDING_ACTIVATION` (only an `OWNER` invitation can be issued before its first owner joins). A workspace invitation is 403 `READMISSION_NOT_ALLOWED` when the recipient's latest organization episode ended as `REMOVED` and the inviter is not an active Organization Owner; this is checked again at resend and at acceptance. Cancel and resend answer 404 for an invitation that is not `PENDING` or has expired, and for a workspace invitation sent to the organization route. A token is valid for 7 days.
+
+**Acceptance** (`POST /invitations/accept`, body `{ token }`). The token decides the scope. 400 `TOKEN_INVALID` for a token that is unknown, used, cancelled, superseded or expired, and when the inviter no longer has authority (the invitation then becomes `INVALIDATED`); 403 `INVITATION_EMAIL_MISMATCH` when the caller's verified email is not the invited address; 409 `MEMBERSHIP_DEACTIVATED` when the caller's episode of the scope, or for a workspace invitation their organization episode, is `DEACTIVATED`; 409 `ALREADY_HAS_ROLE` when there is nothing to grant. A workspace invitation creates a `MEMBER` organization episode first when the caller has none, and accepting an `OWNER` invitation activates a `PENDING_ACTIVATION` workspace.
+
+**Limits** (per account): `organizations.create` 10 per 3600 s; `invitations.send` 30 per 3600 s, one counter for issue and resend at both scopes; `invitations.accept` 20 per 600 s; `governance.write` 120 per 3600 s, shared by `PATCH /organizations/:organizationId`, cancel, and every member command and leave at both scopes. Reads are not limited.
+
+**Source:** `apps/api/src/common/http/`, `apps/api/src/common/validation/zod-validation.pipe.ts`, `apps/api/src/common/database/transaction.ts`, `apps/api/src/modules/identity/`, `apps/api/src/modules/organizations/`, `packages/contracts/src/`, `system-design.md` §4.2, §4.6, §4.8.3, §6.2, §7.1 and §8.1, PRD FR-02 to FR-10.
 
 ## 9. Logging rules
 
@@ -420,7 +463,8 @@ Redaction works on **field names**. It cannot remove a protected value that is c
 ### Event lines
 
 - **Identity actions** write one line each with fixed fields `event`, `outcome` and `userId` (the ID only): `auth.register`, `auth.login`, `auth.logout`, `auth.email-verification.confirm`, `auth.email-verification.resend`, `auth.password-reset.request`, `auth.password-reset.confirm`, `auth.password.change`, `auth.password.add`, `auth.google`, `auth.google.link-start`, `auth.google.link`. A success is `info` and written after COMMIT; a refusal is `warn` and names its outcome code (for example `INVALID_CREDENTIALS`). A 404 and a 429 write no action line; a 429 writes `rate_limit.refused` with the limit's name.
-- **Jobs** (section 10): `job.succeeded`, `job.retry` and `job.dead` (`error`) with `jobId`, `type`, `attempts` and a fixed `code`, never the payload; a caught error adds only `errorName` and `errorCode` when they are fixed text, and for a database error `dbKind` (the driver adapter's error kind) and `dbCode` (the SQLSTATE). `email.skipped` for a consumed or expired token, `email.disabled` once at worker start without `SMTP_URL`.
+- **Governance writes** write one line each, after the transaction, with `event`, `outcome`, `userId` and only the IDs of the scope and the row: `organizationId`, `workspaceId`, `invitationId`, `membershipId`, and for a resend `replacementId`. Events: `organization.create`, `organization.update`, `invitation.create`, `invitation.cancel`, `invitation.resend`, `invitation.accept`, `membership.remove`, `membership.deactivate`, `membership.reactivate`, `membership.leave` (one name per command at both scopes; `workspaceId` tells them apart). A success is `info` with outcome `OK`; `invitation.create` writes `EXISTING` when it returned the pending invitation, and `invitation.accept` writes `JOINED` or `PROMOTED`. A refusal is `warn` with its error code as the outcome; an acceptance whose inviter lost authority writes `INVALIDATED`. A path workspace that does not exist is logged without `organizationId`. Never an email address, a name, a description, a token or a link.
+- **Jobs** (section 10): `job.succeeded`, `job.retry` and `job.dead` (`error`) with `jobId`, `type`, `attempts` and a fixed `code`, never the payload; a caught error adds only `errorName` and `errorCode` when they are fixed text, and for a database error `dbKind` (the driver adapter's error kind) and `dbCode` (the SQLSTATE). `email.skipped` (with `reason`) for a consumed or expired token or an invitation that is no longer pending or has expired, `email.disabled` once at worker start without `SMTP_URL`.
 
 ### Request ID
 
@@ -480,8 +524,14 @@ Durable work the worker does after a request committed (System Design §4.7, ERD
 
 ### Email (`SEND_EMAIL`)
 
-- **Enqueue** with `authEmailJob(authTokenId)` (`job-queue.ts`: 8 attempts, idempotency key `send-email:<authTokenId>`) in the transaction that issues the token. The payload is exactly `{ authTokenId }`.
-- **Send:** the worker reads the token row and its user, derives the token again with the row's key version, and sends a plain-text English email with `PUBLIC_ORIGIN/verify-email#token=…` or `PUBLIC_ORIGIN/reset-password#token=…` (the fragment keeps the token out of server logs) and the `Message-ID` `<send-email.<job ID>@<MAIL_FROM domain>>`, so a retry sends the same link with the same ID. A consumed or expired token sends nothing and succeeds (`email.skipped`).
+- **Enqueue** in the transaction that issues the token or the invitation, with one of two payloads (`job-queue.ts`, 8 attempts each); any other payload is `DEAD` at once:
+
+  | Payload | Built by | Idempotency key | Email |
+  | --- | --- | --- | --- |
+  | exactly `{ authTokenId }` | `authEmailJob(authTokenId)` | `send-email:<authTokenId>` | Email verification or password reset |
+  | exactly `{ invitationId }` | `invitationEmailJob(invitationId)` | `send-email:invitation:<invitationId>` | An organization or a workspace invitation (issue and resend; a resend is a new invitation with its own job) |
+
+- **Send:** the worker reads the row (the token and its user, or the invitation with its organization and workspace names), derives the token again with the row's key version, and sends a plain-text English email with `PUBLIC_ORIGIN/verify-email#token=…`, `PUBLIC_ORIGIN/reset-password#token=…` or `PUBLIC_ORIGIN/accept-invitation#token=…` (the fragment keeps the token out of server logs) and the `Message-ID` `<send-email.<job ID>@<MAIL_FROM domain>>`, so a retry sends the same link with the same ID. An invitation email names the organization, the workspace for a workspace invitation, the role and the 7-day lifetime. A consumed or expired token, or an invitation that is no longer `PENDING` or has expired, sends nothing and succeeds (`email.skipped`).
 - **Codes:** a refused connection, a time-out, a TLS failure, a failed login (`530` included), a 4xx answer and anything unexpected retry; a 5xx answer to `MAIL FROM`, `RCPT TO` or `DATA`, an invalid payload, a missing row, a non-emailed purpose and a missing key version are `DEAD` at once. Each is a fixed `EMAIL_*` code; no transport text is stored or logged.
 - **Time-outs:** connection 10 s, greeting 10 s, idle socket 10 s, DNS 5 s, one whole send 30 s. One transport per process, no pool.
 - **Without `SMTP_URL`** the worker registers no `SEND_EMAIL` handler and writes one `email.disabled` line (`warn`); email jobs stay `PENDING` until a worker with email settings runs.
@@ -580,7 +630,7 @@ Only the operator runs `bootstrap-host.sh` and `deploy.sh`, on the host, and eac
 
 ## 12. Adding a module
 
-The shape below is the convention for every business module; `modules/identity` and `modules/jobs` follow it.
+The shape below is the convention for every business module; `modules/identity`, `modules/jobs` and `modules/organizations` follow it.
 
 1. **Contracts first.** Add the request schemas (DTOs) and the response models in `packages/contracts`, using the shared envelope, pagination meta, error codes and `limitedText` with a limit from `TEXT_LIMITS`. Add their unit tests there.
 2. **Schema.** If the module needs tables, the ERD defines them and a migration adds them (see [section 5](#5-migrations)). A table or column the ERD does not specify needs approval.
@@ -593,7 +643,30 @@ The shape below is the convention for every business module; `modules/identity` 
 
 Code that every module needs goes to `common`; business rules stay in the owning module.
 
-**Source:** `system-design.md` §4.1, §4.6 and §4.8.3, `apps/api/src/common/`, `packages/contracts/src/`.
+### Access checks for a module inside an organization
+
+A module whose rows belong to an organization or a workspace (boards, cards and the rest) decides who may act with the policy functions of `modules/organizations/access.ts`, never with its own membership query. Each reads fresh rows through the client it is given and throws the wrong-actor answer of section 8:
+
+| Function | Passes for | Otherwise |
+| --- | --- | --- |
+| `requireOrganizationMember(db, organizationId, userId)` | an `ACTIVE` organization episode | 404 without a current episode, 403 when `DEACTIVATED` |
+| `requireOrganizationOwner(db, organizationId, userId)` | an `ACTIVE` `OWNER` episode | as above, and 403 for a `MEMBER` |
+| `requireWorkspaceMember(db, workspace, userId)` | an effective workspace member, or an active Organization Owner | 404 or 403 (section 8) |
+| `requireWorkspaceAdministrator(db, workspace, userId)` | an effective Workspace Owner, or an active Organization Owner | 404 or 403 |
+| `refuseLastOwner(tx, organizationId, userId, workspaceId?)` | another effective active owner remains in every scope the change affects; with `workspaceId`, only that workspace is checked | 409 `LAST_OWNER` |
+
+`isActiveOrganizationOwner` and `canAdministerWorkspace` answer the same questions as booleans, `currentOrganizationEpisode` and `currentWorkspaceEpisode` return the current episode or null, and `findWorkspace` returns a workspace with its organization ID (unlocked: only to learn which rows to lock).
+
+**Lock, then check.** A write that depends on membership checks it under its locks, so a governance change committed while it waited is seen:
+
+1. Find the scope without a lock (`findWorkspace`); a missing one is 404.
+2. `lockRows('organization', 'organizations', [organizationId], 'UPDATE')`, then the workspace rows in ID order, then the entity rows (section 8, "Transactions and locks"). Every governance write takes the organization row `FOR UPDATE` first, so it serializes with every other change of that organization's memberships.
+3. Read the workspace again under its lock, then call the policy function with `tx`, then read and check the target row.
+4. Write, then return. A read takes no lock and calls the same policy functions with the plain client.
+
+Examples: `openScope` in `invitations.service.ts` and `lockWorkspace` in `memberships.service.ts`. Tests prove the order with the barrier (section 7): hold a governance change before COMMIT, show with `waitUntilBlocked` that the command waits on the organization row, then check the answer it gives after the change committed.
+
+**Source:** `system-design.md` §4.1, §4.2, §4.6 and §4.8.3, `apps/api/src/common/`, `apps/api/src/modules/organizations/access.ts`, `packages/contracts/src/`.
 
 ## 13. Changes that need the project owner's approval
 
