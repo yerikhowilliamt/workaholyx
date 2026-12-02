@@ -3,6 +3,13 @@ import type { Config } from 'jest';
 // Loaded by Node's built-in TypeScript type stripping (Jest 30), so no ts-node is needed.
 // NestJS 12 is ESM-only: the `test` script sets --experimental-vm-modules so Jest can
 // require() it from the CommonJS test code.
+//
+// The `test` script also starts Node with --no-compilation-cache (refused in NODE_OPTIONS; Jest
+// passes the parent's flags on to its workers). Without it V8's compilation cache keeps every
+// test file's module graph alive through the importModuleDynamically callback Jest attaches,
+// about 37 MB per file, and the in-band CI run exceeds its heap.
+// shortcut: relies on a V8 flag outside Node's stable options and on Jest 30.5 / Node 24.22
+// behaviour; re-check with and without the flag on every Jest or Node upgrade.
 
 // The projects that use PostgreSQL get a 30 s time limit from test/integration/test-timeout.ts,
 // which explains the value. Not `testTimeout`: Jest 30 accepts it inside a project, but its test
@@ -16,6 +23,9 @@ const moduleNameMapper = {
 };
 
 const config: Config = {
+  // shortcut: half the CPUs keeps the workers' heaps out of swap on an 8 GB machine running the
+  // Compose stack; CI's two CPUs still give one worker. Revisit on a machine with more memory.
+  maxWorkers: '50%',
   projects: [
     {
       displayName: 'unit',

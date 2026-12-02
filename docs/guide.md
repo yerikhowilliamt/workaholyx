@@ -159,7 +159,7 @@ Notes:
 
 - `start` and `start:worker` need a prior `build`, and read the root `.env` if it exists. A SIGTERM closes either process with exit code 0.
 - Pass Jest arguments **without** `--`: `pnpm --filter @workaholyx/api test --selectProjects unit` works, while `... test -- --selectProjects unit` hands Jest a literal `--`.
-- The API `test` script starts Jest with `--experimental-vm-modules`, because NestJS 12 is ESM-only and Jest needs the flag to `require()` it. The `ExperimentalWarning` it prints is expected.
+- The API `test` script starts Jest with `--experimental-vm-modules`, because NestJS 12 is ESM-only and Jest needs the flag to `require()` it. The `ExperimentalWarning` it prints is expected. It also starts Node with `--no-compilation-cache`, because V8's compilation cache otherwise keeps every test file's modules in memory and the single-worker CI run runs out of heap, and `jest.config.ts` caps Jest at half the CPUs.
 - `pnpm --filter @workaholyx/api spike:prisma` runs the Prisma spike that justified the migration approach; it is not part of normal work.
 - A fresh checkout needs the Prisma client before `typecheck` or `build`. `pnpm install` generates it; if you edit the schema or install produced nothing new, run the `postinstall` command above.
 - The commit hook runs `lint-staged`. CI sets `HUSKY=0` so installing there does not touch git configuration.
