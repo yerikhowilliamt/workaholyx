@@ -520,7 +520,7 @@ describe('activation of a pending workspace (FR-06, AC-04)', () => {
     const [episode] = await workspaceEpisodesOf(first.userId);
     const activated = await workspaceRow(workspaceId);
     expect(activated?.status).toBe('ACTIVE');
-    // now() is the transaction's start: equal times mean one transaction.
+    // A write reads the clock once: equal times mean one transaction.
     expect(activated?.activatedAt).toEqual(await joinedAtOf(episode?.id ?? ''));
     expect(activated?.updatedAt).toEqual(activated?.activatedAt);
     expect(activated?.updatedAt).not.toEqual(pending?.updatedAt);

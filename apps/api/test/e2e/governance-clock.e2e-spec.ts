@@ -210,11 +210,22 @@ async function invitationStatuses(organizationId: string): Promise<Record<string
   return Object.fromEntries(rows.map((row) => [row.id, row.status]));
 }
 
-describe('invitations', () => {
-  it('stamps an issue after the organization lock it waited for, and it expires exactly seven days after its creation', async () => {
+describe.each(['organization', 'workspace'] as const)('invitations at %s scope', (scope) => {
+  /** An organization with its owner, who issues at `scope`, and the scope's invitations path. */
+  async function scoped() {
     const { owner, organization } = await ownedOrganization();
+    const base =
+      scope === 'organization'
+        ? `/organizations/${organization.id}/invitations`
+        : `/workspaces/${await workspaceIn(organization.id, owner.userId)}/invitations`;
+    const issueHere = (email: string) => as(owner.token).post(base).send({ email, role: 'MEMBER' });
+    return { owner, organization, base, issueHere };
+  }
+
+  it('stamps an issue after the organization lock it waited for, and it expires exactly seven days after its creation', async () => {
+    const { organization, issueHere } = await scoped();
     const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
-      issue(owner.token, organization.id, fakeEmail()),
+      issueHere(fakeEmail()),
     );
     const invitation = expectInvitation(response, 201);
     await expectStampedAfter(
@@ -228,15 +239,15 @@ describe('invitations', () => {
   });
 
   it('stamps the EXPIRED mark of a pending invitation past its expiry and its replacement', async () => {
-    const { owner, organization } = await ownedOrganization();
+    const { organization, issueHere } = await scoped();
     const email = fakeEmail();
-    const old = expectInvitation(await issue(owner.token, organization.id, email), 201);
+    const old = expectInvitation(await issueHere(email), 201);
     await testDb().prisma.$executeRaw`
       UPDATE invitations
          SET created_at = now() - interval '8 days', expires_at = now() - interval '1 day'
        WHERE id = ${old.id}::uuid`;
     const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
-      issue(owner.token, organization.id, email),
+      issueHere(email),
     );
     const replacement = expectInvitation(response, 201);
     await expectStampedAfter(waitedFrom, [
@@ -246,23 +257,20 @@ describe('invitations', () => {
   });
 
   it('stamps a cancel after the organization lock it waited for', async () => {
-    const { owner, organization } = await ownedOrganization();
-    const invitation = expectInvitation(
-      await issue(owner.token, organization.id, fakeEmail()),
-      201,
-    );
+    const { owner, organization, base, issueHere } = await scoped();
+    const invitation = expectInvitation(await issueHere(fakeEmail()), 201);
     const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
-      as(owner.token).post(`/organizations/${organization.id}/invitations/${invitation.id}/cancel`),
+      as(owner.token).post(`${base}/${invitation.id}/cancel`),
     );
     expectInvitation(response, 200);
     await expectStampedAfter(waitedFrom, rowStamps('invitations', invitation.id, ['closed_at']));
   });
 
   it('stamps a resend, the superseded row and its replacement, after the organization lock it waited for', async () => {
-    const { owner, organization } = await ownedOrganization();
-    const old = expectInvitation(await issue(owner.token, organization.id, fakeEmail()), 201);
+    const { owner, organization, base, issueHere } = await scoped();
+    const old = expectInvitation(await issueHere(fakeEmail()), 201);
     const { response, waitedFrom } = await whileOrganizationHeld(organization.id, () =>
-      as(owner.token).post(`/organizations/${organization.id}/invitations/${old.id}/resend`),
+      as(owner.token).post(`${base}/${old.id}/resend`),
     );
     const replacement = expectInvitation(response, 201);
     await expectStampedAfter(waitedFrom, [
@@ -272,12 +280,12 @@ describe('invitations', () => {
   });
 
   it('marks a pending invitation that expired while the issue waited EXPIRED and issues a replacement', async () => {
-    const { owner, organization } = await ownedOrganization();
+    const { organization, issueHere } = await scoped();
     const email = fakeEmail();
-    const old = expectInvitation(await issue(owner.token, organization.id, email), 201);
+    const old = expectInvitation(await issueHere(email), 201);
     const { response, waitedFrom } = await whileOrganizationHeld(
       organization.id,
-      () => issue(owner.token, organization.id, email),
+      () => issueHere(email),
       expireAfterWaitBegan(old.id),
     );
     const replacement = expectInvitation(response, 201);
@@ -294,17 +302,11 @@ describe('invitations', () => {
   it.each(['cancel', 'resend'] as const)(
     'answers 404 to a %s during whose wait the invitation expired, and writes nothing',
     async (command) => {
-      const { owner, organization } = await ownedOrganization();
-      const invitation = expectInvitation(
-        await issue(owner.token, organization.id, fakeEmail()),
-        201,
-      );
+      const { owner, organization, base, issueHere } = await scoped();
+      const invitation = expectInvitation(await issueHere(fakeEmail()), 201);
       const { response } = await whileOrganizationHeld(
         organization.id,
-        () =>
-          as(owner.token).post(
-            `/organizations/${organization.id}/invitations/${invitation.id}/${command}`,
-          ),
+        () => as(owner.token).post(`${base}/${invitation.id}/${command}`),
         expireAfterWaitBegan(invitation.id),
       );
       expectError(response, 'NOT_FOUND', 404);
@@ -518,6 +520,31 @@ describe('acceptance at workspace scope', () => {
       waitedFrom,
       rowStamps('workspaces', workspaceId, ['activated_at', 'updated_at']),
     );
+  });
+
+  it('stamps the INVALIDATED mark of a Workspace Owner inviter deactivated while the acceptance waits', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const workspaceId = await workspaceIn(organization.id, owner.userId);
+    const inviter = await workspaceActorIn(workspaceId, organization.id, 'workspace owner');
+    const invitee = await verifiedAccount();
+    const invitation = expectInvitation(
+      await issueInWorkspace(inviter.token, workspaceId, invitee.email),
+      201,
+    );
+    const token = await tokenOfInvitation(invitation.id);
+    const { response, waitedFrom } = await whileOrganizationHeld(
+      organization.id,
+      () => accept(invitee.token, token),
+      (holder) =>
+        holder.query(
+          `UPDATE workspace_memberships
+              SET status = 'DEACTIVATED', deactivated_at = now(), updated_at = now()
+            WHERE id = $1`,
+          [inviter.workspaceEpisodeId],
+        ),
+    );
+    expectError(response, 'TOKEN_INVALID', 400);
+    await expectStampedAfter(waitedFrom, rowStamps('invitations', invitation.id, ['closed_at']));
   });
 });
 
