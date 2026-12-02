@@ -16,7 +16,12 @@ import { uuidv7 } from '../../common/ids/uuidv7';
 import { ApiLogger } from '../../common/logging/logger.module';
 import { RequestValidationException } from '../../common/validation/zod-validation.pipe';
 import { Prisma } from '../../generated/prisma/client';
-import { type PolicyDb, requireOrganizationMember, requireOrganizationOwner } from './access';
+import {
+  clockAfterLocks,
+  type PolicyDb,
+  requireOrganizationMember,
+  requireOrganizationOwner,
+} from './access';
 
 // Organizations (PRD FR-03, FR-41). Each write logs one line with a fixed event, an outcome code
 // and IDs: never a name, a description or an email address.
@@ -243,8 +248,9 @@ export class OrganizationsService {
         async ({ tx, lockRows }) => {
           await lockRows('organization', 'organizations', [organizationId], 'UPDATE');
           await requireOrganizationOwner(tx, organizationId, userId);
+          const at = await clockAfterLocks(tx);
           await tx.$executeRaw`
-            UPDATE organizations SET ${Prisma.join(changes)}, updated_at = now()
+            UPDATE organizations SET ${Prisma.join(changes)}, updated_at = ${at}
              WHERE id = ${organizationId}::uuid`;
           const [updated] = await organizationRows(
             tx,

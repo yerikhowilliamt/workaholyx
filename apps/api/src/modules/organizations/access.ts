@@ -11,10 +11,26 @@
 // learns why the action is refused.
 import type { Role } from '@workaholyx/contracts';
 import { ApiException } from '../../common/http/exception.filter';
-import type { Prisma } from '../../generated/prisma/client';
+import { Prisma } from '../../generated/prisma/client';
 
 /** A transaction client or the plain client: the functions only read. */
 export type PolicyDb = Pick<Prisma.TransactionClient, '$queryRaw'>;
+
+/**
+ * The time of a write, as SQL to write it with: `clock_timestamp()` read once, after the
+ * transaction's last lock. Never `now()` there: it is the transaction start, earlier than a lock
+ * wait, so a write that waited would be stamped before the change it waited for (ADR-0005
+ * rejects it for the same reason). Every timestamp of the write, `created_at` included, takes
+ * this one value. The text form keeps the microseconds a JavaScript Date would drop.
+ *
+ *   const at = await clockAfterLocks(tx);
+ *   await tx.$executeRaw`UPDATE invitations SET closed_at = ${at} WHERE id = ${id}::uuid`;
+ */
+export async function clockAfterLocks(tx: PolicyDb): Promise<Prisma.Sql> {
+  const [row] = await tx.$queryRaw<{ at: string }[]>`SELECT clock_timestamp()::text AS at`;
+  if (row === undefined) throw new Error('clock_timestamp() returned no row.');
+  return Prisma.sql`${row.at}::timestamptz`;
+}
 
 /** A current (not ENDED) organization membership episode. */
 export interface OrganizationEpisode {
