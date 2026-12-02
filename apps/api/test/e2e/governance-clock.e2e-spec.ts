@@ -195,6 +195,21 @@ const issue = (token: string, organizationId: string, email: string, role = 'MEM
 const issueInWorkspace = (token: string, workspaceId: string, email: string, role = 'MEMBER') =>
   as(token).post(`/workspaces/${workspaceId}/invitations`).send({ email, role });
 
+/** A change for whileOrganizationHeld: the invitation expires after the waiting write began. */
+const expireAfterWaitBegan = (invitationId: string) => (holder: Client, waitedFrom: string) =>
+  holder.query(
+    `UPDATE invitations SET expires_at = $2::timestamptz + make_interval(secs => $3)
+      WHERE id = $1`,
+    [invitationId, waitedFrom, MARGIN_MS / 1000],
+  );
+
+async function invitationStatuses(organizationId: string): Promise<Record<string, string>> {
+  const rows = await testDb().prisma.$queryRaw<{ id: string; status: string }[]>`
+    SELECT id, status::text AS status FROM invitations
+     WHERE organization_id = ${organizationId}::uuid`;
+  return Object.fromEntries(rows.map((row) => [row.id, row.status]));
+}
+
 describe('invitations', () => {
   it('stamps an issue after the organization lock it waited for, and it expires exactly seven days after its creation', async () => {
     const { owner, organization } = await ownedOrganization();
@@ -255,6 +270,47 @@ describe('invitations', () => {
       ...rowStamps('invitations', replacement.id, ['created_at', 'expires_at']),
     ]);
   });
+
+  it('marks a pending invitation that expired while the issue waited EXPIRED and issues a replacement', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const email = fakeEmail();
+    const old = expectInvitation(await issue(owner.token, organization.id, email), 201);
+    const { response, waitedFrom } = await whileOrganizationHeld(
+      organization.id,
+      () => issue(owner.token, organization.id, email),
+      expireAfterWaitBegan(old.id),
+    );
+    const replacement = expectInvitation(response, 201);
+    expect(await invitationStatuses(organization.id)).toEqual({
+      [old.id]: 'EXPIRED',
+      [replacement.id]: 'PENDING',
+    });
+    await expectStampedAfter(waitedFrom, [
+      ...rowStamps('invitations', old.id, ['closed_at']),
+      ...rowStamps('invitations', replacement.id, ['created_at', 'expires_at']),
+    ]);
+  });
+
+  it.each(['cancel', 'resend'] as const)(
+    'answers 404 to a %s during whose wait the invitation expired, and writes nothing',
+    async (command) => {
+      const { owner, organization } = await ownedOrganization();
+      const invitation = expectInvitation(
+        await issue(owner.token, organization.id, fakeEmail()),
+        201,
+      );
+      const { response } = await whileOrganizationHeld(
+        organization.id,
+        () =>
+          as(owner.token).post(
+            `/organizations/${organization.id}/invitations/${invitation.id}/${command}`,
+          ),
+        expireAfterWaitBegan(invitation.id),
+      );
+      expectError(response, 'NOT_FOUND', 404);
+      expect(await invitationStatuses(organization.id)).toEqual({ [invitation.id]: 'PENDING' });
+    },
+  );
 });
 
 describe('acceptance at organization scope', () => {
