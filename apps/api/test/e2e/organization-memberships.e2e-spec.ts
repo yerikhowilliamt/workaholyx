@@ -37,6 +37,7 @@ import {
   lockWaiterPid,
   logged,
   logMark,
+  openClient,
   organizationSnapshot,
   ownedOrganization,
   setupGovernanceApp,
@@ -106,7 +107,7 @@ const LOG_FIELDS = [
   'userId',
 ].sort();
 
-describe('the authorization matrix of the administration commands', () => {
+describe('who may remove, deactivate and reactivate, and the answer for every other caller', () => {
   const cells = COMMANDS.flatMap((command) => ACTOR_STATES.map((state) => [command, state]));
 
   it.each(cells as [Command, (typeof ACTOR_STATES)[number]][])(
@@ -580,6 +581,54 @@ describe('the last owner under concurrency', () => {
     expectError(await other, 'NOT_FOUND', 404);
     expect(await activeOwners(organization.id)).toEqual([organization.membership.id]);
   });
+});
+
+describe("leave reads the caller's episode under the organization lock", () => {
+  it.each([
+    ['deactivated', 'FORBIDDEN', 403],
+    ['removed', 'NOT_FOUND', 404],
+  ] as const)(
+    'a caller %s while the leave waits on the organization row gets the answer of the committed state, and the episode stays as that change left it',
+    async (change, code, status) => {
+      const { organization } = await ownedOrganization();
+      const member = await actorIn(organization.id, 'member');
+      const holder = await openClient();
+      try {
+        await holder.query('BEGIN');
+        const { rows } = await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+        await holder.query('SELECT id FROM organizations WHERE id = $1 FOR UPDATE', [
+          organization.id,
+        ]);
+        const pending = leave(member.token, organization.id).then((response) => response);
+        const waiter = await lockWaiterPid();
+        const wait = await waitUntilBlocked(testDb().prisma, waiter);
+        expect(wait.blockingPids).toEqual([rows[0]?.pid]);
+        expect(await waitsOnOrganizationRow(waiter)).toBe(true);
+        await holder.query(
+          change === 'deactivated'
+            ? `UPDATE organization_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+                WHERE id = $1`
+            : `UPDATE organization_memberships
+                  SET status = 'ENDED', end_reason = 'REMOVED', ended_at = now()
+                WHERE id = $1`,
+          [episodeOf(member)],
+        );
+        await holder.query('COMMIT');
+        expectError(await pending, code, status);
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await holder.end();
+      }
+      expect(await episodesOf(organization.id, member.userId)).toEqual([
+        expect.objectContaining({
+          id: episodeOf(member),
+          status: change === 'deactivated' ? 'DEACTIVATED' : 'ENDED',
+          endReason: change === 'deactivated' ? null : 'REMOVED',
+        }),
+      ]);
+      expect(await eventsOf(episodeOf(member))).toEqual([]);
+    },
+  );
 });
 
 /** Whether `pid` holds the tuple lock of a row of `organizations`: it queues on that row. */

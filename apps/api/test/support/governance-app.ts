@@ -450,9 +450,10 @@ export function workspaceEpisodesOf(userId: string): Promise<WorkspaceEpisodeRow
 }
 
 /**
- * Every row a governance command of the organization could write, as JSON, in a fixed order:
- * the organization, its workspaces, both kinds of episode, their events and its invitations.
- * Two snapshots are equal only if no such row changed.
+ * The organization's governance rows as JSON, in a fixed order: the organization, its
+ * workspaces, both kinds of episode, their events and its invitations. Two snapshots are equal
+ * only if no such row changed. Jobs are not included: an invitation's email job is read with
+ * invitationJobsOf.
  */
 export async function organizationSnapshot(organizationId: string): Promise<unknown[]> {
   const [row] = await testDb().prisma.$queryRaw<{ rows: unknown[] }[]>`

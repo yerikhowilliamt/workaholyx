@@ -7,6 +7,7 @@
 // fixtures: no route creates them before B4.
 import type { LockEvent } from '../../src/common/database/transaction';
 import {
+  insertOrganization,
   insertOrganizationMembership,
   insertWorkspace,
   insertWorkspaceMembership,
@@ -345,6 +346,59 @@ describe('the locks of a command on an organization episode', () => {
         },
         { attempt: 1, level: 'workspace', table: 'workspaces', ids: affected, mode: 'UPDATE' },
       ]);
+    },
+  );
+});
+
+describe('the last owner counts only the organization of the command', () => {
+  /**
+   * Another organization in which the subject is the only active OWNER, or a MEMBER who is the
+   * only effective OWNER of an ACTIVE workspace; returns its ID.
+   */
+  async function ownerElsewhere(subject: Actor, kind: 'organization' | 'workspace') {
+    const organizationId = await insertOrganization(fixtureClient());
+    const episodeId = await insertOrganizationMembership(fixtureClient(), {
+      organizationId,
+      userId: subject.userId,
+      role: kind === 'organization' ? 'OWNER' : 'MEMBER',
+    });
+    if (kind === 'workspace') {
+      await insertWorkspaceMembership(fixtureClient(), {
+        workspaceId: await workspaceIn(organizationId),
+        userId: subject.userId,
+        organizationMembershipId: episodeId,
+        role: 'OWNER',
+      });
+    }
+    return organizationId;
+  }
+
+  it.each([
+    ['remove', 'organization'],
+    ['deactivate', 'organization'],
+    ['leave', 'organization'],
+    ['remove', 'workspace'],
+    ['deactivate', 'workspace'],
+    ['leave', 'workspace'],
+  ] as const)(
+    '%s succeeds here for a subject who is the only owner of the %s elsewhere, and the other organization is unchanged',
+    async (command, kind) => {
+      const { owner, organization } = await ownedOrganization();
+      const subject = await actorIn(organization.id, 'member');
+      const elsewhere = await ownerElsewhere(subject, kind);
+      const before = await organizationSnapshot(elsewhere);
+
+      const response = await run(command, owner.token, organization.id, subject);
+
+      if (command === 'leave') expectDone(response, 204);
+      else expectMember(response);
+      expect(await organizationSnapshot(elsewhere)).toEqual(before);
+      // Control: the same departure in the other organization is refused.
+      expectError(
+        await as(subject.token).post(`/organizations/${elsewhere}/leave`),
+        'LAST_OWNER',
+        409,
+      );
     },
   );
 });
