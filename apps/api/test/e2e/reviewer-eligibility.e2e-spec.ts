@@ -120,6 +120,45 @@ async function setEligible(membershipId: string, value: boolean): Promise<void> 
   );
 }
 
+/** Every workspace episode of the user but `exceptId`, each with its events, as stored. */
+async function otherEpisodes(userId: string, exceptId: string): Promise<unknown[]> {
+  const { rows } = await fixtureClient().query<{ row: unknown }>(
+    `SELECT jsonb_build_object(
+              'episode', to_jsonb(m),
+              'events', (SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id) FROM membership_events e
+                          WHERE e.workspace_membership_id = m.id)) AS row
+       FROM workspace_memberships m
+      WHERE m.user_id = $1 AND m.id <> $2
+      ORDER BY m.id`,
+    [userId, exceptId],
+  );
+  return rows.map((row) => row.row);
+}
+
+/**
+ * Runs `start` while a test transaction holds `lock`, shows the request waiting on a lock, then
+ * commits the holder and returns the answer with the holder's clock just before its commit.
+ */
+async function whileHeld(
+  lock: (holder: Awaited<ReturnType<typeof openClient>>) => Promise<unknown>,
+  start: () => Promise<Response>,
+): Promise<{ response: Response; released: string }> {
+  const holder = await openClient();
+  try {
+    await holder.query('BEGIN');
+    await lock(holder);
+    const write = start();
+    const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+    expect(wait.waitEventType).toBe('Lock');
+    const { rows } = await holder.query<{ at: string }>('SELECT clock_timestamp()::text AS at');
+    await holder.query('COMMIT');
+    return { response: await write, released: rows[0]?.at ?? '' };
+  } finally {
+    await holder.query('ROLLBACK').catch(() => undefined);
+    await holder.end();
+  }
+}
+
 interface OwnedWorkspace {
   readonly organizationId: string;
   readonly workspaceId: string;
@@ -422,9 +461,151 @@ describe.each(ROUTES)('POST /workspaces/:workspaceId/members/:membershipId/%s', 
     );
     expect(await organizationSnapshot(organizationId)).toEqual(before);
   });
+
+  it("writes only the named episode, not the same person's episodes elsewhere", async () => {
+    const { organizationId, workspaceId, owner, member } = await prepared();
+    const sibling = await workspaceIn(organizationId, owner.userId);
+    await insertWorkspaceMembership(fixtureClient(), {
+      workspaceId: sibling,
+      organizationId,
+      userId: member.userId,
+      organizationMembershipId: member.episodeId ?? undefined,
+      reviewerEligible: route.from,
+    });
+    const other = await ownedOrganization();
+    await insertWorkspaceMembership(fixtureClient(), {
+      workspaceId: await workspaceIn(other.organization.id, other.owner.userId),
+      organizationId: other.organization.id,
+      userId: member.userId,
+      reviewerEligible: route.from,
+    });
+    const before = [
+      await otherEpisodes(member.userId, episodeOf(member)),
+      await otherEpisodes(owner.userId, episodeOf(member)),
+    ];
+    expect(before[0]).toHaveLength(2);
+
+    expectMember(await send(owner.token, workspaceId, episodeOf(member), route.command));
+
+    expect([
+      await otherEpisodes(member.userId, episodeOf(member)),
+      await otherEpisodes(owner.userId, episodeOf(member)),
+    ]).toEqual(before);
+  });
+
+  it('reads the episode under its lock: waits for a concurrent change of the flag, then answers 409', async () => {
+    const { workspaceId, owner, member } = await prepared();
+    const { response } = await whileHeld(
+      (holder) =>
+        holder.query('UPDATE workspace_memberships SET reviewer_eligible = $1 WHERE id = $2', [
+          !route.from,
+          episodeOf(member),
+        ]),
+      () =>
+        send(owner.token, workspaceId, episodeOf(member), route.command).then((answer) => answer),
+    );
+    expectError(response, 'MEMBERSHIP_STATE_CONFLICT', 409);
+    expect(await eligible(episodeOf(member))).toBe(!route.from);
+    expect(await workspaceEventsOf(episodeOf(member))).toEqual([]);
+  });
+
+  it('stamps the flag change and its event with a time read after the lock it waited for', async () => {
+    const { organizationId, workspaceId, owner, member } = await prepared();
+    const { response, released } = await whileHeld(
+      (holder) =>
+        holder.query('SELECT id FROM organizations WHERE id = $1 FOR UPDATE', [organizationId]),
+      () =>
+        send(owner.token, workspaceId, episodeOf(member), route.command).then((answer) => answer),
+    );
+    expectMember(response);
+    // Compared in the database, so the microseconds a JavaScript Date drops still count.
+    const [stamp] = await testDb().prisma.$queryRaw<unknown[]>`
+      SELECT m.updated_at > ${released}::timestamptz AS "updatedAfterWait",
+             (SELECT bool_and(e.occurred_at > ${released}::timestamptz)
+                FROM membership_events e WHERE e.workspace_membership_id = m.id)
+               AS "eventAfterWait"
+        FROM workspace_memberships m WHERE m.id = ${episodeOf(member)}::uuid`;
+    expect(stamp).toEqual({ updatedAfterWait: true, eventAfterWait: true });
+  });
 });
 
 describe('grant and revoke', () => {
+  it('lets a Workspace Owner revoke their own eligibility', async () => {
+    const { workspaceId, owner } = await ownedWorkspace();
+    expectMember(await grant(owner.token, workspaceId, episodeOf(owner)));
+
+    expect(expectMember(await revoke(owner.token, workspaceId, episodeOf(owner)))).toMatchObject({
+      id: episodeOf(owner),
+      role: 'OWNER',
+      status: 'ACTIVE',
+      reviewerEligible: false,
+    });
+    expect(await workspaceEventsOf(episodeOf(owner))).toEqual([
+      { eventType: 'REVIEWER_GRANTED', actorUserId: owner.userId, invitationId: null },
+      { eventType: 'REVIEWER_REVOKED', actorUserId: owner.userId, invitationId: null },
+    ]);
+  });
+
+  it('reads the episode under its lock: a grant waits for a deactivation, then answers 409 MEMBERSHIP_DEACTIVATED', async () => {
+    const { organizationId, workspaceId, owner, member } = await ownedWorkspace();
+    const before = await organizationSnapshot(organizationId);
+    const { response } = await whileHeld(
+      (holder) =>
+        holder.query(
+          `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+            WHERE id = $1`,
+          [episodeOf(member)],
+        ),
+      () => grant(owner.token, workspaceId, episodeOf(member)).then((answer) => answer),
+    );
+    expectError(response, 'MEMBERSHIP_DEACTIVATED', 409);
+    const after = await organizationSnapshot(organizationId);
+    expect(after).not.toEqual(before);
+    expect(await eligible(episodeOf(member))).toBe(false);
+    expect(await workspaceEventsOf(episodeOf(member))).toEqual([]);
+  });
+
+  // The caller's authority is decided before the episode's state, so a caller without it never
+  // learns from a 409 that the ID is a suspended episode of this workspace.
+  it.each(['organization member', 'workspace member', 'organization owner'] as const)(
+    'answers a caller who is %s as the matrix says, not 409, for a grant to a DEACTIVATED episode',
+    async (state) => {
+      const { organizationId, workspaceId, owner } = await ownedWorkspace();
+      const subject = await workspaceActorIn(
+        workspaceId,
+        organizationId,
+        'deactivated in workspace',
+      );
+      const caller = await workspaceActorIn(workspaceId, organizationId, state);
+      const [status, code] = WRITE[state];
+      expectError(
+        await grant(caller.token, workspaceId, episodeOf(subject)),
+        code as 'NOT_FOUND' | 'FORBIDDEN',
+        status,
+      );
+      expectError(
+        await grant(owner.token, workspaceId, episodeOf(subject)),
+        'MEMBERSHIP_DEACTIVATED',
+        409,
+      );
+    },
+  );
+
+  it.each(['deactivated in workspace', 'deactivated in organization'] as const)(
+    'answers only 409 MEMBERSHIP_STATE_CONFLICT to a revoke of an episode %s that is not eligible',
+    async (state) => {
+      const { organizationId, workspaceId, owner } = await ownedWorkspace();
+      const subject = await workspaceActorIn(workspaceId, organizationId, state);
+      const before = await organizationSnapshot(organizationId);
+      expectError(
+        await revoke(owner.token, workspaceId, episodeOf(subject)),
+        'MEMBERSHIP_STATE_CONFLICT',
+        409,
+      );
+      expect(await organizationSnapshot(organizationId)).toEqual(before);
+    },
+  );
+
   it('a Workspace Owner grants a member and themself, then revokes, one event each', async () => {
     const { workspaceId, owner, member } = await ownedWorkspace();
 
