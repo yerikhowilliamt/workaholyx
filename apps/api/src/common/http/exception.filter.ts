@@ -33,6 +33,7 @@ const MESSAGES = {
   READMISSION_NOT_ALLOWED: 'Readmission requires an Organization Owner',
   REVIEW_POLICY_LOCKED: 'Review policy locked after the first card',
   STATUS_LABEL_TAKEN: 'Status label already in use',
+  BOARD_ARCHIVED: 'Board archived',
 } as const satisfies Record<ErrorCode, string>;
 
 /**

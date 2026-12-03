@@ -16,6 +16,8 @@ import {
   administeredMemberSchema,
   type AdministeredWorkspaceMember,
   administeredWorkspaceMemberSchema,
+  type Board,
+  boardSchema,
   type Invitation,
   type InvitationAcceptance,
   invitationAcceptanceSchema,
@@ -569,4 +571,41 @@ export async function activeWorkspace(): Promise<ActiveWorkspace> {
   if (episode === undefined) throw new Error('The acceptance created no workspace episode.');
   const workspace = expectWorkspace(await as(owner.token).get(`/workspaces/${pending.id}`), 200);
   return { owner, organization, workspace, workspaceOwner, workspaceOwnerEpisodeId: episode.id };
+}
+
+export interface OwnedWorkspace {
+  readonly organizationId: string;
+  readonly workspaceId: string;
+  /** The organization's owner, who created the workspace and holds no workspace episode. */
+  readonly organizationOwner: Account;
+  /** An effective Workspace Owner, inserted as a fixture. */
+  readonly owner: WorkspaceActor;
+}
+
+/**
+ * An ACTIVE fixture workspace (review required, UTC) with an effective Workspace Owner: quicker
+ * than activeWorkspace, for a spec whose subject is not the bootstrap.
+ */
+export async function ownedWorkspace(): Promise<OwnedWorkspace> {
+  const { owner, organization } = await ownedOrganization();
+  const workspaceId = await workspaceIn(organization.id, owner.userId);
+  return {
+    organizationId: organization.id,
+    workspaceId,
+    organizationOwner: owner,
+    owner: await workspaceActorIn(workspaceId, organization.id, 'workspace owner'),
+  };
+}
+
+/** A board name no other test uses, recorded as a value no log line may hold. */
+export const uniqueBoardName = (): string => recordSecret(`Board ${uuidv7()}`);
+
+const boardEnvelope = successEnvelopeSchema(boardSchema);
+
+/** The board of a successful response, after checking the envelope against the contract. */
+export function expectBoard(response: Response, status: 200 | 201): Board {
+  expect(response.status).toBe(status);
+  const body = boardEnvelope.parse(response.body);
+  expect(body).toMatchObject({ errors: null, code: 'OK', status });
+  return body.data;
 }

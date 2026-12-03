@@ -30,6 +30,7 @@ export const ErrorCode = {
   READMISSION_NOT_ALLOWED: 'READMISSION_NOT_ALLOWED',
   REVIEW_POLICY_LOCKED: 'REVIEW_POLICY_LOCKED',
   STATUS_LABEL_TAKEN: 'STATUS_LABEL_TAKEN',
+  BOARD_ARCHIVED: 'BOARD_ARCHIVED',
 } as const;
 
 export const errorCodeSchema = z.enum(ErrorCode);
@@ -63,6 +64,7 @@ export const ERROR_HTTP_STATUS = {
   READMISSION_NOT_ALLOWED: 403,
   REVIEW_POLICY_LOCKED: 409,
   STATUS_LABEL_TAKEN: 409,
+  BOARD_ARCHIVED: 409,
 } as const satisfies Record<ErrorCode, number>;
 
 /**

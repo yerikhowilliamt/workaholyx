@@ -8,3 +8,5 @@ export * from './dto/organizations.js';
 export * from './models/organizations.js';
 export * from './dto/workspaces.js';
 export * from './models/workspaces.js';
+export * from './dto/boards.js';
+export * from './models/boards.js';
