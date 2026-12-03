@@ -279,6 +279,8 @@ describe('POST /organizations/:organizationId/workspaces', () => {
     const [status, code] = CREATE[state];
     if (code === 'OK') {
       expectWorkspace(response, 201);
+      // The caller is a second owner, not the organization's creator.
+      expect((await storedWorkspaces(organization.id))[0]?.createdByUserId).toBe(caller.userId);
       return;
     }
     expectError(response, code, status);
@@ -345,6 +347,38 @@ describe('POST /organizations/:organizationId/workspaces', () => {
     }
     expect(await storedWorkspaces(organization.id)).toEqual([]);
     expect(await labelCount(organization.id)).toBe(0);
+  });
+
+  it('stamps the workspace and its labels with one time read after the lock it waited for', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const holder = await openClient();
+    let released: string | undefined;
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT id FROM organizations WHERE id = $1 FOR UPDATE', [
+        organization.id,
+      ]);
+      const creation = create(owner.token, organization.id).then((response) => response);
+      await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+      const { rows } = await holder.query<{ at: string }>('SELECT clock_timestamp()::text AS at');
+      released = rows[0]?.at;
+      await holder.query('COMMIT');
+      expectWorkspace(await creation, 201);
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      await holder.end();
+    }
+    // Compared in the database, so the microseconds a JavaScript Date drops still count.
+    const [stamps] = await testDb().prisma.$queryRaw<
+      { afterWait: boolean; updatedSame: boolean; labelsSame: boolean; labels: bigint }[]
+    >`
+      SELECT w.created_at > ${released}::timestamptz AS "afterWait",
+             w.updated_at = w.created_at AS "updatedSame",
+             bool_and(l.created_at = w.created_at) AS "labelsSame", count(l.*) AS labels
+        FROM workspaces w JOIN workspace_status_labels l ON l.workspace_id = w.id
+       WHERE w.organization_id = ${organization.id}::uuid
+       GROUP BY w.id`;
+    expect(stamps).toEqual({ afterWait: true, updatedSame: true, labelsSame: true, labels: 6n });
   });
 
   it('allows 10 creations per account in an hour, then answers 429', async () => {
@@ -464,6 +498,41 @@ describe('GET /organizations/:organizationId/workspaces', () => {
     const path = `/organizations/${organization.id}/workspaces`;
     const pages = await walk(owner.token, path, 2);
     expect(pages).toEqual([ids.slice(0, 2), ids.slice(2, 4), ids.slice(4)]);
+  });
+
+  it("pages a member's list from any workspace of the organization, never past its boundary", async () => {
+    const { owner, organization } = await ownedOrganization();
+    const ids: string[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      ids.push(await workspaceIn(organization.id, owner.userId));
+    }
+    const [first, hidden, third, fourth] = ids as [string, string, string, string];
+    const member = await actorIn(organization.id, 'member');
+    for (const workspaceId of [first, third, fourth]) {
+      await insertWorkspaceMembership(fixtureClient(), {
+        workspaceId,
+        organizationId: organization.id,
+        userId: member.userId,
+        organizationMembershipId: member.episodeId ?? undefined,
+      });
+    }
+    // The member also belongs to a workspace of another organization, created after these.
+    const other = await ownedOrganization();
+    const foreign = await workspaceIn(other.organization.id, other.owner.userId);
+    await insertWorkspaceMembership(fixtureClient(), {
+      workspaceId: foreign,
+      organizationId: other.organization.id,
+      userId: member.userId,
+    });
+
+    const path = `/organizations/${organization.id}/workspaces`;
+    expect(await walk(member.token, path, 1)).toEqual([[first], [third], [fourth]]);
+    // A workspace the member cannot see is still a cursor of this list.
+    const after = expectPage(
+      await as(member.token).get(path).query({ limit: '1', cursor: hidden }),
+    );
+    expect(after.items.map((item) => item.id)).toEqual([third]);
+    expectFields(await as(member.token).get(path).query({ cursor: foreign }), ['query.cursor']);
   });
 
   it('answers 400 for a limit above the maximum and a cursor that is malformed or not in the organization', async () => {
