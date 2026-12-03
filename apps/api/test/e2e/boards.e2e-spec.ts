@@ -6,6 +6,7 @@
 // FOR UPDATE, and reads the caller's authority under them (System Design §4.8.3). An ARCHIVED
 // board is read-only; no metadata write moves `boardRevision`.
 import { boardSchema, errorEnvelopeSchema, paginatedEnvelopeSchema } from '@workaholyx/contracts';
+import type { Client } from 'pg';
 import type { Response } from 'supertest';
 import type { LockEvent } from '../../src/common/database/transaction';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
@@ -118,6 +119,19 @@ async function storedBoard(boardId: string): Promise<Record<string, unknown>> {
     SELECT to_jsonb(b) AS row FROM boards b WHERE b.id = ${boardId}::uuid`;
   if (found === undefined) throw new Error('No such board.');
   return found.row;
+}
+
+/** One board row and its row version: a rewrite with equal values still changes `xmin`. */
+async function storedVersion(boardId: string): Promise<{ row: unknown; xmin: string }> {
+  const [found] = await testDb().prisma.$queryRaw<{ row: unknown; xmin: string }[]>`
+    SELECT to_jsonb(b) AS row, b.xmin::text AS xmin FROM boards b WHERE b.id = ${boardId}::uuid`;
+  if (found === undefined) throw new Error('No such board.');
+  return found;
+}
+
+/** The backend process of a raw connection, as pg_blocking_pids names it. */
+function holderPid(client: Client): number {
+  return (client as unknown as { processID: number }).processID;
 }
 
 /** A fixture board of the workspace; ARCHIVED ones are archived by `userId`. */
@@ -404,6 +418,50 @@ describe('GET /workspaces/:workspaceId/boards', () => {
     expectError(await list(member.token, pending.id), 'NOT_FOUND', 404);
   });
 
+  it('lets an Organization Owner read through the grant, whatever their own workspace episode is', async () => {
+    const { owner, organization } = await ownedOrganization();
+    for (const [role, status] of [
+      ['OWNER', 'ACTIVE'],
+      ['MEMBER', 'ACTIVE'],
+      ['OWNER', 'DEACTIVATED'],
+    ] as const) {
+      const workspaceId = await workspaceIn(organization.id, owner.userId);
+      const boardId = await boardIn(workspaceId, owner.userId);
+      await insertWorkspaceMembership(fixtureClient(), {
+        workspaceId,
+        organizationId: organization.id,
+        userId: owner.userId,
+        organizationMembershipId: organization.membership.id,
+        role,
+        status,
+        deactivatedAt: status === 'DEACTIVATED' ? new Date() : null,
+      });
+      expect(expectPage(await list(owner.token, workspaceId)).items.map((item) => item.id)).toEqual(
+        [boardId],
+      );
+    }
+  });
+
+  // A read takes no lock (System Design §4.8.3): a lock it waited for would hold this request
+  // until the test timed out.
+  it('lists while the organization, workspace and board rows are locked FOR UPDATE', async () => {
+    const { organizationId, workspaceId, owner } = await ownedWorkspace();
+    const boardId = await boardIn(workspaceId, owner.userId);
+    const holder = await openClient();
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT id FROM organizations WHERE id = $1 FOR UPDATE', [organizationId]);
+      await holder.query('SELECT id FROM workspaces WHERE id = $1 FOR UPDATE', [workspaceId]);
+      await holder.query('SELECT id FROM boards WHERE id = $1 FOR UPDATE', [boardId]);
+      expect(expectPage(await list(owner.token, workspaceId)).items.map((item) => item.id)).toEqual(
+        [boardId],
+      );
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      await holder.end();
+    }
+  });
+
   it('pages in board ID order with a cursor, both statuses with their status, to the last page', async () => {
     const { organizationId, workspaceId, owner } = await ownedWorkspace();
     // Names in reverse order, so an order by name would differ from the order by ID.
@@ -418,6 +476,14 @@ describe('GET /workspaces/:workspaceId/boards', () => {
           status,
           recordSecret(`${String(9 - index)} ${uuidv7()}`),
         ),
+      );
+    }
+    // Creation times run against the ID order, so an order by creation time would differ too.
+    for (const [index, id] of ids.entries()) {
+      await fixtureClient().query(
+        `UPDATE boards SET created_at = '2026-01-01T00:00:00Z'::timestamptz - $2 * interval '1 hour'
+          WHERE id = $1`,
+        [id, index],
       );
     }
     // Boards of another workspace of the organization, created in between, never show.
@@ -610,13 +676,112 @@ describe('PATCH /boards/:boardId', () => {
     }
   });
 
-  it('writes nothing for a request that changes no value', async () => {
+  // Every form a request that changes nothing can take: one field or both, the stored text with
+  // the spaces the schema trims, and null or blank text for a description that is already null.
+  it.each([
+    ['the stored name alone', false, (name: string) => ({ name })],
+    ['the stored name with surrounding spaces', false, (name: string) => ({ name: `  ${name}  ` })],
+    [
+      'the stored name and a null description',
+      false,
+      (name: string) => ({ name, description: null }),
+    ],
+    ['a null description over a null one', false, () => ({ description: null })],
+    ['blank text over a null description', false, () => ({ description: '  ' })],
+    [
+      'the stored description alone',
+      true,
+      (_name: string, description: string) => ({ description }),
+    ],
+  ] as const)(
+    'writes nothing, updated_at and row version included, for %s',
+    async (_case, described, body) => {
+      const { workspaceId, owner } = await ownedWorkspace();
+      const name = uniqueBoardName();
+      const description = recordSecret(`Description ${uuidv7()}`);
+      const boardId = await boardIn(workspaceId, owner.userId, 'ACTIVE', name);
+      // Moved into the past, so a rewrite in the same millisecond would still show.
+      await fixtureClient().query(
+        `UPDATE boards SET description = $2, updated_at = updated_at - interval '1 hour'
+          WHERE id = $1`,
+        [boardId, described ? description : null],
+      );
+      const before = await storedVersion(boardId);
+      expectBoard(await update(owner.token, boardId, body(name, description)), 200);
+      expect(await storedVersion(boardId)).toEqual(before);
+    },
+  );
+
+  it('stores a name that differs only in letter case', async () => {
     const { workspaceId, owner } = await ownedWorkspace();
     const name = uniqueBoardName();
     const boardId = await boardIn(workspaceId, owner.userId, 'ACTIVE', name);
-    const before = await storedBoard(boardId);
-    expectBoard(await update(owner.token, boardId, { name, description: null }), 200);
-    expect(await storedBoard(boardId)).toEqual(before);
+    const upper = name.toUpperCase();
+    expect(expectBoard(await update(owner.token, boardId, { name: upper }), 200).name).toBe(upper);
+    expect(await storedBoard(boardId)).toMatchObject({ name: upper });
+  });
+
+  it('reads the board under its row lock: an archive committed while the update waits answers 409', async () => {
+    const { workspaceId, owner } = await ownedWorkspace();
+    const boardId = await boardIn(workspaceId, owner.userId);
+    const holder = await openClient();
+    let archived: unknown;
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT id FROM boards WHERE id = $1 FOR UPDATE', [boardId]);
+      await holder.query(
+        `UPDATE boards SET status = 'ARCHIVED', archived_at = now(), archived_by_user_id = $2
+          WHERE id = $1`,
+        [boardId, owner.userId],
+      );
+      archived = (
+        await holder.query<{ row: unknown }>(
+          'SELECT to_jsonb(b) AS row FROM boards b WHERE id = $1',
+          [boardId],
+        )
+      ).rows[0]?.row;
+      const write = update(owner.token, boardId, { name: uniqueBoardName() }).then(
+        (response) => response,
+      );
+      const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+      expect(wait.blockingPids).toEqual([holderPid(holder)]);
+      await holder.query('COMMIT');
+      expectError(await write, 'BOARD_ARCHIVED', 409);
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      await holder.end();
+    }
+    expect(await storedBoard(boardId)).toEqual(archived);
+  });
+
+  it('reads the board under its row lock: keeps a name committed while the update waits, and stamps after it', async () => {
+    const { workspaceId, owner } = await ownedWorkspace();
+    const boardId = await boardIn(workspaceId, owner.userId);
+    const name = uniqueBoardName();
+    const description = recordSecret(`Description ${uuidv7()}`);
+    const holder = await openClient();
+    let released: string | undefined;
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT id FROM boards WHERE id = $1 FOR UPDATE', [boardId]);
+      await holder.query('UPDATE boards SET name = $2 WHERE id = $1', [boardId, name]);
+      const write = update(owner.token, boardId, { description }).then((response) => response);
+      const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+      expect(wait.blockingPids).toEqual([holderPid(holder)]);
+      released = (await holder.query<{ at: string }>('SELECT clock_timestamp()::text AS at'))
+        .rows[0]?.at;
+      await holder.query('COMMIT');
+      expect(expectBoard(await write, 200)).toMatchObject({ name, description });
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      await holder.end();
+    }
+    expect(await storedBoard(boardId)).toMatchObject({ name, description });
+    // Compared in the database, so the microseconds a JavaScript Date drops still count.
+    const [stamp] = await testDb().prisma.$queryRaw<{ afterWait: boolean }[]>`
+      SELECT updated_at > ${released}::timestamptz AS "afterWait"
+        FROM boards WHERE id = ${boardId}::uuid`;
+    expect(stamp).toEqual({ afterWait: true });
   });
 
   it('moves no board revision', async () => {
