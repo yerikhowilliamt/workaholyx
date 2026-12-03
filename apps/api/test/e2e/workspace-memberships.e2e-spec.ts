@@ -21,6 +21,7 @@ import {
   actorIn,
   api,
   as,
+  createdWorkspace,
   episodesOf,
   expectAcceptance,
   expectDone,
@@ -775,7 +776,7 @@ describe('the last effective Workspace Owner', () => {
     'a PENDING_ACTIVATION workspace is exempt: %s of its only owner succeeds',
     async (how) => {
       const { owner, organization } = await ownedOrganization();
-      const workspaceId = await workspaceIn(organization.id, owner.userId, 'PENDING_ACTIVATION');
+      const workspaceId = (await createdWorkspace(owner.token, organization.id)).id;
       const only = await workspaceActorIn(workspaceId, organization.id, 'workspace owner');
 
       if (how === 'leave') expectDone(await leave(only.token, workspaceId), 204);

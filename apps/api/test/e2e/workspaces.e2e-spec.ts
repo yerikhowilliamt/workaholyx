@@ -9,7 +9,11 @@ import type { LockEvent } from '../../src/common/database/transaction';
 import { setTransactionHooks } from '../../src/common/database/transaction';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { waitUntilBlocked } from '../support/barrier';
-import { insertOrganizationMembership, insertWorkspaceMembership } from '../support/fixtures';
+import {
+  insertOrganizationMembership,
+  insertWorkspace,
+  insertWorkspaceMembership,
+} from '../support/fixtures';
 import {
   ACTOR_STATES,
   type ActorState,
@@ -686,6 +690,46 @@ describe('GET /workspaces/:workspaceId', () => {
       role: 'OWNER',
     });
     expectError(await read(unverified.token, created.id), 'EMAIL_NOT_VERIFIED', 403);
+  });
+});
+
+describe('a workspace created through the API and one inserted as a fixture', () => {
+  /** The whole row, so a column added later is compared too unless it is named here. */
+  async function storedRow(workspaceId: string): Promise<Record<string, unknown>> {
+    const { rows } = await fixtureClient().query('SELECT * FROM workspaces WHERE id = $1', [
+      workspaceId,
+    ]);
+    return rows[0] as Record<string, unknown>;
+  }
+
+  async function labelCount(workspaceId: string): Promise<number> {
+    const { rows } = await fixtureClient().query(
+      'SELECT count(*)::int AS count FROM workspace_status_labels WHERE workspace_id = $1',
+      [workspaceId],
+    );
+    return (rows[0] as { count: number }).count;
+  }
+
+  it('differ only in the ID, the name, the review policy, the timestamps and the six labels', async () => {
+    const { owner, organization } = await ownedOrganization();
+    const viaApi = await createdWorkspace(owner.token, organization.id);
+    const fixture = await insertWorkspace(fixtureClient(), {
+      organizationId: organization.id,
+      createdByUserId: owner.userId,
+    });
+
+    const omit = ['id', 'name', 'review_required', 'created_at', 'updated_at'];
+    const withoutOmitted = (row: Record<string, unknown>) =>
+      Object.fromEntries(Object.entries(row).filter(([column]) => !omit.includes(column)));
+    const apiRow = await storedRow(viaApi.id);
+    const fixtureRow = await storedRow(fixture);
+
+    expect(withoutOmitted(apiRow)).toEqual(withoutOmitted(fixtureRow));
+    expect(apiRow.status).toBe('PENDING_ACTIVATION');
+    // The creator is an Organization Owner without the workspace role, so the policy is the
+    // Workspace Owners' to switch on (FR-11): the API starts with review off, the fixture does not.
+    expect([apiRow.review_required, fixtureRow.review_required]).toEqual([false, true]);
+    expect([await labelCount(viaApi.id), await labelCount(fixture)]).toEqual([6, 0]);
   });
 });
 
