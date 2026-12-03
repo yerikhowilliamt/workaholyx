@@ -4,6 +4,8 @@ import {
   statusLabelsSchema,
   TEXT_LIMITS,
   timezoneSchema,
+  updateStatusLabelsRequestSchema,
+  updateWorkspaceRequestSchema,
   workspaceDetailSchema,
   workspaceSchema,
 } from '../index.js';
@@ -75,6 +77,85 @@ describe('createWorkspaceRequestSchema', () => {
       { name: 'D', organizationId: ID },
     ]) {
       expect(createWorkspaceRequestSchema.safeParse(body).success).toBe(false);
+    }
+  });
+});
+
+describe('updateWorkspaceRequestSchema', () => {
+  it('takes any one field, trims the text and canonicalizes the timezone', () => {
+    expect(updateWorkspaceRequestSchema.parse({ name: '  Design  ' })).toEqual({ name: 'Design' });
+    expect(updateWorkspaceRequestSchema.parse({ timezone: 'US/Pacific' })).toEqual({
+      timezone: 'America/Los_Angeles',
+    });
+    expect(updateWorkspaceRequestSchema.parse({ reviewRequired: true })).toEqual({
+      reviewRequired: true,
+    });
+    expect(updateWorkspaceRequestSchema.parse({ reviewRequired: false })).toEqual({
+      reviewRequired: false,
+    });
+  });
+
+  it('clears the description with null or blank text', () => {
+    expect(updateWorkspaceRequestSchema.parse({ description: null })).toEqual({
+      description: null,
+    });
+    expect(updateWorkspaceRequestSchema.parse({ description: ' \n ' })).toEqual({
+      description: null,
+    });
+  });
+
+  it('counts the name in code points, after trimming', () => {
+    const name = GRINNING_FACE.repeat(TEXT_LIMITS.workspaceName);
+    expect(updateWorkspaceRequestSchema.parse({ name: ` ${name} ` }).name).toBe(name);
+    expect(updateWorkspaceRequestSchema.safeParse({ name: `${name}x` }).success).toBe(false);
+  });
+
+  it('rejects an empty body, a blank name, a policy that is not a boolean and every unknown key', () => {
+    for (const body of [
+      {},
+      { name: undefined },
+      { name: ' ' },
+      { name: null },
+      { timezone: 'Bogus/Zone' },
+      { timezone: null },
+      { reviewRequired: 'true' },
+      { reviewRequired: null },
+      { organizationId: ID },
+      { name: 'D', status: 'ACTIVE' },
+    ]) {
+      expect(updateWorkspaceRequestSchema.safeParse(body).success).toBe(false);
+    }
+  });
+});
+
+describe('updateStatusLabelsRequestSchema', () => {
+  it('takes one or more statuses and trims each label', () => {
+    expect(
+      updateStatusLabelsRequestSchema.parse({ labels: { IN_REVIEW: '  QA  ', DONE: 'Shipped' } }),
+    ).toEqual({ labels: { IN_REVIEW: 'QA', DONE: 'Shipped' } });
+  });
+
+  it('counts a label in code points, after trimming', () => {
+    const label = GRINNING_FACE.repeat(TEXT_LIMITS.statusDisplayLabel);
+    expect(updateStatusLabelsRequestSchema.parse({ labels: { TO_DO: ` ${label} ` } })).toEqual({
+      labels: { TO_DO: label },
+    });
+    const tooLong = updateStatusLabelsRequestSchema.safeParse({ labels: { TO_DO: `${label}x` } });
+    expect(tooLong.error?.issues.map((issue) => issue.path)).toEqual([['labels', 'TO_DO']]);
+  });
+
+  it('rejects no label, a blank label, an unknown status and an unknown key', () => {
+    for (const body of [
+      {},
+      { labels: {} },
+      { labels: { TO_DO: undefined } },
+      { labels: { TO_DO: ' ' } },
+      { labels: { TO_DO: null } },
+      { labels: { BACKLOG: 'Backlog' } },
+      { labels: { TO_DO: 'Backlog' }, workspaceId: ID },
+      { labels: [['TO_DO', 'Backlog']] },
+    ]) {
+      expect(updateStatusLabelsRequestSchema.safeParse(body).success).toBe(false);
     }
   });
 });

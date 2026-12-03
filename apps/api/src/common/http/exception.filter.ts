@@ -31,6 +31,8 @@ const MESSAGES = {
   WORKSPACE_NOT_ACTIVE: 'Workspace not active',
   INVITATION_EMAIL_MISMATCH: 'Invitation is for another email address',
   READMISSION_NOT_ALLOWED: 'Readmission requires an Organization Owner',
+  REVIEW_POLICY_LOCKED: 'Review policy locked after the first card',
+  STATUS_LABEL_TAKEN: 'Status label already in use',
 } as const satisfies Record<ErrorCode, string>;
 
 /**

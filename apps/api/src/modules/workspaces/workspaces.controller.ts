@@ -1,16 +1,33 @@
-import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
 import {
   type CreateWorkspaceRequest,
   createWorkspaceRequestSchema,
   idParamSchema,
   type PageQuery,
   pageQuerySchema,
+  type StatusLabels,
+  type UpdateStatusLabelsRequest,
+  type UpdateWorkspaceRequest,
+  updateStatusLabelsRequestSchema,
+  updateWorkspaceRequestSchema,
   type WorkspaceDetail,
 } from '@workaholyx/contracts';
-import { RateLimit } from '../../common/http/rate-limit';
+import { RateLimit, type RateLimitOptions } from '../../common/http/rate-limit';
 import { CurrentUser } from '../identity/session.guard';
 import type { FoundSession } from '../identity/sessions';
 import { WorkspacesService } from './workspaces.service';
+
+/**
+ * One counter for every workspace and board write after creation (settings, labels, reviewer
+ * eligibility, boards, the sort preference), apart from the governance budget, so board work
+ * cannot use up the membership administration of the same account.
+ */
+export const WORKSPACE_WRITE_LIMIT: RateLimitOptions = {
+  name: 'workspace.write',
+  by: 'account',
+  limit: 120,
+  windowSeconds: 3600,
+};
 
 /** Workspaces of an organization: create and list. Every route needs a verified session. */
 @Controller('organizations/:organizationId/workspaces')
@@ -48,5 +65,25 @@ export class WorkspacesController {
     @Param('workspaceId', { schema: idParamSchema }) workspaceId: string,
   ): Promise<WorkspaceDetail> {
     return this.workspaces.read(session.userId, workspaceId);
+  }
+
+  @Patch(':workspaceId')
+  @RateLimit(WORKSPACE_WRITE_LIMIT)
+  update(
+    @CurrentUser() session: FoundSession,
+    @Param('workspaceId', { schema: idParamSchema }) workspaceId: string,
+    @Body({ schema: updateWorkspaceRequestSchema }) input: UpdateWorkspaceRequest,
+  ): Promise<WorkspaceDetail> {
+    return this.workspaces.update(session.userId, workspaceId, input);
+  }
+
+  @Patch(':workspaceId/status-labels')
+  @RateLimit(WORKSPACE_WRITE_LIMIT)
+  updateLabels(
+    @CurrentUser() session: FoundSession,
+    @Param('workspaceId', { schema: idParamSchema }) workspaceId: string,
+    @Body({ schema: updateStatusLabelsRequestSchema }) input: UpdateStatusLabelsRequest,
+  ): Promise<StatusLabels> {
+    return this.workspaces.updateLabels(session.userId, workspaceId, input);
   }
 }

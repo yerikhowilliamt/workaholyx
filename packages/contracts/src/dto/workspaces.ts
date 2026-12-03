@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { type CardStatus, cardStatusSchema } from '../models/workspaces.js';
 import { limitedText, TEXT_LIMITS } from '../text.js';
 
 /**
@@ -40,3 +41,40 @@ export const createWorkspaceRequestSchema = z.strictObject({
   timezone: timezoneSchema.optional(),
 });
 export type CreateWorkspaceRequest = z.output<typeof createWorkspaceRequestSchema>;
+
+/**
+ * `PATCH /workspaces/:workspaceId`: at least one field; `description: null` or blank clears it.
+ * `reviewRequired` is refused with REVIEW_POLICY_LOCKED once the first card exists, unless it
+ * equals the stored value (FR-11).
+ */
+export const updateWorkspaceRequestSchema = z
+  .strictObject({
+    name: workspaceNameSchema.optional(),
+    description: workspaceDescriptionSchema.nullable().optional(),
+    timezone: timezoneSchema.optional(),
+    reviewRequired: z.boolean().optional(),
+  })
+  .refine((body) => Object.values<unknown>(body).some((value) => value !== undefined), {
+    message: 'At least one field is required',
+  });
+export type UpdateWorkspaceRequest = z.output<typeof updateWorkspaceRequestSchema>;
+
+const statusLabelSchema = limitedText(TEXT_LIMITS.statusDisplayLabel).min(1);
+
+/**
+ * `PATCH /workspaces/:workspaceId/status-labels`: new display names for one or more statuses
+ * (FR-11). A name already used by another status of the workspace, in any letter case, is
+ * refused with STATUS_LABEL_TAKEN: that depends on stored labels, so the route checks it.
+ */
+export const updateStatusLabelsRequestSchema = z.strictObject({
+  labels: z
+    .strictObject(
+      Object.fromEntries(
+        cardStatusSchema.options.map((status) => [status, statusLabelSchema.optional()]),
+      ) as Record<CardStatus, z.ZodOptional<typeof statusLabelSchema>>,
+    )
+    .refine((labels) => Object.values<unknown>(labels).some((label) => label !== undefined), {
+      message: 'At least one label is required',
+    }),
+});
+export type UpdateStatusLabelsRequest = z.output<typeof updateStatusLabelsRequestSchema>;

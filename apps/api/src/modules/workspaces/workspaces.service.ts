@@ -6,12 +6,14 @@ import type {
   PageQuery,
   Role,
   StatusLabels,
+  UpdateStatusLabelsRequest,
+  UpdateWorkspaceRequest,
   Workspace,
   WorkspaceDetail,
   WorkspaceStatus,
 } from '@workaholyx/contracts';
 import { PrismaService } from '../../common/database/prisma.service';
-import { runInTransaction } from '../../common/database/transaction';
+import { runInTransaction, type TransactionContext } from '../../common/database/transaction';
 import { ApiException } from '../../common/http/exception.filter';
 import { uuidv7 } from '../../common/ids/uuidv7';
 import { ApiLogger } from '../../common/logging/logger.module';
@@ -24,11 +26,20 @@ import {
   requireOrganizationMember,
   requireOrganizationOwner,
   requireWorkspaceMember,
+  requireWorkspaceOwner,
 } from '../organizations/access';
 import { type Page, toPage } from '../organizations/organizations.service';
 
-// Workspaces (PRD FR-06, FR-10, FR-11). Each write logs one line with a fixed event, an outcome
-// code and IDs: never a name, a description or a label.
+// Workspaces (PRD FR-06, FR-10, FR-11, FR-38). Each write logs one line with a fixed event, an
+// outcome code and IDs: never a name, a description or a label.
+
+type WorkspaceEvent = 'workspace.create' | 'workspace.update' | 'workspace.labels';
+
+/** The IDs a log line carries; filled in as the write learns them. */
+interface LogTarget {
+  organizationId?: string;
+  workspaceId?: string;
+}
 
 /** The labels a new workspace starts with: FR-16's canonical names, in workflow order. */
 const SEEDED_LABELS: Readonly<Record<CardStatus, string>> = {
@@ -105,6 +116,35 @@ function toWorkspaceDetail(row: WorkspaceRow): WorkspaceDetail {
   return { ...toWorkspace(row), labels: row.labels };
 }
 
+/** The workspace as `userId` reads it, inside the write's transaction. */
+async function readBack(db: PolicyDb, userId: string, workspaceId: string): Promise<WorkspaceRow> {
+  const [row] = await workspaceRows(db, userId, Prisma.sql`w.id = ${workspaceId}::uuid`, 1);
+  if (row === undefined) throw new Error('The workspace was not read back.');
+  return row;
+}
+
+/**
+ * The lock chain of a workspace settings write (System Design §4.8.3): the organization row FOR
+ * SHARE, then the workspace row FOR UPDATE; then the caller's authority and the stored settings,
+ * both read under those locks. 404 NOT_FOUND for an unknown workspace. The first read takes no
+ * lock and only learns the organization, which never changes.
+ */
+async function lockForSettings(
+  { tx, lockRows }: TransactionContext,
+  workspaceId: string,
+  userId: string,
+  target: LogTarget,
+): Promise<WorkspaceRow> {
+  const found = await findWorkspace(tx, workspaceId);
+  if (found === null) throw new ApiException('NOT_FOUND');
+  target.organizationId = found.organizationId;
+  target.workspaceId = found.id;
+  await lockRows('organization', 'organizations', [found.organizationId], 'SHARE');
+  await lockRows('workspace', 'workspaces', [found.id], 'UPDATE');
+  await requireWorkspaceOwner(tx, found, userId);
+  return readBack(tx, userId, found.id);
+}
+
 @Injectable()
 export class WorkspacesService {
   constructor(
@@ -160,11 +200,11 @@ export class WorkspacesService {
       );
     } catch (error: unknown) {
       if (error instanceof ApiException) {
-        this.log('warn', error.code, userId, organizationId);
+        this.log('warn', 'workspace.create', error.code, userId, { organizationId });
       }
       throw error;
     }
-    this.log('info', 'OK', userId, organizationId, workspaceId);
+    this.log('info', 'workspace.create', 'OK', userId, { organizationId, workspaceId });
     return toWorkspaceDetail(row);
   }
 
@@ -218,18 +258,108 @@ export class WorkspacesService {
     return toWorkspaceDetail(row);
   }
 
+  /**
+   * Changes the workspace's name, description, timezone or review policy, for an effective
+   * Workspace Owner (FR-11, FR-38, FR-41). Once the first card exists, a review policy that
+   * differs from the stored one is refused with REVIEW_POLICY_LOCKED and nothing is written; the
+   * marker is read under the workspace row lock that card creation also takes (System Design
+   * §4.8.3), so the two cannot interleave. A timezone change rewrites no deadline: deadlines are
+   * instants (FR-38). A request that changes no value writes nothing, `updatedAt` included.
+   */
+  async update(
+    userId: string,
+    workspaceId: string,
+    input: UpdateWorkspaceRequest,
+  ): Promise<WorkspaceDetail> {
+    const row = await this.logged(
+      'workspace.update',
+      userId,
+      { workspaceId },
+      async (context, target) => {
+        const { tx } = context;
+        const current = await lockForSettings(context, workspaceId, userId, target);
+        if (
+          input.reviewRequired !== undefined &&
+          current.reviewPolicyLocked &&
+          input.reviewRequired !== current.reviewRequired
+        ) {
+          throw new ApiException('REVIEW_POLICY_LOCKED');
+        }
+        const name = input.name ?? current.name;
+        const description =
+          input.description === undefined ? current.description : input.description;
+        const timezone = input.timezone ?? current.timezone;
+        const reviewRequired = input.reviewRequired ?? current.reviewRequired;
+        const at = await clockAfterLocks(tx);
+        await tx.$executeRaw`
+        UPDATE workspaces
+           SET name = ${name}, description = ${description}, timezone = ${timezone},
+               review_required = ${reviewRequired}, updated_at = ${at}
+         WHERE id = ${current.id}::uuid
+           AND (name, description, timezone, review_required) IS DISTINCT FROM
+               (${name}::text, ${description}::text, ${timezone}::text, ${reviewRequired}::boolean)`;
+        return readBack(tx, userId, current.id);
+      },
+    );
+    return toWorkspaceDetail(row);
+  }
+
+  /**
+   * Renames one or more statuses of the workspace, for every board of it, for an effective
+   * Workspace Owner (FR-11). Only display names change, never a status's meaning or transitions,
+   * so review labels can be renamed while review is disabled. The six names stay distinct,
+   * compared trimmed and in lower case (STATUS_LABEL_TAKEN): the stored ones are read under the
+   * workspace row lock, so two renames cannot each pass the check against the other's old name.
+   */
+  async updateLabels(
+    userId: string,
+    workspaceId: string,
+    input: UpdateStatusLabelsRequest,
+  ): Promise<StatusLabels> {
+    return this.logged('workspace.labels', userId, { workspaceId }, async (context, target) => {
+      const { tx } = context;
+      const current = await lockForSettings(context, workspaceId, userId, target);
+      const labels: StatusLabels = { ...current.labels, ...input.labels };
+      const names = Object.values(labels).map((label) => label.trim().toLowerCase());
+      if (new Set(names).size !== names.length) throw new ApiException('STATUS_LABEL_TAKEN');
+      const values = Object.entries(input.labels).map(
+        ([status, label]) => Prisma.sql`(${status}::card_status, ${label})`,
+      );
+      await tx.$executeRaw`
+        UPDATE workspace_status_labels l SET display_name = v.label
+          FROM (VALUES ${Prisma.join(values)}) AS v(status, label)
+         WHERE l.workspace_id = ${current.id}::uuid AND l.status = v.status`;
+      return labels;
+    });
+  }
+
+  /** Runs one workspace write in a transaction and logs its outcome: OK, or the error code. */
+  private async logged<T>(
+    event: WorkspaceEvent,
+    userId: string,
+    target: LogTarget,
+    work: (context: TransactionContext, target: LogTarget) => Promise<T>,
+  ): Promise<T> {
+    let result: T;
+    try {
+      result = await runInTransaction(this.prisma, (context) => work(context, target), {
+        label: event,
+      });
+    } catch (error: unknown) {
+      if (error instanceof ApiException) this.log('warn', event, error.code, userId, target);
+      throw error;
+    }
+    this.log('info', event, 'OK', userId, target);
+    return result;
+  }
+
   private log(
     level: 'info' | 'warn',
+    event: WorkspaceEvent,
     outcome: string,
     userId: string,
-    organizationId: string,
-    workspaceId?: string,
+    target: LogTarget,
   ): void {
-    const ids = workspaceId === undefined ? {} : { workspaceId };
-    this.logger.write(
-      level,
-      { event: 'workspace.create', outcome, userId, organizationId, ...ids },
-      'Workspace action',
-    );
+    this.logger.write(level, { event, outcome, userId, ...target }, 'Workspace action');
   }
 }
