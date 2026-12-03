@@ -290,15 +290,24 @@ describe('GET /boards/:boardId', () => {
     expect(cardsByColumn(summary).CANCELLED).toEqual([cancelled]);
   });
 
-  it('answers four columns, CANCELLED last, when review is not required', async () => {
+  it('answers four columns, CANCELLED last, when review is not required, and leaves out a card in a review status', async () => {
     const { owner, organization } = await ownedOrganization();
     const workspaceId = await workspaceIn(organization.id, owner.userId);
     await fixtureClient().query('UPDATE workspaces SET review_required = false WHERE id = $1', [
       workspaceId,
     ]);
     const boardId = await boardIn(workspaceId, owner.userId);
+    const toDo = await cardIn(boardId);
+    // Only a fixture reaches this state: the policy locks at the first card (FR-11).
+    await cardIn(boardId, { status: 'AWAITING_REVIEW', reviewerUserId: owner.userId });
     const summary = expectSummary(await read(owner.token, boardId));
     expect(summary.workspace.reviewRequired).toBe(false);
+    expect(cardsByColumn(summary)).toEqual({
+      TO_DO: [toDo],
+      IN_PROGRESS: [],
+      DONE: [],
+      CANCELLED: [],
+    });
     expect(summary.columns.map(({ status }) => status)).toEqual([
       'TO_DO',
       'IN_PROGRESS',
@@ -362,6 +371,14 @@ describe('GET /boards/:boardId', () => {
         WHERE card_id = $1 AND change_type = 'CREATED'`,
       [cardId],
     );
+    // A later change of the card does not move its creation time.
+    await insertCardChange(fixtureClient(), {
+      cardId,
+      changeType: 'METADATA_EDITED',
+      actorUserId: owner.userId,
+      persistedAt: new Date('2026-02-01T00:00:00.000Z'),
+      resultingCardVersion: 1,
+    });
     const summary = expectSummary(await read(owner.token, boardId));
     expect(summary.columns.find((column) => column.status === 'IN_PROGRESS')?.cards).toEqual([
       {
@@ -538,6 +555,16 @@ describe('PUT /boards/:boardId/preference', () => {
     expectPreference(await prefer(owner.token, boardId, { sortMode: 'MANUAL' }), 'MANUAL');
     expect(expectSummary(await read(owner.token, boardId)).sortMode).toBe('MANUAL');
     expect(await preferencesOf(boardId)).toEqual({ [owner.userId]: 'MANUAL' });
+  });
+
+  it('stores MANUAL on a first request and writes nothing when it is repeated', async () => {
+    const { workspaceId, owner } = await ownedWorkspace();
+    const boardId = await boardIn(workspaceId, owner.userId);
+    expectPreference(await prefer(owner.token, boardId, { sortMode: 'MANUAL' }), 'MANUAL');
+    expect(await preferencesOf(boardId)).toEqual({ [owner.userId]: 'MANUAL' });
+    const before = await storedState(boardId);
+    expectPreference(await prefer(owner.token, boardId, { sortMode: 'MANUAL' }), 'MANUAL');
+    expect(await storedState(boardId)).toEqual(before);
   });
 
   it('writes nothing when the mode does not change', async () => {

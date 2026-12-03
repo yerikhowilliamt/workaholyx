@@ -198,8 +198,8 @@ export class BoardsService {
    * Stores the caller's own sort mode on the board, for every reader of its workspace (FR-39),
    * on an ARCHIVED board too: it is a view setting, not a change of the board. Locks only the
    * organization row FOR SHARE (System Design §4.8.3 "Personal board preference") and reads the
-   * caller's authority under it. Never touches `columnPosition` or `boardRevision`; a request
-   * that changes nothing writes nothing.
+   * caller's authority under it. Never touches `columnPosition` or `boardRevision`. The first
+   * request stores a row, MANUAL included; a request equal to the stored mode writes nothing.
    */
   setPreference(
     userId: string,

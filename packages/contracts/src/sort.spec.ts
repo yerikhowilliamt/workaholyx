@@ -24,6 +24,11 @@ const CASES: [string, PersonalSortCard, PersonalSortCard][] = [
   ['the earlier due time first', card({ dueAt: EARLY }), card({ dueAt: LATE })],
   ['a due time before none', card({ dueAt: LATE }), card({ dueAt: null })],
   [
+    'priority before a missing due time',
+    card({ priority: 'HIGH', dueAt: null }),
+    card({ priority: 'LOW', dueAt: EARLY }),
+  ],
+  [
     'due time before creation time',
     card({ dueAt: EARLY, createdAt: LATE }),
     card({ dueAt: LATE, createdAt: EARLY }),

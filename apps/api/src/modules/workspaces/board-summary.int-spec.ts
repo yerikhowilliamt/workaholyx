@@ -103,6 +103,16 @@ it('reads the revision and the cards from one view: a card committed in between 
   expect(cardIds(next)).toEqual([before, after]);
 });
 
+it('reads the board and the authority inside its snapshot, never through the plain client', async () => {
+  const { boardId, userId } = await boardAndReader();
+  const cardId = (await insertCard(schema.client, { boardId })).cardId;
+  // A client with only $transaction: a query sent outside the snapshot fails.
+  const onlyTransactions = {
+    $transaction: db.prisma.$transaction.bind(db.prisma),
+  } as unknown as PrismaClient;
+  expect(cardIds(await summaries(onlyTransactions).read(userId, boardId))).toEqual([cardId]);
+});
+
 it('runs REPEATABLE READ and READ ONLY, so it cannot write', async () => {
   const settings = await inReadOnlySnapshot(
     db.prisma,
