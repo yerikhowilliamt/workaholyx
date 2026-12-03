@@ -695,6 +695,13 @@ describe('PATCH /workspaces/:workspaceId/status-labels', () => {
 
   it('answers 409 STATUS_LABEL_TAKEN for a clash in any letter case and writes nothing', async () => {
     const { workspaceId, owner } = await ownedWorkspace();
+    // A stored label no log line may hold, typed back in another letter case.
+    const recorded = uniqueLabel();
+    await fixtureClient().query(
+      `UPDATE workspace_status_labels SET display_name = $1
+        WHERE workspace_id = $2 AND status = 'CANCELLED'`,
+      [recorded, workspaceId],
+    );
     const before = await stored(workspaceId);
     const mark = logMark();
     for (const labels of [
@@ -702,6 +709,7 @@ describe('PATCH /workspaces/:workspaceId/status-labels', () => {
       { TO_DO: '  DONE  ' },
       { IN_REVIEW: 'awaiting REVIEW' },
       { TO_DO: 'Same', IN_PROGRESS: 'same' },
+      { IN_PROGRESS: recorded.toUpperCase() },
     ]) {
       const response = await rename(owner.token, workspaceId, labels);
       expectError(response, 'STATUS_LABEL_TAKEN', 409);
@@ -710,9 +718,9 @@ describe('PATCH /workspaces/:workspaceId/status-labels', () => {
     expect(await stored(workspaceId)).toEqual(before);
     const lines = logged('workspace.labels', mark);
     expect(lines.map((line) => [line.level, line.outcome])).toEqual(
-      Array(4).fill([WARN, 'STATUS_LABEL_TAKEN']),
+      Array(5).fill([WARN, 'STATUS_LABEL_TAKEN']),
     );
-    expect(lines.map((line) => Object.keys(line).sort())).toEqual(Array(4).fill(LOG_FIELDS));
+    expect(lines.map((line) => Object.keys(line).sort())).toEqual(Array(5).fill(LOG_FIELDS));
   });
 
   it('waits for a concurrent rename under the workspace lock, then answers 409 for its name', async () => {
@@ -769,6 +777,8 @@ describe('PATCH /workspaces/:workspaceId/status-labels', () => {
     expect(expectLabels(await rename(owner.token, workspaceId, { TO_DO: 'DONE' }))).toMatchObject({
       TO_DO: 'DONE',
     });
+    // A change of letter case alone is a change: it is stored, not skipped as unchanged.
+    expect((await stored(workspaceId)).labels).toMatchObject({ TO_DO: 'DONE', DONE: 'Finished' });
   });
 
   it('renames a review label while review is disabled', async () => {
