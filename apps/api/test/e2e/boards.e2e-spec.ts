@@ -134,6 +134,20 @@ function holderPid(client: Client): number {
   return (client as unknown as { processID: number }).processID;
 }
 
+/**
+ * The first backend found waiting on a lock `pid` holds, or null once `done()` is true. The
+ * poll interval only paces the queries; the pg_stat_activity row is the evidence.
+ */
+async function backendBlockedBy(pid: number, done: () => boolean): Promise<number | null> {
+  while (!done()) {
+    const [blocked] = await testDb().prisma.$queryRaw<{ pid: number }[]>`
+      SELECT pid FROM pg_stat_activity WHERE ${pid}::int = ANY (pg_blocking_pids(pid))`;
+    if (blocked !== undefined) return blocked.pid;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return null;
+}
+
 /** A fixture board of the workspace; ARCHIVED ones are archived by `userId`. */
 function boardIn(
   workspaceId: string,
@@ -442,23 +456,30 @@ describe('GET /workspaces/:workspaceId/boards', () => {
     }
   });
 
-  // A read takes no lock (System Design §4.8.3): a lock it waited for would hold this request
-  // until the test timed out.
+  // A read takes no lock (System Design §4.8.3). The answer races a check of pg_stat_activity,
+  // so a read that waits on a held row fails at once, and the holder is always rolled back.
   it('lists while the organization, workspace and board rows are locked FOR UPDATE', async () => {
     const { organizationId, workspaceId, owner } = await ownedWorkspace();
     const boardId = await boardIn(workspaceId, owner.userId);
     const holder = await openClient();
+    let answered = false;
+    let request: Promise<Response> | undefined;
     try {
       await holder.query('BEGIN');
       await holder.query('SELECT id FROM organizations WHERE id = $1 FOR UPDATE', [organizationId]);
       await holder.query('SELECT id FROM workspaces WHERE id = $1 FOR UPDATE', [workspaceId]);
       await holder.query('SELECT id FROM boards WHERE id = $1 FOR UPDATE', [boardId]);
-      expect(expectPage(await list(owner.token, workspaceId)).items.map((item) => item.id)).toEqual(
-        [boardId],
-      );
+      request = list(owner.token, workspaceId).then((response) => {
+        answered = true;
+        return response;
+      });
+      expect(await backendBlockedBy(holderPid(holder), () => answered)).toBeNull();
+      expect(expectPage(await request).items.map((item) => item.id)).toEqual([boardId]);
     } finally {
       await holder.query('ROLLBACK').catch(() => undefined);
       await holder.end();
+      // A request that waited is released by the rollback; let it finish inside this test.
+      await request?.catch(() => undefined);
     }
   });
 
