@@ -1,9 +1,9 @@
 # ERD: Workaholyx
 
-**Version:** 1.1  
-**Date:** 2026-09-24  
+**Version:** 1.2  
+**Date:** 2026-12-03  
 **Status:** Final — approved data-model baseline. Final means the model is agreed; no migration, schema, or query plan has been implemented or measured.  
-**Baseline:** [PRD v1.2](prd.md) and [System Design v1.1](system-design.md).
+**Baseline:** [PRD v1.2](prd.md) and [System Design v1.2](system-design.md).
 
 Version 1.1 applies the consistency review of 2026-09-24:
 - In-place promotion by invitation (D-20).
@@ -15,6 +15,8 @@ Version 1.1 applies the consistency review of 2026-09-24:
 - Readmission after organization removal only by an Organization Owner (D-24).
 
 D-23, which covers the 15-minute context rule and the explicit draft rebase, needs no schema change.
+
+Version 1.2 moves the baseline to System Design v1.2, which adds the organization metadata path to the lock matrix (System Design §4.8.3). The data model is unchanged.
 
 ## 1. Scope
 
