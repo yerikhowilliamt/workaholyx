@@ -24,6 +24,13 @@ const MESSAGES = {
   GOOGLE_ALREADY_LINKED: 'Google account already linked',
   GOOGLE_ACCOUNT_IN_USE: 'Google account linked to another user',
   RATE_LIMITED: 'Too many requests',
+  LAST_OWNER: 'An active owner must remain',
+  ALREADY_HAS_ROLE: 'Role already held',
+  MEMBERSHIP_DEACTIVATED: 'Membership deactivated',
+  MEMBERSHIP_STATE_CONFLICT: 'Membership already in that state',
+  WORKSPACE_NOT_ACTIVE: 'Workspace not active',
+  INVITATION_EMAIL_MISMATCH: 'Invitation is for another email address',
+  READMISSION_NOT_ALLOWED: 'Readmission requires an Organization Owner',
 } as const satisfies Record<ErrorCode, string>;
 
 /**
