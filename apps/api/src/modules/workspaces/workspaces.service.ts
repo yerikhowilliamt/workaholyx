@@ -10,6 +10,7 @@ import type {
   UpdateWorkspaceRequest,
   Workspace,
   WorkspaceDetail,
+  WorkspaceMember,
   WorkspaceStatus,
 } from '@workaholyx/contracts';
 import { PrismaService } from '../../common/database/prisma.service';
@@ -27,18 +28,32 @@ import {
   requireOrganizationOwner,
   requireWorkspaceMember,
   requireWorkspaceOwner,
+  type WorkspaceRef,
 } from '../organizations/access';
+import {
+  insertEvent,
+  toWorkspaceMember,
+  WORKSPACE_MEMBER_COLUMNS,
+  WORKSPACE_MEMBER_JOINS,
+  type WorkspaceMemberRow,
+} from '../organizations/memberships.service';
 import { type Page, toPage } from '../organizations/organizations.service';
 
-// Workspaces (PRD FR-06, FR-10, FR-11, FR-38). Each write logs one line with a fixed event, an
-// outcome code and IDs: never a name, a description or a label.
+// Workspaces (PRD FR-06, FR-10, FR-11, FR-12, FR-38). Each write logs one line with a fixed
+// event, an outcome code and IDs: never a name, a description or a label.
 
-type WorkspaceEvent = 'workspace.create' | 'workspace.update' | 'workspace.labels';
+type WorkspaceEvent =
+  | 'workspace.create'
+  | 'workspace.update'
+  | 'workspace.labels'
+  | 'workspace.reviewer_grant'
+  | 'workspace.reviewer_revoke';
 
 /** The IDs a log line carries; filled in as the write learns them. */
 interface LogTarget {
   organizationId?: string;
   workspaceId?: string;
+  membershipId?: string;
 }
 
 /** The labels a new workspace starts with: FR-16's canonical names, in workflow order. */
@@ -124,17 +139,17 @@ async function readBack(db: PolicyDb, userId: string, workspaceId: string): Prom
 }
 
 /**
- * The lock chain of a workspace settings write (System Design §4.8.3): the organization row FOR
- * SHARE, then the workspace row FOR UPDATE; then the caller's authority and the stored settings,
- * both read under those locks. 404 NOT_FOUND for an unknown workspace. The first read takes no
- * lock and only learns the organization, which never changes.
+ * The lock chain of a Workspace Owner's write on the workspace (System Design §4.8.3): the
+ * organization row FOR SHARE, then the workspace row FOR UPDATE; then the caller's authority, read
+ * under those locks. 404 NOT_FOUND for an unknown workspace. The first read takes no lock and only
+ * learns the organization, which never changes.
  */
-async function lockForSettings(
+async function lockForOwner(
   { tx, lockRows }: TransactionContext,
   workspaceId: string,
   userId: string,
   target: LogTarget,
-): Promise<WorkspaceRow> {
+): Promise<WorkspaceRef> {
   const found = await findWorkspace(tx, workspaceId);
   if (found === null) throw new ApiException('NOT_FOUND');
   target.organizationId = found.organizationId;
@@ -142,7 +157,28 @@ async function lockForSettings(
   await lockRows('organization', 'organizations', [found.organizationId], 'SHARE');
   await lockRows('workspace', 'workspaces', [found.id], 'UPDATE');
   await requireWorkspaceOwner(tx, found, userId);
-  return readBack(tx, userId, found.id);
+  return found;
+}
+
+/** lockForOwner, then the stored settings, read under the same locks. */
+async function lockForSettings(
+  context: TransactionContext,
+  workspaceId: string,
+  userId: string,
+  target: LogTarget,
+): Promise<WorkspaceRow> {
+  const found = await lockForOwner(context, workspaceId, userId, target);
+  return readBack(context.tx, userId, found.id);
+}
+
+/** The episode `membershipId` with its organization episode's status, as read now. */
+async function memberRow(db: PolicyDb, membershipId: string): Promise<WorkspaceMemberRow> {
+  const [row] = await db.$queryRaw<WorkspaceMemberRow[]>`
+    SELECT ${WORKSPACE_MEMBER_COLUMNS}
+      FROM workspace_memberships m ${WORKSPACE_MEMBER_JOINS}
+     WHERE m.id = ${membershipId}::uuid`;
+  if (row === undefined) throw new Error('The workspace episode was not read.');
+  return row;
 }
 
 @Injectable()
@@ -331,6 +367,79 @@ export class WorkspacesService {
          WHERE l.workspace_id = ${current.id}::uuid AND l.status = v.status
            AND l.display_name IS DISTINCT FROM v.label`;
       return labels;
+    });
+  }
+
+  /**
+   * Makes the current episode `membershipId` of the workspace an eligible reviewer, for an
+   * effective Workspace Owner, the owner's own episode included (FR-12). The episode must be
+   * ACTIVE at both levels: 409 MEMBERSHIP_DEACTIVATED otherwise, checked before 409
+   * MEMBERSHIP_STATE_CONFLICT for one already eligible.
+   */
+  grantReviewer(
+    userId: string,
+    workspaceId: string,
+    membershipId: string,
+  ): Promise<WorkspaceMember> {
+    return this.setReviewer('workspace.reviewer_grant', userId, workspaceId, membershipId, true);
+  }
+
+  /**
+   * Takes reviewer eligibility from the current episode `membershipId`, for an effective
+   * Workspace Owner. Allowed on a DEACTIVATED episode, since it only removes authority, and for
+   * the last eligible reviewer of a review-enabled workspace: membership and review policy stay
+   * as they are (FR-12, AC-30). 409 MEMBERSHIP_STATE_CONFLICT for one not eligible.
+   */
+  revokeReviewer(
+    userId: string,
+    workspaceId: string,
+    membershipId: string,
+  ): Promise<WorkspaceMember> {
+    return this.setReviewer('workspace.reviewer_revoke', userId, workspaceId, membershipId, false);
+  }
+
+  /**
+   * Locks as System Design §4.8.3 "Reviewer eligibility change": the organization row FOR SHARE,
+   * the workspace row FOR UPDATE, then the episode FOR UPDATE. The episode is looked up within
+   * this workspace before its lock, so an ID of another workspace answers 404 and locks nothing
+   * there; its state is read after the lock.
+   */
+  private setReviewer(
+    event: 'workspace.reviewer_grant' | 'workspace.reviewer_revoke',
+    userId: string,
+    workspaceId: string,
+    membershipId: string,
+    eligible: boolean,
+  ): Promise<WorkspaceMember> {
+    return this.logged(event, userId, { workspaceId, membershipId }, async (context, target) => {
+      const { tx, lockRows } = context;
+      const workspace = await lockForOwner(context, workspaceId, userId, target);
+      const found = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM workspace_memberships
+         WHERE id = ${membershipId}::uuid AND workspace_id = ${workspace.id}::uuid
+           AND status <> 'ENDED'`;
+      if (found.length === 0) throw new ApiException('NOT_FOUND');
+      await lockRows('entity', 'workspace_memberships', [membershipId], 'UPDATE');
+      const subject = await memberRow(tx, membershipId);
+      if (eligible && (subject.status !== 'ACTIVE' || subject.organizationStatus !== 'ACTIVE')) {
+        throw new ApiException('MEMBERSHIP_DEACTIVATED');
+      }
+      if (subject.reviewerEligible === eligible) {
+        throw new ApiException('MEMBERSHIP_STATE_CONFLICT');
+      }
+      const at = await clockAfterLocks(tx);
+      await tx.$executeRaw`
+        UPDATE workspace_memberships SET reviewer_eligible = ${eligible}, updated_at = ${at}
+         WHERE id = ${membershipId}::uuid`;
+      await insertEvent(
+        tx,
+        'workspace_membership_id',
+        membershipId,
+        userId,
+        eligible ? 'REVIEWER_GRANTED' : 'REVIEWER_REVOKED',
+        at,
+      );
+      return toWorkspaceMember(await memberRow(tx, membershipId));
     });
   }
 

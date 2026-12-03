@@ -14,7 +14,7 @@ import type { Response } from 'supertest';
 import type { LockEvent } from '../../src/common/database/transaction';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { waitUntilBlocked } from '../support/barrier';
-import { insertWorkspaceMembership } from '../support/fixtures';
+import { insertUser, insertWorkspaceMembership } from '../support/fixtures';
 import {
   accept,
   account,
@@ -456,6 +456,7 @@ describe('remove and leave', () => {
       role: 'MEMBER',
       status: 'ENDED',
       organizationStatus: 'ACTIVE',
+      reviewerEligible: false,
       joinedAt: episode.joinedAt.toISOString(),
       deactivatedAt: null,
       endedAt: episode.endedAt?.toISOString(),
@@ -1300,23 +1301,49 @@ describe('details of the record', () => {
 
   it('the list orders equal join times by ID, also across pages', async () => {
     const { owner, organization, workspaceId, workspaceOwner } = await ownedWorkspace();
+    const users: string[] = [];
+    for (let index = 0; index < 5; index += 1) users.push(await insertUser(fixtureClient()));
+    // Episodes are written for the users from the last down, so user order is the reverse of
+    // episode ID order: an index scan on (workspace_id, user_id) reads them reversed.
     const tied: string[] = [];
-    for (let index = 0; index < 5; index += 1) {
+    for (const userId of [...users].reverse()) {
       tied.push(
-        episodeOf(await workspaceActorIn(workspaceId, organization.id, 'workspace member')),
+        await insertWorkspaceMembership(fixtureClient(), {
+          workspaceId,
+          organizationId: organization.id,
+          userId,
+        }),
       );
     }
     tied.sort();
-    // One join time for all five, written from the highest ID down, so the order the rows were
-    // written in is the reverse of the ID order.
+    // A bitmap heap scan reads the rows in the order their index entries point to. Setting
+    // joined_at alone is a HOT update that keeps each row's first position, which is ID order,
+    // so the status round trip below (a column of the partial indexes' predicates) moves every
+    // row to a new position instead, from the highest ID down.
     for (const id of [...tied].reverse()) {
       await fixtureClient().query(
         `UPDATE workspace_memberships
-            SET joined_at = (SELECT joined_at FROM workspace_memberships WHERE id = $2)
+            SET joined_at = (SELECT joined_at FROM workspace_memberships WHERE id = $2),
+                status = 'DEACTIVATED'
           WHERE id = $1`,
         [id, tied.at(-1)],
       );
+      await fixtureClient().query(
+        `UPDATE workspace_memberships SET status = 'ACTIVE' WHERE id = $1`,
+        [id],
+      );
     }
+    const scanned = async (order: string) =>
+      (
+        await fixtureClient().query<{ id: string }>(
+          `SELECT id FROM workspace_memberships WHERE id = ANY($1::uuid[]) ORDER BY ${order}`,
+          [tied],
+        )
+      ).rows.map((row) => row.id);
+    // The premise of this test: neither the heap nor the user order hands the sort its rows in
+    // ID order, so only the ID tie-break can produce it.
+    expect(await scanned('ctid')).toEqual([...tied].reverse());
+    expect(await scanned('user_id')).toEqual([...tied].reverse());
     const path = membersPath(workspaceId);
 
     expect(expectPage(await as(owner.token).get(path)).items.map((item) => item.id)).toEqual([

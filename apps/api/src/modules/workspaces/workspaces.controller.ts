@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, Patch, Post, Query } from '@nestjs/common';
 import {
   type CreateWorkspaceRequest,
   createWorkspaceRequestSchema,
@@ -11,6 +11,7 @@ import {
   updateStatusLabelsRequestSchema,
   updateWorkspaceRequestSchema,
   type WorkspaceDetail,
+  type WorkspaceMember,
 } from '@workaholyx/contracts';
 import { RateLimit, type RateLimitOptions } from '../../common/http/rate-limit';
 import { CurrentUser } from '../identity/session.guard';
@@ -85,5 +86,27 @@ export class WorkspacesController {
     @Body({ schema: updateStatusLabelsRequestSchema }) input: UpdateStatusLabelsRequest,
   ): Promise<StatusLabels> {
     return this.workspaces.updateLabels(session.userId, workspaceId, input);
+  }
+
+  @Post(':workspaceId/members/:membershipId/grant-reviewer')
+  @HttpCode(200)
+  @RateLimit(WORKSPACE_WRITE_LIMIT)
+  grantReviewer(
+    @CurrentUser() session: FoundSession,
+    @Param('workspaceId', { schema: idParamSchema }) workspaceId: string,
+    @Param('membershipId', { schema: idParamSchema }) membershipId: string,
+  ): Promise<WorkspaceMember> {
+    return this.workspaces.grantReviewer(session.userId, workspaceId, membershipId);
+  }
+
+  @Post(':workspaceId/members/:membershipId/revoke-reviewer')
+  @HttpCode(200)
+  @RateLimit(WORKSPACE_WRITE_LIMIT)
+  revokeReviewer(
+    @CurrentUser() session: FoundSession,
+    @Param('workspaceId', { schema: idParamSchema }) workspaceId: string,
+    @Param('membershipId', { schema: idParamSchema }) membershipId: string,
+  ): Promise<WorkspaceMember> {
+    return this.workspaces.revokeReviewer(session.userId, workspaceId, membershipId);
   }
 }

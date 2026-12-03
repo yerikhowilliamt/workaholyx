@@ -67,6 +67,7 @@ export type AdministeredMember = z.output<typeof administeredMemberSchema>;
  * One current episode of a workspace's member list; `id` is the workspace episode's ID. Every
  * effective member reads the list, so it carries no email address. `status` is the workspace
  * episode's own; the role is effective only while `organizationStatus` is `ACTIVE` as well.
+ * `reviewerEligible` is the episode's own flag (FR-12): it starts false in every new episode.
  */
 export const workspaceMemberSchema = z.strictObject({
   id: z.uuid(),
@@ -75,6 +76,7 @@ export const workspaceMemberSchema = z.strictObject({
   role: roleSchema,
   status: currentMembershipStatusSchema,
   organizationStatus: currentMembershipStatusSchema,
+  reviewerEligible: z.boolean(),
   joinedAt: timestampSchema,
   deactivatedAt: timestampSchema.nullable(),
 });
