@@ -22,6 +22,16 @@ export type EmailedTokenPurpose =
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SEPARATOR = Buffer.from([0]);
+// 32 HMAC bytes in unpadded base64url.
+const TOKEN_FORMAT = /^[A-Za-z0-9_-]{43}$/;
+
+/**
+ * Whether `token` has the form of a derived token. Checked before a presented token is hashed,
+ * so text of any other shape is refused without a database read.
+ */
+export function isEmailedTokenFormat(token: string): boolean {
+  return TOKEN_FORMAT.test(token);
+}
 
 /** The token for `rowId`, derived with key `version`. Throws if the ring has no such version. */
 export function deriveEmailedToken(

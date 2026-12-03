@@ -370,11 +370,22 @@ describe('with real PostgreSQL and S3', () => {
   });
 
   it('stays ready, as degraded, when only S3 is unreachable', async () => {
+    const probes = jest.spyOn(HealthService.prototype, 'readiness');
     const port = await closedPort();
     running = await start({ storageEndpoint: `http://127.0.0.1:${String(port)}` });
     const { readiness, transcript } = current();
 
-    expect(await readiness.check()).toBe('degraded');
+    const status = await readiness.check();
+    const checks = (
+      await Promise.all(probes.mock.results.map(({ value }) => value as Promise<ReadinessReport>))
+    ).map(
+      ({ checks: { database, storage } }) =>
+        `database ${JSON.stringify(database)}, storage ${JSON.stringify(storage)}`,
+    );
+    // `checks` is on both sides, so only the status is asserted; under full-suite load the
+    // database probe can end in TIMEOUT or UNAVAILABLE, and a failure must show which. One line
+    // per report keeps every report inside the diff Jest prints.
+    expect({ status, checks }).toEqual({ status: 'degraded', checks });
     expect(readiness.current()).toBe('degraded');
     expect(await fileState()).toBe('ready\n');
     expect(logged(transcript, 'worker.readiness_changed')).toEqual([

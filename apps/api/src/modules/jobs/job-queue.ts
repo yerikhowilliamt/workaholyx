@@ -119,3 +119,13 @@ export function authEmailJob(authTokenId: string): EnqueueJobInput {
     maxAttempts: SEND_EMAIL_MAX_ATTEMPTS,
   };
 }
+
+/** The job that emails the invitation `invitationId`; enqueue it in the transaction that issues it. */
+export function invitationEmailJob(invitationId: string): EnqueueJobInput {
+  return {
+    type: 'SEND_EMAIL',
+    payload: { invitationId },
+    idempotencyKey: `send-email:invitation:${invitationId}`,
+    maxAttempts: SEND_EMAIL_MAX_ATTEMPTS,
+  };
+}

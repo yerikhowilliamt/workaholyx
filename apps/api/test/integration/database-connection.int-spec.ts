@@ -90,7 +90,14 @@ it('fails to start with the timeout reason when the database never answers', asy
   );
   expect(silent.sockets.length).toBeGreaterThanOrEqual(1);
   expect(elapsed).toBeGreaterThanOrEqual(LOWER_BOUND_MS);
-  expect(elapsed).toBeLessThanOrEqual(UPPER_BOUND_MS);
+  // `elapsed` and `sockets` are on both sides, so only the bound is asserted; a failure prints
+  // the socket count, which tells a second connection attempt from one slow attempt under load.
+  const sockets = silent.sockets.length;
+  expect({ withinBound: elapsed <= UPPER_BOUND_MS, elapsed, sockets }).toEqual({
+    withinBound: true,
+    elapsed,
+    sockets,
+  });
 
   const log = transcript.join('');
   // The operator sees the reason on the line PrismaService writes; the cause stays out.
