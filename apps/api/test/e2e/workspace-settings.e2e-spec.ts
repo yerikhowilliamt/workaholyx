@@ -5,7 +5,11 @@
 // workspace row FOR UPDATE, and read the caller's authority and the first-card marker under them
 // (System Design §4.8.3). A timezone change keeps every deadline instant (FR-38, AC-33); the
 // review policy is locked once the first card exists (FR-11, AC-07); labels stay distinct.
-import { statusLabelsSchema, successEnvelopeSchema } from '@workaholyx/contracts';
+import {
+  errorEnvelopeSchema,
+  statusLabelsSchema,
+  successEnvelopeSchema,
+} from '@workaholyx/contracts';
 import type { Response } from 'supertest';
 import type { LockEvent } from '../../src/common/database/transaction';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
@@ -76,6 +80,11 @@ const rename = (token: string, workspaceId: string, labels: object) =>
 
 /** A label no other test uses, recorded as a value no log line may hold. */
 const uniqueLabel = (): string => recordSecret(`L${uuidv7().slice(-12)}`);
+
+/** The fixed message of an error answer (decided with the code; the frontend may show it). */
+function messageOf(response: Response): string | undefined {
+  return errorEnvelopeSchema.parse(response.body).errors[0]?.message;
+}
 
 /** The labels of a successful label change, after checking the envelope against the contract. */
 function expectLabels(response: Response) {
@@ -176,6 +185,11 @@ interface Route {
   /** A write that changes something stored when it succeeds. */
   readonly send: (token: string, workspaceId: string) => Promise<Response>;
   readonly path: (workspaceId: string) => string;
+  /** Puts the workspace in a state where `conflict` answers 409 to its owner. */
+  readonly prepareConflict: (workspaceId: string) => Promise<void>;
+  /** A write the route refuses with 409 once `prepareConflict` ran. */
+  readonly conflict: (token: string, workspaceId: string) => Promise<Response>;
+  readonly conflictCode: 'REVIEW_POLICY_LOCKED' | 'STATUS_LABEL_TAKEN';
 }
 
 const ROUTES: [string, Route][] = [
@@ -186,6 +200,10 @@ const ROUTES: [string, Route][] = [
       send: (token, workspaceId) =>
         update(token, workspaceId, { name: uniqueWorkspaceName() }).then((response) => response),
       path: (workspaceId) => `/workspaces/${workspaceId}`,
+      prepareConflict: markFirstCard,
+      conflict: (token, workspaceId) =>
+        update(token, workspaceId, { reviewRequired: false }).then((response) => response),
+      conflictCode: 'REVIEW_POLICY_LOCKED',
     },
   ],
   [
@@ -195,6 +213,10 @@ const ROUTES: [string, Route][] = [
       send: (token, workspaceId) =>
         rename(token, workspaceId, { TO_DO: uniqueLabel() }).then((response) => response),
       path: (workspaceId) => `/workspaces/${workspaceId}/status-labels`,
+      prepareConflict: () => Promise.resolve(),
+      conflict: (token, workspaceId) =>
+        rename(token, workspaceId, { TO_DO: 'done' }).then((response) => response),
+      conflictCode: 'STATUS_LABEL_TAKEN',
     },
   ],
 ];
@@ -226,19 +248,61 @@ describe.each(ROUTES)('%s', (_name, route) => {
       }
       expectError(response, code, status);
       expect(await stored(workspaceId)).toEqual(before);
-      expect(
-        lines.map((line) => [line.level, line.outcome, line.userId, line.workspaceId]),
-      ).toEqual([[WARN, code, caller.userId, workspaceId]]);
+      expect(lines.map((line) => Object.keys(line).sort())).toEqual([LOG_FIELDS]);
+      expect(lines[0]).toMatchObject({
+        level: WARN,
+        outcome: code,
+        userId: caller.userId,
+        organizationId: organization.id,
+        workspaceId,
+      });
     },
   );
+
+  // The caller's authority is decided before the review policy or the labels, so a caller
+  // without it never learns the workspace's state from a 409.
+  it.each(['none', 'organization member', 'workspace member', 'organization owner'] as const)(
+    'answers a caller who is %s as the matrix says, not 409, when the write would conflict',
+    async (state) => {
+      const { owner, organization } = await ownedOrganization();
+      const workspaceId = await workspaceIn(organization.id, owner.userId);
+      await route.prepareConflict(workspaceId);
+      const caller = await workspaceActorIn(workspaceId, organization.id, state);
+      const workspaceOwner = await workspaceActorIn(
+        workspaceId,
+        organization.id,
+        'workspace owner',
+      );
+      const before = await stored(workspaceId);
+      const [status, code] = WRITE[state];
+      expectError(
+        await route.conflict(caller.token, workspaceId),
+        code as 'NOT_FOUND' | 'FORBIDDEN',
+        status,
+      );
+      expectError(await route.conflict(workspaceOwner.token, workspaceId), route.conflictCode, 409);
+      expect(await stored(workspaceId)).toEqual(before);
+    },
+  );
+
+  it('writes only the named workspace', async () => {
+    const { organizationId, workspaceId, owner } = await ownedWorkspace();
+    const sibling = await workspaceIn(organizationId, owner.userId);
+    const foreign = (await ownedWorkspace()).workspaceId;
+    const before = [await stored(sibling), await stored(foreign)];
+    expect((await route.send(owner.token, workspaceId)).status).toBe(200);
+    expect([await stored(sibling), await stored(foreign)]).toEqual(before);
+  });
 
   it('lets an Organization Owner write only through an effective OWNER episode of the workspace', async () => {
     const { owner, organization } = await ownedOrganization();
     const asOwner = await workspaceIn(organization.id, owner.userId);
     const asMember = await workspaceIn(organization.id, owner.userId);
-    for (const [workspaceId, role] of [
-      [asOwner, 'OWNER'],
-      [asMember, 'MEMBER'],
+    const asDeactivatedOwner = await workspaceIn(organization.id, owner.userId);
+    for (const [workspaceId, role, status] of [
+      [asOwner, 'OWNER', 'ACTIVE'],
+      [asMember, 'MEMBER', 'ACTIVE'],
+      [asDeactivatedOwner, 'OWNER', 'DEACTIVATED'],
     ] as const) {
       await insertWorkspaceMembership(fixtureClient(), {
         workspaceId,
@@ -246,12 +310,16 @@ describe.each(ROUTES)('%s', (_name, route) => {
         userId: owner.userId,
         organizationMembershipId: organization.membership.id,
         role,
+        status,
+        deactivatedAt: status === 'DEACTIVATED' ? new Date() : null,
       });
     }
     expect((await route.send(owner.token, asOwner)).status).toBe(200);
-    const before = await stored(asMember);
-    expectError(await route.send(owner.token, asMember), 'FORBIDDEN', 403);
-    expect(await stored(asMember)).toEqual(before);
+    for (const workspaceId of [asMember, asDeactivatedOwner]) {
+      const before = await stored(workspaceId);
+      expectError(await route.send(owner.token, workspaceId), 'FORBIDDEN', 403);
+      expect(await stored(workspaceId)).toEqual(before);
+    }
   });
 
   it('answers 403 to the Organization Owner of a pending workspace and 404 to its members', async () => {
@@ -272,9 +340,15 @@ describe.each(ROUTES)('%s', (_name, route) => {
     expectError(await route.send(owner.token, other.workspaceId), 'NOT_FOUND', 404);
     expectError(await route.send(owner.token, uuidv7()), 'NOT_FOUND', 404);
     expect(await stored(other.workspaceId)).toEqual(before);
-    expect(logged(route.event, mark).map((line) => [line.level, line.outcome])).toEqual([
+    const lines = logged(route.event, mark);
+    expect(lines.map((line) => [line.level, line.outcome])).toEqual([
       [WARN, 'NOT_FOUND'],
       [WARN, 'NOT_FOUND'],
+    ]);
+    // A known workspace names its organization; an unknown one cannot.
+    expect(lines.map((line) => Object.keys(line).sort())).toEqual([
+      LOG_FIELDS,
+      LOG_FIELDS.filter((field) => field !== 'organizationId'),
     ]);
   });
 
@@ -439,38 +513,59 @@ describe('PATCH /workspaces/:workspaceId', () => {
     }
   });
 
-  it('answers 409 REVIEW_POLICY_LOCKED and writes no field once the first card exists', async () => {
-    const { workspaceId, owner } = await ownedWorkspace();
-    await markFirstCard(workspaceId);
-    const before = await stored(workspaceId);
-    const mark = logMark();
-    expectError(
-      await update(owner.token, workspaceId, {
+  // Both stored values: a workspace created through the API starts with review disabled.
+  it.each([true, false])(
+    'answers 409 REVIEW_POLICY_LOCKED and writes no field once the first card exists (stored %p)',
+    async (storedPolicy) => {
+      const { workspaceId, owner } = await ownedWorkspace();
+      await fixtureClient().query('UPDATE workspaces SET review_required = $1 WHERE id = $2', [
+        storedPolicy,
+        workspaceId,
+      ]);
+      await markFirstCard(workspaceId);
+      const before = await stored(workspaceId);
+      const mark = logMark();
+      const response = await update(owner.token, workspaceId, {
         name: uniqueWorkspaceName(),
         timezone: 'Asia/Jakarta',
-        reviewRequired: false,
-      }),
-      'REVIEW_POLICY_LOCKED',
-      409,
-    );
-    expect(await stored(workspaceId)).toEqual(before);
-    expect(
-      logged('workspace.update', mark).map((line) => [line.level, line.outcome, line.workspaceId]),
-    ).toEqual([[WARN, 'REVIEW_POLICY_LOCKED', workspaceId]]);
-  });
+        reviewRequired: !storedPolicy,
+      });
+      expectError(response, 'REVIEW_POLICY_LOCKED', 409);
+      expect(messageOf(response)).toBe('Review policy locked after the first card');
+      expect(await stored(workspaceId)).toEqual(before);
+      const lines = logged('workspace.update', mark);
+      expect(lines.map((line) => [line.level, line.outcome, line.workspaceId])).toEqual([
+        [WARN, 'REVIEW_POLICY_LOCKED', workspaceId],
+      ]);
+      expect(lines.map((line) => Object.keys(line).sort())).toEqual([LOG_FIELDS]);
+    },
+  );
 
-  it('accepts the stored policy after the first card, with the other fields', async () => {
-    const { workspaceId, owner } = await ownedWorkspace();
-    await markFirstCard(workspaceId);
-    const before = await stored(workspaceId);
-    expect(
-      expectWorkspace(await update(owner.token, workspaceId, { reviewRequired: true }), 200),
-    ).toMatchObject({ reviewRequired: true, reviewPolicyLocked: true });
-    expect(await stored(workspaceId)).toEqual(before);
-    const name = uniqueWorkspaceName();
-    expectWorkspace(await update(owner.token, workspaceId, { name, reviewRequired: true }), 200);
-    expect((await stored(workspaceId)).row).toEqual({ ...before.row, name });
-  });
+  it.each([true, false])(
+    'accepts the stored policy after the first card, with the other fields (stored %p)',
+    async (storedPolicy) => {
+      const { workspaceId, owner } = await ownedWorkspace();
+      await fixtureClient().query('UPDATE workspaces SET review_required = $1 WHERE id = $2', [
+        storedPolicy,
+        workspaceId,
+      ]);
+      await markFirstCard(workspaceId);
+      const before = await stored(workspaceId);
+      expect(
+        expectWorkspace(
+          await update(owner.token, workspaceId, { reviewRequired: storedPolicy }),
+          200,
+        ),
+      ).toMatchObject({ reviewRequired: storedPolicy, reviewPolicyLocked: true });
+      expect(await stored(workspaceId)).toEqual(before);
+      const name = uniqueWorkspaceName();
+      expectWorkspace(
+        await update(owner.token, workspaceId, { name, reviewRequired: storedPolicy }),
+        200,
+      );
+      expect((await stored(workspaceId)).row).toEqual({ ...before.row, name });
+    },
+  );
 
   it('waits for the first-card marker under the workspace lock, then answers 409', async () => {
     const { workspaceId, owner } = await ownedWorkspace();
@@ -527,13 +622,30 @@ describe('PATCH /workspaces/:workspaceId', () => {
 
   it('writes nothing for a request that changes no value', async () => {
     const { workspaceId, owner } = await ownedWorkspace();
+    const description = recordSecret(`Description ${uuidv7()}`);
+    await fixtureClient().query('UPDATE workspaces SET description = $1 WHERE id = $2', [
+      description,
+      workspaceId,
+    ]);
     const before = await stored(workspaceId);
     const name = before.row.name as string;
-    expectWorkspace(
-      await update(owner.token, workspaceId, { name, timezone: 'UTC', reviewRequired: true }),
-      200,
-    );
-    expect(await stored(workspaceId)).toEqual(before);
+    for (const body of [
+      { name, description, timezone: 'UTC', reviewRequired: true },
+      { description },
+    ]) {
+      expectWorkspace(await update(owner.token, workspaceId, body), 200);
+      expect(await stored(workspaceId)).toEqual(before);
+    }
+  });
+
+  it('writes nothing when clearing a description that is already empty', async () => {
+    const { workspaceId, owner } = await ownedWorkspace();
+    const before = await stored(workspaceId);
+    expect(before.row.description).toBeNull();
+    for (const description of [null, '']) {
+      expectWorkspace(await update(owner.token, workspaceId, { description }), 200);
+      expect(await stored(workspaceId)).toEqual(before);
+    }
   });
 
   it('answers 400 with the field paths and writes nothing for an invalid body', async () => {
@@ -591,12 +703,62 @@ describe('PATCH /workspaces/:workspaceId/status-labels', () => {
       { IN_REVIEW: 'awaiting REVIEW' },
       { TO_DO: 'Same', IN_PROGRESS: 'same' },
     ]) {
-      expectError(await rename(owner.token, workspaceId, labels), 'STATUS_LABEL_TAKEN', 409);
+      const response = await rename(owner.token, workspaceId, labels);
+      expectError(response, 'STATUS_LABEL_TAKEN', 409);
+      expect(messageOf(response)).toBe('Status label already in use');
     }
     expect(await stored(workspaceId)).toEqual(before);
-    expect(logged('workspace.labels', mark).map((line) => [line.level, line.outcome])).toEqual(
+    const lines = logged('workspace.labels', mark);
+    expect(lines.map((line) => [line.level, line.outcome])).toEqual(
       Array(4).fill([WARN, 'STATUS_LABEL_TAKEN']),
     );
+    expect(lines.map((line) => Object.keys(line).sort())).toEqual(Array(4).fill(LOG_FIELDS));
+  });
+
+  it('waits for a concurrent rename under the workspace lock, then answers 409 for its name', async () => {
+    const { workspaceId, owner } = await ownedWorkspace();
+    const holder = await openClient();
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT id FROM workspaces WHERE id = $1 FOR UPDATE', [workspaceId]);
+      await holder.query(
+        `UPDATE workspace_status_labels SET display_name = 'Backlog'
+          WHERE workspace_id = $1 AND status = 'TO_DO'`,
+        [workspaceId],
+      );
+      const write = rename(owner.token, workspaceId, { IN_PROGRESS: 'backlog' }).then(
+        (response) => response,
+      );
+      const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+      expect(wait.waitEventType).toBe('Lock');
+      await holder.query('COMMIT');
+      expectError(await write, 'STATUS_LABEL_TAKEN', 409);
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      await holder.end();
+    }
+    expect((await stored(workspaceId)).labels).toMatchObject({
+      TO_DO: 'Backlog',
+      IN_PROGRESS: 'In Progress',
+    });
+  });
+
+  it('leaves a label row untouched when its name does not change', async () => {
+    const { workspaceId, owner } = await ownedWorkspace();
+    // xmin changes whenever PostgreSQL writes a new version of the row.
+    const versions = async () =>
+      Object.fromEntries(
+        (
+          await testDb().prisma.$queryRaw<{ status: string; version: string }[]>`
+            SELECT status::text AS status, xmin::text AS version
+              FROM workspace_status_labels WHERE workspace_id = ${workspaceId}::uuid`
+        ).map((row) => [row.status, row.version]),
+      );
+    const before = await versions();
+    expectLabels(await rename(owner.token, workspaceId, { TO_DO: 'To Do', DONE: uniqueLabel() }));
+    const after = await versions();
+    expect(after.TO_DO).toBe(before.TO_DO);
+    expect(after.DONE).not.toBe(before.DONE);
   });
 
   it('takes a name freed in the same request, and another letter case of its own name', async () => {

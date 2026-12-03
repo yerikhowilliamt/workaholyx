@@ -328,7 +328,8 @@ export class WorkspacesService {
       await tx.$executeRaw`
         UPDATE workspace_status_labels l SET display_name = v.label
           FROM (VALUES ${Prisma.join(values)}) AS v(status, label)
-         WHERE l.workspace_id = ${current.id}::uuid AND l.status = v.status`;
+         WHERE l.workspace_id = ${current.id}::uuid AND l.status = v.status
+           AND l.display_name IS DISTINCT FROM v.label`;
       return labels;
     });
   }
