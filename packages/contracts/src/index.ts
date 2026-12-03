@@ -10,3 +10,4 @@ export * from './dto/workspaces.js';
 export * from './models/workspaces.js';
 export * from './dto/boards.js';
 export * from './models/boards.js';
+export * from './sort.js';

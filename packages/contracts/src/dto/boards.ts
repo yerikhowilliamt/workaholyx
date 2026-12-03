@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { boardSortModeSchema } from '../models/boards.js';
 import { limitedText, TEXT_LIMITS } from '../text.js';
 
 const boardNameSchema = limitedText(TEXT_LIMITS.boardName).min(1);
@@ -28,3 +29,9 @@ export const updateBoardRequestSchema = z
     message: 'At least one field is required',
   });
 export type UpdateBoardRequest = z.output<typeof updateBoardRequestSchema>;
+
+/** `PUT /boards/:boardId/preference`: the caller's own sort mode (FR-39). */
+export const updateBoardPreferenceRequestSchema = z.strictObject({
+  sortMode: boardSortModeSchema,
+});
+export type UpdateBoardPreferenceRequest = z.output<typeof updateBoardPreferenceRequestSchema>;

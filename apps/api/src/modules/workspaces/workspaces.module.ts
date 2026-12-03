@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { BoardSummaryService } from './board-summary.service';
 import { BoardsController, WorkspaceBoardsController } from './boards.controller';
 import { BoardsService } from './boards.service';
 import { OrganizationWorkspacesController, WorkspacesController } from './workspaces.controller';
@@ -12,6 +13,6 @@ import { WorkspacesService } from './workspaces.service';
     WorkspaceBoardsController,
     BoardsController,
   ],
-  providers: [WorkspacesService, BoardsService],
+  providers: [WorkspacesService, BoardsService, BoardSummaryService],
 })
 export class WorkspacesModule {}

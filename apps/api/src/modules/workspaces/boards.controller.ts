@@ -1,17 +1,22 @@
-import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, Put, Query } from '@nestjs/common';
 import {
   type Board,
+  type BoardPreference,
+  type BoardSummary,
   type CreateBoardRequest,
   createBoardRequestSchema,
   idParamSchema,
   type PageQuery,
   pageQuerySchema,
+  type UpdateBoardPreferenceRequest,
+  updateBoardPreferenceRequestSchema,
   type UpdateBoardRequest,
   updateBoardRequestSchema,
 } from '@workaholyx/contracts';
 import { RateLimit } from '../../common/http/rate-limit';
 import { CurrentUser } from '../identity/session.guard';
 import type { FoundSession } from '../identity/sessions';
+import { BoardSummaryService } from './board-summary.service';
 import { BoardsService } from './boards.service';
 import { WORKSPACE_WRITE_LIMIT } from './workspaces.controller';
 
@@ -40,10 +45,24 @@ export class WorkspaceBoardsController {
   }
 }
 
-/** A board addressed by its ID; its workspace and organization come from the stored rows. */
+/**
+ * A board addressed by its ID; its workspace and organization come from the stored rows. The
+ * summary is a read and has no rate limit; the preference shares `workspace.write`.
+ */
 @Controller('boards')
 export class BoardsController {
-  constructor(private readonly boards: BoardsService) {}
+  constructor(
+    private readonly boards: BoardsService,
+    private readonly summaries: BoardSummaryService,
+  ) {}
+
+  @Get(':boardId')
+  read(
+    @CurrentUser() session: FoundSession,
+    @Param('boardId', { schema: idParamSchema }) boardId: string,
+  ): Promise<BoardSummary> {
+    return this.summaries.read(session.userId, boardId);
+  }
 
   @Patch(':boardId')
   @RateLimit(WORKSPACE_WRITE_LIMIT)
@@ -53,5 +72,15 @@ export class BoardsController {
     @Body({ schema: updateBoardRequestSchema }) input: UpdateBoardRequest,
   ): Promise<Board> {
     return this.boards.update(session.userId, boardId, input);
+  }
+
+  @Put(':boardId/preference')
+  @RateLimit(WORKSPACE_WRITE_LIMIT)
+  setPreference(
+    @CurrentUser() session: FoundSession,
+    @Param('boardId', { schema: idParamSchema }) boardId: string,
+    @Body({ schema: updateBoardPreferenceRequestSchema }) input: UpdateBoardPreferenceRequest,
+  ): Promise<BoardPreference> {
+    return this.boards.setPreference(session.userId, boardId, input);
   }
 }

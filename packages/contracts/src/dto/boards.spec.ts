@@ -1,8 +1,11 @@
 // Imported through the package entry, so the test also proves every name is exported.
 import {
+  boardPreferenceSchema,
   boardSchema,
+  boardSummarySchema,
   createBoardRequestSchema,
   TEXT_LIMITS,
+  updateBoardPreferenceRequestSchema,
   updateBoardRequestSchema,
 } from '../index.js';
 
@@ -117,6 +120,99 @@ describe('boardSchema', () => {
       { ...board, archivedAt: '2026-12-03T06:00:00Z' },
     ]) {
       expect(boardSchema.safeParse(value).success).toBe(false);
+    }
+  });
+});
+
+describe('updateBoardPreferenceRequestSchema', () => {
+  it('accepts either sort mode', () => {
+    for (const sortMode of ['MANUAL', 'AUTOMATIC']) {
+      expect(updateBoardPreferenceRequestSchema.parse({ sortMode })).toEqual({ sortMode });
+    }
+  });
+
+  it('rejects an empty body, an unknown or lower-case mode and every unknown key', () => {
+    for (const value of [
+      {},
+      { sortMode: 'manual' },
+      { sortMode: 'PRIORITY' },
+      { sortMode: null },
+      { sortMode: 'MANUAL', userId: ID },
+      { sortMode: 'MANUAL', boardId: ID },
+    ]) {
+      expect(updateBoardPreferenceRequestSchema.safeParse(value).success).toBe(false);
+    }
+  });
+});
+
+describe('boardPreferenceSchema', () => {
+  it('accepts the sort mode and rejects an unknown field', () => {
+    expect(boardPreferenceSchema.parse({ sortMode: 'AUTOMATIC' })).toEqual({
+      sortMode: 'AUTOMATIC',
+    });
+    expect(boardPreferenceSchema.safeParse({ sortMode: 'MANUAL', boardId: ID }).success).toBe(
+      false,
+    );
+  });
+});
+
+describe('boardSummarySchema', () => {
+  const person = { id: ID, name: 'Ana' };
+  const card = {
+    id: ID,
+    title: 'Card',
+    status: 'IN_REVIEW',
+    priority: 'HIGH',
+    dueAt: TIME,
+    columnPosition: 1,
+    revisionRequested: false,
+    version: 0,
+    createdAt: TIME,
+    assignee: person,
+    reviewer: null,
+  };
+  const summary = {
+    board: {
+      id: ID,
+      workspaceId: ID,
+      name: 'Sprint',
+      description: null,
+      status: 'ACTIVE',
+      archivedAt: null,
+      boardRevision: 3,
+    },
+    workspace: { id: ID, name: 'Team', reviewRequired: true, timezone: 'UTC' },
+    sortMode: 'MANUAL',
+    columns: [{ status: 'IN_REVIEW', label: 'In Review', cards: [card] }],
+  };
+
+  it('accepts a summary, with or without a reviewer and a due time', () => {
+    expect(boardSummarySchema.parse(summary)).toEqual(summary);
+    const other = { ...card, reviewer: person, dueAt: null };
+    expect(
+      boardSummarySchema.parse({
+        ...summary,
+        columns: [{ ...summary.columns[0], cards: [other] }],
+      }),
+    ).toMatchObject({ columns: [{ cards: [other] }] });
+  });
+
+  it('rejects an unknown field at every level, and a card value outside the contract', () => {
+    const column = summary.columns[0];
+    const withCard = (value: object) => ({ ...summary, columns: [{ ...column, cards: [value] }] });
+    for (const value of [
+      { ...summary, cards: [] },
+      { ...summary, board: { ...summary.board, createdByUserId: ID } },
+      { ...summary, workspace: { ...summary.workspace, organizationId: ID } },
+      { ...summary, columns: [{ ...column, count: 1 }] },
+      withCard({ ...card, description: 'Hidden' }),
+      withCard({ ...card, assignee: { ...person, email: 'ana@example.test' } }),
+      withCard({ ...card, priority: 'URGENT' }),
+      withCard({ ...card, version: -1 }),
+      withCard({ ...card, createdAt: '2026-12-03T06:00:00Z' }),
+      { ...summary, sortMode: 'PRIORITY' },
+    ]) {
+      expect(boardSummarySchema.safeParse(value).success).toBe(false);
     }
   });
 });

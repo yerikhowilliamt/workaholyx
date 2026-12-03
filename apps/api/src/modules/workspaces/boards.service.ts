@@ -1,9 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import type {
   Board,
+  BoardPreference,
   BoardStatus,
   CreateBoardRequest,
   PageQuery,
+  UpdateBoardPreferenceRequest,
   UpdateBoardRequest,
 } from '@workaholyx/contracts';
 import { PrismaService } from '../../common/database/prisma.service';
@@ -26,7 +28,7 @@ import { type Page, toPage } from '../organizations/organizations.service';
 // Boards (PRD FR-13, FR-41). Each write logs one line with a fixed event, an outcome code and
 // IDs: never a name or a description.
 
-type BoardEvent = 'board.create' | 'board.update';
+type BoardEvent = 'board.create' | 'board.update' | 'board.preference';
 
 /** The IDs a log line carries; filled in as the write learns them. */
 interface LogTarget {
@@ -35,7 +37,7 @@ interface LogTarget {
   boardId?: string;
 }
 
-interface BoardRow {
+export interface BoardRow {
   readonly id: string;
   readonly workspaceId: string;
   readonly name: string;
@@ -63,7 +65,7 @@ async function boardRow(db: PolicyDb, boardId: string): Promise<BoardRow> {
   return row;
 }
 
-function toBoard(row: BoardRow): Board {
+export function toBoard(row: BoardRow): Board {
   return {
     id: row.id,
     workspaceId: row.workspaceId,
@@ -190,6 +192,41 @@ export class BoardsService {
            AND (name, description) IS DISTINCT FROM (${name}::text, ${description}::text)`;
       return toBoard(await boardRow(tx, boardId));
     });
+  }
+
+  /**
+   * Stores the caller's own sort mode on the board, for every reader of its workspace (FR-39),
+   * on an ARCHIVED board too: it is a view setting, not a change of the board. Locks only the
+   * organization row FOR SHARE (System Design §4.8.3 "Personal board preference") and reads the
+   * caller's authority under it. Never touches `columnPosition` or `boardRevision`; a request
+   * that changes nothing writes nothing.
+   */
+  setPreference(
+    userId: string,
+    boardId: string,
+    input: UpdateBoardPreferenceRequest,
+  ): Promise<BoardPreference> {
+    return this.logged(
+      'board.preference',
+      userId,
+      { boardId },
+      async ({ tx, lockRows }, target) => {
+        const [found] = await tx.$queryRaw<{ workspaceId: string }[]>`
+          SELECT workspace_id AS "workspaceId" FROM boards WHERE id = ${boardId}::uuid`;
+        if (found === undefined) throw new ApiException('NOT_FOUND');
+        const workspace = await workspaceOf(tx, found.workspaceId, target);
+        await lockRows('organization', 'organizations', [workspace.organizationId], 'SHARE');
+        await requireWorkspaceMember(tx, workspace, userId);
+        const at = await clockAfterLocks(tx);
+        await tx.$executeRaw`
+          INSERT INTO user_board_preferences (user_id, board_id, sort_mode, created_at, updated_at)
+          VALUES (${userId}::uuid, ${boardId}::uuid, ${input.sortMode}::board_sort_mode, ${at}, ${at})
+          ON CONFLICT (user_id, board_id) DO UPDATE
+             SET sort_mode = EXCLUDED.sort_mode, updated_at = EXCLUDED.updated_at
+           WHERE user_board_preferences.sort_mode IS DISTINCT FROM EXCLUDED.sort_mode`;
+        return { sortMode: input.sortMode };
+      },
+    );
   }
 
   /** Runs one board write in a transaction and logs its outcome: OK, or the error code. */
