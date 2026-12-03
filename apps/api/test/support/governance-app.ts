@@ -1,14 +1,16 @@
-// Shared setup of the governance e2e specs (organizations, memberships, invitations), on top of
-// the account setup: verified accounts with a session, organizations created through the API,
-// workspaces and the other actors of an organization or a workspace as row fixtures, and raw
-// connections for fixtures and for a transaction a test holds open. Call setupGovernanceApp()
-// once at the top of a spec.
+// Shared setup of the governance and workspace e2e specs (organizations, memberships,
+// invitations, workspaces), on top of the account setup: verified accounts with a session,
+// organizations and workspaces created through the API, an active workspace bootstrapped through
+// the invitation routes, workspaces and the other actors of an organization or a workspace as row
+// fixtures, and raw connections for fixtures and for a transaction a test holds open. Call
+// setupGovernanceApp() once at the top of a spec.
 //
 //   setupGovernanceApp();
 //   const { owner, organization } = await ownedOrganization();
 //   const member = await actorIn(organization.id, 'deactivated');
 //   expectError(await as(member.token).get(`/organizations/${organization.id}`), 'FORBIDDEN', 403);
 //   const before = await organizationSnapshot(organization.id);
+//   const { workspace, workspaceOwner } = await activeWorkspace();
 import {
   type AdministeredMember,
   administeredMemberSchema,
@@ -21,6 +23,8 @@ import {
   type Organization,
   organizationSchema,
   successEnvelopeSchema,
+  type WorkspaceDetail,
+  workspaceDetailSchema,
 } from '@workaholyx/contracts';
 import { Client } from 'pg';
 import type { Response } from 'supertest';
@@ -158,20 +162,29 @@ export async function actorIn(organizationId: string, state: ActorState): Promis
 
 /**
  * A workspace of the organization inserted as a fixture, created by `createdByUserId`, who gets
- * no workspace episode from it (FR-06). An ACTIVE one has `activatedAt`.
+ * no workspace episode from it (FR-06). An ACTIVE one has `activatedAt`. It gets the six status
+ * labels a workspace created through the API starts with, which the workspace read returns.
  */
 export async function workspaceIn(
   organizationId: string,
   createdByUserId: string,
   status: 'ACTIVE' | 'PENDING_ACTIVATION' = 'ACTIVE',
 ): Promise<string> {
-  return insertWorkspace(fixtureClient(), {
+  const workspaceId = await insertWorkspace(fixtureClient(), {
     organizationId,
     createdByUserId,
     name: recordSecret(`Workspace ${uuidv7()}`),
     status,
     activatedAt: status === 'ACTIVE' ? PAST : null,
   });
+  await fixtureClient().query(
+    `INSERT INTO workspace_status_labels (workspace_id, status, display_name)
+     VALUES ($1, 'TO_DO', 'To Do'), ($1, 'IN_PROGRESS', 'In Progress'),
+            ($1, 'AWAITING_REVIEW', 'Awaiting Review'), ($1, 'IN_REVIEW', 'In Review'),
+            ($1, 'DONE', 'Done'), ($1, 'CANCELLED', 'Cancelled')`,
+    [workspaceId],
+  );
+  return workspaceId;
 }
 
 /**
@@ -495,4 +508,65 @@ export function expectWorkspaceMember(response: Response): AdministeredWorkspace
   const body = workspaceMemberEnvelope.parse(response.body);
   expect(body).toMatchObject({ errors: null, code: 'OK', status: 200 });
   return body.data;
+}
+
+const workspaceEnvelope = successEnvelopeSchema(workspaceDetailSchema);
+
+/** The workspace of a successful response, after checking the envelope against the contract. */
+export function expectWorkspace(response: Response, status: 200 | 201): WorkspaceDetail {
+  expect(response.status).toBe(status);
+  const body = workspaceEnvelope.parse(response.body);
+  expect(body).toMatchObject({ errors: null, code: 'OK', status });
+  return body.data;
+}
+
+/** A workspace name no other test uses, recorded as a value no log line may hold. */
+export const uniqueWorkspaceName = (): string => recordSecret(`Workspace ${uuidv7()}`);
+
+/**
+ * A PENDING_ACTIVATION workspace created through the API by `token`, an active Organization
+ * Owner of the organization. `body` adds to or replaces the generated name.
+ */
+export async function createdWorkspace(
+  token: string,
+  organizationId: string,
+  body: Record<string, unknown> = {},
+): Promise<WorkspaceDetail> {
+  return expectWorkspace(
+    await as(token)
+      .post(`/organizations/${organizationId}/workspaces`)
+      .send({ name: uniqueWorkspaceName(), ...body }),
+    201,
+  );
+}
+
+export interface ActiveWorkspace extends OwnedOrganization {
+  /** The workspace as its Organization Owner reads it after activation. */
+  readonly workspace: WorkspaceDetail;
+  /** The first Workspace Owner, an effective one, who joined by accepting the invitation. */
+  readonly workspaceOwner: Account;
+  /** The first Workspace Owner's workspace episode. */
+  readonly workspaceOwnerEpisodeId: string;
+}
+
+/**
+ * An ACTIVE workspace bootstrapped through the API only (FR-06, AC-04): an organization's owner
+ * creates it, invites a new account as its first OWNER and that account accepts. The creator
+ * keeps no workspace episode.
+ */
+export async function activeWorkspace(): Promise<ActiveWorkspace> {
+  const { owner, organization } = await ownedOrganization();
+  const pending = await createdWorkspace(owner.token, organization.id);
+  const workspaceOwner = await verifiedAccount();
+  const invitation = expectInvitation(
+    await as(owner.token)
+      .post(`/workspaces/${pending.id}/invitations`)
+      .send({ email: workspaceOwner.email, role: 'OWNER' }),
+    201,
+  );
+  expectAcceptance(await accept(workspaceOwner.token, await tokenOfInvitation(invitation.id)));
+  const [episode] = await workspaceEpisodesOf(workspaceOwner.userId);
+  if (episode === undefined) throw new Error('The acceptance created no workspace episode.');
+  const workspace = expectWorkspace(await as(owner.token).get(`/workspaces/${pending.id}`), 200);
+  return { owner, organization, workspace, workspaceOwner, workspaceOwnerEpisodeId: episode.id };
 }

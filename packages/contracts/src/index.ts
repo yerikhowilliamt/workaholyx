@@ -6,3 +6,5 @@ export * from './dto/identity.js';
 export * from './models/identity.js';
 export * from './dto/organizations.js';
 export * from './models/organizations.js';
+export * from './dto/workspaces.js';
+export * from './models/workspaces.js';
