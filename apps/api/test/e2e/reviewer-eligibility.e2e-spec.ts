@@ -567,15 +567,17 @@ describe('grant and revoke', () => {
 
   // The caller's authority is decided before the episode's state, so a caller without it never
   // learns from a 409 that the ID is a suspended episode of this workspace.
-  it.each(['organization member', 'workspace member', 'organization owner'] as const)(
-    'answers a caller who is %s as the matrix says, not 409, for a grant to a DEACTIVATED episode',
-    async (state) => {
+  it.each(
+    (['organization member', 'workspace member', 'organization owner'] as const).flatMap((state) =>
+      (['deactivated in workspace', 'deactivated in organization'] as const).map(
+        (level) => [state, level] as const,
+      ),
+    ),
+  )(
+    'answers a caller who is %s as the matrix says, not 409, for a grant to an episode %s',
+    async (state, level) => {
       const { organizationId, workspaceId, owner } = await ownedWorkspace();
-      const subject = await workspaceActorIn(
-        workspaceId,
-        organizationId,
-        'deactivated in workspace',
-      );
+      const subject = await workspaceActorIn(workspaceId, organizationId, level);
       const caller = await workspaceActorIn(workspaceId, organizationId, state);
       const [status, code] = WRITE[state];
       expectError(
