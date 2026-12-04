@@ -1,0 +1,92 @@
+import { z } from 'zod';
+import { cardStatusSchema } from './workspaces.js';
+
+/**
+ * Response models of the board routes. Strict, so a test that parses a response fails on any
+ * field the contract does not list. Timestamps are ISO 8601 UTC with milliseconds.
+ */
+
+const timestampSchema = z.iso.datetime({ precision: 3 });
+
+/** ERD BoardStatus. An ARCHIVED board is read-only (FR-41). */
+export const boardStatusSchema = z.enum(['ACTIVE', 'ARCHIVED']);
+export type BoardStatus = z.output<typeof boardStatusSchema>;
+
+/**
+ * A board. `boardRevision` advances on every change the board summary shows (System Design
+ * §4.8.3); metadata edits are not among them.
+ */
+export const boardSchema = z.strictObject({
+  id: z.uuid(),
+  workspaceId: z.uuid(),
+  name: z.string().min(1),
+  description: z.string().min(1).nullable(),
+  status: boardStatusSchema,
+  archivedAt: timestampSchema.nullable(),
+  boardRevision: z.number().int().nonnegative(),
+});
+export type Board = z.output<typeof boardSchema>;
+
+/** ERD CardPriority. */
+export const cardPrioritySchema = z.enum(['HIGH', 'NORMAL', 'LOW']);
+export type CardPriority = z.output<typeof cardPrioritySchema>;
+
+/**
+ * ERD BoardSortMode: how the caller views a board's columns (FR-39). MANUAL shows the shared
+ * order; AUTOMATIC sorts with comparePersonalSort on the client. Neither changes the shared order.
+ */
+export const boardSortModeSchema = z.enum(['MANUAL', 'AUTOMATIC']);
+export type BoardSortMode = z.output<typeof boardSortModeSchema>;
+
+/** A user a card names: the assignee or the reviewer. */
+export const cardPersonSchema = z.strictObject({ id: z.uuid(), name: z.string().min(1) });
+export type CardPerson = z.output<typeof cardPersonSchema>;
+
+/**
+ * A card of the board summary: stored card columns only. `createdAt` is when the card's CREATED
+ * change was persisted, the creation time the personal sort uses (System Design §6.2).
+ */
+export const boardCardSchema = z.strictObject({
+  id: z.uuid(),
+  title: z.string().min(1),
+  status: cardStatusSchema,
+  priority: cardPrioritySchema,
+  dueAt: timestampSchema.nullable(),
+  columnPosition: z.number().int(),
+  revisionRequested: z.boolean(),
+  version: z.number().int().nonnegative(),
+  createdAt: timestampSchema,
+  assignee: cardPersonSchema,
+  reviewer: cardPersonSchema.nullable(),
+});
+export type BoardCard = z.output<typeof boardCardSchema>;
+
+/** One column of the summary: a status of the workspace's policy, its label and its cards. */
+export const boardColumnSchema = z.strictObject({
+  status: cardStatusSchema,
+  label: z.string().min(1),
+  cards: z.array(boardCardSchema),
+});
+export type BoardColumn = z.output<typeof boardColumnSchema>;
+
+/**
+ * `GET /boards/:boardId`: one consistent view of the board (System Design §4.6), so
+ * `board.boardRevision` matches the cards. The columns follow the workflow order; the review
+ * statuses appear only when the workspace requires review. Cards are in the shared order.
+ */
+export const boardSummarySchema = z.strictObject({
+  board: boardSchema,
+  workspace: z.strictObject({
+    id: z.uuid(),
+    name: z.string().min(1),
+    reviewRequired: z.boolean(),
+    timezone: z.string().min(1),
+  }),
+  sortMode: boardSortModeSchema,
+  columns: z.array(boardColumnSchema),
+});
+export type BoardSummary = z.output<typeof boardSummarySchema>;
+
+/** `PUT /boards/:boardId/preference`: the caller's sort mode on the board. */
+export const boardPreferenceSchema = z.strictObject({ sortMode: boardSortModeSchema });
+export type BoardPreference = z.output<typeof boardPreferenceSchema>;

@@ -238,6 +238,39 @@ export function requireWorkspaceMember(
   return requireWorkspaceRole(db, workspace, userId, 'MEMBER');
 }
 
+/**
+ * Whether the user may change the workspace itself (FR-11, FR-38, FR-41): an effective Workspace
+ * Owner only. Organization ownership grants no such write (AC-36): an active Organization Owner
+ * without a workspace episode gets 403 FORBIDDEN, and one with an episode is judged by that
+ * episode. Otherwise the wrong-actor answers of requireWorkspaceAdministrator. A pending workspace
+ * has no episode yet, so its Organization Owner gets 403 and anyone else 404.
+ */
+export async function requireWorkspaceOwner(
+  db: PolicyDb,
+  workspace: WorkspaceRef,
+  userId: string,
+): Promise<void> {
+  const organizationEpisode = await currentOrganizationEpisode(
+    db,
+    workspace.organizationId,
+    userId,
+  );
+  if (organizationEpisode === null) throw new ApiException('NOT_FOUND');
+  const episode = await currentWorkspaceEpisode(db, workspace.id, userId);
+  if (episode === null) {
+    const organizationOwner =
+      organizationEpisode.status === 'ACTIVE' && organizationEpisode.role === 'OWNER';
+    throw new ApiException(organizationOwner ? 'FORBIDDEN' : 'NOT_FOUND');
+  }
+  if (
+    episode.status !== 'ACTIVE' ||
+    episode.organizationStatus !== 'ACTIVE' ||
+    episode.role !== 'OWNER'
+  ) {
+    throw new ApiException('FORBIDDEN');
+  }
+}
+
 async function requireWorkspaceRole(
   db: PolicyDb,
   workspace: WorkspaceRef,

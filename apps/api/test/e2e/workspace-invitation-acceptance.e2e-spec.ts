@@ -19,6 +19,7 @@ import {
   accept,
   actorIn,
   as,
+  createdWorkspace,
   episodesOf,
   eventsOf,
   expectAcceptance,
@@ -64,11 +65,16 @@ const cancel = (sessionToken: string, workspaceId: string, invitationId: string)
 
 /**
  * An organization with its creator (an active Organization Owner), a workspace in `status` and,
- * for an ACTIVE one, an effective Workspace Owner who is an organization MEMBER.
+ * for an ACTIVE one, an effective Workspace Owner who is an organization MEMBER. A pending
+ * workspace is created through the API; an ACTIVE one is a fixture, because the API has no route
+ * that makes one without the bootstrap.
  */
 async function workspaceSetup(status: 'ACTIVE' | 'PENDING_ACTIVATION' = 'ACTIVE') {
   const { owner, organization } = await ownedOrganization();
-  const workspaceId = await workspaceIn(organization.id, owner.userId, status);
+  const workspaceId =
+    status === 'ACTIVE'
+      ? await workspaceIn(organization.id, owner.userId, status)
+      : (await createdWorkspace(owner.token, organization.id)).id;
   const workspaceOwner =
     status === 'ACTIVE'
       ? await workspaceActorIn(workspaceId, organization.id, 'workspace owner')

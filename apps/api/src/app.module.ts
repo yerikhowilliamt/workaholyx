@@ -12,6 +12,7 @@ import { ZodValidationPipe } from './common/validation/zod-validation.pipe';
 import { IdentityModule } from './modules/identity/identity.module';
 import { OrganizationsModule } from './modules/organizations/organizations.module';
 import { SessionGuard } from './modules/identity/session.guard';
+import { WorkspacesModule } from './modules/workspaces/workspaces.module';
 
 // Global guards and interceptors run in the order they are registered: origin check, per-IP
 // limits (so 401 answers count), session, then per-account limits.
@@ -24,6 +25,7 @@ import { SessionGuard } from './modules/identity/session.guard';
     RateLimitModule,
     IdentityModule,
     OrganizationsModule,
+    WorkspacesModule,
   ],
   providers: [
     { provide: APP_PIPE, useClass: ZodValidationPipe },
