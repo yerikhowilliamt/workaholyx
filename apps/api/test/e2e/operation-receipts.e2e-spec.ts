@@ -265,6 +265,43 @@ describe('a duplicate operation ID', () => {
     ]);
     expect(errorLinesSince(mark)).toEqual([]);
   });
+
+  it('lets the same ID on a card of another board run once when the holder rolls back (V-04)', async () => {
+    const cardA = await card();
+    const cardB = await card();
+    const operationId = uuidv7();
+    // A controlled dependency in place of the barrier, whose release can only let A commit.
+    const aHeld = Promise.withResolvers<undefined>();
+    const aFails = Promise.withResolvers<undefined>();
+    let holderSeen = false;
+    useTransactionHooks({
+      beforeCommit: async (event) => {
+        if (event.label !== TEST_COMMAND_TYPE || holderSeen) return;
+        holderSeen = true;
+        aHeld.resolve(undefined);
+        await aFails.promise;
+        throw new Error('The holder rolls back on purpose.');
+      },
+    });
+
+    const a = send(user.token, cardA, { operationId }).then((response) => response);
+    await aHeld.promise;
+    const aPid = await idleInTransactionPid();
+
+    const b = send(user.token, cardB, { operationId }).then((response) => response);
+    const bPid = await lockWaiterPid();
+    const wait = await waitUntilBlocked(testDb().prisma, bPid);
+    expect(wait.blockingPids).toEqual([aPid]);
+    expect(await statementOf(bPid)).toContain('INSERT INTO operation_receipts');
+    aFails.resolve(undefined);
+
+    expectError(await a, 'INTERNAL_ERROR', 500);
+    expectResult(await b, cardB, 1);
+    expect(await versionOf(cardA)).toBe(0);
+    expect(await receiptsOf(operationId)).toEqual([
+      expect.objectContaining({ card_id: cardB, status: 'APPLIED', outcome_code: 'OK' }),
+    ]);
+  });
 });
 
 describe('a reused operation ID', () => {

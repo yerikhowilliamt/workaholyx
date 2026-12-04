@@ -70,16 +70,18 @@ function isPlainObject(value: object): boolean {
 }
 
 /**
- * JSON with the keys of every object sorted, so key order never changes the text. Throws for a
- * value JSON cannot represent exactly (a Date, Map, class instance, bigint, non-finite number,
- * undefined in an array), so no two different payloads can share one text.
+ * JSON with the keys of every object sorted, so key order never changes the text. A property
+ * whose value is undefined counts as absent, as in JSON. Throws for a value JSON cannot represent
+ * exactly (a Date, Map, class instance, bigint, non-finite number, undefined or a hole in an
+ * array), so no two different payloads can share one text.
  */
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') {
     return JSON.stringify(value);
   }
   if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  // Array.from turns a hole into undefined, which throws below; map would skip it.
+  if (Array.isArray(value)) return `[${Array.from(value, canonicalJson).join(',')}]`;
   if (typeof value === 'object' && isPlainObject(value)) {
     const entries = Object.entries(value)
       .filter(([, item]) => item !== undefined)

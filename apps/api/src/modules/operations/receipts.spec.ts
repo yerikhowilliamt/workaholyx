@@ -106,6 +106,12 @@ describe('payloadHash', () => {
     expect(payloadHash('test.command', { cardId: CARD }, json)).toHaveLength(32);
   });
 
+  it('treats a property whose value is undefined as absent, as JSON does', () => {
+    const hash = (value: Record<string, unknown>) =>
+      payloadHash('test.command', { cardId: CARD }, value);
+    expect(hash({ a: 1, b: undefined }).equals(hash({ a: 1 }))).toBe(true);
+  });
+
   // Each of these would otherwise serialise to the same text as another value ({} or null).
   it.each([
     ['a Date', new Date(0)],
@@ -116,6 +122,8 @@ describe('payloadHash', () => {
     ['NaN', Number.NaN],
     ['Infinity', Number.POSITIVE_INFINITY],
     ['undefined in an array', [undefined]],
+    // eslint-disable-next-line no-sparse-arrays -- the hole is the case under test
+    ['a hole in an array', [1, , 2]],
   ])('throws for %s rather than hash it', (_case, value) => {
     expect(() => payloadHash('test.command', { cardId: CARD }, { value })).toThrow(
       'A payload value has no canonical JSON form',
