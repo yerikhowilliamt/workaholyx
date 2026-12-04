@@ -38,6 +38,8 @@ const MESSAGES = {
   OPERATION_ID_REUSED: 'Operation ID already used for another request',
   OPERATION_NOT_APPLIED: 'Operation not applied; send it again with a new operation ID',
   ASSIGNMENT_INVALID: 'Assignment not allowed for this card',
+  CARD_TRANSITION_NOT_ALLOWED: "Not allowed from the card's current status",
+  STALE_REFRESH: 'The card changed since it was read; refresh it',
 } as const satisfies Record<ErrorCode, string>;
 
 /**

@@ -41,3 +41,30 @@ export const createCardRequestSchema = z.strictObject({
   priority: cardPrioritySchema.optional(),
 });
 export type CreateCardRequest = z.output<typeof createCardRequestSchema>;
+
+/** The card version the command is based on, from the detail or the summary it was read from. */
+const expectedVersionSchema = z.number().int().nonnegative();
+
+/**
+ * `POST /cards/:cardId/start`, `/begin-review` and `/approve` (FR-16). Every card command after
+ * creation names the version it was based on (System Design §4.8.2).
+ */
+export const cardTransitionRequestSchema = z.strictObject({
+  operationId: operationIdSchema,
+  expectedVersion: expectedVersionSchema,
+});
+export type CardTransitionRequest = z.output<typeof cardTransitionRequestSchema>;
+
+/** `POST /cards/:cardId/submit` and `/complete`: a nonblank work summary (FR-18). */
+export const cardSubmissionRequestSchema = z.strictObject({
+  ...cardTransitionRequestSchema.shape,
+  workSummary: limitedText(TEXT_LIMITS.workSummary).min(1),
+});
+export type CardSubmissionRequest = z.output<typeof cardSubmissionRequestSchema>;
+
+/** `POST /cards/:cardId/request-revision`: a nonblank revision reason (FR-19). */
+export const cardRevisionRequestSchema = z.strictObject({
+  ...cardTransitionRequestSchema.shape,
+  reason: limitedText(TEXT_LIMITS.revisionReason).min(1),
+});
+export type CardRevisionRequest = z.output<typeof cardRevisionRequestSchema>;

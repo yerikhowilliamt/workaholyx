@@ -2,6 +2,9 @@
 import {
   cardCommandResultSchema,
   cardDetailSchema,
+  cardRevisionRequestSchema,
+  cardSubmissionRequestSchema,
+  cardTransitionRequestSchema,
   createCardRequestSchema,
   TEXT_LIMITS,
 } from '../index.js';
@@ -130,6 +133,57 @@ const detail = {
   heldRoles: [],
   boardStatus: 'ACTIVE',
 };
+
+describe('transition request bodies (FR-16 to FR-19, System Design §4.8.2)', () => {
+  const base = { operationId: OPERATION, expectedVersion: 3 };
+  const TEXTS = [
+    ['submission', cardSubmissionRequestSchema, 'workSummary', TEXT_LIMITS.workSummary],
+    ['revision', cardRevisionRequestSchema, 'reason', TEXT_LIMITS.revisionReason],
+  ] as const;
+
+  it('accepts the operation ID and the expected version, and nothing else', () => {
+    expect(cardTransitionRequestSchema.parse(base)).toEqual(base);
+    expect(cardTransitionRequestSchema.parse({ ...base, expectedVersion: 0 })).toEqual({
+      ...base,
+      expectedVersion: 0,
+    });
+    expect(cardTransitionRequestSchema.safeParse({ ...base, workSummary: 'x' }).success).toBe(
+      false,
+    );
+  });
+
+  it.each([undefined, -1, 1.5, '3', null, Number.MAX_SAFE_INTEGER + 1])(
+    'refuses the expected version %p',
+    (expectedVersion) => {
+      expect(cardTransitionRequestSchema.safeParse({ ...base, expectedVersion }).success).toBe(
+        false,
+      );
+    },
+  );
+
+  it('refuses a body without an operation ID', () => {
+    expect(cardTransitionRequestSchema.safeParse({ expectedVersion: 3 }).success).toBe(false);
+  });
+
+  it.each(TEXTS)('the %s body trims its text and refuses an unknown field', (_, schema, key) => {
+    expect(schema.parse({ ...base, [key]: '  Done  ' })).toEqual({ ...base, [key]: 'Done' });
+    expect(schema.safeParse({ ...base, [key]: 'Done', status: 'DONE' }).success).toBe(false);
+  });
+
+  it.each(TEXTS)(
+    'the %s body refuses a missing, empty or whitespace text (AC-09)',
+    (_, schema, key) => {
+      for (const text of [undefined, '', ' ', ' \n\t ', null]) {
+        expect(schema.safeParse({ ...base, [key]: text }).success).toBe(false);
+      }
+    },
+  );
+
+  it.each(TEXTS)('the %s body counts its limit in code points', (_, schema, key, limit) => {
+    expect(schema.safeParse({ ...base, [key]: GRINNING_FACE.repeat(limit) }).success).toBe(true);
+    expect(schema.safeParse({ ...base, [key]: 'x'.repeat(limit + 1) }).success).toBe(false);
+  });
+});
 
 describe('card response models', () => {
   it('the command result accepts only its listed fields', () => {

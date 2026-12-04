@@ -1,5 +1,6 @@
 import { Logger } from '@nestjs/common';
 import { Prisma, type PrismaClient } from '../../generated/prisma/client';
+import { exceptionDetails, LogEvent } from '../logging/logger.module';
 import { LockOrderTracker, type LockLevel, type LockMode } from './lock-order';
 
 // The transaction helper (ADR-0002, System Design §4.8.3). Every business transaction runs at
@@ -15,8 +16,10 @@ import { LockOrderTracker, type LockLevel, type LockMode } from './lock-order';
 //     return result;
 //   }, { label: 'card.move' });
 //
-// A deadlock means some path broke the lock order, so it is logged as an error; the whole
-// transaction is then retried once, which rechecks every business condition (ADR-0002).
+// A deadlock means some path broke the lock order, so it is logged as an error, event
+// `transaction.deadlock`; the whole transaction is then retried once, which rechecks every
+// business condition (ADR-0002). A failing after-commit callback is logged as
+// `transaction.after_commit_failed`.
 
 /** Attempts per call: the first one plus one retry after a deadlock (ADR-0002). */
 export const MAX_TRANSACTION_ATTEMPTS = 2;
@@ -162,9 +165,16 @@ async function runAfterCommit(callbacks: AfterCommitCallback[], label: string): 
     try {
       await callback();
     } catch (error: unknown) {
-      // The transaction is committed; a failing callback must not report it as failed.
-      const reason = error instanceof Error ? error.name : 'unknown error';
-      logger.error(`After-commit callback of transaction "${label}" failed: ${reason}`);
+      // The transaction is committed; a failing callback must not report it as failed. The
+      // error's class only: its text may hold anything.
+      const errorType = String(exceptionDetails(error).type);
+      logger.error(
+        new LogEvent(
+          'transaction.after_commit_failed',
+          { label, errorType },
+          'After-commit callback failed',
+        ),
+      );
     }
   }
 }
@@ -205,8 +215,17 @@ export async function runInTransaction<T>(
       // A deadlock means a path broke the lock order: log it as a bug (ADR-0002). Only the
       // label and SQLSTATE are logged; the PostgreSQL detail can name rows and statements.
       logger.error(
-        `Deadlock (SQLSTATE ${DEADLOCK_DETECTED}) in transaction "${label}", attempt ` +
-          `${String(attempt)} of ${String(MAX_TRANSACTION_ATTEMPTS)}; a lock order bug; ${next}.`,
+        new LogEvent(
+          'transaction.deadlock',
+          {
+            label,
+            sqlstate: DEADLOCK_DETECTED,
+            attempt,
+            maxAttempts: MAX_TRANSACTION_ATTEMPTS,
+            next,
+          },
+          'Deadlock in a transaction: a lock order bug',
+        ),
       );
       if (attempt >= MAX_TRANSACTION_ATTEMPTS) throw error;
       continue;

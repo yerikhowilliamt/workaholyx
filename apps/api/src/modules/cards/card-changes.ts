@@ -10,6 +10,7 @@
 //
 // Every change gets its VERIFY_CHANGE_ANCHOR job in the same transaction. Its handler belongs to
 // the dispute module; until it exists the jobs stay PENDING.
+import type { CardStatus } from '@workaholyx/contracts';
 import { uuidv7 } from '../../common/ids/uuidv7';
 import type { Prisma } from '../../generated/prisma/client';
 import { enqueueJob } from '../jobs/job-queue';
@@ -51,13 +52,64 @@ export async function recordCreatedChange(
       FROM (VALUES ('ASSIGNEE', ${change.assigneeUserId}::uuid),
                    ('REVIEWER', ${change.reviewerUserId}::uuid)) AS assigned (role, user_id)
      WHERE user_id IS NOT NULL`;
+  await enqueueAnchorJob(tx, changeId, change.cardId);
+  return changeId;
+}
+
+/** A workflow transition (FR-16): its statuses and the text it requires, if any. */
+export interface TransitionChange {
+  readonly cardId: string;
+  readonly actorUserId: string;
+  readonly changeType:
+    'STARTED' | 'SUBMITTED' | 'COMPLETED' | 'REVIEW_STARTED' | 'REVISION_REQUESTED' | 'APPROVED';
+  readonly fromStatus: CardStatus;
+  readonly toStatus: CardStatus;
+  /** Required by SUBMITTED and COMPLETED (FR-18), else null. */
+  readonly workSummary: string | null;
+  /** Required by REVISION_REQUESTED (FR-19), else null. */
+  readonly reason: string | null;
+  /** The card version the change applies to; the change results in the next one. */
+  readonly baseVersion: number;
+  /** The write time, read after the last lock; replaced by the anchor. */
+  readonly at: Prisma.Sql;
+}
+
+/**
+ * Records a transition as the card's next change, with its text in the same row (FR-18, FR-19:
+ * the text and the transition are recorded together), and enqueues its anchor job. The caller
+ * holds the card row FOR UPDATE, which makes the next sequence its own. Returns the change ID.
+ */
+export async function recordTransitionChange(
+  tx: Prisma.TransactionClient,
+  change: TransitionChange,
+): Promise<string> {
+  const changeId = uuidv7();
+  await tx.$executeRaw`
+    INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, from_status,
+                              to_status, work_summary, reason, base_card_version,
+                              resulting_card_version, persisted_at, dispute_closes_at, finality,
+                              created_at)
+    SELECT ${changeId}::uuid, ${change.cardId}::uuid, MAX(sequence) + 1,
+           ${change.changeType}::card_change_type, ${change.actorUserId}::uuid,
+           ${change.fromStatus}::card_status, ${change.toStatus}::card_status,
+           ${change.workSummary}, ${change.reason}, ${change.baseVersion},
+           ${change.baseVersion + 1}, ${change.at}, ${change.at}, 'OPEN', ${change.at}
+      FROM card_changes WHERE card_id = ${change.cardId}::uuid`;
+  await enqueueAnchorJob(tx, changeId, change.cardId);
+  return changeId;
+}
+
+async function enqueueAnchorJob(
+  tx: Prisma.TransactionClient,
+  changeId: string,
+  cardId: string,
+): Promise<void> {
   await enqueueJob(tx, {
     type: 'VERIFY_CHANGE_ANCHOR',
-    payload: { changeId, cardId: change.cardId },
+    payload: { changeId, cardId },
     idempotencyKey: `VERIFY_CHANGE_ANCHOR:${changeId}`,
     maxAttempts: VERIFY_CHANGE_ANCHOR_MAX_ATTEMPTS,
   });
-  return changeId;
 }
 
 /**
@@ -65,7 +117,10 @@ export async function recordCreatedChange(
  * 168 hours + grace`, with one `t = clock_timestamp()`. Call it as the transaction's last
  * statement, after executeOnce: it joins the receipt of `operationId` and updates nothing until
  * that receipt holds its outcome, so it cannot run before the receipt is completed; it then
- * throws, as it does when any change is missing.
+ * throws, as it does when any change is missing. In the same statement the card takes `t` as the
+ * instant of its first start, kept once set (a completion or an approval always follows a start),
+ * and of its completion (FR-38: the effective completion is the approval's or the completion's own
+ * time), replacing the provisional completion time.
  */
 export async function anchorChanges(
   tx: Prisma.TransactionClient,
@@ -74,15 +129,27 @@ export async function anchorChanges(
   graceSeconds: number,
 ): Promise<void> {
   if (changeIds.length === 0) return;
-  const anchored = await tx.$executeRaw`
-    UPDATE card_changes c
-       SET persisted_at = t.at,
-           dispute_closes_at = t.at + make_interval(hours => ${DISPUTE_WINDOW_HOURS}::integer,
-                                                    secs => ${graceSeconds}::integer)
-      FROM (SELECT clock_timestamp() AS at) t, operation_receipts r
-     WHERE c.id = ANY(${changeIds}::uuid[])
-       AND r.id = ${operationId}::uuid AND r.outcome_code IS NOT NULL`;
-  if (anchored !== changeIds.length) {
+  const [row] = await tx.$queryRaw<{ anchored: number }[]>`
+    WITH anchored AS (
+      UPDATE card_changes c
+         SET persisted_at = t.at,
+             dispute_closes_at = t.at + make_interval(hours => ${DISPUTE_WINDOW_HOURS}::integer,
+                                                      secs => ${graceSeconds}::integer)
+        FROM (SELECT clock_timestamp() AS at) t, operation_receipts r
+       WHERE c.id = ANY(${changeIds}::uuid[])
+         AND r.id = ${operationId}::uuid AND r.outcome_code IS NOT NULL
+      RETURNING c.card_id, c.change_type, c.persisted_at
+    ), stamped AS (
+      UPDATE cards k
+         SET first_started_at = COALESCE(k.first_started_at, a.persisted_at),
+             effective_completed_at = CASE WHEN a.change_type IN ('COMPLETED', 'APPROVED')
+                                           THEN a.persisted_at
+                                           ELSE k.effective_completed_at END
+        FROM anchored a
+       WHERE k.id = a.card_id AND a.change_type IN ('STARTED', 'COMPLETED', 'APPROVED')
+    )
+    SELECT count(*)::integer AS anchored FROM anchored`;
+  if (row?.anchored !== changeIds.length) {
     throw new Error('The changes were not anchored after the completed receipt.');
   }
 }

@@ -1,0 +1,149 @@
+// Card commands that meet on one board, on real PostgreSQL (System Design §4.8.3, §9.2 V-01 and
+// V-04). The first command is held before COMMIT by the barrier; the second is shown waiting in
+// pg_stat_activity and pg_locks, never inferred from timing; then the committed state is read.
+import { cardCommandResultSchema, successEnvelopeSchema } from '@workaholyx/contracts';
+import type { Response } from 'supertest';
+import { uuidv7 } from '../../src/common/ids/uuidv7';
+import { waitUntilBlocked } from '../support/barrier';
+import { insertBoard } from '../support/fixtures';
+import {
+  as,
+  fixtureClient,
+  lockWaiterPid,
+  logged,
+  logMark,
+  ownedWorkspace,
+  setupGovernanceApp,
+  testDb,
+  uniqueBoardName,
+  useBarrier,
+  type WorkspaceActor,
+  workspaceActorIn,
+} from '../support/governance-app';
+
+jest.setTimeout(30_000);
+
+setupGovernanceApp();
+
+const resultEnvelope = successEnvelopeSchema(cardCommandResultSchema);
+
+interface Setup {
+  readonly boardId: string;
+  readonly owner: WorkspaceActor;
+  readonly assignee: WorkspaceActor;
+}
+
+/** A board of a workspace where review is off, so a card needs an assignee only. */
+async function setup(): Promise<Setup> {
+  const { organizationId, workspaceId, owner } = await ownedWorkspace();
+  await fixtureClient().query('UPDATE workspaces SET review_required = false WHERE id = $1', [
+    workspaceId,
+  ]);
+  const assignee = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
+  const boardId = await insertBoard(fixtureClient(), {
+    workspaceId,
+    createdByUserId: owner.userId,
+    name: uniqueBoardName(),
+  });
+  return { boardId, owner, assignee };
+}
+
+function expectResult(response: Response): { cardId: string; version: number } {
+  expect(response.status).toBe(200);
+  return resultEnvelope.parse(response.body).data;
+}
+
+async function newCard(s: Setup): Promise<string> {
+  const response = await as(s.owner.token)
+    .post(`/boards/${s.boardId}/cards`)
+    .send({ operationId: uuidv7(), title: 'Card', assigneeUserId: s.assignee.userId });
+  return expectResult(response).cardId;
+}
+
+const start = (s: Setup, cardId: string, operationId = uuidv7()) =>
+  as(s.assignee.token)
+    .post(`/cards/${cardId}/start`)
+    .send({ operationId, expectedVersion: 0 })
+    .then((response) => response);
+
+/** The statement a backend runs, to name the row it waits for. */
+async function queryOf(pid: number): Promise<string> {
+  const [row] = await testDb().prisma.$queryRaw<{ query: string }[]>`
+    SELECT query FROM pg_stat_activity WHERE pid = ${pid}`;
+  return row?.query ?? '';
+}
+
+describe('V-04: a duplicate of a real command meets the first one before its COMMIT', () => {
+  it('waits on the lock chain, then answers the stored outcome: one change, one job, one receipt', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const barrier = useBarrier();
+    const held = barrier.checkpoint('start before COMMIT', 'beforeCommit', {
+      label: 'card.start',
+    });
+    const operationId = uuidv7();
+    const first = start(s, cardId, operationId);
+    await held.reached;
+    const second = start(s, cardId, operationId);
+    const waiter = await lockWaiterPid();
+    const wait = await waitUntilBlocked(testDb().prisma, waiter);
+    expect(wait.waitEventType).toBe('Lock');
+    // It waits for the board row the first one holds FOR UPDATE, before reaching the receipt.
+    expect(await queryOf(waiter)).toMatch(/FROM "boards"[\s\S]*FOR UPDATE/);
+    held.release();
+
+    const answers = [expectResult(await first), expectResult(await second)];
+    expect(answers).toEqual([
+      { cardId, version: 1 },
+      { cardId, version: 1 },
+    ]);
+    const [counts] = await testDb().prisma.$queryRaw<
+      { changes: number; jobs: number; receipts: number; version: number }[]
+    >`
+      SELECT (SELECT count(*)::integer FROM card_changes
+               WHERE card_id = ${cardId}::uuid AND change_type = 'STARTED') AS changes,
+             (SELECT count(*)::integer FROM jobs j JOIN card_changes ch
+                  ON ch.id::text = j.payload ->> 'changeId'
+               WHERE ch.card_id = ${cardId}::uuid AND ch.change_type = 'STARTED') AS jobs,
+             (SELECT count(*)::integer FROM operation_receipts
+               WHERE id = ${operationId}::uuid AND status = 'APPLIED') AS receipts,
+             (SELECT version::integer FROM cards WHERE id = ${cardId}::uuid) AS version`;
+    expect(counts).toEqual({ changes: 1, jobs: 1, receipts: 1, version: 1 });
+  });
+});
+
+describe('V-01: card commands on two cards of one board', () => {
+  it('serialize on the board row and both commit, with no deadlock', async () => {
+    const s = await setup();
+    const a = await newCard(s);
+    const b = await newCard(s);
+    const mark = logMark();
+    const barrier = useBarrier();
+    const held = barrier.checkpoint('first start before COMMIT', 'beforeCommit', {
+      label: 'card.start',
+    });
+    const first = start(s, a);
+    await held.reached;
+    const second = start(s, b);
+    const waiter = await lockWaiterPid();
+    const wait = await waitUntilBlocked(testDb().prisma, waiter);
+    expect(wait.waitEventType).toBe('Lock');
+    expect(await queryOf(waiter)).toMatch(/FROM "boards"[\s\S]*FOR UPDATE/);
+    held.release();
+
+    expect(expectResult(await first)).toEqual({ cardId: a, version: 1 });
+    expect(expectResult(await second)).toEqual({ cardId: b, version: 1 });
+    expect(logged('transaction.deadlock', mark)).toEqual([]);
+    const rows = await testDb().prisma.$queryRaw<{ id: string; position: number }[]>`
+      SELECT id, column_position AS position FROM cards
+       WHERE board_id = ${s.boardId}::uuid AND status = 'IN_PROGRESS' ORDER BY column_position`;
+    // Committed in the order the board row let them through.
+    expect(rows).toEqual([
+      { id: a, position: 0 },
+      { id: b, position: 1 },
+    ]);
+    const [board] = await testDb().prisma.$queryRaw<{ revision: number }[]>`
+      SELECT board_revision::integer AS revision FROM boards WHERE id = ${s.boardId}::uuid`;
+    expect(board?.revision).toBe(4);
+  });
+});

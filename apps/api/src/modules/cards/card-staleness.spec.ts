@@ -1,0 +1,101 @@
+// The write sets of System Design §4.8.2 and the stale rule of steps 2 and 3, without a database.
+import { COMMAND_WRITE_SETS, isStale, type LaterChange, writeSetOf } from './card-staleness';
+
+const change = (changeType: string, fields: string[] = [], roles: string[] = []): LaterChange => ({
+  changeType,
+  fields,
+  roles,
+});
+
+const EVERY = [
+  'STATUS',
+  'TITLE',
+  'DESCRIPTION',
+  'DUE_AT',
+  'PRIORITY',
+  'ASSIGNEE',
+  'REVIEWER',
+  'ATTACHMENT',
+];
+
+describe('writeSetOf: the elements a recorded change wrote', () => {
+  // Every value of the card_change_type enum (ERD §2.3).
+  it.each([
+    ['STARTED', ['STATUS']],
+    ['SUBMITTED', ['STATUS']],
+    ['COMPLETED', ['STATUS']],
+    ['REVIEW_STARTED', ['STATUS']],
+    ['REVISION_REQUESTED', ['STATUS']],
+    ['APPROVED', ['STATUS']],
+    ['CANCELLED', ['STATUS']],
+    ['DELETION_REQUESTED', ['STATUS']],
+    ['ATTACHMENT_ADDED', ['ATTACHMENT']],
+    ['ATTACHMENT_REMOVED', ['ATTACHMENT']],
+    ['COMMENT_EDITED', []],
+    ['COMMENT_DELETED', []],
+    ['RESOLUTION_APPLIED', EVERY],
+    ['CREATED', EVERY],
+  ])('%s writes %p', (changeType, elements) => {
+    expect(writeSetOf(change(changeType))).toEqual(elements);
+  });
+
+  it('a metadata edit writes the fields of its rows only', () => {
+    expect(writeSetOf(change('METADATA_EDITED', ['PRIORITY']))).toEqual(['PRIORITY']);
+    expect(writeSetOf(change('METADATA_EDITED', ['DUE_AT', 'TITLE']))).toEqual(['TITLE', 'DUE_AT']);
+  });
+
+  it('a replacement writes the roles of its rows only', () => {
+    expect(writeSetOf(change('ASSIGNMENT_REPLACED', [], ['REVIEWER']))).toEqual(['REVIEWER']);
+    expect(writeSetOf(change('ASSIGNMENT_REPLACED', [], ['ASSIGNEE']))).toEqual(['ASSIGNEE']);
+  });
+
+  it('a type it does not know counts as writing every element', () => {
+    expect(writeSetOf(change('SOMETHING_NEW'))).toEqual(EVERY);
+  });
+});
+
+describe('COMMAND_WRITE_SETS', () => {
+  it('every transition writes the status; a submission and a completion also lock the metadata', () => {
+    expect(COMMAND_WRITE_SETS).toEqual({
+      'card.start': ['STATUS'],
+      'card.submit': ['STATUS', 'TITLE', 'DESCRIPTION', 'DUE_AT', 'PRIORITY'],
+      'card.complete': ['STATUS', 'TITLE', 'DESCRIPTION', 'DUE_AT', 'PRIORITY'],
+      'card.begin-review': ['STATUS'],
+      'card.request-revision': ['STATUS'],
+      'card.approve': ['STATUS'],
+    });
+  });
+});
+
+describe('isStale (steps 2 and 3)', () => {
+  const status = COMMAND_WRITE_SETS['card.start'];
+  const submit = COMMAND_WRITE_SETS['card.submit'];
+
+  it('step 2: at the current version the command runs', () => {
+    expect(isStale(4, 4, [], status)).toBe(false);
+  });
+
+  it('an expected version above the card version must refresh', () => {
+    expect(isStale(5, 4, [], status)).toBe(true);
+  });
+
+  it('step 3: behind, with every later change disjoint, the command runs', () => {
+    const later = [
+      change('METADATA_EDITED', ['PRIORITY']),
+      change('ATTACHMENT_ADDED'),
+      change('ASSIGNMENT_REPLACED', [], ['REVIEWER']),
+    ];
+    expect(isStale(1, 4, later, status)).toBe(false);
+  });
+
+  it('behind, with one later change on the same element, the command must refresh', () => {
+    expect(isStale(1, 3, [change('METADATA_EDITED', ['TITLE']), change('STARTED')], status)).toBe(
+      true,
+    );
+  });
+
+  it('a submission after a title edit overlaps; after an attachment it does not (System Design §4.8.2)', () => {
+    expect(isStale(2, 3, [change('METADATA_EDITED', ['TITLE'])], submit)).toBe(true);
+    expect(isStale(2, 3, [change('ATTACHMENT_ADDED')], submit)).toBe(false);
+  });
+});

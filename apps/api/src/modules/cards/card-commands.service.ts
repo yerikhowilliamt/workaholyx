@@ -40,12 +40,19 @@ import { findBoardScope, requireValidAssignments } from './card-policy';
 // One `card.command` line per command, after COMMIT: IDs, the stored status and the code only,
 // never a title, a description, a summary or a reason.
 
-type CardCommand = 'card.create';
+export type CardCommand =
+  | 'card.create'
+  | 'card.start'
+  | 'card.submit'
+  | 'card.complete'
+  | 'card.begin-review'
+  | 'card.request-revision'
+  | 'card.approve';
 
 /** The IDs a log line carries; creation learns its card ID from the applied outcome. */
-interface CommandTarget {
+export interface CommandTarget {
   readonly operationId: string;
-  readonly boardId: string;
+  readonly boardId?: string;
   readonly cardId?: string;
 }
 
@@ -53,7 +60,7 @@ interface CommandTarget {
  * Runs `checks`; a refusal it throws becomes the stored REJECTED outcome, with the path of the
  * field it names. Only checks run here, never a write: a refusal must leave nothing behind.
  */
-async function refusalOf(checks: () => Promise<void>): Promise<Outcome | null> {
+export async function refusalOf(checks: () => Promise<void>): Promise<Outcome | null> {
   try {
     await checks();
     return null;
@@ -164,9 +171,9 @@ export class CardCommandsService {
 
   /**
    * Checks the operation ID's horizon, runs the command's transaction, logs its outcome and
-   * answers it after COMMIT, so a stored refusal stays stored.
+   * answers it after COMMIT, so a stored refusal stays stored. Every card command runs here.
    */
-  private async run(
+  async run(
     command: CardCommand,
     userId: string,
     target: CommandTarget,

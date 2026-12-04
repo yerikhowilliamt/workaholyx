@@ -32,6 +32,29 @@ export interface CardPath {
   readonly checks: readonly string[];
 }
 
+/** The lock chain of a card write (System Design §4.8.3 "Workflow, metadata, assignment, cancel"). */
+const CARD_WRITE_LOCKS = [
+  { level: 'organization', table: 'organizations', mode: 'SHARE' },
+  { level: 'workspace', table: 'workspaces', mode: 'SHARE' },
+  // FOR UPDATE: the positions of both columns and the revision.
+  { level: 'board', table: 'boards', mode: 'UPDATE' },
+  { level: 'card', table: 'cards', mode: 'UPDATE' },
+] as const satisfies readonly PathLock[];
+
+/** A workflow transition (FR-16): the hold of an invalid assignment is not checked yet. */
+const TRANSITION: CardPath = {
+  locks: CARD_WRITE_LOCKS,
+  advancesBoardRevision: true,
+  invalidates: ['board', 'card'],
+  checks: [
+    'FORBIDDEN',
+    'WORKSPACE_NOT_ACTIVE',
+    'BOARD_ARCHIVED',
+    'STALE_REFRESH',
+    'CARD_TRANSITION_NOT_ALLOWED',
+  ],
+};
+
 export const CARD_PATHS = {
   'card.create': {
     locks: [
@@ -45,4 +68,10 @@ export const CARD_PATHS = {
     invalidates: ['board'],
     checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'ASSIGNMENT_INVALID'],
   },
+  'card.start': TRANSITION,
+  'card.submit': TRANSITION,
+  'card.complete': TRANSITION,
+  'card.begin-review': TRANSITION,
+  'card.request-revision': TRANSITION,
+  'card.approve': TRANSITION,
 } as const satisfies Record<string, CardPath>;

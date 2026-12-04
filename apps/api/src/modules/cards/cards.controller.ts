@@ -2,6 +2,12 @@ import { Body, Controller, Get, HttpCode, Param, Post } from '@nestjs/common';
 import {
   type CardCommandResult,
   type CardDetail,
+  type CardRevisionRequest,
+  cardRevisionRequestSchema,
+  type CardSubmissionRequest,
+  cardSubmissionRequestSchema,
+  type CardTransitionRequest,
+  cardTransitionRequestSchema,
   type CreateCardRequest,
   createCardRequestSchema,
   idParamSchema,
@@ -11,6 +17,7 @@ import { CurrentUser } from '../identity/session.guard';
 import type { FoundSession } from '../identity/sessions';
 import { CardCommandsService } from './card-commands.service';
 import { CardReadsService } from './card-reads.service';
+import { CardWorkflowService } from './card-workflow.service';
 
 /**
  * Every card command shares one limit per account: a board session moves many cards, so it is
@@ -32,6 +39,7 @@ export class CardsController {
   constructor(
     private readonly commands: CardCommandsService,
     private readonly reads: CardReadsService,
+    private readonly workflow: CardWorkflowService,
   ) {}
 
   @Post('boards/:boardId/cards')
@@ -43,6 +51,72 @@ export class CardsController {
     @Body({ schema: createCardRequestSchema }) input: CreateCardRequest,
   ): Promise<CardCommandResult> {
     return this.commands.create(session.userId, boardId, input);
+  }
+
+  @Post('cards/:cardId/start')
+  @HttpCode(200)
+  @RateLimit(CARD_WRITE_LIMIT)
+  start(
+    @CurrentUser() session: FoundSession,
+    @Param('cardId', { schema: idParamSchema }) cardId: string,
+    @Body({ schema: cardTransitionRequestSchema }) input: CardTransitionRequest,
+  ): Promise<CardCommandResult> {
+    return this.workflow.transition('card.start', session.userId, cardId, input);
+  }
+
+  @Post('cards/:cardId/submit')
+  @HttpCode(200)
+  @RateLimit(CARD_WRITE_LIMIT)
+  submit(
+    @CurrentUser() session: FoundSession,
+    @Param('cardId', { schema: idParamSchema }) cardId: string,
+    @Body({ schema: cardSubmissionRequestSchema }) input: CardSubmissionRequest,
+  ): Promise<CardCommandResult> {
+    return this.workflow.transition('card.submit', session.userId, cardId, input);
+  }
+
+  @Post('cards/:cardId/complete')
+  @HttpCode(200)
+  @RateLimit(CARD_WRITE_LIMIT)
+  complete(
+    @CurrentUser() session: FoundSession,
+    @Param('cardId', { schema: idParamSchema }) cardId: string,
+    @Body({ schema: cardSubmissionRequestSchema }) input: CardSubmissionRequest,
+  ): Promise<CardCommandResult> {
+    return this.workflow.transition('card.complete', session.userId, cardId, input);
+  }
+
+  @Post('cards/:cardId/begin-review')
+  @HttpCode(200)
+  @RateLimit(CARD_WRITE_LIMIT)
+  beginReview(
+    @CurrentUser() session: FoundSession,
+    @Param('cardId', { schema: idParamSchema }) cardId: string,
+    @Body({ schema: cardTransitionRequestSchema }) input: CardTransitionRequest,
+  ): Promise<CardCommandResult> {
+    return this.workflow.transition('card.begin-review', session.userId, cardId, input);
+  }
+
+  @Post('cards/:cardId/request-revision')
+  @HttpCode(200)
+  @RateLimit(CARD_WRITE_LIMIT)
+  requestRevision(
+    @CurrentUser() session: FoundSession,
+    @Param('cardId', { schema: idParamSchema }) cardId: string,
+    @Body({ schema: cardRevisionRequestSchema }) input: CardRevisionRequest,
+  ): Promise<CardCommandResult> {
+    return this.workflow.transition('card.request-revision', session.userId, cardId, input);
+  }
+
+  @Post('cards/:cardId/approve')
+  @HttpCode(200)
+  @RateLimit(CARD_WRITE_LIMIT)
+  approve(
+    @CurrentUser() session: FoundSession,
+    @Param('cardId', { schema: idParamSchema }) cardId: string,
+    @Body({ schema: cardTransitionRequestSchema }) input: CardTransitionRequest,
+  ): Promise<CardCommandResult> {
+    return this.workflow.transition('card.approve', session.userId, cardId, input);
   }
 
   @Get('cards/:cardId')
