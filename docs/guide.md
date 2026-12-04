@@ -80,7 +80,7 @@ apps/api/                 NestJS 12: one codebase, two entrypoints
   src/app.module.ts       root module of the API
   src/worker.module.ts    root module of the worker
   src/common/             what every module uses (see below)
-  src/modules/            business modules: identity, jobs, organizations
+  src/modules/            business modules: identity, jobs, organizations, workspaces, operations
   src/generated/          Prisma client, generated, ignored by git
   prisma/                 schema.prisma and migrations
   test/                   integration and e2e tests, and test support code
@@ -116,6 +116,7 @@ Business modules go in `apps/api/src/modules/<module>/` (service, controller, ga
 | `identity` | Passwords (`passwords.ts`), sessions (`sessions.ts`), emailed and Google-link tokens (`auth-tokens.ts`), the global `SessionGuard` and `@CurrentUser()`, Google ID token verification (`google-id-token.ts`), `AccountsService`, `GoogleService` and the one `AccountsController` (section 8) |
 | `jobs` | The durable job queue (`enqueueJob`), the worker's `JobRunner` and the `SEND_EMAIL` handler (section 10) |
 | `organizations` | Organizations, invitations and memberships at organization and workspace scope: the access policy (`access.ts`), `OrganizationsService`, `InvitationsService` and `MembershipsService`, and six controllers: `OrganizationsController`, `InvitationsController`, `WorkspaceInvitationsController`, `InvitationAcceptanceController`, `MembershipsController` and `WorkspaceMembershipsController` (section 8). A workspace is created in `workspaces`; here are its members and invitations |
+| `operations` | Operation receipts (`receipts.ts`: `assertWithinHorizon`, `payloadHash`, `executeOnce`, `answerOutcome`, `reconcileReceipt`) and the one route `OperationsController` (`POST /operations/:operationId/reconcile`), wired by `OperationsModule` (section 8; how a command uses `executeOnce` is in section 12) |
 | `workspaces` | Workspaces and boards: `WorkspacesService` (create, list, read, settings, status labels, reviewer eligibility), `BoardsService` (create, list, metadata, the sort preference), `BoardSummaryService` (the board snapshot, `board-summary.service.ts`) and the controllers `OrganizationWorkspacesController`, `WorkspacesController`, `WorkspaceBoardsController` and `BoardsController` (section 8). `WORKSPACE_WRITE_LIMIT` is the shared rate limit of every write except the creation of a workspace, which has its own counter, `workspaces.create` (section 8) |
 
 ### `packages/contracts`
@@ -125,6 +126,8 @@ Zod schemas and their inferred types: the envelope, the cursor pagination meta, 
 The organization request schemas are in `src/dto/organizations.ts` (`idParamSchema`, a path UUID lower-cased, so a malformed ID is a 400 and not a 404; `pageQuerySchema`, `limit` 1 to 100, default 50, and an opaque `cursor`; `createOrganizationRequestSchema`, `updateOrganizationRequestSchema`, `createInvitationRequestSchema`, `acceptInvitationRequestSchema`) and the models in `src/models/organizations.ts`.
 
 The workspace and board schemas are in `src/dto/workspaces.ts` (`timezoneSchema`, an IANA name returned in its canonical form; `createWorkspaceRequestSchema`, `updateWorkspaceRequestSchema`, `updateStatusLabelsRequestSchema`), `src/dto/boards.ts` (`createBoardRequestSchema`, `updateBoardRequestSchema`, `updateBoardPreferenceRequestSchema`), `src/models/workspaces.ts` (`workspaceSchema`, `workspaceDetailSchema` with the six labels, `statusLabelsSchema`) and `src/models/boards.ts` (`boardSchema`, `boardSummarySchema` with its columns and cards, `boardPreferenceSchema`). `src/sort.ts` holds `comparePersonalSort`, the personal sort order the client applies to the shared order the server returns (section 8).
+
+The operation schemas are `operationIdSchema` in `src/dto/operations.ts` (a UUIDv7 in lowercase canonical form, deliberately not lower-cased, so the stored receipt's ID is exactly what the client sends again) and the strict receipt model in `src/models/operations.ts` (`operationReceiptSchema`, `operationStatusSchema`).
 
 The identity request schemas are in `src/dto/identity.ts` (`registerRequestSchema`, `loginRequestSchema`, `googleCredentialRequestSchema`, `emailVerificationConfirmRequestSchema`, `passwordResetRequestSchema`, `passwordResetConfirmRequestSchema`, `addPasswordRequestSchema`, `changePasswordRequestSchema`; strict objects, so an unknown field is a 400) and the models in `src/models/identity.ts` (`currentUserSchema`, `googleLinkStartSchema`). Their rules:
 
@@ -246,7 +249,7 @@ The runtime image carries no Prisma schema engine and cannot run `migrate`. A de
 | --- | --- | --- | --- |
 | `unit` | `apps/api/src/**/*.spec.ts` | No | Pure logic: validation pipe, lock-order rules, redaction, UUIDv7, config |
 | `integration` | `apps/api/test/integration/**/*.int-spec.ts`, `apps/api/src/**/*.int-spec.ts` | PostgreSQL, MinIO, Mailpit | Database guarantees, transactions, health, worker readiness, tokens and sessions, the job runner, email delivery |
-| `e2e` | `apps/api/test/e2e/**/*.e2e-spec.ts` | PostgreSQL, MinIO | The real `AppModule` over HTTP: envelope, request ID, HTTP setup, origin check and rate limits, the account and Google routes, the organization, invitation and membership routes |
+| `e2e` | `apps/api/test/e2e/**/*.e2e-spec.ts` | PostgreSQL, MinIO | The real `AppModule` over HTTP: envelope, request ID, HTTP setup, origin check and rate limits, the account and Google routes, the organization, invitation and membership routes, the workspace and board routes, operation receipts and reconciliation. `operations-cross-process.e2e-spec.ts` also builds the API and starts it as a second process (below) |
 | `contracts` | `packages/contracts/src/**/*.spec.ts` | No | Zod schemas and rules |
 
 The integration and e2e projects read the root `.env` (the database, S3, `PUBLIC_ORIGIN`, `EMAILED_TOKEN_KEYS` and `SMTP_URL`), so `cp .env.example .env` and `docker compose up -d` (wait until the services are healthy) come first.
@@ -258,6 +261,12 @@ The integration and e2e projects read the root `.env` (the database, S3, `PUBLIC
 - **Google.** `test/support/google-id-tokens.ts` signs ID tokens with an RSA key made at load (`signGoogleIdToken`, `localGoogleKeySet`) and serves a key set that fails on purpose (`serveGoogleKeySet`: 500, an invalid key set, no answer). The `GOOGLE_KEY_SET` provider is always replaced by a local key set: no test calls Google.
 - **Mailpit.** `test/support/mailpit.ts` reads what Mailpit received through its HTTP API: `messagesTo(recipient)` returns each message with `raw`, the message as received (every header, then the body). Jest workers share one Mailpit, so a test reads only its own unique recipient and never deletes a message.
 - **SMTP faults.** The email tests inject faults instead of stopping a service: a closed port, a server that accepts and never answers, scripted SMTP answers (a 4xx, a 5xx to `RCPT TO`, `530`), and a worker that loses its lease after the server accepted a message.
+
+### Test helpers for operations
+
+- **The test command.** `test/support/operations-app.ts` defines `OperationsTestModule`, a module that exists only in the test application and is never imported by `AppModule`: `POST /test-operations/cards/:cardId/advance` (`testCommandPath(cardId)`). It takes the lock chain of System Design §4.8.3 "Workflow, metadata, …" on a fixture card, runs through `executeOnce` as every card command will, advances the card's `version` and stores `{ cardId, version }` as the result. Body flags: `refuse` stores a `REJECTED` outcome with `FORBIDDEN` and changes nothing, `fail` throws after the receipt is registered so the transaction rolls back, `note` is a payload value only. It checks no authority and has no rate limit. A spec mounts it with `setupAccountsApp({ imports: [OperationsTestModule] })`; `imports` adds modules beside `AppModule`. `linesSince(from)` returns the log lines captured since an earlier index, so a test can check what one request logged.
+- **A second API process.** `test/support/api-process.ts` is for the clauses of System Design §9.2 that name "another API process" (V-04, V-17). `buildApi()` runs the API's own `build` script (the contracts package first), so the process never starts from a stale build; the spec calls it in its `beforeAll`, so `pnpm test` and the CI `integration` job need no extra step. `startApiProcess(databaseUrl)` starts `node dist/main.js` (no test module, no test logger, a rate limiter on the real clock) on the worker's test database and a free loopback port, waits up to 30 s for `/health/ready`, and `stop()` sends SIGTERM and resolves with the exit code. Its connections carry `API_PROCESS_APPLICATION_NAME` as `application_name`, so a test tells them apart in `pg_stat_activity`. The hook that builds and starts it has `BUILD_AND_START_TIMEOUT_MS` (180 s): the build took 77 s under a load average of 19 and about 3 s when idle. A build or start that fails throws with the output of `tsc`, pnpm or the process, so the cause is in the test failure.
+- **Run them:** `pnpm --filter @workaholyx/api test --selectProjects e2e --testPathPatterns operation` (the three specs: receipts, reconciliation, cross-process).
 
 ### How the test databases work
 
@@ -289,7 +298,7 @@ What a test may claim depends on what it ran against:
 
 Test files that exercise a failing dependency do it without stopping a Compose service: PostgreSQL loss is simulated with `ALTER DATABASE ... ALLOW_CONNECTIONS false` plus `pg_terminate_backend`, then restored.
 
-**Source:** `apps/api/jest.config.ts`, `apps/api/test/integration/global-setup.ts`, `global-teardown.ts`, `database.ts`, `apps/api/test/support/` (`schema.ts`, `fixtures.ts`, `accounts-app.ts`, `governance-app.ts`, `google-id-tokens.ts`, `mailpit.ts`), `apps/api/test/integration/schema/`, `system-design.md` §9.2.
+**Source:** `apps/api/jest.config.ts`, `apps/api/test/integration/global-setup.ts`, `global-teardown.ts`, `database.ts`, `apps/api/test/support/` (`schema.ts`, `fixtures.ts`, `accounts-app.ts`, `governance-app.ts`, `operations-app.ts`, `api-process.ts`, `google-id-tokens.ts`, `mailpit.ts`), `apps/api/test/integration/schema/`, `system-design.md` §9.2.
 
 ## 7. The barrier helper
 
@@ -323,7 +332,7 @@ Every JSON response from the API has the same shape (defined in `packages/contra
 ```
 
 - `status` repeats the HTTP status.
-- `code` is `OK` on success, otherwise a stable error code from `ERROR_HTTP_STATUS` in `packages/contracts/src/errors.ts`. Generic: `VALIDATION_ERROR` (400), `UNAUTHENTICATED` (401), `FORBIDDEN` (403), `NOT_FOUND` (404), `INTERNAL_ERROR` (500). Identity: `INVALID_CREDENTIALS` (401), `EMAIL_NOT_VERIFIED` and `PASSWORD_RESET_REQUIRED` (403), `TOKEN_INVALID` (400), `EMAIL_ALREADY_REGISTERED`, `EMAIL_ALREADY_VERIFIED`, `PASSWORD_ALREADY_SET`, `PASSWORD_NOT_SET`, `GOOGLE_ALREADY_LINKED` and `GOOGLE_ACCOUNT_IN_USE` (409), `RATE_LIMITED` (429). Governance: `INVITATION_EMAIL_MISMATCH` and `READMISSION_NOT_ALLOWED` (403), `LAST_OWNER`, `ALREADY_HAS_ROLE`, `MEMBERSHIP_DEACTIVATED`, `MEMBERSHIP_STATE_CONFLICT` and `WORKSPACE_NOT_ACTIVE` (409). Workspaces and boards: `REVIEW_POLICY_LOCKED`, `STATUS_LABEL_TAKEN` and `BOARD_ARCHIVED` (409).
+- `code` is `OK` on success, otherwise a stable error code from `ERROR_HTTP_STATUS` in `packages/contracts/src/errors.ts`. Generic: `VALIDATION_ERROR` (400), `UNAUTHENTICATED` (401), `FORBIDDEN` (403), `NOT_FOUND` (404), `INTERNAL_ERROR` (500). Identity: `INVALID_CREDENTIALS` (401), `EMAIL_NOT_VERIFIED` and `PASSWORD_RESET_REQUIRED` (403), `TOKEN_INVALID` (400), `EMAIL_ALREADY_REGISTERED`, `EMAIL_ALREADY_VERIFIED`, `PASSWORD_ALREADY_SET`, `PASSWORD_NOT_SET`, `GOOGLE_ALREADY_LINKED` and `GOOGLE_ACCOUNT_IN_USE` (409), `RATE_LIMITED` (429). Governance: `INVITATION_EMAIL_MISMATCH` and `READMISSION_NOT_ALLOWED` (403), `LAST_OWNER`, `ALREADY_HAS_ROLE`, `MEMBERSHIP_DEACTIVATED`, `MEMBERSHIP_STATE_CONFLICT` and `WORKSPACE_NOT_ACTIVE` (409). Workspaces and boards: `REVIEW_POLICY_LOCKED`, `STATUS_LABEL_TAKEN` and `BOARD_ARCHIVED` (409). Operations: `OPERATION_EXPIRED` (400), `OPERATION_ID_REUSED` and `OPERATION_NOT_APPLIED` (409).
 - `errors` is `null` on success, or an array of `{ code, field, message }`. `data` is `null` on failure.
 - `meta` appears only on paginated lists: `{ nextCursor, hasMore, limit }`. Pagination is cursor-based, with no page number or total.
 - The request ID is the `X-Request-Id` response header, never an envelope field. Socket events and file downloads do not use the envelope.
@@ -458,7 +467,19 @@ The same rules as above (verified session, validation, path IDs, tenant boundary
 
 **Limits** (per account): `workspaces.create` 10 per 3600 s; `workspace.write` 120 per 3600 s, one counter for every other write above, apart from `governance.write`. Reads are not limited.
 
-**Source:** `apps/api/src/common/http/`, `apps/api/src/common/validation/zod-validation.pipe.ts`, `apps/api/src/common/database/transaction.ts`, `apps/api/src/modules/identity/`, `apps/api/src/modules/organizations/`, `apps/api/src/modules/workspaces/`, `packages/contracts/src/`, `system-design.md` §4.2, §4.6, §4.8.3, §6.2, §7.1 and §8.1, PRD FR-02 to FR-13, FR-38, FR-39 and FR-41.
+### Operations: IDs, receipts and reconciliation
+
+Every card command (from B6 on) carries an `operationId` in its body, validated by `operationIdSchema` (a missing or malformed one is 400 `VALIDATION_ERROR` with the field path). One ID gives exactly one outcome (System Design §4.3, §4.8.4). No route of B2 to B4 takes one.
+
+- **Horizon.** The ID is a UUIDv7, so it carries its issue time. `assertWithinHorizon` rejects an ID more than 24 hours old or more than 10 minutes ahead of the API process clock (`operationIds` in `configured-values.ts`; the bounds themselves are accepted) with 400 `OPERATION_EXPIRED`. A command checks it before its transaction, so a refusal takes no lock and stores nothing. Clients correct their clock from the `Date` header.
+- **Payload identity.** `payloadHash` is SHA-256 over the canonical JSON (keys sorted) of the command type, the target IDs of the path and the parsed body without `operationId`. Key order and spacing never change it; a value that JSON cannot represent exactly (a `Date`, a `bigint`, a hole in an array) throws instead of hashing.
+- **Stored outcome.** The receipt is written inside the command's transaction with the outcome, and committed with it. `APPLIED` answers its `resultRef` (IDs and versions only, never card text); `REJECTED` answers the error envelope of its `outcomeCode`, the first time and for every duplicate. A failure before the transaction (400, 401, 429, `OPERATION_EXPIRED`) and a rollback store nothing, so the same ID can be sent again.
+- **A duplicate** with the same actor, command type and payload gets the stored outcome and its work does not run again; a concurrent one waits for the first transaction, then gets the same outcome. Another actor, command type or payload with the same ID is 409 `OPERATION_ID_REUSED`.
+- **`POST /operations/:operationId/reconcile`** (no body, a verified session: 401 `UNAUTHENTICATED` without one, 403 `EMAIL_NOT_VERIFIED` for an unverified email): 200, the receipt model `{ operationId, status, outcomeCode, resultRef, registeredAt }`. After a lost response the client asks what became of an ID. A stored receipt of the caller is answered, whatever its age. With none, a `NOT_APPLIED` tombstone is inserted and answered: its insert waits for an in-flight transaction that holds the same ID, so the answer is either that transaction's committed outcome or a fence. A command that meets the tombstone does no work and answers 409 `OPERATION_NOT_APPLIED` (another actor's command meets it as `OPERATION_ID_REUSED`); the client refreshes and, if still wanted, sends the command with a new ID. Reconciliation has no horizon: an answer that wrote nothing would not fence the ID. It takes no row lock.
+- **Who reads, and redaction.** Only the actor: another actor's receipt is 404 `NOT_FOUND` and nothing is written or changed. `resultRef` is returned only while the receipt's card exists and the actor may still read its workspace (`requireWorkspaceMember`); otherwise it is `null` and `status` and `outcomeCode` stay.
+- **Limit** (per account): `operations.reconcile` 120 per 3600 s, since a reconnect reconciles each pending operation.
+
+**Source:** `apps/api/src/common/http/`, `apps/api/src/common/validation/zod-validation.pipe.ts`, `apps/api/src/common/database/transaction.ts`, `apps/api/src/modules/identity/`, `apps/api/src/modules/organizations/`, `apps/api/src/modules/workspaces/`, `apps/api/src/modules/operations/`, `packages/contracts/src/`, `system-design.md` §4.2, §4.3, §4.6, §4.8.3, §4.8.4, §6.2, §7.1 and §8.1, PRD FR-02 to FR-13, FR-38, FR-39 and FR-41.
 
 ## 9. Logging rules
 
@@ -488,6 +509,7 @@ Redaction works on **field names**. It cannot remove a protected value that is c
 - **Identity actions** write one line each with fixed fields `event`, `outcome` and `userId` (the ID only): `auth.register`, `auth.login`, `auth.logout`, `auth.email-verification.confirm`, `auth.email-verification.resend`, `auth.password-reset.request`, `auth.password-reset.confirm`, `auth.password.change`, `auth.password.add`, `auth.google`, `auth.google.link-start`, `auth.google.link`. A success is `info` and written after COMMIT; a refusal is `warn` and names its outcome code (for example `INVALID_CREDENTIALS`). A 404 and a 429 write no action line; a 429 writes `rate_limit.refused` with the limit's name.
 - **Governance writes** write one line each, after the transaction, with `event`, `outcome`, `userId` and only the IDs of the scope and the row: `organizationId`, `workspaceId`, `invitationId`, `membershipId`, and for a resend `replacementId`. Events: `organization.create`, `organization.update`, `invitation.create`, `invitation.cancel`, `invitation.resend`, `invitation.accept`, `membership.remove`, `membership.deactivate`, `membership.reactivate`, `membership.leave` (one name per command at both scopes; `workspaceId` tells them apart). A success is `info` with outcome `OK`; `invitation.create` writes `EXISTING` when it returned the pending invitation, and `invitation.accept` writes `JOINED` or `PROMOTED`. A refusal is `warn` with its error code as the outcome; an acceptance whose inviter lost authority writes `INVALIDATED`. A path workspace that does not exist is logged without `organizationId`. Never an email address, a name, a description, a token or a link.
 - **Workspace and board writes** write one line each, after the transaction, with `event`, `outcome`, `userId` and only the IDs of the scope and the row (`organizationId`, `workspaceId`, `membershipId` or `boardId`). Events: `workspace.create`, `workspace.update`, `workspace.labels`, `workspace.reviewer_grant`, `workspace.reviewer_revoke`, `board.create`, `board.update`, `board.preference`. A success is `info` with outcome `OK`; a refusal is `warn` with its error code as the outcome. Never a name, a description, a label or a timezone.
+- **Reconciliation** writes one line per call, after the transaction: `operation.reconcile` with `operationId`, `userId` and, on an answer, `status` (`info`); a refusal (404) writes `warn` with `outcome` set to the code instead of `status`. Never a card, a `resultRef` or a payload.
 - **Jobs** (section 10): `job.succeeded`, `job.retry` and `job.dead` (`error`) with `jobId`, `type`, `attempts` and a fixed `code`, never the payload; a caught error adds only `errorName` and `errorCode` when they are fixed text, and for a database error `dbKind` (the driver adapter's error kind) and `dbCode` (the SQLSTATE). `email.skipped` (with `reason`) for a consumed or expired token or an invitation that is no longer pending or has expired, `email.disabled` once at worker start without `SMTP_URL`.
 
 ### Request ID
@@ -654,7 +676,7 @@ Only the operator runs `bootstrap-host.sh` and `deploy.sh`, on the host, and eac
 
 ## 12. Adding a module
 
-The shape below is the convention for every business module; `modules/identity`, `modules/jobs`, `modules/organizations` and `modules/workspaces` follow it.
+The shape below is the convention for every business module; `modules/identity`, `modules/jobs`, `modules/organizations` and `modules/workspaces` follow it (`modules/operations` has no tables of its own and holds the receipt mechanism every command uses).
 
 1. **Contracts first.** Add the request schemas (DTOs) and the response models in `packages/contracts`, using the shared envelope, pagination meta, error codes and `limitedText` with a limit from `TEXT_LIMITS`. Add their unit tests there.
 2. **Schema.** If the module needs tables, the ERD defines them and a migration adds them (see [section 5](#5-migrations)). A table or column the ERD does not specify needs approval.
@@ -697,9 +719,19 @@ A module whose rows belong to an organization or a workspace (boards, cards and 
 - the sort preference: the organization row `FOR SHARE` only, because it writes the caller's own row;
 - reads take no lock. The board snapshot runs in one `REPEATABLE READ` `READ ONLY` transaction (`inReadOnlySnapshot`) with a fixed number of queries, so its columns and cards come from one view of the data.
 
+**A command with an operation ID** (`modules/operations/receipts.ts`; the comment at its top has the full shape, and `test/support/operations-app.ts` is a working example) registers its receipt after its whole lock chain, never before: registered first, two duplicates deadlock, one holding the card row and the other the ID.
+
+1. Before the transaction: `assertWithinHorizon(input.operationId, Date.now(), config.values.operationIds)`, and build the intent with `payloadHash(commandType, targets, input)`.
+2. Inside `runInTransaction`: take the lock chain of the lock matrix, then `executeOnce(tx, intent, work)`. It registers the receipt (`INSERT ... ON CONFLICT (id) DO NOTHING`, which waits on the primary key for an in-flight transaction with that ID) and either returns the stored outcome without running `work`, or runs `work` and stores the outcome it returns before COMMIT.
+3. `work` decides a refusal **before its first write** and returns `{ status: 'REJECTED', code }`; the transaction then commits the receipt and no change. Any throw rolls back the receipt with the work.
+4. After COMMIT, return `answerOutcome(outcome)`: the `resultRef` of an applied outcome, the error envelope of a rejected one, and `OPERATION_NOT_APPLIED` for an ID that reconciliation fenced. Throwing inside the transaction instead would roll back the stored refusal.
+5. A duplicate gets its stored outcome without any authority check in `executeOnce`: System Design §4.3 answers it subject to the actor's current read authorization and deletion redaction, so each command applies that itself.
+
+Prove it with the barrier: the first request held before COMMIT, the second shown waiting with `waitUntilBlocked`, then the same outcome and one run of the work (section 7).
+
 Examples of governance writes: `openScope` in `invitations.service.ts` and `lockWorkspace` in `memberships.service.ts`. Tests prove the order with the barrier (section 7): hold a governance change before COMMIT, show with `waitUntilBlocked` that the command waits on the organization row, then check the answer it gives after the change committed.
 
-**Source:** `system-design.md` §4.1, §4.2, §4.6 and §4.8.3, `apps/api/src/common/`, `apps/api/src/modules/organizations/access.ts`, `apps/api/src/modules/workspaces/`, `packages/contracts/src/`.
+**Source:** `system-design.md` §4.1, §4.2, §4.6 and §4.8.3, `apps/api/src/common/`, `apps/api/src/modules/organizations/access.ts`, `apps/api/src/modules/workspaces/`, `apps/api/src/modules/operations/`, `packages/contracts/src/`.
 
 ## 13. Changes that need the project owner's approval
 
@@ -733,9 +765,10 @@ Two more rules apply to all changes:
 | Jest `ExperimentalWarning` about VM Modules | Expected (see [section 3](#3-commands)). |
 | Test databases left behind after an interrupted run | Ctrl-C skips the global teardown. With no test run active, list them with `SELECT datname FROM pg_database WHERE datname LIKE 'workaholyx\_test\_%';` and drop each one with `DROP DATABASE "<name>" WITH (FORCE);`. |
 | `Exceeded timeout of 30000 ms` in an integration or e2e test | More than 30 s is not a slow setup (clone up to 3.4 s, `TRUNCATE` up to 4.9 s as measured): look for a hang, such as a lock never released or a promise never settled. Do not raise the limit to get green. |
+| `operations-cross-process` fails in `beforeAll` with `The API build failed:` or `The API process exited with ...` | The spec builds and starts the API itself, and the error carries the output of `tsc` or of the process: fix what it names (a type error, a missing `.env` variable). `Exceeded timeout` there on a busy machine: the hook has 180 s and the build alone took 77 s under a load average of 19; wait for the load to drop, do not raise the limit. |
 | Two stacks, one host | Compose names the project `workaholyx`, so a second checkout reuses the first one's containers and volumes. Stop the first with `docker compose down`, or set `COMPOSE_PROJECT_NAME` and different ports. |
 
-**Source:** the error messages in `apps/api/src/common/config`, `apps/api/src/common/database/prisma.service.ts` and `apps/api/test/integration/global-setup.ts`; `apps/api/test/support/mailpit.ts`; `docker-compose.yml`.
+**Source:** the error messages in `apps/api/src/common/config`, `apps/api/src/common/database/prisma.service.ts` and `apps/api/test/integration/global-setup.ts`; `apps/api/test/support/mailpit.ts`, `apps/api/test/support/api-process.ts`; `docker-compose.yml`.
 
 ## 15. Comments
 
