@@ -1,6 +1,5 @@
 import { Controller, HttpCode, Param, Post } from '@nestjs/common';
 import { type OperationReceipt, operationIdSchema } from '@workaholyx/contracts';
-import { AppConfig } from '../../common/config/config.module';
 import { PrismaService } from '../../common/database/prisma.service';
 import { ApiException } from '../../common/http/exception.filter';
 import { RateLimit } from '../../common/http/rate-limit';
@@ -21,7 +20,6 @@ const MESSAGE = 'Operation reconciliation';
 export class OperationsController {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly config: AppConfig,
     private readonly logger: ApiLogger,
   ) {}
 
@@ -35,13 +33,7 @@ export class OperationsController {
     const { userId } = session;
     let receipt: OperationReceipt;
     try {
-      receipt = await reconcileReceipt(
-        this.prisma,
-        operationId,
-        userId,
-        Date.now(),
-        this.config.values.operationIds,
-      );
+      receipt = await reconcileReceipt(this.prisma, operationId, userId);
     } catch (error: unknown) {
       if (error instanceof ApiException) {
         this.logger.write(

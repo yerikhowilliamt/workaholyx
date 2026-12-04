@@ -48,6 +48,8 @@ const resultEnvelope = successEnvelopeSchema(
 );
 
 let child: ApiProcess | undefined;
+/** The build and start, kept so that afterAll stops a process that started after its hook timed out. */
+let starting: Promise<ApiProcess> | undefined;
 let client: Client;
 let user: Account;
 
@@ -55,8 +57,8 @@ beforeAll(async () => {
   client = new Client({ connectionString: testDb().url, application_name: 'workaholyx-fence' });
   await client.connect();
   user = await verifiedAccount();
-  await buildApi();
-  child = await startApiProcess(testDb().url);
+  starting = buildApi().then(() => startApiProcess(testDb().url));
+  child = await starting;
   // Its first request is slower; none of the tests may spend that time inside a held transaction,
   // which Prisma rolls back after 5 s.
   expectReceipt(await reconcileThere(user.token, uuidv7()));
@@ -64,19 +66,21 @@ beforeAll(async () => {
 
 afterAll(async () => {
   try {
-    expect(await child?.stop()).toBe(0);
+    const started = await starting?.catch(() => undefined);
+    expect(await started?.stop()).toBe(0);
     expect(await connectionsLeft()).toBe(0);
   } finally {
     await client.end();
   }
-});
+}, BUILD_AND_START_TIMEOUT_MS);
 
-/** The API process's backends, once their count reaches zero or after 5 s. */
+/** The API process's backends on this worker's database, once none is left or after 5 s. */
 async function connectionsLeft(): Promise<number> {
   const deadline = Date.now() + 5_000;
   for (;;) {
     const { rows } = await client.query<{ count: string }>(
-      'SELECT count(*) FROM pg_stat_activity WHERE application_name = $1',
+      `SELECT count(*) FROM pg_stat_activity
+        WHERE application_name = $1 AND datname = current_database()`,
       [API_PROCESS_APPLICATION_NAME],
     );
     const count = Number(rows[0]?.count);
@@ -257,5 +261,13 @@ describe('a lost response (V-04)', () => {
 
     expect(await versionOf(cardId)).toBe(1);
     expect(await receiptsOf(operationId)).toEqual(rows);
+  });
+});
+
+describe('the API process helper', () => {
+  it('shows the output of an API process that fails to start', async () => {
+    // Nothing listens on port 1, so the process exits at its database check.
+    const unreachable = 'postgresql://fake-user:fake-password-not-secret@127.0.0.1:1/none';
+    await expect(startApiProcess(unreachable)).rejects.toThrow(/"msg":"startup\.failed"/);
   });
 });

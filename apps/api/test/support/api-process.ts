@@ -34,7 +34,13 @@ export const BUILD_AND_START_TIMEOUT_MS = 180_000;
  * from a stale build.
  */
 export async function buildApi(): Promise<void> {
-  await promisify(execFile)('pnpm', ['run', 'build'], { cwd: API_DIR });
+  try {
+    await promisify(execFile)('pnpm', ['run', 'build'], { cwd: API_DIR });
+  } catch (error: unknown) {
+    // tsc and pnpm print their diagnostics on stdout, which the error's message leaves out.
+    const { stdout = '', stderr = '' } = error as { stdout?: string; stderr?: string };
+    throw new Error(`The API build failed:\n${stdout}${stderr}`, { cause: error });
+  }
 }
 
 export interface ApiProcess {
@@ -68,8 +74,9 @@ export async function startApiProcess(databaseUrl: string): Promise<ApiProcess> 
     cwd: API_DIR,
     env: {
       ...process.env,
-      // Jest's flag is not the application's.
+      // Jest's flag is not the application's, and NODE_ENV=test silences its logger.
       NODE_OPTIONS: undefined,
+      NODE_ENV: undefined,
       DATABASE_URL: database.toString(),
       PORT: String(port),
       PUBLIC_ORIGIN,

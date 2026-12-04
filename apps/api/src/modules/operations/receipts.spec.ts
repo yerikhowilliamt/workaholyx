@@ -143,7 +143,6 @@ describe('the module surface', () => {
       'executeOnce',
       'payloadHash',
       'reconcileReceipt',
-      'withinHorizon',
     ]);
   });
 });

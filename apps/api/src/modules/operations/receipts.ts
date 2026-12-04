@@ -62,26 +62,19 @@ const NOT_APPLIED = 'NOT_APPLIED';
 export const RECONCILE_COMMAND_TYPE = 'operation.reconcile';
 
 /**
- * Whether the time inside the UUIDv7 `operationId` is at most `maxAgeSeconds` before `nowMs` and
- * at most `maxFutureSeconds` after it; both bounds are inclusive. `nowMs` is the API process
- * clock, the one the `Date` header reports, read once.
+ * Throws OPERATION_EXPIRED unless the time inside the UUIDv7 `operationId` is at most
+ * `maxAgeSeconds` before `nowMs` and at most `maxFutureSeconds` after it; both bounds are
+ * inclusive. `nowMs` is the API process clock, the one the `Date` header reports, read once.
  */
-export function withinHorizon(
-  operationId: string,
-  nowMs: number,
-  { maxAgeSeconds, maxFutureSeconds }: ConfiguredValues['operationIds'],
-): boolean {
-  const issuedMs = uuidv7Timestamp(operationId).getTime();
-  return nowMs - issuedMs <= maxAgeSeconds * 1000 && issuedMs - nowMs <= maxFutureSeconds * 1000;
-}
-
-/** Throws OPERATION_EXPIRED unless withinHorizon. */
 export function assertWithinHorizon(
   operationId: string,
   nowMs: number,
-  horizon: ConfiguredValues['operationIds'],
+  { maxAgeSeconds, maxFutureSeconds }: ConfiguredValues['operationIds'],
 ): void {
-  if (!withinHorizon(operationId, nowMs, horizon)) throw new ApiException('OPERATION_EXPIRED');
+  const issuedMs = uuidv7Timestamp(operationId).getTime();
+  if (nowMs - issuedMs > maxAgeSeconds * 1000 || issuedMs - nowMs > maxFutureSeconds * 1000) {
+    throw new ApiException('OPERATION_EXPIRED');
+  }
 }
 
 function isPlainObject(value: object): boolean {
@@ -251,30 +244,27 @@ interface ReceiptRow {
  * holds the ID: if it commits, its receipt is answered; if it aborts, the tombstone commits and
  * no command can ever commit that ID. It takes no row lock, so it cannot join a lock cycle.
  *
- * A receipt of another actor answers NOT_FOUND. A stored receipt is answered whatever its age;
- * with none and the ID outside the horizon (`nowMs`, read once), OPERATION_EXPIRED and nothing is
- * written. `resultRef` is shown only while the receipt's card exists and the actor may still read
- * its workspace (System Design §4.3); status and outcome code always are.
+ * There is no horizon here: an answer that wrote nothing would not fence the ID, and a command
+ * issued with it could still commit later, once inside the horizon or while already in flight.
+ * A receipt of another actor answers NOT_FOUND. `resultRef` is shown only while the receipt's
+ * card exists and the actor may still read its workspace (System Design §4.3); status and outcome
+ * code always are.
  */
 export async function reconcileReceipt(
   db: PolicyDb,
   operationId: string,
   actorUserId: string,
-  nowMs: number,
-  horizon: ConfiguredValues['operationIds'],
 ): Promise<OperationReceipt> {
   const columns = Prisma.sql`id AS "operationId", actor_user_id AS "actorUserId",
     status::text AS status, outcome_code AS "outcomeCode", result_ref AS "resultRef",
     card_id AS "cardId", created_at AS "registeredAt"`;
-  const inserted = withinHorizon(operationId, nowMs, horizon)
-    ? await db.$queryRaw<ReceiptRow[]>`
-        INSERT INTO operation_receipts (id, actor_user_id, command_type, payload_hash,
-                                        status, outcome_code)
-        VALUES (${operationId}::uuid, ${actorUserId}::uuid, ${RECONCILE_COMMAND_TYPE},
-                ${Buffer.alloc(0)}, ${NOT_APPLIED}::operation_status, ${NOT_APPLIED})
-        ON CONFLICT (id) DO NOTHING
-        RETURNING ${columns}`
-    : [];
+  const inserted = await db.$queryRaw<ReceiptRow[]>`
+    INSERT INTO operation_receipts (id, actor_user_id, command_type, payload_hash,
+                                    status, outcome_code)
+    VALUES (${operationId}::uuid, ${actorUserId}::uuid, ${RECONCILE_COMMAND_TYPE},
+            ${Buffer.alloc(0)}, ${NOT_APPLIED}::operation_status, ${NOT_APPLIED})
+    ON CONFLICT (id) DO NOTHING
+    RETURNING ${columns}`;
   // A new statement: at READ COMMITTED it sees the row the conflicting transaction committed.
   const row =
     inserted[0] ??
@@ -282,7 +272,7 @@ export async function reconcileReceipt(
       await db.$queryRaw<ReceiptRow[]>`
         SELECT ${columns} FROM operation_receipts WHERE id = ${operationId}::uuid`
     )[0];
-  if (row === undefined) throw new ApiException('OPERATION_EXPIRED');
+  if (row === undefined) throw new Error('The conflicting receipt was not read back.');
   if (row.actorUserId !== actorUserId) throw new ApiException('NOT_FOUND');
   if (row.outcomeCode === null) throw new Error('The stored receipt holds no outcome code.');
   return {

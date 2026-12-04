@@ -81,10 +81,13 @@ function expectMessage(response: Response, code: ErrorCode, status: number, mess
   expect(errorEnvelopeSchema.parse(response.body).errors).toEqual([{ code, field: null, message }]);
 }
 
-/** Every committed row with this operation ID, every column. */
+/**
+ * Every committed row with this operation ID, every column, and the row version `xmin`: any
+ * write, even one that stores the same values, gives it a new one.
+ */
 async function receiptsOf(operationId: string): Promise<Record<string, unknown>[]> {
   const { rows } = await client.query<Record<string, unknown>>(
-    'SELECT * FROM operation_receipts WHERE id = $1',
+    'SELECT *, xmin::text AS xmin FROM operation_receipts WHERE id = $1',
     [operationId],
   );
   return rows;
@@ -134,7 +137,6 @@ const idIssued = (offsetMs: number): string =>
 
 const NOT_APPLIED_MESSAGE = 'Operation not applied; send it again with a new operation ID';
 const REUSED_MESSAGE = 'Operation ID already used for another request';
-const EXPIRED_MESSAGE = 'Operation ID outside the accepted time range';
 
 describe('an operation ID with no receipt', () => {
   it('commits one NOT_APPLIED tombstone of the caller and answers it', async () => {
@@ -156,6 +158,7 @@ describe('an operation ID with no receipt', () => {
         outcome_code: 'NOT_APPLIED',
         result_ref: null,
         created_at: expect.any(Date) as Date,
+        xmin: expect.any(String) as string,
       },
     ]);
     expect(receipt).toEqual({
@@ -294,22 +297,58 @@ describe("another actor's receipt", () => {
 });
 
 describe('the result reference (System Design §4.3)', () => {
-  it("is shown while the actor may read the card's workspace and hidden after the episode ended", async () => {
-    const { cardId, episodeId } = await memberCard(user.userId);
-    const operationId = uuidv7();
-    expect((await command(user.token, cardId, { operationId })).status).toBe(200);
-    const before = expectReceipt(await reconcile(user.token, operationId));
-    expect(before.resultRef).toEqual({ cardId, version: 1 });
-
-    await client.query(
+  // The read policy answers NOT_FOUND for an ended episode and FORBIDDEN for a DEACTIVATED one;
+  // both hide the reference. The DEACTIVATED organization episode is an OWNER one, so the
+  // Organization Owner's read cannot make up for the status.
+  it.each([
+    [
+      'the workspace episode ended',
       `UPDATE workspace_memberships
           SET status = 'ENDED', end_reason = 'REMOVED', ended_at = now(), updated_at = now()
         WHERE id = $1`,
-      [episodeId],
-    );
+    ],
+    [
+      'the workspace episode was deactivated',
+      `UPDATE workspace_memberships
+          SET status = 'DEACTIVATED', deactivated_at = now(), updated_at = now()
+        WHERE id = $1`,
+    ],
+    [
+      'the organization episode was deactivated',
+      `UPDATE organization_memberships
+          SET role = 'OWNER', status = 'DEACTIVATED', deactivated_at = now()
+        WHERE id = (SELECT organization_membership_id FROM workspace_memberships WHERE id = $1)`,
+    ],
+  ])(
+    "is shown while the actor may read the card's workspace and hidden after %s",
+    async (_case, change) => {
+      const { cardId, episodeId } = await memberCard(user.userId);
+      const operationId = uuidv7();
+      expect((await command(user.token, cardId, { operationId })).status).toBe(200);
+      const before = expectReceipt(await reconcile(user.token, operationId));
+      expect(before.resultRef).toEqual({ cardId, version: 1 });
 
-    expect(expectReceipt(await reconcile(user.token, operationId))).toEqual({
-      ...before,
+      await client.query(change, [episodeId]);
+
+      expect(expectReceipt(await reconcile(user.token, operationId))).toEqual({
+        ...before,
+        resultRef: null,
+      });
+    },
+  );
+
+  it('is hidden for a receipt that names no card', async () => {
+    const operationId = uuidv7();
+    await insertOperationReceipt(client, {
+      id: operationId,
+      actorUserId: user.userId,
+      outcomeCode: 'OK',
+      resultRef: JSON.stringify({ version: 1 }),
+    });
+
+    expect(expectReceipt(await reconcile(user.token, operationId))).toMatchObject({
+      status: 'APPLIED',
+      outcomeCode: 'OK',
       resultRef: null,
     });
   });
@@ -331,25 +370,26 @@ describe('the result reference (System Design §4.3)', () => {
   });
 });
 
-describe('the horizon (V-17)', () => {
+// A reconciliation that wrote nothing would not fence the ID: a command issued with it could
+// still commit later, once its time is inside the horizon or while it was already in flight.
+describe('an ID outside the horizon (V-17)', () => {
   it.each([
     ['more than 24 hours old', -24 * 3_600_000 - 60_000],
     ['more than 10 minutes ahead', 10 * 60_000 + 60_000],
-  ])(
-    'answers an ID issued %s with no receipt with OPERATION_EXPIRED and writes no tombstone',
-    async (_case, offset) => {
-      const operationId = idIssued(offset);
+  ])('issued %s with no receipt gets a tombstone like any other', async (_case, offset) => {
+    const operationId = idIssued(offset);
 
-      expectMessage(
-        await reconcile(user.token, operationId),
-        'OPERATION_EXPIRED',
-        400,
-        EXPIRED_MESSAGE,
-      );
+    expect(expectReceipt(await reconcile(user.token, operationId))).toMatchObject({
+      operationId,
+      status: 'NOT_APPLIED',
+      outcomeCode: 'NOT_APPLIED',
+      resultRef: null,
+    });
 
-      expect(await receiptsOf(operationId)).toEqual([]);
-    },
-  );
+    expect(await receiptsOf(operationId)).toEqual([
+      expect.objectContaining({ actor_user_id: user.userId, status: 'NOT_APPLIED' }),
+    ]);
+  });
 });
 
 describe('the route', () => {
