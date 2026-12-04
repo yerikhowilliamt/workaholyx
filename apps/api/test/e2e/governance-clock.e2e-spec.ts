@@ -16,6 +16,7 @@ import {
   accept,
   actorIn,
   as,
+  createdWorkspace,
   expectAcceptance,
   expectError,
   expectInvitation,
@@ -505,7 +506,7 @@ describe('acceptance at workspace scope', () => {
 
   it('stamps the activation of a pending workspace after the organization lock it waited for', async () => {
     const { owner, organization } = await ownedOrganization();
-    const workspaceId = await workspaceIn(organization.id, owner.userId, 'PENDING_ACTIVATION');
+    const workspaceId = (await createdWorkspace(owner.token, organization.id)).id;
     const invitee = await verifiedAccount();
     const invitation = expectInvitation(
       await issueInWorkspace(owner.token, workspaceId, invitee.email, 'OWNER'),

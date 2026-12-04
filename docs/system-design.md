@@ -1,13 +1,15 @@
 # System Design: Workaholyx
 
-**Version:** 1.2  
-**Date:** 2026-11-30  
+**Version:** 1.3  
+**Date:** 2026-12-03  
 **Status:** Final — approved design baseline. Final means the design decisions are agreed; it does not claim implementation, passed verification, load testing, a recovery drill, or deployment.  
 **Product baseline:** [PRD v1.2](prd.md), dated 2026-09-24.
 
 Version 1.1 applies the PRD/System Design/ERD consistency review of 2026-09-24. It adds D-20–D-24, corrects the board lock for paths that advance the board revision, defines when retained files may be purged, admits resolution changes as final for board archive, restricts reordering of held cards, and removes stale wording.
 
 Version 1.2 adds the organization metadata path (name and description, FR-41) to the lock matrix of Section 4.8.3: it takes the organization row FOR UPDATE and reads the caller's authority under that lock, because the write is on the guard row itself.
+
+Version 1.3 adds two paths that had no row in the lock matrix of Section 4.8.3, so that every path follows a documented lock order (Section 4.2). Workspace creation (FR-06) takes the organization row FOR SHARE and reads the creator's authority under it; the new workspace and its status labels are new rows and need no lock. The personal board preference (FR-39) takes the organization row FOR SHARE, then writes the caller's preference row. Both are protected writes, not governance changes, so a governance change in the organization waits for them or runs before them.
 
 ## 1. Overview
 
@@ -302,9 +304,11 @@ All business transactions run at READ COMMITTED with explicit row locks taken to
 | Membership removal, deactivation, departure, reactivation, organization cascade | FOR UPDATE | FOR UPDATE, all affected | — | — | Membership rows; release affected dispute handlers |
 | Invitation create, cancel, resend, accept | FOR UPDATE | FOR UPDATE if workspace-scoped | — | — | Invitation row |
 | Organization metadata | FOR UPDATE | — | — | — | — |
+| Workspace create | FOR SHARE | — (new row) | — | — | Workspace and status label rows (new) |
 | Reviewer eligibility change | FOR SHARE | FOR UPDATE | — | — | Membership row |
 | Review policy, timezone, labels, workspace metadata | FOR SHARE | FOR UPDATE | — | — | — |
 | Board create, metadata, archive, restore | FOR SHARE | FOR SHARE | FOR UPDATE | Archive: all board cards FOR SHARE | — |
+| Personal board preference | FOR SHARE | — | — | — | Preference row (the caller's own) |
 | Card create | FOR SHARE | FOR UPDATE (first-card marker) | FOR UPDATE (position) | — | — |
 | Workflow, metadata, assignment, cancel, deletion request | FOR SHARE | FOR SHARE | FOR UPDATE | FOR UPDATE | Receipt, change, notifications, jobs |
 | Reorder | FOR SHARE | FOR SHARE | FOR UPDATE | FOR UPDATE, affected cards | — |

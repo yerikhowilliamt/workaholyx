@@ -16,6 +16,7 @@ import {
   actorIn,
   api,
   as,
+  createdWorkspace,
   expectError,
   expectFields,
   expectInvitation,
@@ -311,7 +312,7 @@ describe('POST /workspaces/:workspaceId/invitations', () => {
 
   it('takes only OWNER invitations into a pending workspace, from an Organization Owner', async () => {
     const { owner, organization } = await ownedOrganization();
-    const workspaceId = await workspaceIn(organization.id, owner.userId, 'PENDING_ACTIVATION');
+    const workspaceId = (await createdWorkspace(owner.token, organization.id)).id;
     const before = await organizationSnapshot(organization.id);
     const mark = logMark();
 
@@ -828,7 +829,7 @@ describe('locks', () => {
 
   it('reads the workspace again under its lock: an invitation into a workspace activated since is accepted as a MEMBER one', async () => {
     const { owner, organization } = await ownedOrganization();
-    const workspaceId = await workspaceIn(organization.id, owner.userId, 'PENDING_ACTIVATION');
+    const workspaceId = (await createdWorkspace(owner.token, organization.id)).id;
     useTransactionHooks({
       beforeLock: async (event) => {
         if (event.label === 'invitation.create' && event.level === 'workspace') {
@@ -886,7 +887,7 @@ describe('the order of the issue checks', () => {
 
   it('checks authority before the pending workspace: a workspace MEMBER of a pending workspace gets 403', async () => {
     const { owner, organization } = await ownedOrganization();
-    const workspaceId = await workspaceIn(organization.id, owner.userId, 'PENDING_ACTIVATION');
+    const workspaceId = (await createdWorkspace(owner.token, organization.id)).id;
     const member = await workspaceActorIn(workspaceId, organization.id, 'workspace member');
 
     expectError(await issue(member.token, workspaceId, fakeEmail(), 'MEMBER'), 'FORBIDDEN', 403);
@@ -894,7 +895,7 @@ describe('the order of the issue checks', () => {
 
   it('checks the pending workspace before the role: a MEMBER invitation to a holder of the role gets 409 WORKSPACE_NOT_ACTIVE', async () => {
     const { owner, organization } = await ownedOrganization();
-    const workspaceId = await workspaceIn(organization.id, owner.userId, 'PENDING_ACTIVATION');
+    const workspaceId = (await createdWorkspace(owner.token, organization.id)).id;
     const holder = await workspaceActorIn(workspaceId, organization.id, 'workspace member');
 
     expectError(

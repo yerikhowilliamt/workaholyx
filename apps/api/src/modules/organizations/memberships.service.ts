@@ -64,24 +64,27 @@ function toMember(row: MemberRow): AdministeredMember {
   };
 }
 
-interface WorkspaceMemberRow {
+/** A workspace episode as the member list and the commands on it answer it. */
+export interface WorkspaceMemberRow {
   readonly id: string;
   readonly userId: string;
   readonly name: string;
   readonly role: Role;
   readonly status: MembershipStatus;
   readonly organizationStatus: CurrentMembershipStatus;
+  readonly reviewerEligible: boolean;
   readonly joinedAt: Date;
   readonly deactivatedAt: Date | null;
   readonly endedAt: Date | null;
 }
 
-const WORKSPACE_MEMBER_COLUMNS = Prisma.sql`
+export const WORKSPACE_MEMBER_COLUMNS = Prisma.sql`
   m.id, m.user_id AS "userId", u.name, m.role::text AS role, m.status::text AS status,
-  o.status::text AS "organizationStatus", m.joined_at AS "joinedAt",
+  o.status::text AS "organizationStatus", m.reviewer_eligible AS "reviewerEligible",
+  m.joined_at AS "joinedAt",
   m.deactivated_at AS "deactivatedAt", m.ended_at AS "endedAt"`;
 
-const WORKSPACE_MEMBER_JOINS = Prisma.sql`
+export const WORKSPACE_MEMBER_JOINS = Prisma.sql`
   JOIN organization_memberships o ON o.id = m.organization_membership_id
   JOIN users u ON u.id = m.user_id`;
 
@@ -94,15 +97,17 @@ function toAdministeredWorkspaceMember(row: WorkspaceMemberRow): AdministeredWor
   };
 }
 
-function toWorkspaceMember(row: WorkspaceMemberRow): WorkspaceMember {
+/** A row of a current episode, as the member list answers it. */
+export function toWorkspaceMember(row: WorkspaceMemberRow): WorkspaceMember {
   return {
     id: row.id,
     userId: row.userId,
     name: row.name,
     role: row.role,
-    // The list reads current episodes only.
+    // Callers read current episodes only.
     status: row.status as CurrentMembershipStatus,
     organizationStatus: row.organizationStatus,
+    reviewerEligible: row.reviewerEligible,
     joinedAt: row.joinedAt.toISOString(),
     deactivatedAt: row.deactivatedAt?.toISOString() ?? null,
   };
@@ -554,12 +559,20 @@ async function endEpisode(
   }
 }
 
-async function insertEvent(
+/** Writes one membership event of `type` on the episode, by `actorId`, at `at`. */
+export async function insertEvent(
   tx: Prisma.TransactionClient,
   episode: 'organization_membership_id' | 'workspace_membership_id',
   episodeId: string,
   actorId: string,
-  type: 'DEACTIVATED' | 'REACTIVATED' | 'REMOVED' | 'LEFT' | 'ENDED_BY_ORGANIZATION',
+  type:
+    | 'DEACTIVATED'
+    | 'REACTIVATED'
+    | 'REMOVED'
+    | 'LEFT'
+    | 'ENDED_BY_ORGANIZATION'
+    | 'REVIEWER_GRANTED'
+    | 'REVIEWER_REVOKED',
   at: Prisma.Sql,
 ): Promise<void> {
   // The column name comes from the closed union above, never from a request.

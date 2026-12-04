@@ -1,0 +1,157 @@
+import { Injectable } from '@nestjs/common';
+import {
+  type BoardCard,
+  type BoardColumn,
+  type BoardSortMode,
+  type BoardSummary,
+  type CardPriority,
+  type CardStatus,
+  cardStatusSchema,
+} from '@workaholyx/contracts';
+import { PrismaService } from '../../common/database/prisma.service';
+import { ApiException } from '../../common/http/exception.filter';
+import { Prisma, type PrismaClient } from '../../generated/prisma/client';
+import { requireWorkspaceMember } from '../organizations/access';
+import { type BoardRow, toBoard } from './boards.service';
+
+/**
+ * Runs `work` in one short REPEATABLE READ, READ ONLY transaction (System Design §4.6, §4.8.3):
+ * every query sees the snapshot of the first one, so a revision and the cards read after it
+ * always belong together. It takes no lock and cannot write.
+ */
+export function inReadOnlySnapshot<T>(
+  prisma: PrismaClient,
+  work: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  return prisma.$transaction(
+    async (tx) => {
+      // Must come before the first query, which is what takes the snapshot.
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+      return work(tx);
+    },
+    { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+  );
+}
+
+interface SummaryHeadRow extends BoardRow {
+  readonly organizationId: string;
+  readonly workspaceName: string;
+  readonly workspaceStatus: 'PENDING_ACTIVATION' | 'ACTIVE';
+  readonly reviewRequired: boolean;
+  readonly timezone: string;
+  readonly labels: Record<CardStatus, string>;
+  readonly sortMode: BoardSortMode | null;
+}
+
+interface CardRow {
+  readonly id: string;
+  readonly title: string;
+  readonly status: CardStatus;
+  readonly priority: CardPriority;
+  readonly dueAt: Date | null;
+  readonly columnPosition: number;
+  readonly revisionRequested: boolean;
+  readonly version: bigint;
+  readonly createdAt: Date;
+  readonly assigneeId: string;
+  readonly assigneeName: string;
+  readonly reviewerId: string | null;
+  readonly reviewerName: string | null;
+}
+
+const REVIEW_STATUSES: readonly CardStatus[] = ['AWAITING_REVIEW', 'IN_REVIEW'];
+
+function toCard(row: CardRow): BoardCard {
+  return {
+    id: row.id,
+    title: row.title,
+    status: row.status,
+    priority: row.priority,
+    dueAt: row.dueAt?.toISOString() ?? null,
+    columnPosition: row.columnPosition,
+    revisionRequested: row.revisionRequested,
+    version: Number(row.version),
+    createdAt: row.createdAt.toISOString(),
+    assignee: { id: row.assigneeId, name: row.assigneeName },
+    reviewer:
+      row.reviewerId === null || row.reviewerName === null
+        ? null
+        : { id: row.reviewerId, name: row.reviewerName },
+  };
+}
+
+@Injectable()
+export class BoardSummaryService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  /**
+   * The board summary snapshot for a reader of the board's workspace (FR-10, FR-13, FR-39): the
+   * board with its revision, the workspace, the caller's sort mode (MANUAL without a stored
+   * preference) and one column per status of the review policy, in workflow order, each with its
+   * label and its cards in the shared order. The server never applies the personal sort. Runs a
+   * fixed number of queries, whatever the card count; an unknown board answers 404 NOT_FOUND,
+   * and a caller who cannot read the workspace the answers of requireWorkspaceMember.
+   */
+  read(userId: string, boardId: string): Promise<BoardSummary> {
+    return inReadOnlySnapshot(this.prisma, async (tx) => {
+      // The board first: its revision fixes the snapshot every later query reads.
+      const [head] = await tx.$queryRaw<SummaryHeadRow[]>`
+        SELECT b.id, b.workspace_id AS "workspaceId", b.name, b.description,
+               b.status::text AS status, b.archived_at AS "archivedAt",
+               b.board_revision AS "boardRevision",
+               w.organization_id AS "organizationId", w.name AS "workspaceName",
+               w.status::text AS "workspaceStatus", w.review_required AS "reviewRequired",
+               w.timezone,
+               (SELECT jsonb_object_agg(l.status::text, l.display_name)
+                  FROM workspace_status_labels l WHERE l.workspace_id = w.id) AS labels,
+               (SELECT p.sort_mode::text FROM user_board_preferences p
+                 WHERE p.board_id = b.id AND p.user_id = ${userId}::uuid) AS "sortMode"
+          FROM boards b JOIN workspaces w ON w.id = b.workspace_id
+         WHERE b.id = ${boardId}::uuid`;
+      if (head === undefined) throw new ApiException('NOT_FOUND');
+      await requireWorkspaceMember(
+        tx,
+        {
+          id: head.workspaceId,
+          organizationId: head.organizationId,
+          name: head.workspaceName,
+          status: head.workspaceStatus,
+        },
+        userId,
+      );
+      // One query for every card with its users and its CREATED change: no per-card query.
+      const cards = await tx.$queryRaw<CardRow[]>`
+        SELECT c.id, c.title, c.status::text AS status, c.priority::text AS priority,
+               c.due_at AS "dueAt", c.column_position AS "columnPosition",
+               c.revision_requested AS "revisionRequested", c.version,
+               created.persisted_at AS "createdAt",
+               a.id AS "assigneeId", a.name AS "assigneeName",
+               r.id AS "reviewerId", r.name AS "reviewerName"
+          FROM cards c
+          JOIN card_changes created ON created.card_id = c.id AND created.change_type = 'CREATED'
+          JOIN users a ON a.id = c.assignee_user_id
+          LEFT JOIN users r ON r.id = c.reviewer_user_id
+         WHERE c.board_id = ${boardId}::uuid
+         ORDER BY c.column_position, c.id`;
+      // A card in a review status cannot exist without review: the policy locks at the first
+      // card (FR-11). Such a card has no column and is not shown.
+      const columns: BoardColumn[] = cardStatusSchema.options
+        .filter((status) => head.reviewRequired || !REVIEW_STATUSES.includes(status))
+        .map((status) => ({ status, label: head.labels[status], cards: [] }));
+      for (const card of cards) {
+        columns.find((column) => column.status === card.status)?.cards.push(toCard(card));
+      }
+      return {
+        board: toBoard(head),
+        workspace: {
+          id: head.workspaceId,
+          name: head.workspaceName,
+          reviewRequired: head.reviewRequired,
+          timezone: head.timezone,
+        },
+        sortMode: head.sortMode ?? 'MANUAL',
+        columns,
+      };
+    });
+  }
+}

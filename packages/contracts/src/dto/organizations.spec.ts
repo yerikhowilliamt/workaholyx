@@ -223,6 +223,7 @@ describe('workspaceMemberSchema', () => {
     role: 'MEMBER',
     status: 'ACTIVE',
     organizationStatus: 'DEACTIVATED',
+    reviewerEligible: true,
     joinedAt: TIME,
     deactivatedAt: null,
   };
@@ -240,6 +241,15 @@ describe('workspaceMemberSchema', () => {
     delete withoutOrganizationStatus.organizationStatus;
     expect(workspaceMemberSchema.safeParse(withoutOrganizationStatus).success).toBe(false);
   });
+
+  it('requires the reviewer flag as a boolean', () => {
+    const withoutFlag: Partial<typeof member> = { ...member };
+    delete withoutFlag.reviewerEligible;
+    expect(workspaceMemberSchema.safeParse(withoutFlag).success).toBe(false);
+    expect(workspaceMemberSchema.safeParse({ ...member, reviewerEligible: 'true' }).success).toBe(
+      false,
+    );
+  });
 });
 
 describe('administeredWorkspaceMemberSchema', () => {
@@ -250,6 +260,7 @@ describe('administeredWorkspaceMemberSchema', () => {
     role: 'OWNER',
     status: 'ENDED',
     organizationStatus: 'ACTIVE',
+    reviewerEligible: false,
     joinedAt: TIME,
     deactivatedAt: null,
     endedAt: TIME,
