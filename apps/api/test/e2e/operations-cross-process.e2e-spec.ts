@@ -66,9 +66,12 @@ beforeAll(async () => {
 
 afterAll(async () => {
   try {
+    // A start that failed has already failed beforeAll with its own output.
     const started = await starting?.catch(() => undefined);
-    expect(await started?.stop()).toBe(0);
-    expect(await connectionsLeft()).toBe(0);
+    if (started !== undefined) {
+      expect(await started.stop()).toBe(0);
+      expect(await connectionsLeft()).toBe(0);
+    }
   } finally {
     await client.end();
   }
@@ -269,5 +272,10 @@ describe('the API process helper', () => {
     // Nothing listens on port 1, so the process exits at its database check.
     const unreachable = 'postgresql://fake-user:fake-password-not-secret@127.0.0.1:1/none';
     await expect(startApiProcess(unreachable)).rejects.toThrow(/"msg":"startup\.failed"/);
+  });
+
+  it('shows the output of a build that fails', async () => {
+    // pnpm prints this on stdout, which the error's own message leaves out.
+    await expect(buildApi('no-such-script')).rejects.toThrow(/Missing script: no-such-script/);
   });
 });

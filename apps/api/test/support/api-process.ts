@@ -4,11 +4,17 @@
 // Its connections carry API_PROCESS_APPLICATION_NAME, so a test can tell its backends from this
 // process's ones in pg_stat_activity.
 //
+// Keep the start as a promise: a hook that times out leaves it running, and afterAll must still
+// stop a process that started late, but must not hide a start that failed.
+//
 //   beforeAll(async () => {
-//     await buildApi();                                 // can take a minute on a loaded machine
-//     child = await startApiProcess(testDb().url);
+//     starting = buildApi().then(() => startApiProcess(testDb().url)); // can take a minute
+//     child = await starting;
 //   }, BUILD_AND_START_TIMEOUT_MS);
-//   afterAll(async () => { expect(await child.stop()).toBe(0); });
+//   afterAll(async () => {
+//     const started = await starting?.catch(() => undefined);
+//     if (started !== undefined) expect(await started.stop()).toBe(0);
+//   }, BUILD_AND_START_TIMEOUT_MS);
 //   await request(child.url).post(`/operations/${id}/reconcile`).set('Cookie', cookie(token));
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -31,11 +37,12 @@ export const BUILD_AND_START_TIMEOUT_MS = 180_000;
 
 /**
  * Runs the API's own build script (the contracts package first), so the process never starts
- * from a stale build.
+ * from a stale build. Throws with pnpm's output if the script fails; `script` exists so that a
+ * test can make it fail.
  */
-export async function buildApi(): Promise<void> {
+export async function buildApi(script = 'build'): Promise<void> {
   try {
-    await promisify(execFile)('pnpm', ['run', 'build'], { cwd: API_DIR });
+    await promisify(execFile)('pnpm', ['run', script], { cwd: API_DIR });
   } catch (error: unknown) {
     // tsc and pnpm print their diagnostics on stdout, which the error's message leaves out.
     const { stdout = '', stderr = '' } = error as { stdout?: string; stderr?: string };

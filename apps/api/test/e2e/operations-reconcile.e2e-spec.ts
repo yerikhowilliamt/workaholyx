@@ -33,6 +33,7 @@ import {
 import {
   insertCard,
   insertOperationReceipt,
+  insertOrganizationMembership,
   insertUser,
   insertWorkspaceMembership,
 } from '../support/fixtures';
@@ -336,6 +337,26 @@ describe('the result reference (System Design §4.3)', () => {
       });
     },
   );
+
+  it('is shown to an active Organization Owner with no workspace episode', async () => {
+    const { cardId } = await insertCard(client);
+    const { rows } = await client.query<{ organization_id: string }>(
+      'SELECT w.organization_id FROM cards c JOIN workspaces w ON w.id = c.workspace_id WHERE c.id = $1',
+      [cardId],
+    );
+    await insertOrganizationMembership(client, {
+      organizationId: rows[0]?.organization_id,
+      userId: user.userId,
+      role: 'OWNER',
+    });
+    const operationId = uuidv7();
+    expect((await command(user.token, cardId, { operationId })).status).toBe(200);
+
+    expect(expectReceipt(await reconcile(user.token, operationId)).resultRef).toEqual({
+      cardId,
+      version: 1,
+    });
+  });
 
   it('is hidden for a receipt that names no card', async () => {
     const operationId = uuidv7();
