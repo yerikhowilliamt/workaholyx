@@ -31,16 +31,20 @@ import { type PolicyDb, requireWorkspaceMember, type WorkspaceRef } from '../org
 // nothing if that one committed. A failure before the transaction or a rollback stores nothing.
 // An ID that a reconciliation fenced with a NOT_APPLIED tombstone never runs (reconcileReceipt).
 // A duplicate gets its stored outcome without any check here: System Design §4.3 answers it
-// subject to the actor's current read authorization and deletion redaction, which each command
-// must apply itself.
+// subject to the actor's current read authorization and deletion redaction, so a card command
+// finds its card (404 when it no longer exists) and checks that the actor may still read it under
+// its lock chain, before executeOnce; neither answer is stored.
 
 /** IDs and versions only, never card text (System Design §4.8.4). */
 export type ResultRef = Readonly<Record<string, string | number>>;
 
-/** An outcome a command stores and answers again for a duplicate. */
+/**
+ * An outcome a command stores and answers again for a duplicate. A refusal about one input names
+ * its path (`body.reviewerUserId`), so a duplicate answers the same `errors[].field`.
+ */
 export type Outcome =
   | { readonly status: 'APPLIED'; readonly resultRef: ResultRef }
-  | { readonly status: 'REJECTED'; readonly code: ErrorCode };
+  | { readonly status: 'REJECTED'; readonly code: ErrorCode; readonly field?: string };
 
 /** What executeOnce answers: an outcome, or the tombstone a reconciliation left for the ID. */
 export type StoredOutcome = Outcome | { readonly status: 'NOT_APPLIED' };
@@ -57,6 +61,9 @@ export interface Intent {
 }
 
 const APPLIED_CODE = 'OK';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// A request field's path, never a value: the stored refusal holds no input text.
+const FIELD_PATH = /^body\.[a-zA-Z]{1,40}$/;
 const NOT_APPLIED = 'NOT_APPLIED';
 /** The command type of a tombstone, which has no payload (empty hash) and no target. */
 export const RECONCILE_COMMAND_TYPE = 'operation.reconcile';
@@ -194,9 +201,32 @@ function storedOutcome(row: StoredRow): Outcome {
     return { status: 'APPLIED', resultRef: row.resultRef };
   }
   if (row.status === 'REJECTED' && row.outcomeCode !== null) {
-    return { status: 'REJECTED', code: errorCodeSchema.parse(row.outcomeCode) };
+    const code = errorCodeSchema.parse(row.outcomeCode);
+    const field = row.resultRef?.field;
+    return typeof field === 'string'
+      ? { status: 'REJECTED', code, field }
+      : { status: 'REJECTED', code };
   }
   throw new Error('The stored receipt holds no outcome a command can answer.');
+}
+
+/**
+ * What the receipt's `result_ref` stores: an applied outcome's IDs (lowercase UUIDs) and
+ * versions (non-negative integers), or a refusal's field path. Anything else is a bug of the
+ * command and throws, so no text reaches a receipt (System Design §4.8.4).
+ */
+function storedResultRef(outcome: Outcome): string | null {
+  if (outcome.status === 'REJECTED') {
+    if (outcome.field === undefined) return null;
+    if (!FIELD_PATH.test(outcome.field)) throw new Error('A refusal names an invalid field path.');
+    return JSON.stringify({ field: outcome.field });
+  }
+  for (const value of Object.values(outcome.resultRef)) {
+    const valid =
+      typeof value === 'string' ? UUID.test(value) : Number.isSafeInteger(value) && value >= 0;
+    if (!valid) throw new Error('A result reference holds a value that is not an ID or a version.');
+  }
+  return JSON.stringify(outcome.resultRef);
 }
 
 /** Stores the outcome of the provisional row; throws if that row is not there. */
@@ -205,10 +235,8 @@ async function completeReceipt(
   operationId: string,
   outcome: Outcome,
 ): Promise<void> {
-  const [code, resultRef] =
-    outcome.status === 'APPLIED'
-      ? [APPLIED_CODE, JSON.stringify(outcome.resultRef)]
-      : [outcome.code, null];
+  const code = outcome.status === 'APPLIED' ? APPLIED_CODE : outcome.code;
+  const resultRef = storedResultRef(outcome);
   const updated = await tx.$executeRaw`
     UPDATE operation_receipts
        SET status = ${outcome.status}::operation_status, outcome_code = ${code},
@@ -223,7 +251,7 @@ async function completeReceipt(
  * OPERATION_NOT_APPLIED.
  */
 export function answerOutcome(outcome: StoredOutcome): ResultRef {
-  if (outcome.status === 'REJECTED') throw new ApiException(outcome.code);
+  if (outcome.status === 'REJECTED') throw new ApiException(outcome.code, outcome.field ?? null);
   if (outcome.status === 'NOT_APPLIED') throw new ApiException('OPERATION_NOT_APPLIED');
   return outcome.resultRef;
 }
@@ -284,9 +312,12 @@ export async function reconcileReceipt(
   };
 }
 
-/** The receipt's `resultRef` if its card exists and the actor may read its workspace; else null. */
+/**
+ * An applied receipt's `resultRef` if its card exists and the actor may read its workspace; else
+ * null. A refusal's field path is not a result.
+ */
 async function visibleResultRef(db: PolicyDb, row: ReceiptRow): Promise<ResultRef | null> {
-  if (row.resultRef === null || row.cardId === null) return null;
+  if (row.status !== 'APPLIED' || row.resultRef === null || row.cardId === null) return null;
   const [workspace] = await db.$queryRaw<WorkspaceRef[]>`
     SELECT w.id, w.organization_id AS "organizationId", w.name, w.status::text AS status
       FROM cards c JOIN workspaces w ON w.id = c.workspace_id

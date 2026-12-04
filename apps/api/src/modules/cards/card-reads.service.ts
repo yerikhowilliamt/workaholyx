@@ -1,0 +1,87 @@
+import { Injectable } from '@nestjs/common';
+import type { BoardStatus, CardDetail, CardPriority, CardStatus } from '@workaholyx/contracts';
+import { PrismaService } from '../../common/database/prisma.service';
+import { ApiException } from '../../common/http/exception.filter';
+import { requireWorkspaceMember, type WorkspaceRef } from '../organizations/access';
+import { inReadOnlySnapshot } from '../workspaces/board-summary.service';
+
+interface CardDetailRow {
+  readonly id: string;
+  readonly boardId: string;
+  readonly workspace: WorkspaceRef;
+  readonly title: string;
+  readonly description: string | null;
+  readonly status: CardStatus;
+  readonly priority: CardPriority;
+  readonly dueAt: Date | null;
+  readonly assigneeId: string;
+  readonly assigneeName: string;
+  readonly reviewerId: string | null;
+  readonly reviewerName: string | null;
+  readonly revisionRequested: boolean;
+  readonly columnPosition: number;
+  readonly version: bigint;
+  readonly firstStartedAt: Date | null;
+  readonly effectiveCompletedAt: Date | null;
+  readonly createdAt: Date;
+  readonly boardStatus: BoardStatus;
+}
+
+@Injectable()
+export class CardReadsService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  /**
+   * The card for a reader of its workspace (FR-10), in one snapshot with no lock, as the board
+   * summary is read. An unknown card answers 404 NOT_FOUND, and a caller who cannot read the
+   * workspace the answers of requireWorkspaceMember. No assignment is on hold yet: `heldRoles`
+   * stays empty until holds are derived (FR-20).
+   */
+  read(userId: string, cardId: string): Promise<CardDetail> {
+    return inReadOnlySnapshot(this.prisma, async (tx) => {
+      const [row] = await tx.$queryRaw<CardDetailRow[]>`
+        SELECT c.id, c.board_id AS "boardId",
+               jsonb_build_object('id', w.id, 'organizationId', w.organization_id,
+                                  'name', w.name, 'status', w.status) AS workspace,
+               c.title, c.description, c.status::text AS status, c.priority::text AS priority,
+               c.due_at AS "dueAt", a.id AS "assigneeId", a.name AS "assigneeName",
+               r.id AS "reviewerId", r.name AS "reviewerName",
+               c.revision_requested AS "revisionRequested", c.column_position AS "columnPosition",
+               c.version, c.first_started_at AS "firstStartedAt",
+               c.effective_completed_at AS "effectiveCompletedAt",
+               created.persisted_at AS "createdAt", b.status::text AS "boardStatus"
+          FROM cards c
+          JOIN boards b ON b.id = c.board_id
+          JOIN workspaces w ON w.id = c.workspace_id
+          JOIN card_changes created ON created.card_id = c.id AND created.change_type = 'CREATED'
+          JOIN users a ON a.id = c.assignee_user_id
+          LEFT JOIN users r ON r.id = c.reviewer_user_id
+         WHERE c.id = ${cardId}::uuid`;
+      if (row === undefined) throw new ApiException('NOT_FOUND');
+      await requireWorkspaceMember(tx, row.workspace, userId);
+      return {
+        id: row.id,
+        boardId: row.boardId,
+        workspaceId: row.workspace.id,
+        title: row.title,
+        description: row.description,
+        status: row.status,
+        priority: row.priority,
+        dueAt: row.dueAt?.toISOString() ?? null,
+        assignee: { id: row.assigneeId, name: row.assigneeName },
+        reviewer:
+          row.reviewerId === null || row.reviewerName === null
+            ? null
+            : { id: row.reviewerId, name: row.reviewerName },
+        revisionRequested: row.revisionRequested,
+        columnPosition: row.columnPosition,
+        version: Number(row.version),
+        firstStartedAt: row.firstStartedAt?.toISOString() ?? null,
+        effectiveCompletedAt: row.effectiveCompletedAt?.toISOString() ?? null,
+        createdAt: row.createdAt.toISOString(),
+        heldRoles: [],
+        boardStatus: row.boardStatus,
+      };
+    });
+  }
+}

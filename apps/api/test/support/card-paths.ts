@@ -1,0 +1,48 @@
+// The per-path table (System Design §4.8.3): every command and job path with its lock chain, top
+// down, whether it advances `boardRevision`, what it invalidates for realtime clients, and the
+// holds and admission checks it applies. A path's own spec runs it with the lock events captured
+// and compares them with its row:
+//
+//   const locks: PathLock[] = [];
+//   useTransactionHooks({
+//     beforeLock: ({ label, level, table, mode }) => {
+//       if (label === 'card.create') locks.push({ level, table, mode });
+//     },
+//   });
+//   ... run the path ...
+//   expect(locks).toEqual(CARD_PATHS['card.create'].locks);
+//
+// A path that is added or changed gets its row here, with that test.
+import type { LockLevel, LockMode } from '../../src/common/database/lock-order';
+
+export interface PathLock {
+  readonly level: LockLevel;
+  readonly table: string;
+  readonly mode: LockMode;
+}
+
+export interface CardPath {
+  /** The lock requests in order, as runInTransaction's beforeLock hook reports them. */
+  readonly locks: readonly PathLock[];
+  /** Whether an applied run advances the board's `boardRevision` by one. */
+  readonly advancesBoardRevision: boolean;
+  /** The scopes whose clients must refetch after COMMIT. */
+  readonly invalidates: readonly ('board' | 'card')[];
+  /** The holds and admission checks, by the error code each one answers. */
+  readonly checks: readonly string[];
+}
+
+export const CARD_PATHS = {
+  'card.create': {
+    locks: [
+      { level: 'organization', table: 'organizations', mode: 'SHARE' },
+      // FOR UPDATE: the first-card marker, which a review policy change reads under this lock.
+      { level: 'workspace', table: 'workspaces', mode: 'UPDATE' },
+      // FOR UPDATE: the position at the end of the column and the revision.
+      { level: 'board', table: 'boards', mode: 'UPDATE' },
+    ],
+    advancesBoardRevision: true,
+    invalidates: ['board'],
+    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'ASSIGNMENT_INVALID'],
+  },
+} as const satisfies Record<string, CardPath>;

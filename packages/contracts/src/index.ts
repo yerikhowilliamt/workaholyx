@@ -12,4 +12,6 @@ export * from './dto/boards.js';
 export * from './models/boards.js';
 export * from './dto/operations.js';
 export * from './models/operations.js';
+export * from './dto/cards.js';
+export * from './models/cards.js';
 export * from './sort.js';

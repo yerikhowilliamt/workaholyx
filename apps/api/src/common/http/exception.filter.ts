@@ -37,16 +37,21 @@ const MESSAGES = {
   OPERATION_EXPIRED: 'Operation ID outside the accepted time range',
   OPERATION_ID_REUSED: 'Operation ID already used for another request',
   OPERATION_NOT_APPLIED: 'Operation not applied; send it again with a new operation ID',
+  ASSIGNMENT_INVALID: 'Assignment not allowed for this card',
 } as const satisfies Record<ErrorCode, string>;
 
 /**
  * Answers with a contract error code: the envelope's code is this code, its status is the code's
  * contract status and its message is fixed per code. Every non-generic code needs it: a plain
  * HttpException maps only 400, 401, 403 and 404 to the generic codes and every other status,
- * 429 included, to a 500.
+ * 429 included, to a 500. `field` is the path of the input the refusal is about, for
+ * `errors[].field`; it names a field of the request, never a value.
  */
 export class ApiException extends HttpException {
-  constructor(readonly code: ErrorCode) {
+  constructor(
+    readonly code: ErrorCode,
+    readonly field: string | null = null,
+  ) {
     super(code, ERROR_HTTP_STATUS[code]);
   }
 }
@@ -81,7 +86,13 @@ export class HttpExceptionFilter implements ExceptionFilter<unknown> {
       errors:
         exception instanceof RequestValidationException
           ? [...exception.errors]
-          : [{ code, field: null, message: MESSAGES[code] }],
+          : [
+              {
+                code,
+                field: exception instanceof ApiException ? exception.field : null,
+                message: MESSAGES[code],
+              },
+            ],
       code,
       status,
     };

@@ -1,0 +1,86 @@
+// Imported through the package entry, so the test also proves every name is exported.
+import {
+  cardCommandResultSchema,
+  cardDetailSchema,
+  createCardRequestSchema,
+  TEXT_LIMITS,
+} from '../index.js';
+
+const GRINNING_FACE = '\u{1F600}'; // one code point, two UTF-16 code units
+const OPERATION = '0190a5f2-7c3b-7d4e-8f00-000000000001';
+const USER = '0190a5f2-7c3b-7d4e-8f00-000000000002';
+const valid = { operationId: OPERATION, title: 'Card', assigneeUserId: USER };
+
+describe('createCardRequestSchema (FR-14, System Design §6.2)', () => {
+  it('accepts the required fields alone and leaves the optional ones absent', () => {
+    expect(createCardRequestSchema.parse(valid)).toEqual(valid);
+  });
+
+  it('accepts every optional field', () => {
+    const full = {
+      ...valid,
+      description: 'Outcome',
+      reviewerUserId: USER,
+      dueAt: '2026-12-24T17:00:00+07:00',
+      priority: 'HIGH',
+    };
+    expect(createCardRequestSchema.parse(full)).toEqual(full);
+  });
+
+  it('refuses an unknown field', () => {
+    expect(createCardRequestSchema.safeParse({ ...valid, status: 'DONE' }).success).toBe(false);
+  });
+
+  it('trims the title and refuses a blank one', () => {
+    expect(createCardRequestSchema.parse({ ...valid, title: '  Card  ' }).title).toBe('Card');
+    expect(createCardRequestSchema.safeParse({ ...valid, title: ' \n ' }).success).toBe(false);
+  });
+
+  it('turns a blank description into null', () => {
+    expect(createCardRequestSchema.parse({ ...valid, description: '  ' }).description).toBeNull();
+  });
+
+  it('counts the title and the description in code points, after trimming', () => {
+    const title = GRINNING_FACE.repeat(TEXT_LIMITS.cardTitle);
+    expect(createCardRequestSchema.parse({ ...valid, title: ` ${title} ` }).title).toBe(title);
+    expect(createCardRequestSchema.safeParse({ ...valid, title: `${title}x` }).success).toBe(false);
+    const description = GRINNING_FACE.repeat(TEXT_LIMITS.cardDescription);
+    expect(createCardRequestSchema.parse({ ...valid, description }).description).toBe(description);
+    expect(
+      createCardRequestSchema.safeParse({ ...valid, description: `${description}x` }).success,
+    ).toBe(false);
+  });
+
+  it.each(['2026-12-24T17:00:00Z', '2026-12-24T17:00:00.000+07:00', '2026-12-24T17:00:00-05:30'])(
+    'accepts the instant %s, which has an offset',
+    (dueAt) => {
+      expect(createCardRequestSchema.parse({ ...valid, dueAt }).dueAt).toBe(dueAt);
+    },
+  );
+
+  it.each(['2026-12-24T17:00:00', '2026-12-24', '24/12/2026 17:00'])(
+    'refuses %s, which is not an instant with an offset',
+    (dueAt) => {
+      expect(createCardRequestSchema.safeParse({ ...valid, dueAt }).success).toBe(false);
+    },
+  );
+
+  it.each([
+    ['an operation ID that is not a UUIDv7', { operationId: USER.replace('-7d4e-', '-4d4e-') }],
+    ['an assignee that is not a UUID', { assigneeUserId: 'someone' }],
+    ['a reviewer that is not a UUID', { reviewerUserId: 'someone' }],
+    ['an unknown priority', { priority: 'URGENT' }],
+    ['a missing assignee', { assigneeUserId: undefined }],
+  ])('refuses %s', (_case, change) => {
+    expect(createCardRequestSchema.safeParse({ ...valid, ...change }).success).toBe(false);
+  });
+});
+
+describe('card response models', () => {
+  it('accept only the listed fields', () => {
+    expect(cardCommandResultSchema.safeParse({ cardId: USER, version: 0, x: 1 }).success).toBe(
+      false,
+    );
+    expect(cardDetailSchema.safeParse({}).success).toBe(false);
+  });
+});
