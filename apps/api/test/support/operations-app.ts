@@ -1,13 +1,13 @@
 // A command that exists only in the test application, to prove the receipt mechanism before the
 // card commands exist (B5.1). It takes the lock chain of System Design §4.8.3 "Workflow,
-// metadata, …" on a fixture card, registers its receipt as every card command will, advances
+// metadata, …" on a fixture card, runs through executeOnce as every card command will, advances
 // the card's version and stores `{ cardId, version }` as the result. Mount it beside AppModule:
 //
 //   setupAccountsApp({ imports: [OperationsTestModule] });
 //   await as(token).post(`/test-operations/cards/${cardId}/advance`).send({ operationId: uuidv7() });
 //
 // Body flags: `refuse` stores a REJECTED outcome with FORBIDDEN and changes nothing; `fail` throws
-// after the receipt is registered, so the transaction rolls back. `note` is a payload value only.
+// inside the work, after the receipt is registered, so the transaction rolls back. `note` is a payload value only.
 // It checks no authority and has no rate limit: neither is what it proves.
 import { Body, Controller, HttpCode, Module, Param, Post } from '@nestjs/common';
 import { idParamSchema, operationIdSchema } from '@workaholyx/contracts';
@@ -21,10 +21,9 @@ import type { FoundSession } from '../../src/modules/identity/sessions';
 import {
   answerOutcome,
   assertWithinHorizon,
-  completeReceipt,
+  executeOnce,
   type Outcome,
   payloadHash,
-  registerReceipt,
   type ResultRef,
 } from '../../src/modules/operations/receipts';
 
@@ -87,23 +86,14 @@ class TestOperationsController {
         await lockRows('board', 'boards', [scope.boardId], 'UPDATE');
         await lockRows('card', 'cards', [cardId], 'UPDATE');
 
-        const stored = await registerReceipt(tx, intent);
-        if (stored !== null) return stored;
-        if (input.refuse === true) {
-          const refused: Outcome = { status: 'REJECTED', code: 'FORBIDDEN' };
-          await completeReceipt(tx, input.operationId, refused);
-          return refused;
-        }
-        if (input.fail === true) throw new Error(TEST_COMMAND_FAILURE);
-        const [card] = await tx.$queryRaw<{ version: bigint }[]>`
-          UPDATE cards SET version = version + 1 WHERE id = ${cardId}::uuid RETURNING version`;
-        if (card === undefined) throw new Error('The locked card was not updated.');
-        const applied: Outcome = {
-          status: 'APPLIED',
-          resultRef: { cardId, version: Number(card.version) },
-        };
-        await completeReceipt(tx, input.operationId, applied);
-        return applied;
+        return executeOnce(tx, intent, async (): Promise<Outcome> => {
+          if (input.refuse === true) return { status: 'REJECTED', code: 'FORBIDDEN' };
+          if (input.fail === true) throw new Error(TEST_COMMAND_FAILURE);
+          const [card] = await tx.$queryRaw<{ version: bigint }[]>`
+            UPDATE cards SET version = version + 1 WHERE id = ${cardId}::uuid RETURNING version`;
+          if (card === undefined) throw new Error('The locked card was not updated.');
+          return { status: 'APPLIED', resultRef: { cardId, version: Number(card.version) } };
+        });
       },
       { label: TEST_COMMAND_TYPE },
     );

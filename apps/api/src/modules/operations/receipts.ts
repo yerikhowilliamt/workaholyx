@@ -7,24 +7,25 @@ import { uuidv7Timestamp } from '../../common/ids/uuidv7';
 
 // Operation receipts (System Design §4.3, §4.8.4; ERD §2.7): one operation ID gives exactly one
 // outcome. A command checks the horizon before its transaction, then, inside it and after its
-// whole lock chain, registers the receipt; inserted before the chain, two duplicates could
-// deadlock (one holding the card row, the other the ID).
+// whole lock chain, runs its work through executeOnce; registered before the chain, two
+// duplicates could deadlock (one holding the card row, the other the ID).
 //
 //   assertWithinHorizon(input.operationId, Date.now(), config.values.operationIds);
 //   const intent = { ..., payloadHash: payloadHash('card.move', { cardId }, payload) };
 //   const outcome = await runInTransaction(prisma, async ({ tx, lockRows }) => {
 //     ... the lock chain ...
-//     const stored = await registerReceipt(tx, intent);
-//     if (stored !== null) return stored;          // a duplicate: the work does not run
-//     ... a refusal is decided before the first write of the work ...
-//     const result = { status: 'APPLIED', resultRef: { cardId, version } } as const;
-//     await completeReceipt(tx, intent.operationId, result);
-//     return result;
+//     return executeOnce(tx, intent, async () => {
+//       ... a refusal is decided before the first write of the work ...
+//       return { status: 'APPLIED', resultRef: { cardId, version } };
+//     });
 //   }, { label: 'card.move' });
 //   return answerOutcome(outcome);                 // after COMMIT, so a refusal stays stored
 //
 // The insert waits on the primary key for an in-flight transaction with the same ID, then does
 // nothing if that one committed. A failure before the transaction or a rollback stores nothing.
+// A duplicate gets its stored outcome without any check here: System Design §4.3 answers it
+// subject to the actor's current read authorization and deletion redaction, which each command
+// must apply itself.
 
 /** IDs and versions only, never card text (System Design §4.8.4). */
 export type ResultRef = Readonly<Record<string, string | number>>;
@@ -63,16 +64,31 @@ export function assertWithinHorizon(
   }
 }
 
-/** JSON with the keys of every object sorted, so key order never changes the text. */
+function isPlainObject(value: object): boolean {
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/**
+ * JSON with the keys of every object sorted, so key order never changes the text. Throws for a
+ * value JSON cannot represent exactly (a Date, Map, class instance, bigint, non-finite number,
+ * undefined in an array), so no two different payloads can share one text.
+ */
 function canonicalJson(value: unknown): string {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') {
+    return JSON.stringify(value);
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (typeof value === 'object' && value !== null) {
+  if (typeof value === 'object' && isPlainObject(value)) {
     const entries = Object.entries(value)
       .filter(([, item]) => item !== undefined)
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(',')}}`;
   }
-  return JSON.stringify(value);
+  throw new Error(
+    `A payload value has no canonical JSON form: ${Object.prototype.toString.call(value)}.`,
+  );
 }
 
 /**
@@ -102,16 +118,29 @@ interface StoredRow {
 }
 
 /**
- * Registers `intent`'s receipt in the caller's transaction, after its lock chain. Returns null
- * when the ID is new: the work runs and completeReceipt must store its outcome before COMMIT.
- * Returns the stored outcome when the ID is already registered by the same actor, command type
- * and payload. Throws OPERATION_ID_REUSED for any other actor, command type or payload.
+ * Runs `work` once per operation ID, in the caller's transaction and after its lock chain.
+ * A new ID: registers its receipt, runs `work` and stores the outcome `work` returns, all before
+ * COMMIT; if `work` throws, the transaction rolls back and nothing is stored. The same ID from the
+ * same actor, command type and payload: returns the stored outcome and never runs `work`. Any
+ * other actor, command type or payload: throws OPERATION_ID_REUSED.
  *
- * The new row holds a provisional value (APPLIED with no outcome code) until completeReceipt;
- * it is never committed, because every commit path completes it first and anything else rolls
- * the insert back. Should one escape, it can never read as a NOT_APPLIED tombstone.
+ * The new row holds a provisional value (APPLIED with no outcome code) until `work` returns; it
+ * is completed here before the caller can commit, and can never read as a NOT_APPLIED tombstone.
  */
-export async function registerReceipt(
+export async function executeOnce(
+  tx: Prisma.TransactionClient,
+  intent: Intent,
+  work: () => Promise<Outcome>,
+): Promise<Outcome> {
+  const stored = await registerReceipt(tx, intent);
+  if (stored !== null) return stored;
+  const outcome = await work();
+  await completeReceipt(tx, intent.operationId, outcome);
+  return outcome;
+}
+
+/** Null when the ID is new and its provisional row was inserted; else the stored outcome. */
+async function registerReceipt(
   tx: Prisma.TransactionClient,
   intent: Intent,
 ): Promise<Outcome | null> {
@@ -152,11 +181,8 @@ function storedOutcome(row: StoredRow): Outcome {
   throw new Error('The stored receipt holds no outcome a command can answer.');
 }
 
-/**
- * Stores the outcome of a receipt registerReceipt just inserted, in the same transaction and
- * before COMMIT. Throws if that provisional row is not there.
- */
-export async function completeReceipt(
+/** Stores the outcome of the provisional row; throws if that row is not there. */
+async function completeReceipt(
   tx: Prisma.TransactionClient,
   operationId: string,
   outcome: Outcome,

@@ -93,4 +93,32 @@ describe('payloadHash', () => {
   ])('differs when %s differs', (_case, commandType, targets, changed) => {
     expect(payloadHash(commandType, targets, changed).equals(base)).toBe(false);
   });
+
+  it('accepts every JSON value: null, booleans, numbers, strings, arrays and plain objects', () => {
+    const json = {
+      a: null,
+      b: true,
+      c: -1.5,
+      d: 'x',
+      e: [null, false, 0],
+      f: Object.create(null) as object,
+    };
+    expect(payloadHash('test.command', { cardId: CARD }, json)).toHaveLength(32);
+  });
+
+  // Each of these would otherwise serialise to the same text as another value ({} or null).
+  it.each([
+    ['a Date', new Date(0)],
+    ['a Map', new Map([['a', 1]])],
+    ['a Set', new Set([1])],
+    ['a class instance', new URL('https://example.test')],
+    ['a bigint', 1n],
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['undefined in an array', [undefined]],
+  ])('throws for %s rather than hash it', (_case, value) => {
+    expect(() => payloadHash('test.command', { cardId: CARD }, { value })).toThrow(
+      'A payload value has no canonical JSON form',
+    );
+  });
 });

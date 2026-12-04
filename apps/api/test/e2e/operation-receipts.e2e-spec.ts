@@ -1,11 +1,11 @@
 // Operation receipts (System Design §4.3, §4.8.4; V-04 receipt part, V-17 horizon), proven with
 // the test command of operations-app.ts on fixture cards: one operation ID gives one outcome,
 // sequentially and under concurrency, a reused ID is refused, refusals are stored, rollbacks
-// store nothing, and IDs outside the horizon never reach a transaction.
+// store nothing, IDs outside the horizon never reach a transaction, and no payload is logged.
 import { randomFillSync } from 'node:crypto';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
-import { errorEnvelopeSchema, successEnvelopeSchema } from '@workaholyx/contracts';
+import { type ErrorCode, errorEnvelopeSchema, successEnvelopeSchema } from '@workaholyx/contracts';
 import { Client } from 'pg';
 import request, { type Response } from 'supertest';
 import { z } from 'zod';
@@ -98,6 +98,30 @@ async function receiptTableLocks(pid: number): Promise<string[]> {
   return rows.map((row) => row.mode);
 }
 
+/** The SQL statement backend `pid` runs or last ran. */
+async function statementOf(pid: number): Promise<string> {
+  const { rows } = await client.query<{ query: string }>(
+    'SELECT query FROM pg_stat_activity WHERE pid = $1',
+    [pid],
+  );
+  return rows[0]?.query ?? '';
+}
+
+const logLevel = z.object({ level: z.number() });
+
+/** The raw log lines since `from` at level error (50) or above. */
+const errorLinesSince = (from: number): string[] =>
+  linesSince(from).filter((line) => logLevel.parse(JSON.parse(line)).level >= 50);
+
+const REUSED_MESSAGE = 'Operation ID already used for another request';
+const EXPIRED_MESSAGE = 'Operation ID outside the accepted time range';
+
+/** An error envelope with `code`, `status` and the one fixed message of that code. */
+function expectMessage(response: Response, code: ErrorCode, status: number, message: string): void {
+  expectError(response, code, status);
+  expect(errorEnvelopeSchema.parse(response.body).errors).toEqual([{ code, field: null, message }]);
+}
+
 function expectResult(response: Response, cardId: string, version: number): void {
   expect(response.status).toBe(200);
   expect(resultEnvelope.parse(response.body)).toEqual({
@@ -118,11 +142,12 @@ const idIssued = (offsetMs: number): string =>
   })();
 
 describe('a new operation ID', () => {
-  it('commits one APPLIED receipt with IDs, versions and codes only, and advances the card once', async () => {
+  it('commits one APPLIED receipt with IDs, versions and codes only, advances the card once and logs no payload', async () => {
     const cardId = await card();
     const before = await versionOf(cardId);
     const note = `note ${uuidv7()}`;
     const body = { operationId: uuidv7(), note };
+    const mark = logMark();
 
     expectResult(await send(user.token, cardId, body), cardId, before + 1);
 
@@ -144,6 +169,19 @@ describe('a new operation ID', () => {
       created_at: expect.any(Date) as Date,
     });
     expect(JSON.stringify(row)).not.toContain(note);
+
+    // Its duplicate and a reuse with another note log no payload either.
+    expectResult(await send(user.token, cardId, body), cardId, before + 1);
+    const otherNote = `note ${uuidv7()}`;
+    expectMessage(
+      await send(user.token, cardId, { ...body, note: otherNote }),
+      'OPERATION_ID_REUSED',
+      409,
+      REUSED_MESSAGE,
+    );
+    const lines = linesSince(mark);
+    expect(lines.length).toBeGreaterThan(0);
+    expect(lines.filter((line) => line.includes(note) || line.includes(otherNote))).toEqual([]);
   });
 });
 
@@ -193,7 +231,39 @@ describe('a duplicate operation ID', () => {
     expectResult(await b, cardId, 1);
     expect(await versionOf(cardId)).toBe(1);
     expect(await receiptsOf(body.operationId)).toHaveLength(1);
-    expect(linesSince(mark).filter((line) => line.includes('Deadlock'))).toEqual([]);
+    // runInTransaction logs a deadlock at level error before it retries.
+    expect(errorLinesSince(mark)).toEqual([]);
+  });
+
+  it('makes the same ID on a card of another board wait on the receipt itself, then refuses it (V-04)', async () => {
+    const cardA = await card();
+    const cardB = await card();
+    const operationId = uuidv7();
+    const barrier = useBarrier();
+    const aBeforeCommit = barrier.checkpoint('A before COMMIT', 'beforeCommit', {
+      label: TEST_COMMAND_TYPE,
+    });
+    const mark = logMark();
+
+    const a = send(user.token, cardA, { operationId }).then((response) => response);
+    await aBeforeCommit.reached;
+    const aPid = await idleInTransactionPid();
+
+    // B locks only rows of its own organization, so it can wait on A only through the ID.
+    const b = send(user.token, cardB, { operationId }).then((response) => response);
+    const bPid = await lockWaiterPid();
+    const wait = await waitUntilBlocked(testDb().prisma, bPid);
+    expect(wait.blockingPids).toEqual([aPid]);
+    expect(await statementOf(bPid)).toContain('INSERT INTO operation_receipts');
+    aBeforeCommit.release();
+
+    expectResult(await a, cardA, 1);
+    expectMessage(await b, 'OPERATION_ID_REUSED', 409, REUSED_MESSAGE);
+    expect(await versionOf(cardB)).toBe(0);
+    expect(await receiptsOf(operationId)).toEqual([
+      expect.objectContaining({ card_id: cardA, status: 'APPLIED', outcome_code: 'OK' }),
+    ]);
+    expect(errorLinesSince(mark)).toEqual([]);
   });
 });
 
@@ -204,10 +274,11 @@ describe('a reused operation ID', () => {
     expectResult(await send(user.token, cardId, { operationId, note: 'a' }), cardId, 1);
     const stored = await receiptsOf(operationId);
 
-    expectError(
+    expectMessage(
       await send(user.token, cardId, { operationId, note: 'b' }),
       'OPERATION_ID_REUSED',
       409,
+      REUSED_MESSAGE,
     );
 
     expect(await versionOf(cardId)).toBe(1);
@@ -237,10 +308,11 @@ describe('a reused operation ID', () => {
     const stored = await receiptsOf(operationId);
     const before = await versionOf(cardId);
 
-    expectError(
+    expectMessage(
       await send(user.token, cardId, { operationId, note: 'a' }),
       'OPERATION_ID_REUSED',
       409,
+      REUSED_MESSAGE,
     );
 
     expect(await versionOf(cardId)).toBe(before);
@@ -297,7 +369,12 @@ describe('the horizon (V-17)', () => {
       const locks: LockEvent[] = [];
       useTransactionHooks({ beforeLock: (event) => void locks.push(event) });
 
-      expectError(await send(user.token, cardId, { operationId }), 'OPERATION_EXPIRED', 400);
+      expectMessage(
+        await send(user.token, cardId, { operationId }),
+        'OPERATION_EXPIRED',
+        400,
+        EXPIRED_MESSAGE,
+      );
 
       expect(locks.filter((event) => event.label === TEST_COMMAND_TYPE)).toEqual([]);
       expect(await receiptsOf(operationId)).toEqual([]);
@@ -319,8 +396,22 @@ describe('a missing or malformed operation ID', () => {
   });
 });
 
-describe('the test command route', () => {
-  it('does not exist in an application built from AppModule alone', async () => {
+describe('the test command', () => {
+  it('takes the lock chain of System Design §4.8.3: organization and workspace shared, board and card exclusive', async () => {
+    const cardId = await card();
+    const locks: LockEvent[] = [];
+    useTransactionHooks({ beforeLock: (event) => void locks.push(event) });
+
+    expectResult(await send(user.token, cardId, { operationId: uuidv7() }), cardId, 1);
+
+    expect(
+      locks
+        .filter((event) => event.label === TEST_COMMAND_TYPE)
+        .map((event) => `${event.table}:${event.mode}`),
+    ).toEqual(['organizations:SHARE', 'workspaces:SHARE', 'boards:UPDATE', 'cards:UPDATE']);
+  });
+
+  it('has no route in an application built from AppModule alone', async () => {
     const config = new AppConfig(
       parseEnvironment({ ...process.env, DATABASE_URL: testDb().url, PUBLIC_ORIGIN }),
       CONFIGURED_VALUES,
