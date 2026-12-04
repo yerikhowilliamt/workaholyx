@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { operationIdSchema } from '../dto/operations.js';
 
 const timestampSchema = z.iso.datetime({ precision: 3 });
 
@@ -20,7 +21,7 @@ export type OperationStatus = z.output<typeof operationStatusSchema>;
  * (System Design §4.8.4), and is null when nothing may be shown.
  */
 export const operationReceiptSchema = z.strictObject({
-  operationId: z.uuid(),
+  operationId: operationIdSchema,
   status: operationStatusSchema,
   outcomeCode: z.string().min(1),
   resultRef: z.record(z.string(), z.union([z.uuid(), z.number().int().nonnegative()])).nullable(),

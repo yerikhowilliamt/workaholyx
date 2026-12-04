@@ -36,6 +36,7 @@ const MESSAGES = {
   BOARD_ARCHIVED: 'Board archived',
   OPERATION_EXPIRED: 'Operation ID outside the accepted time range',
   OPERATION_ID_REUSED: 'Operation ID already used for another request',
+  OPERATION_NOT_APPLIED: 'Operation not applied; send it again with a new operation ID',
 } as const satisfies Record<ErrorCode, string>;
 
 /**

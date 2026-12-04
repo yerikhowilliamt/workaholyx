@@ -10,6 +10,7 @@ import { RateLimitGuard, RateLimitInterceptor, RateLimitModule } from './common/
 import { LoggerModule } from './common/logging/logger.module';
 import { ZodValidationPipe } from './common/validation/zod-validation.pipe';
 import { IdentityModule } from './modules/identity/identity.module';
+import { OperationsModule } from './modules/operations/operations.module';
 import { OrganizationsModule } from './modules/organizations/organizations.module';
 import { SessionGuard } from './modules/identity/session.guard';
 import { WorkspacesModule } from './modules/workspaces/workspaces.module';
@@ -26,6 +27,7 @@ import { WorkspacesModule } from './modules/workspaces/workspaces.module';
     IdentityModule,
     OrganizationsModule,
     WorkspacesModule,
+    OperationsModule,
   ],
   providers: [
     { provide: APP_PIPE, useClass: ZodValidationPipe },

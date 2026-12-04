@@ -2,6 +2,7 @@ import { randomFillSync } from 'node:crypto';
 import { CONFIGURED_VALUES } from '../../common/config/configured-values';
 import { ApiException } from '../../common/http/exception.filter';
 import { createUuidV7Generator } from '../../common/ids/uuidv7';
+import * as receipts from './receipts';
 import { assertWithinHorizon, payloadHash } from './receipts';
 
 const NOW = Date.UTC(2026, 11, 4, 3, 10, 0, 0);
@@ -128,5 +129,21 @@ describe('payloadHash', () => {
     expect(() => payloadHash('test.command', { cardId: CARD }, { value })).toThrow(
       'A payload value has no canonical JSON form',
     );
+  });
+});
+
+describe('the module surface', () => {
+  // A command reaches registration and completion only through executeOnce, which never commits
+  // a provisional row; reconciliation has its own insert.
+  it('exports neither registerReceipt nor completeReceipt', () => {
+    expect(Object.keys(receipts).sort()).toEqual([
+      'RECONCILE_COMMAND_TYPE',
+      'answerOutcome',
+      'assertWithinHorizon',
+      'executeOnce',
+      'payloadHash',
+      'reconcileReceipt',
+      'withinHorizon',
+    ]);
   });
 });

@@ -33,6 +33,7 @@ export const ErrorCode = {
   BOARD_ARCHIVED: 'BOARD_ARCHIVED',
   OPERATION_EXPIRED: 'OPERATION_EXPIRED',
   OPERATION_ID_REUSED: 'OPERATION_ID_REUSED',
+  OPERATION_NOT_APPLIED: 'OPERATION_NOT_APPLIED',
 } as const;
 
 export const errorCodeSchema = z.enum(ErrorCode);
@@ -69,6 +70,7 @@ export const ERROR_HTTP_STATUS = {
   BOARD_ARCHIVED: 409,
   OPERATION_EXPIRED: 400,
   OPERATION_ID_REUSED: 409,
+  OPERATION_NOT_APPLIED: 409,
 } as const satisfies Record<ErrorCode, number>;
 
 /**

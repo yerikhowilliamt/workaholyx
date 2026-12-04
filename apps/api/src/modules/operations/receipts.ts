@@ -1,9 +1,15 @@
 import { createHash } from 'node:crypto';
-import { type ErrorCode, errorCodeSchema } from '@workaholyx/contracts';
+import {
+  type ErrorCode,
+  errorCodeSchema,
+  type OperationReceipt,
+  type OperationStatus,
+} from '@workaholyx/contracts';
 import type { ConfiguredValues } from '../../common/config/configured-values';
-import type { Prisma } from '../../generated/prisma/client';
+import { Prisma } from '../../generated/prisma/client';
 import { ApiException } from '../../common/http/exception.filter';
 import { uuidv7Timestamp } from '../../common/ids/uuidv7';
+import { type PolicyDb, requireWorkspaceMember, type WorkspaceRef } from '../organizations/access';
 
 // Operation receipts (System Design §4.3, §4.8.4; ERD §2.7): one operation ID gives exactly one
 // outcome. A command checks the horizon before its transaction, then, inside it and after its
@@ -23,6 +29,7 @@ import { uuidv7Timestamp } from '../../common/ids/uuidv7';
 //
 // The insert waits on the primary key for an in-flight transaction with the same ID, then does
 // nothing if that one committed. A failure before the transaction or a rollback stores nothing.
+// An ID that a reconciliation fenced with a NOT_APPLIED tombstone never runs (reconcileReceipt).
 // A duplicate gets its stored outcome without any check here: System Design §4.3 answers it
 // subject to the actor's current read authorization and deletion redaction, which each command
 // must apply itself.
@@ -34,6 +41,9 @@ export type ResultRef = Readonly<Record<string, string | number>>;
 export type Outcome =
   | { readonly status: 'APPLIED'; readonly resultRef: ResultRef }
   | { readonly status: 'REJECTED'; readonly code: ErrorCode };
+
+/** What executeOnce answers: an outcome, or the tombstone a reconciliation left for the ID. */
+export type StoredOutcome = Outcome | { readonly status: 'NOT_APPLIED' };
 
 /** What binds an operation ID: its actor and command identity, plus the target it records. */
 export interface Intent {
@@ -47,21 +57,31 @@ export interface Intent {
 }
 
 const APPLIED_CODE = 'OK';
+const NOT_APPLIED = 'NOT_APPLIED';
+/** The command type of a tombstone, which has no payload (empty hash) and no target. */
+export const RECONCILE_COMMAND_TYPE = 'operation.reconcile';
 
 /**
- * Throws OPERATION_EXPIRED unless the time inside the UUIDv7 `operationId` is at most
- * `maxAgeSeconds` before `nowMs` and at most `maxFutureSeconds` after it; both bounds are
- * inclusive. `nowMs` is the API process clock, the one the `Date` header reports, read once.
+ * Whether the time inside the UUIDv7 `operationId` is at most `maxAgeSeconds` before `nowMs` and
+ * at most `maxFutureSeconds` after it; both bounds are inclusive. `nowMs` is the API process
+ * clock, the one the `Date` header reports, read once.
  */
-export function assertWithinHorizon(
+export function withinHorizon(
   operationId: string,
   nowMs: number,
   { maxAgeSeconds, maxFutureSeconds }: ConfiguredValues['operationIds'],
-): void {
+): boolean {
   const issuedMs = uuidv7Timestamp(operationId).getTime();
-  if (nowMs - issuedMs > maxAgeSeconds * 1000 || issuedMs - nowMs > maxFutureSeconds * 1000) {
-    throw new ApiException('OPERATION_EXPIRED');
-  }
+  return nowMs - issuedMs <= maxAgeSeconds * 1000 && issuedMs - nowMs <= maxFutureSeconds * 1000;
+}
+
+/** Throws OPERATION_EXPIRED unless withinHorizon. */
+export function assertWithinHorizon(
+  operationId: string,
+  nowMs: number,
+  horizon: ConfiguredValues['operationIds'],
+): void {
+  if (!withinHorizon(operationId, nowMs, horizon)) throw new ApiException('OPERATION_EXPIRED');
 }
 
 function isPlainObject(value: object): boolean {
@@ -124,7 +144,8 @@ interface StoredRow {
  * A new ID: registers its receipt, runs `work` and stores the outcome `work` returns, all before
  * COMMIT; if `work` throws, the transaction rolls back and nothing is stored. The same ID from the
  * same actor, command type and payload: returns the stored outcome and never runs `work`. Any
- * other actor, command type or payload: throws OPERATION_ID_REUSED.
+ * other actor, command type or payload: throws OPERATION_ID_REUSED. A tombstone of the same actor
+ * returns NOT_APPLIED, whatever the command and payload, and never runs `work`.
  *
  * The new row holds a provisional value (APPLIED with no outcome code) until `work` returns; it
  * is completed here before the caller can commit, and can never read as a NOT_APPLIED tombstone.
@@ -133,7 +154,7 @@ export async function executeOnce(
   tx: Prisma.TransactionClient,
   intent: Intent,
   work: () => Promise<Outcome>,
-): Promise<Outcome> {
+): Promise<StoredOutcome> {
   const stored = await registerReceipt(tx, intent);
   if (stored !== null) return stored;
   const outcome = await work();
@@ -145,7 +166,7 @@ export async function executeOnce(
 async function registerReceipt(
   tx: Prisma.TransactionClient,
   intent: Intent,
-): Promise<Outcome | null> {
+): Promise<StoredOutcome | null> {
   const inserted = await tx.$queryRaw<{ id: string }[]>`
     INSERT INTO operation_receipts (id, actor_user_id, command_type, payload_hash, target_type,
                                     target_id, card_id, status, outcome_code, result_ref)
@@ -163,8 +184,10 @@ async function registerReceipt(
            outcome_code AS "outcomeCode", result_ref AS "resultRef"
       FROM operation_receipts WHERE id = ${intent.operationId}::uuid`;
   if (row === undefined) throw new Error('The conflicting receipt was not read back.');
+  if (row.actorUserId !== intent.actorUserId) throw new ApiException('OPERATION_ID_REUSED');
+  // A tombstone records no payload to compare: the ID is fenced for its actor (System Design §4.8.4).
+  if (row.status === NOT_APPLIED) return { status: 'NOT_APPLIED' };
   if (
-    row.actorUserId !== intent.actorUserId ||
     row.commandType !== intent.commandType ||
     !Buffer.from(row.payloadHash).equals(intent.payloadHash)
   ) {
@@ -203,9 +226,87 @@ async function completeReceipt(
 
 /**
  * The answer of a command, after COMMIT: the result reference of an applied outcome, or the
- * error envelope of a rejected one, the first time and for every duplicate alike.
+ * error envelope of a rejected one, the first time and for every duplicate alike; for a fenced ID,
+ * OPERATION_NOT_APPLIED.
  */
-export function answerOutcome(outcome: Outcome): ResultRef {
+export function answerOutcome(outcome: StoredOutcome): ResultRef {
   if (outcome.status === 'REJECTED') throw new ApiException(outcome.code);
+  if (outcome.status === 'NOT_APPLIED') throw new ApiException('OPERATION_NOT_APPLIED');
   return outcome.resultRef;
+}
+
+interface ReceiptRow {
+  readonly operationId: string;
+  readonly actorUserId: string;
+  readonly status: OperationStatus;
+  readonly outcomeCode: string | null;
+  readonly resultRef: ResultRef | null;
+  readonly cardId: string | null;
+  readonly registeredAt: Date;
+}
+
+/**
+ * Reconciliation (System Design §4.8.4) of `operationId` for `actorUserId`: the stored receipt,
+ * or a NOT_APPLIED tombstone inserted now. The insert waits for an in-flight transaction that
+ * holds the ID: if it commits, its receipt is answered; if it aborts, the tombstone commits and
+ * no command can ever commit that ID. It takes no row lock, so it cannot join a lock cycle.
+ *
+ * A receipt of another actor answers NOT_FOUND. A stored receipt is answered whatever its age;
+ * with none and the ID outside the horizon (`nowMs`, read once), OPERATION_EXPIRED and nothing is
+ * written. `resultRef` is shown only while the receipt's card exists and the actor may still read
+ * its workspace (System Design §4.3); status and outcome code always are.
+ */
+export async function reconcileReceipt(
+  db: PolicyDb,
+  operationId: string,
+  actorUserId: string,
+  nowMs: number,
+  horizon: ConfiguredValues['operationIds'],
+): Promise<OperationReceipt> {
+  const columns = Prisma.sql`id AS "operationId", actor_user_id AS "actorUserId",
+    status::text AS status, outcome_code AS "outcomeCode", result_ref AS "resultRef",
+    card_id AS "cardId", created_at AS "registeredAt"`;
+  const inserted = withinHorizon(operationId, nowMs, horizon)
+    ? await db.$queryRaw<ReceiptRow[]>`
+        INSERT INTO operation_receipts (id, actor_user_id, command_type, payload_hash,
+                                        status, outcome_code)
+        VALUES (${operationId}::uuid, ${actorUserId}::uuid, ${RECONCILE_COMMAND_TYPE},
+                ${Buffer.alloc(0)}, ${NOT_APPLIED}::operation_status, ${NOT_APPLIED})
+        ON CONFLICT (id) DO NOTHING
+        RETURNING ${columns}`
+    : [];
+  // A new statement: at READ COMMITTED it sees the row the conflicting transaction committed.
+  const row =
+    inserted[0] ??
+    (
+      await db.$queryRaw<ReceiptRow[]>`
+        SELECT ${columns} FROM operation_receipts WHERE id = ${operationId}::uuid`
+    )[0];
+  if (row === undefined) throw new ApiException('OPERATION_EXPIRED');
+  if (row.actorUserId !== actorUserId) throw new ApiException('NOT_FOUND');
+  if (row.outcomeCode === null) throw new Error('The stored receipt holds no outcome code.');
+  return {
+    operationId: row.operationId,
+    status: row.status,
+    outcomeCode: row.outcomeCode,
+    resultRef: await visibleResultRef(db, row),
+    registeredAt: row.registeredAt.toISOString(),
+  };
+}
+
+/** The receipt's `resultRef` if its card exists and the actor may read its workspace; else null. */
+async function visibleResultRef(db: PolicyDb, row: ReceiptRow): Promise<ResultRef | null> {
+  if (row.resultRef === null || row.cardId === null) return null;
+  const [workspace] = await db.$queryRaw<WorkspaceRef[]>`
+    SELECT w.id, w.organization_id AS "organizationId", w.name, w.status::text AS status
+      FROM cards c JOIN workspaces w ON w.id = c.workspace_id
+     WHERE c.id = ${row.cardId}::uuid`;
+  if (workspace === undefined) return null;
+  try {
+    await requireWorkspaceMember(db, workspace, row.actorUserId);
+  } catch (error: unknown) {
+    if (error instanceof ApiException) return null;
+    throw error;
+  }
+  return row.resultRef;
 }

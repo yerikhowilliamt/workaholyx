@@ -25,6 +25,7 @@ import {
   type Outcome,
   payloadHash,
   type ResultRef,
+  type StoredOutcome,
 } from '../../src/modules/operations/receipts';
 
 export const TEST_COMMAND_TYPE = 'test.card.advance';
@@ -74,7 +75,7 @@ class TestOperationsController {
     };
     const outcome = await runInTransaction(
       this.prisma,
-      async ({ tx, lockRows }): Promise<Outcome> => {
+      async ({ tx, lockRows }): Promise<StoredOutcome> => {
         const [scope] = await tx.$queryRaw<CardScope[]>`
           SELECT c.board_id AS "boardId", c.workspace_id AS "workspaceId",
                  w.organization_id AS "organizationId"

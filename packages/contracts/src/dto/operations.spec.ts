@@ -46,6 +46,12 @@ describe('operationReceiptSchema', () => {
     expect(operationReceiptSchema.parse(tombstone)).toEqual(tombstone);
   });
 
+  it('rejects an operation ID that is not a lowercase UUIDv7', () => {
+    for (const operationId of [V7.toUpperCase(), '0190a5f2-7c3b-4d4e-8f00-000000000001']) {
+      expect(operationReceiptSchema.safeParse({ ...applied, operationId }).success).toBe(false);
+    }
+  });
+
   it('rejects a field the contract does not list', () => {
     expect(operationReceiptSchema.safeParse({ ...applied, commandType: 'x' }).success).toBe(false);
   });
