@@ -58,6 +58,35 @@ describe('createCardRequestSchema (FR-14, System Design §6.2)', () => {
     },
   );
 
+  it.each([
+    '0001-01-01T00:00:00Z',
+    '9999-12-31T23:59:59.999Z',
+    '2026-12-24T17:00:00+15:59',
+    '2026-12-24T17:00:00-15:59',
+  ])('accepts %s, at the edge of what PostgreSQL stores and an answer writes', (dueAt) => {
+    expect(createCardRequestSchema.parse({ ...valid, dueAt }).dueAt).toBe(dueAt);
+  });
+
+  it.each([
+    '0000-01-01T00:00:00Z',
+    '2027-03-01T08:30:00+16:00',
+    '2027-03-01T08:30:00-23:59',
+    '0001-01-01T00:00:00+15:59',
+    '9999-12-31T23:59:59-00:01',
+  ])('refuses %s, an instant PostgreSQL cannot store or an answer cannot write', (dueAt) => {
+    const result = createCardRequestSchema.safeParse({ ...valid, dueAt });
+    expect(result.error?.issues.map((issue) => issue.path)).toEqual([['dueAt']]);
+  });
+
+  it('lower-cases the user IDs, as a path ID is', () => {
+    const parsed = createCardRequestSchema.parse({
+      ...valid,
+      assigneeUserId: USER.toUpperCase(),
+      reviewerUserId: USER.toUpperCase(),
+    });
+    expect([parsed.assigneeUserId, parsed.reviewerUserId]).toEqual([USER, USER]);
+  });
+
   it.each(['2026-12-24T17:00:00', '2026-12-24', '24/12/2026 17:00'])(
     'refuses %s, which is not an instant with an offset',
     (dueAt) => {
@@ -76,11 +105,42 @@ describe('createCardRequestSchema (FR-14, System Design §6.2)', () => {
   });
 });
 
+const detail = {
+  id: USER,
+  boardId: USER,
+  workspaceId: USER,
+  title: 'Card',
+  description: null,
+  status: 'TO_DO',
+  priority: 'NORMAL',
+  dueAt: null,
+  assignee: { id: USER, name: 'Assignee' },
+  reviewer: null,
+  revisionRequested: false,
+  columnPosition: 0,
+  version: 0,
+  firstStartedAt: null,
+  effectiveCompletedAt: null,
+  createdAt: '2026-12-04T10:00:00.000Z',
+  heldRoles: [],
+  boardStatus: 'ACTIVE',
+};
+
 describe('card response models', () => {
-  it('accept only the listed fields', () => {
+  it('the command result accepts only its listed fields', () => {
+    expect(cardCommandResultSchema.safeParse({ cardId: USER, version: 0 }).success).toBe(true);
     expect(cardCommandResultSchema.safeParse({ cardId: USER, version: 0, x: 1 }).success).toBe(
       false,
     );
-    expect(cardDetailSchema.safeParse({}).success).toBe(false);
+  });
+
+  it('the card detail accepts its listed fields and refuses an unknown one', () => {
+    expect(cardDetailSchema.safeParse(detail).success).toBe(true);
+    expect(cardDetailSchema.safeParse({ ...detail, contextRef: 'x' }).success).toBe(false);
+  });
+
+  it.each(Object.keys(detail))('the card detail refuses a detail without %s', (field) => {
+    const partial = Object.fromEntries(Object.entries(detail).filter(([key]) => key !== field));
+    expect(cardDetailSchema.safeParse(partial).success).toBe(false);
   });
 });

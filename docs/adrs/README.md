@@ -1,6 +1,6 @@
 # Architecture Decision Records — Workaholyx
 
-This directory holds the architecture decisions that shape Workaholyx: the choices that are expensive to reverse or that the system's correctness depends on. They come from [PRD v1.2](../prd.md) (2026-09-24), [System Design v1.4](../system-design.md) (2026-12-04) and [ERD v1.3](../erd.md) (2026-12-04).
+This directory holds the architecture decisions that shape Workaholyx: the choices that are expensive to reverse or that the system's correctness depends on. They come from [PRD v1.2](../prd.md) (2026-09-24), [System Design v1.5](../system-design.md) (2026-12-04) and [ERD v1.4](../erd.md) (2026-12-04).
 
 "Accepted" means the design is agreed, not implemented or verified. Each ADR names the verification entries (V-xx, System Design §9.2) that must pass first.
 

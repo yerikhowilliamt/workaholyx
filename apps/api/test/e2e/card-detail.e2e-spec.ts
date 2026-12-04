@@ -5,8 +5,9 @@
 import { type CardDetail, cardDetailSchema, successEnvelopeSchema } from '@workaholyx/contracts';
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
-import { insertBoard } from '../support/fixtures';
+import { insertBoard, insertWorkspaceMembership } from '../support/fixtures';
 import {
+  account,
   api,
   as,
   expectError,
@@ -102,6 +103,38 @@ describe('GET /cards/:cardId', () => {
     });
   });
 
+  it('answers the stored description, and a card without a reviewer where review is not required', async () => {
+    const { organizationId, workspaceId, owner } = await ownedWorkspace();
+    await fixtureClient().query('UPDATE workspaces SET review_required = false WHERE id = $1', [
+      workspaceId,
+    ]);
+    const boardId = await insertBoard(fixtureClient(), {
+      workspaceId,
+      createdByUserId: owner.userId,
+      name: uniqueBoardName(),
+    });
+    const assignee = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
+    const description = recordSecret(`Outcome ${uuidv7()}`);
+    const response = await as(owner.token)
+      .post(`/boards/${boardId}/cards`)
+      .send({
+        operationId: uuidv7(),
+        title: recordSecret(`Card ${uuidv7()}`),
+        description,
+        assigneeUserId: assignee.userId,
+      });
+    expect(response.status).toBe(200);
+    const { cardId } = (response.body as { data: { cardId: string } }).data;
+    const detail = expectDetail(await as(owner.token).get(`/cards/${cardId}`));
+    expect(detail).toMatchObject({
+      description,
+      reviewer: null,
+      dueAt: null,
+      priority: 'NORMAL',
+      assignee: { id: assignee.userId },
+    });
+  });
+
   it('answers the status of an archived board', async () => {
     const card = await createdCard();
     await fixtureClient().query(
@@ -154,8 +187,29 @@ describe('GET /cards/:cardId', () => {
     expectFields(await as(card.owner.token).get('/cards/card'), ['params.cardId']);
   });
 
-  it('answers 401 without a session', async () => {
+  it('answers an Organization Owner whose workspace episode is DEACTIVATED, by the organization grant', async () => {
+    const card = await createdCard();
+    const caller = await workspaceActorIn(
+      card.workspaceId,
+      card.organizationId,
+      'organization owner',
+    );
+    await insertWorkspaceMembership(fixtureClient(), {
+      workspaceId: card.workspaceId,
+      organizationId: card.organizationId,
+      userId: caller.userId,
+      organizationMembershipId: caller.episodeId ?? undefined,
+      role: 'OWNER',
+      status: 'DEACTIVATED',
+      deactivatedAt: new Date('2026-11-15T00:00:00.000Z'),
+    });
+    expect(expectDetail(await as(caller.token).get(`/cards/${card.cardId}`)).id).toBe(card.cardId);
+  });
+
+  it('answers 401 without a session and 403 EMAIL_NOT_VERIFIED for an unverified account', async () => {
     const card = await createdCard();
     expectError(await api().get(`/cards/${card.cardId}`), 'UNAUTHENTICATED', 401);
+    const unverified = await account();
+    expectError(await as(unverified.token).get(`/cards/${card.cardId}`), 'EMAIL_NOT_VERIFIED', 403);
   });
 });

@@ -17,7 +17,7 @@ import { createUuidV7Generator, uuidv7 } from '../../src/common/ids/uuidv7';
 import { CARD_WRITE_LIMIT } from '../../src/modules/cards/cards.controller';
 import { waitUntilBlocked } from '../support/barrier';
 import { CARD_PATHS, type CardPath, type PathLock } from '../support/card-paths';
-import { insertBoard, insertCard } from '../support/fixtures';
+import { insertBoard, insertCard, insertWorkspaceMembership } from '../support/fixtures';
 import {
   account,
   api,
@@ -110,6 +110,38 @@ async function setup(): Promise<Setup> {
 
 const actorIn = (s: Setup, state: WorkspaceActorState) =>
   workspaceActorIn(s.workspaceId, s.organizationId, state);
+
+interface Episode {
+  readonly role: 'OWNER' | 'MEMBER';
+  readonly reviewerEligible: boolean;
+  readonly status: 'ACTIVE' | 'ENDED';
+}
+
+const ENDED_AT = new Date('2026-11-15T00:00:00.000Z');
+
+/**
+ * A user whose workspace episodes are `episodes`, oldest first, under one ACTIVE organization
+ * episode of `organizationRole`: the assignment rules read the current episode only.
+ */
+async function userWithEpisodes(
+  s: Setup,
+  organizationRole: 'organization owner' | 'organization member',
+  episodes: readonly Episode[],
+): Promise<string> {
+  const user = await actorIn(s, organizationRole);
+  for (const episode of episodes) {
+    await insertWorkspaceMembership(fixtureClient(), {
+      workspaceId: s.workspaceId,
+      organizationId: s.organizationId,
+      userId: user.userId,
+      organizationMembershipId: user.episodeId ?? undefined,
+      ...episode,
+      endReason: episode.status === 'ENDED' ? 'REMOVED' : null,
+      endedAt: episode.status === 'ENDED' ? ENDED_AT : null,
+    });
+  }
+  return user.userId;
+}
 
 const noReview = async (workspaceId: string): Promise<void> => {
   await fixtureClient().query('UPDATE workspaces SET review_required = false WHERE id = $1', [
@@ -332,6 +364,39 @@ describe('POST /boards/:boardId/cards', () => {
     expect(Object.keys(lines[0] ?? {}).sort()).toEqual(LOG_FIELDS);
   });
 
+  // System Design §4.8.1: the anchor is the last statement before COMMIT. PostgreSQL records, in
+  // each row version, the transaction (xmin) and the statement (cmin) that wrote it.
+  it('anchors the CREATED change in the last statement of the transaction, after the receipt is completed', async () => {
+    const s = await setup();
+    const payload = body({ assigneeUserId: s.owner.userId, reviewerUserId: s.owner.userId });
+    const { cardId } = expectCreated(await create(s.owner.token, s.boardId, payload));
+    const rows = await testDb().prisma.$queryRaw<{ name: string; tx: string; statement: number }[]>`
+      SELECT 'change' AS name, xmin::text AS tx, cmin::text::int AS statement
+        FROM card_changes WHERE card_id = ${cardId}::uuid
+      UNION ALL SELECT 'receipt', xmin::text, cmin::text::int
+        FROM operation_receipts WHERE id = ${String(payload.operationId)}::uuid
+      UNION ALL SELECT 'card', xmin::text, cmin::text::int FROM cards WHERE id = ${cardId}::uuid
+      UNION ALL SELECT 'job', xmin::text, cmin::text::int
+        FROM jobs WHERE payload ->> 'cardId' = ${cardId}
+      UNION ALL SELECT 'assignment', a.xmin::text, a.cmin::text::int
+        FROM card_assignment_changes a JOIN card_changes ch ON ch.id = a.change_id
+       WHERE ch.card_id = ${cardId}::uuid
+      UNION ALL SELECT 'board', xmin::text, cmin::text::int FROM boards WHERE id = ${s.boardId}::uuid
+      UNION ALL SELECT 'workspace', xmin::text, cmin::text::int
+        FROM workspaces WHERE id = ${s.workspaceId}::uuid`;
+    expect(rows.map((row) => row.name).sort()).toEqual(
+      ['assignment', 'assignment', 'board', 'card', 'change', 'job', 'receipt', 'workspace'].sort(),
+    );
+    expect(new Set(rows.map((row) => row.tx)).size).toBe(1);
+    const anchor = rows.find((row) => row.name === 'change')?.statement ?? -1;
+    for (const row of rows.filter((other) => other.name !== 'change')) {
+      expect({ name: row.name, before: row.statement < anchor }).toEqual({
+        name: row.name,
+        before: true,
+      });
+    }
+  });
+
   it('puts each new card at the end of To Do, after the cards of that column only', async () => {
     const s = await setup();
     await insertCard(fixtureClient(), {
@@ -552,6 +617,46 @@ describe('POST /boards/:boardId/cards', () => {
         return { assigneeUserId: member.userId, reviewerUserId: member.userId };
       },
     ],
+    [
+      'an Organization Owner who is an eligible MEMBER of the workspace as both (FR-17)',
+      'body.reviewerUserId',
+      async (s) => {
+        const user = await userWithEpisodes(s, 'organization owner', [
+          { role: 'MEMBER', reviewerEligible: true, status: 'ACTIVE' },
+        ]);
+        return { assigneeUserId: user, reviewerUserId: user };
+      },
+    ],
+    [
+      'a former owner who returned as an eligible MEMBER as both (FR-12)',
+      'body.reviewerUserId',
+      async (s) => {
+        const user = await userWithEpisodes(s, 'organization member', [
+          { role: 'OWNER', reviewerEligible: true, status: 'ENDED' },
+          { role: 'MEMBER', reviewerEligible: true, status: 'ACTIVE' },
+        ]);
+        return { assigneeUserId: user, reviewerUserId: user };
+      },
+    ],
+    [
+      'a reviewer whose earlier episode was eligible and whose current one is not (FR-12)',
+      'body.reviewerUserId',
+      async (s) => ({
+        assigneeUserId: s.owner.userId,
+        reviewerUserId: await userWithEpisodes(s, 'organization member', [
+          { role: 'MEMBER', reviewerEligible: true, status: 'ENDED' },
+          { role: 'MEMBER', reviewerEligible: false, status: 'ACTIVE' },
+        ]),
+      }),
+    ],
+    [
+      'an owner who is not an eligible reviewer',
+      'body.reviewerUserId',
+      async (s) => ({
+        assigneeUserId: s.owner.userId,
+        reviewerUserId: (await actorIn(s, 'workspace owner')).userId,
+      }),
+    ],
   ];
 
   it.each(RULES)(
@@ -569,6 +674,82 @@ describe('POST /boards/:boardId/cards', () => {
       });
       // A duplicate answers the same envelope, field included.
       expectRefused(await create(s.owner.token, s.boardId, payload), 'ASSIGNMENT_INVALID', field);
+    },
+  );
+
+  it('answers a duplicate of a stored refusal with the same envelope after its cause is gone', async () => {
+    const s = await setup();
+    const reviewer = await actorIn(s, 'workspace member');
+    const payload = body({ assigneeUserId: s.owner.userId, reviewerUserId: reviewer.userId });
+    const first = await create(s.owner.token, s.boardId, payload);
+    expectRefused(first, 'ASSIGNMENT_INVALID', 'body.reviewerUserId');
+    await makeEligible(reviewer);
+    const again = await create(s.owner.token, s.boardId, payload);
+    expect(again.status).toBe(409);
+    expect(again.body).toEqual(first.body);
+    expect(await boardState(s.boardId)).toMatchObject({ cards: 0 });
+    expectCreated(await create(s.owner.token, s.boardId, { ...payload, operationId: uuidv7() }));
+  });
+
+  it('accepts the user IDs in upper case and stores them in lower case', async () => {
+    const s = await setup();
+    const member = await actorIn(s, 'workspace member');
+    const payload = body({
+      assigneeUserId: member.userId.toUpperCase(),
+      reviewerUserId: s.owner.userId.toUpperCase(),
+    });
+    const { cardId } = expectCreated(await create(s.owner.token, s.boardId, payload));
+    const [card] = await testDb().prisma.$queryRaw<unknown[]>`
+      SELECT assignee_user_id AS assignee, reviewer_user_id AS reviewer
+        FROM cards WHERE id = ${cardId}::uuid`;
+    expect(card).toEqual({ assignee: member.userId, reviewer: s.owner.userId });
+  });
+
+  it.each(['0000-01-01T00:00:00Z', '2027-03-01T08:30:00+16:00'])(
+    'answers the due instant %s, which PostgreSQL cannot store, with 400 and its field path',
+    async (dueAt) => {
+      const s = await setup();
+      const payload = body({
+        assigneeUserId: s.owner.userId,
+        reviewerUserId: s.owner.userId,
+        dueAt,
+      });
+      const before = await boardState(s.boardId);
+      expectFields(await create(s.owner.token, s.boardId, payload), ['body.dueAt']);
+      expect(await receiptOf(payload.operationId)).toBeUndefined();
+      expect(await boardState(s.boardId)).toEqual(before);
+    },
+  );
+
+  // The matrix of the card routes: an Organization Owner with a workspace episode writes as that
+  // episode, and one whose episode is DEACTIVATED keeps only the organization's read grant.
+  it.each([
+    ['an effective MEMBER episode', 'MEMBER', 'ACTIVE', 403],
+    ['an effective OWNER episode', 'OWNER', 'ACTIVE', 200],
+    ['a DEACTIVATED OWNER episode', 'OWNER', 'DEACTIVATED', 403],
+  ] as const)(
+    'answers an Organization Owner with %s as that episode',
+    async (_case, role, status, expected) => {
+      const s = await setup();
+      const caller = await actorIn(s, 'organization owner');
+      await insertWorkspaceMembership(fixtureClient(), {
+        workspaceId: s.workspaceId,
+        organizationId: s.organizationId,
+        userId: caller.userId,
+        organizationMembershipId: caller.episodeId ?? undefined,
+        role,
+        status,
+        deactivatedAt: status === 'DEACTIVATED' ? ENDED_AT : null,
+      });
+      const payload = body({ assigneeUserId: s.owner.userId, reviewerUserId: s.owner.userId });
+      const response = await create(caller.token, s.boardId, payload);
+      if (expected === 200) {
+        expectCreated(response);
+        return;
+      }
+      expectError(response, 'FORBIDDEN', 403);
+      expect(await receiptOf(payload.operationId)).toMatchObject({ status: 'REJECTED' });
+      expect(await boardState(s.boardId)).toMatchObject({ cards: 0 });
     },
   );
 
@@ -602,6 +783,22 @@ describe('POST /boards/:boardId/cards', () => {
       outcomeCode: 'WORKSPACE_NOT_ACTIVE',
     });
     expect(await boardState(boardId)).toMatchObject({ revision: 0, cards: 0 });
+    // The authority comes first: a member is refused as a member, even here.
+    const member = await workspaceActorIn(pending, s.organizationId, 'workspace member');
+    const refused = body({ assigneeUserId: owner.userId, reviewerUserId: owner.userId });
+    expectError(await create(member.token, boardId, refused), 'FORBIDDEN', 403);
+    expect(await receiptOf(refused.operationId)).toMatchObject({ outcomeCode: 'FORBIDDEN' });
+    // The workspace comes before the board: an archived board there is not BOARD_ARCHIVED.
+    const archived = await boardIn(pending, owner.userId, 'ARCHIVED');
+    expectError(
+      await create(
+        owner.token,
+        archived,
+        body({ assigneeUserId: owner.userId, reviewerUserId: owner.userId }),
+      ),
+      'WORKSPACE_NOT_ACTIVE',
+      409,
+    );
   });
 
   it('answers a duplicate with the stored outcome and creates nothing more', async () => {
@@ -612,12 +809,15 @@ describe('POST /boards/:boardId/cards', () => {
     expect(expectCreated(await create(s.owner.token, s.boardId, payload))).toEqual(first);
     expect(await boardState(s.boardId)).toEqual(after);
     expect(after).toMatchObject({ revision: 1, cards: 1, changes: 1, jobs: 1 });
-    // The same ID with another payload is another intent.
+    // The same ID with another payload is another intent, and so is the same body on another board.
     expectError(
       await create(s.owner.token, s.boardId, { ...payload, title: 'Another title' }),
       'OPERATION_ID_REUSED',
       409,
     );
+    const otherBoard = await boardIn(s.workspaceId, s.owner.userId);
+    expectError(await create(s.owner.token, otherBoard, payload), 'OPERATION_ID_REUSED', 409);
+    expect(await boardState(otherBoard)).toMatchObject({ revision: 0, cards: 0 });
   });
 
   it('answers a duplicate from a caller who can no longer read the board with 403, not the stored outcome', async () => {
