@@ -1,9 +1,9 @@
 # ERD: Workaholyx
 
-**Version:** 1.2  
-**Date:** 2026-12-03  
+**Version:** 1.3  
+**Date:** 2026-12-04  
 **Status:** Final — approved data-model baseline. Final means the model is agreed; no migration, schema, or query plan has been implemented or measured.  
-**Baseline:** [PRD v1.2](prd.md) and [System Design v1.2](system-design.md).
+**Baseline:** [PRD v1.2](prd.md) and [System Design v1.4](system-design.md).
 
 Version 1.1 applies the consistency review of 2026-09-24:
 - In-place promotion by invitation (D-20).
@@ -17,6 +17,8 @@ Version 1.1 applies the consistency review of 2026-09-24:
 D-23, which covers the 15-minute context rule and the explicit draft rebase, needs no schema change.
 
 Version 1.2 moves the baseline to System Design v1.2, which adds the organization metadata path to the lock matrix (System Design §4.8.3). The data model is unchanged.
+
+Version 1.3 moves the baseline to System Design v1.4. System Design v1.3 and v1.4 add rows to the lock matrix (System Design §4.8.3): workspace creation, the personal board preference and operation reconciliation. Section 2.7 now states what a reconciliation tombstone stores. The data model is unchanged.
 
 ## 1. Scope
 
@@ -594,6 +596,8 @@ Table `operation_receipts`. Idempotency and reconciliation (System Design 4.8.4)
 | status | OperationStatus | NOT NULL | Written once, in the command's transaction or as a `NOT_APPLIED` tombstone. |
 | outcomeCode | text | | Stable application code. |
 | resultRef | jsonb | | IDs and versions only; never card text. |
+
+A reconciliation tombstone (System Design §4.8.4) stores `commandType` `operation.reconcile`, an empty `payloadHash`, no `targetType`, `targetId`, `cardId` or `resultRef`, and `NOT_APPLIED` as both `status` and `outcomeCode`.
 
 `createdAt` is the registration time. Rows are deleted after seven days; IDs older than 24 hours are rejected, so a deleted receipt can never be replayed.
 

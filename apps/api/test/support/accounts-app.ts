@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { ArgumentsHost } from '@nestjs/common';
+import type { ArgumentsHost, Type } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
 import {
@@ -126,9 +126,13 @@ function recordFailures(): () => void {
 /**
  * Registers the Jest hooks that start the application, reset the limits and clean up. The
  * Google routes exist only with `google: true`, which sets a fake client ID; in both cases the
- * key set is a local one and `.env` is ignored, so no test reaches Google.
+ * key set is a local one and `.env` is ignored, so no test reaches Google. `imports` adds modules
+ * that exist only in tests, such as the test command of operations-app.ts, beside AppModule.
  */
-export function setupAccountsApp({ google = false }: { google?: boolean } = {}): void {
+export function setupAccountsApp({
+  google = false,
+  imports = [],
+}: { google?: boolean; imports?: readonly Type[] } = {}): void {
   beforeAll(async () => {
     db = await connectTestDatabase(`e2e_${workerKey()}`);
     const logger = new ApiLogger(
@@ -143,7 +147,7 @@ export function setupAccountsApp({ google = false }: { google?: boolean } = {}):
       }),
       CONFIGURED_VALUES,
     );
-    const module = await Test.createTestingModule({ imports: [AppModule] })
+    const module = await Test.createTestingModule({ imports: [AppModule, ...imports] })
       .overrideProvider(AppConfig)
       .useValue(config)
       .overrideProvider(ApiLogger)
@@ -541,6 +545,9 @@ export async function openTransactions(): Promise<string[]> {
 
 /** The number of log lines written so far; pass it to logged() to read only later lines. */
 export const logMark = (): number => transcript.length;
+
+/** The raw log lines written since `from`, for a line that carries no event. */
+export const linesSince = (from: number): string[] => transcript.slice(from);
 
 /** The parsed log lines written since `from` that carry `event`. */
 export function logged(event: string, from = 0): Record<string, unknown>[] {

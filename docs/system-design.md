@@ -1,7 +1,7 @@
 # System Design: Workaholyx
 
-**Version:** 1.3  
-**Date:** 2026-12-03  
+**Version:** 1.4  
+**Date:** 2026-12-04  
 **Status:** Final — approved design baseline. Final means the design decisions are agreed; it does not claim implementation, passed verification, load testing, a recovery drill, or deployment.  
 **Product baseline:** [PRD v1.2](prd.md), dated 2026-09-24.
 
@@ -10,6 +10,8 @@ Version 1.1 applies the PRD/System Design/ERD consistency review of 2026-09-24. 
 Version 1.2 adds the organization metadata path (name and description, FR-41) to the lock matrix of Section 4.8.3: it takes the organization row FOR UPDATE and reads the caller's authority under that lock, because the write is on the guard row itself.
 
 Version 1.3 adds two paths that had no row in the lock matrix of Section 4.8.3, so that every path follows a documented lock order (Section 4.2). Workspace creation (FR-06) takes the organization row FOR SHARE and reads the creator's authority under it; the new workspace and its status labels are new rows and need no lock. The personal board preference (FR-39) takes the organization row FOR SHARE, then writes the caller's preference row. Both are protected writes, not governance changes, so a governance change in the organization waits for them or runs before them.
+
+Version 1.4 adds the operation reconciliation path (Section 4.8.4) to the lock matrix of Section 4.8.3, so that it too follows a documented lock order (Section 4.2). It takes no row lock: it inserts a `NOT_APPLIED` tombstone on the receipt's primary key, or reads the receipt that is already stored. The insert waits only for an in-flight transaction that holds the same operation ID, and a path that holds no other lock cannot join a lock cycle.
 
 ## 1. Overview
 
@@ -311,6 +313,7 @@ All business transactions run at READ COMMITTED with explicit row locks taken to
 | Personal board preference | FOR SHARE | — | — | — | Preference row (the caller's own) |
 | Card create | FOR SHARE | FOR UPDATE (first-card marker) | FOR UPDATE (position) | — | — |
 | Workflow, metadata, assignment, cancel, deletion request | FOR SHARE | FOR SHARE | FOR UPDATE | FOR UPDATE | Receipt, change, notifications, jobs |
+| Operation reconciliation | — | — | — | — | Receipt row: a `NOT_APPLIED` tombstone inserted, or the stored receipt read |
 | Reorder | FOR SHARE | FOR SHARE | FOR UPDATE | FOR UPDATE, affected cards | — |
 | Comment create | FOR SHARE | FOR SHARE | FOR SHARE | FOR SHARE | Comment row |
 | Comment edit, delete | FOR SHARE | FOR SHARE | FOR SHARE | FOR UPDATE (assigns the change sequence) | Comment row FOR UPDATE |
@@ -734,4 +737,4 @@ This mapping identifies coverage and remaining gates; it is not an acceptance si
 | OQ-11: realtime and recovery | 3.1, 4.6, 7.1, 8.2 | V-10–V-11, V-13; R-03, R-09 |
 | OQ-12: delivery, cost and learning evidence | 2, 3.1, 7, 9.2 | V-13–V-15; R-06, R-09–R-10; schedule/user research remain planning work |
 
-The [ERD v1.1](erd.md) refines the durable concepts in Section 4.1 and matches this revision, including D-20–D-24 and the retained-file rule. Significant trade-offs recorded here, such as READ COMMITTED with explicit locks, single-transaction command execution, and fail-closed restore, are candidates for formal ADRs.
+The [ERD v1.3](erd.md) refines the durable concepts in Section 4.1 and matches this revision, including D-20–D-24 and the retained-file rule. Significant trade-offs recorded here, such as READ COMMITTED with explicit locks, single-transaction command execution, and fail-closed restore, are candidates for formal ADRs.
