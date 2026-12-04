@@ -63,6 +63,7 @@ describe('createCardRequestSchema (FR-14, System Design §6.2)', () => {
     '9999-12-31T23:59:59.999Z',
     '2026-12-24T17:00:00+15:59',
     '2026-12-24T17:00:00-15:59',
+    '2026-12-24T17:00:00.123+07:00',
   ])('accepts %s, at the edge of what PostgreSQL stores and an answer writes', (dueAt) => {
     expect(createCardRequestSchema.parse({ ...valid, dueAt }).dueAt).toBe(dueAt);
   });
@@ -73,6 +74,10 @@ describe('createCardRequestSchema (FR-14, System Design §6.2)', () => {
     '2027-03-01T08:30:00-23:59',
     '0001-01-01T00:00:00+15:59',
     '9999-12-31T23:59:59-00:01',
+    '0000-12-31T23:00:00-01:00',
+    '9999-12-31T23:59:59.9999999Z',
+    '2026-12-24T17:00:00.1234Z',
+    `2026-12-24T17:00:00.${'9'.repeat(124)}Z`,
   ])('refuses %s, an instant PostgreSQL cannot store or an answer cannot write', (dueAt) => {
     const result = createCardRequestSchema.safeParse({ ...valid, dueAt });
     expect(result.error?.issues.map((issue) => issue.path)).toEqual([['dueAt']]);

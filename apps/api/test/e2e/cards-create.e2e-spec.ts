@@ -9,6 +9,7 @@ import { randomFillSync } from 'node:crypto';
 import {
   type CardCommandResult,
   cardCommandResultSchema,
+  createCardRequestSchema,
   errorEnvelopeSchema,
   successEnvelopeSchema,
 } from '@workaholyx/contracts';
@@ -705,8 +706,13 @@ describe('POST /boards/:boardId/cards', () => {
     expect(card).toEqual({ assignee: member.userId, reviewer: s.owner.userId });
   });
 
-  it.each(['0000-01-01T00:00:00Z', '2027-03-01T08:30:00+16:00'])(
-    'answers the due instant %s, which PostgreSQL cannot store, with 400 and its field path',
+  it.each([
+    '0000-01-01T00:00:00Z',
+    '2027-03-01T08:30:00+16:00',
+    '0000-12-31T23:00:00-01:00',
+    '9999-12-31T23:59:59.9999999Z',
+  ])(
+    'answers the due instant %s, which PostgreSQL cannot store or an answer cannot write, with 400 and its field path',
     async (dueAt) => {
       const s = await setup();
       const payload = body({
@@ -720,6 +726,34 @@ describe('POST /boards/:boardId/cards', () => {
       expect(await boardState(s.boardId)).toEqual(before);
     },
   );
+
+  // A grid over the edges of the written year, the fraction and the offset: every text the schema
+  // accepts, PostgreSQL stores, and reads back as the same millisecond instant in a year an answer
+  // can write.
+  it('accepts only due instants PostgreSQL stores and reads back unchanged', async () => {
+    const fractions = ['', '.9', '.999', '.9999', '.9999999', `.${'9'.repeat(124)}`];
+    const offsets = ['Z', '+00:00', '-00:01', '+00:01', '+15:59', '-15:59', '+16:00', '-16:00'];
+    const texts = ['0000', '0001', '9999'].flatMap((year) =>
+      ['01-01T00:00:00', '12-31T23:59:59'].flatMap((day) =>
+        fractions.flatMap((fraction) =>
+          offsets.map((offset) => `${year}-${day}${fraction}${offset}`),
+        ),
+      ),
+    );
+    const accepted = texts.filter(
+      (text) => createCardRequestSchema.shape.dueAt.safeParse(text).success,
+    );
+    expect(accepted.length).toBeGreaterThan(0);
+    for (const text of accepted) {
+      const stored = await testDb().prisma.$queryRaw<
+        { at: Date }[]
+      >`SELECT ${text}::timestamptz AS at`.then(
+        ([row]) => row?.at.toISOString(),
+        (error: unknown) => String(error),
+      );
+      expect({ text, stored }).toEqual({ text, stored: new Date(text).toISOString() });
+    }
+  });
 
   // The matrix of the card routes: an Organization Owner with a workspace episode writes as that
   // episode, and one whose episode is DEACTIVATED keeps only the organization's read grant.

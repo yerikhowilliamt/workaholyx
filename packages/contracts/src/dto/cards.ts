@@ -9,12 +9,20 @@ const cardDescriptionSchema = limitedText(TEXT_LIMITS.cardDescription).transform
   text === '' ? null : text,
 );
 
-// The format alone allows year 0000 and offsets beyond ±15:59, which PostgreSQL refuses, and a
-// UTC year outside 0001 to 9999, which the ISO form of an answer cannot write.
+// PostgreSQL reads the year as written and refuses 0000, refuses an offset beyond ±15:59, and
+// rounds to microseconds, which can carry a long fraction past 9999; an answer writes milliseconds
+// and a four-digit UTC year. So: no year 0000 in the text, at most three fraction digits, an
+// offset within ±15:59 and a UTC year from 0001 to 9999.
 const dueAtSchema = z.iso.datetime({ offset: true }).refine((text) => {
-  const offsetHours = /[+-](\d{2}):\d{2}$/.exec(text)?.[1];
+  const offsetHours = Number(/[+-](\d{2}):\d{2}$/.exec(text)?.[1] ?? 0);
   const year = new Date(text).getUTCFullYear();
-  return Number(offsetHours ?? 0) <= 15 && year >= 1 && year <= 9999;
+  return (
+    !text.startsWith('0000') &&
+    !/\.\d{4}/.test(text) &&
+    offsetHours <= 15 &&
+    year >= 1 &&
+    year <= 9999
+  );
 }, 'Not an instant that can be stored');
 
 /**
