@@ -16,6 +16,13 @@ export const cardCommandResultSchema = z.strictObject({
 });
 export type CardCommandResult = z.output<typeof cardCommandResultSchema>;
 
+/** What a move answers: the board revision after it, since a move gives the card no version. */
+export const cardMoveResultSchema = z.strictObject({
+  cardId: z.uuid(),
+  boardRevision: z.number().int().nonnegative(),
+});
+export type CardMoveResult = z.output<typeof cardMoveResultSchema>;
+
 /**
  * `GET /cards/:cardId`: one consistent view of the card. `createdAt` is when its CREATED change
  * was persisted, as in the board summary. `heldRoles` names the assignments that are on hold; the

@@ -6,6 +6,9 @@ import {
   type CardDetail,
   type CardMetadataEditRequest,
   cardMetadataEditRequestSchema,
+  type CardMoveRequest,
+  cardMoveRequestSchema,
+  type CardMoveResult,
   type CardReplaceAssignmentRequest,
   cardReplaceAssignmentRequestSchema,
   type CardRevisionRequest,
@@ -25,6 +28,7 @@ import { CardAssignmentsService } from './card-assignments.service';
 import { CardCommandsService } from './card-commands.service';
 import { CardMetadataService } from './card-metadata.service';
 import { CardReadsService } from './card-reads.service';
+import { CardReorderService } from './card-reorder.service';
 import { CardWorkflowService } from './card-workflow.service';
 
 /**
@@ -50,6 +54,7 @@ export class CardsController {
     private readonly workflow: CardWorkflowService,
     private readonly metadata: CardMetadataService,
     private readonly assignments: CardAssignmentsService,
+    private readonly reorder: CardReorderService,
   ) {}
 
   @Post('boards/:boardId/cards')
@@ -159,6 +164,17 @@ export class CardsController {
     @Body({ schema: cardReplaceAssignmentRequestSchema }) input: CardReplaceAssignmentRequest,
   ): Promise<CardCommandResult> {
     return this.assignments.replace(session.userId, cardId, input);
+  }
+
+  @Post('cards/:cardId/move')
+  @HttpCode(200)
+  @RateLimit(CARD_WRITE_LIMIT)
+  move(
+    @CurrentUser() session: FoundSession,
+    @Param('cardId', { schema: idParamSchema }) cardId: string,
+    @Body({ schema: cardMoveRequestSchema }) input: CardMoveRequest,
+  ): Promise<CardMoveResult> {
+    return this.reorder.move(session.userId, cardId, input);
   }
 
   @Get('cards/:cardId')

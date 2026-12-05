@@ -41,6 +41,7 @@ export const ErrorCode = {
   CARD_UNCHANGED: 'CARD_UNCHANGED',
   ASSIGNMENT_ON_HOLD: 'ASSIGNMENT_ON_HOLD',
   REPLACEMENT_NOT_ALLOWED: 'REPLACEMENT_NOT_ALLOWED',
+  ORDER_STALE: 'ORDER_STALE',
 } as const;
 
 export const errorCodeSchema = z.enum(ErrorCode);
@@ -85,6 +86,7 @@ export const ERROR_HTTP_STATUS = {
   CARD_UNCHANGED: 409,
   ASSIGNMENT_ON_HOLD: 409,
   REPLACEMENT_NOT_ALLOWED: 409,
+  ORDER_STALE: 409,
 } as const satisfies Record<ErrorCode, number>;
 
 /**

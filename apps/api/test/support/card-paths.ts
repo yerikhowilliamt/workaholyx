@@ -118,4 +118,14 @@ export const CARD_PATHS = {
       'ASSIGNMENT_INVALID',
     ],
   },
+  // FR-39: an owner moves a card within its column. The card lock covers every card of that
+  // column, in ID order (System Design §4.8.3 "Reorder"). It writes no card change, but the
+  // details of the column's cards show their positions. A move changes no status, so the hold of
+  // an invalid assignment does not stop it.
+  'card.move': {
+    locks: CARD_WRITE_LOCKS,
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card'],
+    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'ORDER_STALE'],
+  },
 } as const satisfies Record<string, CardPath>;

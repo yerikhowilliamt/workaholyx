@@ -4,6 +4,7 @@ import {
   cardCommandResultSchema,
   type CreateCardRequest,
 } from '@workaholyx/contracts';
+import type { z } from 'zod';
 import { AppConfig } from '../../common/config/config.module';
 import { PrismaService } from '../../common/database/prisma.service';
 import { runInTransaction, type TransactionContext } from '../../common/database/transaction';
@@ -50,7 +51,8 @@ export type CardCommand =
   | 'card.approve'
   | 'card.cancel'
   | 'card.edit-metadata'
-  | 'card.replace-assignment';
+  | 'card.replace-assignment'
+  | 'card.move';
 
 /** The IDs a log line carries; creation learns its card ID from the applied outcome. */
 export interface CommandTarget {
@@ -176,12 +178,23 @@ export class CardCommandsService {
    * Checks the operation ID's horizon, runs the command's transaction, logs its outcome and
    * answers it after COMMIT, so a stored refusal stays stored. Every card command runs here.
    */
-  async run(
+  run(
     command: CardCommand,
     userId: string,
     target: CommandTarget,
     work: (context: TransactionContext) => Promise<StoredOutcome>,
   ): Promise<CardCommandResult> {
+    return this.runWith(command, userId, target, work, cardCommandResultSchema);
+  }
+
+  /** As `run`, for a command whose answer is not `{ cardId, version }`. */
+  async runWith<T>(
+    command: CardCommand,
+    userId: string,
+    target: CommandTarget,
+    work: (context: TransactionContext) => Promise<StoredOutcome>,
+    answer: z.ZodType<T>,
+  ): Promise<T> {
     let outcome: StoredOutcome;
     try {
       assertWithinHorizon(target.operationId, Date.now(), this.config.values.operationIds);
@@ -199,7 +212,7 @@ export class CardCommandsService {
     const applied = outcome.status === 'APPLIED' ? outcome.resultRef.cardId : undefined;
     const cardId = typeof applied === 'string' ? applied : target.cardId;
     this.log(command, userId, { ...target, cardId }, outcome.status, code);
-    return cardCommandResultSchema.parse(answerOutcome(outcome));
+    return answer.parse(answerOutcome(outcome));
   }
 
   private log(

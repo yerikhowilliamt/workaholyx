@@ -1,5 +1,5 @@
-// Card commands that meet on one board, on real PostgreSQL (System Design §4.8.3, §9.2 V-01 and
-// V-04). The first command is held before COMMIT by the barrier; the second is shown waiting in
+// Card commands that meet on one board, a reorder among them, on real PostgreSQL (System Design
+// §4.8.3, §9.2 V-01 and V-04). The first command is held before COMMIT by the barrier; the second is shown waiting in
 // pg_stat_activity and pg_locks, never inferred from timing; then the committed state is read.
 import { cardCommandResultSchema, successEnvelopeSchema } from '@workaholyx/contracts';
 import type { Response } from 'supertest';
@@ -147,3 +147,67 @@ describe('V-01: card commands on two cards of one board', () => {
     expect(board?.revision).toBe(4);
   });
 });
+
+describe('V-01: a reorder and a card command on one board', () => {
+  // Both end the same way whichever runs first: b leaves To Do, c goes before a. The move names
+  // the revision it will meet: the start held first commits one revision ahead of it.
+  it.each(['card.move', 'card.start'] as const)(
+    'the %s held before COMMIT makes the other wait on the board row; both commit, no deadlock',
+    async (firstLabel) => {
+      const s = await setup();
+      const a = await newCard(s);
+      const b = await newCard(s);
+      const c = await newCard(s);
+      const moveFirst = firstLabel === 'card.move';
+      const revision = (await boardRevisionOf(s.boardId)) ?? 0;
+      const moveC = () =>
+        as(s.owner.token)
+          .post(`/cards/${c}/move`)
+          .send({
+            operationId: uuidv7(),
+            boardRevision: moveFirst ? revision : revision + 1,
+            previousCardId: null,
+            nextCardId: a,
+          })
+          .then((response) => response);
+      const mark = logMark();
+      const barrier = useBarrier();
+      const held = barrier.checkpoint(`${firstLabel} before COMMIT`, 'beforeCommit', {
+        label: firstLabel,
+      });
+      const first = moveFirst ? moveC() : start(s, b);
+      await held.reached;
+      const second = moveFirst ? start(s, b) : moveC();
+      const waiter = await lockWaiterPid();
+      const wait = await waitUntilBlocked(testDb().prisma, waiter);
+      expect(wait.waitEventType).toBe('Lock');
+      expect(await queryOf(waiter)).toMatch(/FROM "boards"[\s\S]*FOR UPDATE/);
+      held.release();
+
+      const [moved, started] = moveFirst
+        ? [await first, await second]
+        : [await second, await first];
+      expect(moved.status).toBe(200);
+      expect(moved.body).toMatchObject({ data: { cardId: c, boardRevision: moveFirst ? 4 : 5 } });
+      expect(expectResult(started)).toEqual({ cardId: b, version: 1 });
+      expect(logged('transaction.deadlock', mark)).toEqual([]);
+      const rows = await testDb().prisma.$queryRaw<
+        { id: string; status: string; position: number }[]
+      >`
+        SELECT id, status::text AS status, column_position AS position FROM cards
+         WHERE board_id = ${s.boardId}::uuid ORDER BY status, column_position`;
+      expect(rows).toEqual([
+        { id: b, status: 'IN_PROGRESS', position: 0 },
+        { id: c, status: 'TO_DO', position: 0 },
+        { id: a, status: 'TO_DO', position: 1 },
+      ]);
+      expect(await boardRevisionOf(s.boardId)).toBe(5);
+    },
+  );
+});
+
+async function boardRevisionOf(boardId: string): Promise<number | undefined> {
+  const [board] = await testDb().prisma.$queryRaw<{ revision: number }[]>`
+    SELECT board_revision::integer AS revision FROM boards WHERE id = ${boardId}::uuid`;
+  return board?.revision;
+}

@@ -44,6 +44,7 @@ const MESSAGES = {
   CARD_UNCHANGED: 'The edit changes no field of the card',
   ASSIGNMENT_ON_HOLD: 'An assignment of the card is on hold',
   REPLACEMENT_NOT_ALLOWED: 'The assignment is not on hold and cannot be replaced',
+  ORDER_STALE: 'The board order has changed; refresh it',
 } as const satisfies Record<ErrorCode, string>;
 
 /**

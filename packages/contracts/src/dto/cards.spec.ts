@@ -4,6 +4,8 @@ import {
   cardCommandResultSchema,
   cardDetailSchema,
   cardMetadataEditRequestSchema,
+  cardMoveRequestSchema,
+  cardMoveResultSchema,
   cardReplaceAssignmentRequestSchema,
   cardRevisionRequestSchema,
   cardSubmissionRequestSchema,
@@ -273,12 +275,67 @@ describe('cardMetadataEditRequestSchema (FR-15, System Design §6.2)', () => {
   });
 });
 
+describe('cardMoveRequestSchema (FR-39, System Design §6.2)', () => {
+  const OTHER = '0190a5f2-7c3b-7d4e-8f00-000000000003';
+  const move = {
+    operationId: OPERATION,
+    boardRevision: 4,
+    previousCardId: USER,
+    nextCardId: OTHER,
+  };
+
+  it('accepts two neighbors, one, or none', () => {
+    expect(cardMoveRequestSchema.parse(move)).toEqual(move);
+    for (const ends of [
+      { previousCardId: null },
+      { nextCardId: null },
+      { previousCardId: null, nextCardId: null },
+    ]) {
+      expect(cardMoveRequestSchema.parse({ ...move, ...ends })).toEqual({ ...move, ...ends });
+    }
+  });
+
+  it('lower-cases the neighbor IDs like path IDs', () => {
+    expect(
+      cardMoveRequestSchema.parse({
+        ...move,
+        previousCardId: USER.toUpperCase(),
+        nextCardId: OTHER.toUpperCase(),
+      }),
+    ).toEqual(move);
+  });
+
+  it.each([
+    ['previousCardId', { previousCardId: undefined }],
+    ['nextCardId', { nextCardId: undefined }],
+    ['boardRevision', { boardRevision: undefined }],
+    ['boardRevision', { boardRevision: -1 }],
+    ['boardRevision', { boardRevision: 1.5 }],
+    ['boardRevision', { boardRevision: '4' }],
+    ['previousCardId', { previousCardId: 'x' }],
+    ['nextCardId', { nextCardId: 'x' }],
+    ['operationId', { operationId: 'x' }],
+    ['expectedVersion', { expectedVersion: 0 }],
+  ])('refuses on %s: %p', (path, fields) => {
+    const result = cardMoveRequestSchema.safeParse({ ...move, ...fields });
+    expect(result.success).toBe(false);
+    expect(result.error?.issues.map((issue) => issue.path[0] ?? '')).toEqual(
+      path === 'expectedVersion' ? [''] : [path],
+    );
+  });
+});
+
 describe('card response models', () => {
   it('the command result accepts only its listed fields', () => {
     expect(cardCommandResultSchema.safeParse({ cardId: USER, version: 0 }).success).toBe(true);
     expect(cardCommandResultSchema.safeParse({ cardId: USER, version: 0, x: 1 }).success).toBe(
       false,
     );
+  });
+
+  it('the move result accepts only its listed fields', () => {
+    expect(cardMoveResultSchema.safeParse({ cardId: USER, boardRevision: 0 }).success).toBe(true);
+    expect(cardMoveResultSchema.safeParse({ cardId: USER, version: 0 }).success).toBe(false);
   });
 
   it('the card detail accepts its listed fields and refuses an unknown one', () => {

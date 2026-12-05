@@ -110,3 +110,16 @@ export const cardReplaceAssignmentRequestSchema = z.strictObject({
   newUserId: idParamSchema,
 });
 export type CardReplaceAssignmentRequest = z.output<typeof cardReplaceAssignmentRequestSchema>;
+
+/**
+ * `POST /cards/:cardId/move` (FR-39, System Design §6.2): the card's neighbors in its full column
+ * after the move, `null` at an end, and the board revision the order was read at. A move never
+ * changes the card's status.
+ */
+export const cardMoveRequestSchema = z.strictObject({
+  operationId: operationIdSchema,
+  boardRevision: z.number().int().nonnegative(),
+  previousCardId: idParamSchema.nullable(),
+  nextCardId: idParamSchema.nullable(),
+});
+export type CardMoveRequest = z.output<typeof cardMoveRequestSchema>;

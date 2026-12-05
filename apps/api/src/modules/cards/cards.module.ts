@@ -3,6 +3,7 @@ import { CardAssignmentsService } from './card-assignments.service';
 import { CardCommandsService } from './card-commands.service';
 import { CardMetadataService } from './card-metadata.service';
 import { CardReadsService } from './card-reads.service';
+import { CardReorderService } from './card-reorder.service';
 import { CardWorkflowService } from './card-workflow.service';
 import { CardsController } from './cards.controller';
 
@@ -14,6 +15,7 @@ import { CardsController } from './cards.controller';
     CardCommandsService,
     CardMetadataService,
     CardReadsService,
+    CardReorderService,
     CardWorkflowService,
   ],
 })
