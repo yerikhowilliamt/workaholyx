@@ -393,6 +393,13 @@ describe('GET /cards/:cardId/changes', () => {
     const other = await createdCard();
     expectError(await history(other.owner.token, card.cardId), 'NOT_FOUND', 404);
     expectError(await history(card.owner.token, uuidv7()), 'NOT_FOUND', 404);
+    // Before the cursor too: a 400 here would tell any account that the card ID exists.
+    expectError(await history(card.owner.token, uuidv7(), { cursor: uuidv7() }), 'NOT_FOUND', 404);
+    expectError(
+      await history(other.owner.token, card.cardId, { cursor: uuidv7() }),
+      'NOT_FOUND',
+      404,
+    );
   });
 
   it('answers a former assignee by their access now, not by their place in the history', async () => {

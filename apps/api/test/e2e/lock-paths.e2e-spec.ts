@@ -22,7 +22,7 @@ import { JOB_HANDLERS, JOB_RUNNER_DEFAULTS, JobRunner } from '../../src/modules/
 import { createSendEmailHandler } from '../../src/modules/jobs/send-email.handler';
 import { WorkerModule } from '../../src/worker.module';
 import { type PathKey, PATHS } from '../support/card-paths';
-import { insertBoard } from '../support/fixtures';
+import { insertBoard, insertCard } from '../support/fixtures';
 import { fakeSubject } from '../support/google-id-tokens';
 import {
   accept,
@@ -58,7 +58,10 @@ jest.setTimeout(60_000);
 
 setupGovernanceApp({ google: true });
 
-/** A path made ready to run: `act` runs it alone; `boardId` is the board it may advance. */
+/**
+ * A path made ready to run: `act` runs it alone; `boardId` is the board of its scope, which it
+ * advances when its row says so and keeps as it was otherwise.
+ */
 interface Prepared {
   readonly act: () => Promise<unknown>;
   readonly boardId?: string;
@@ -83,17 +86,33 @@ const dataOf = (response: Response): Record<string, unknown> =>
 // Governance scenes.
 
 /**
- * An organization with one workspace that holds a board, so a governance path that moved the
- * revision of a board it touches would change the total the test compares.
+ * The boards the scenes of the running path made. Each holds cards of the scene's people, so a
+ * governance path that moved the revision of a board where it changes someone's hold (System
+ * Design §4.8.3: governance changes do not advance board revisions) fails on that board itself.
  */
+const sceneBoards: string[] = [];
+
+/** An organization with one workspace that holds a board with a card of the owner. */
 async function organizationScene() {
   const { owner, organization } = await ownedOrganization();
   const workspaceId = await workspaceIn(organization.id, owner.userId);
-  await insertBoard(fixtureClient(), { workspaceId, createdByUserId: owner.userId });
-  return { owner, organizationId: organization.id, workspaceId };
+  const boardId = await insertBoard(fixtureClient(), {
+    workspaceId,
+    createdByUserId: owner.userId,
+  });
+  await insertCard(fixtureClient(), {
+    boardId,
+    createdByUserId: owner.userId,
+    assigneeUserId: owner.userId,
+  });
+  sceneBoards.push(boardId);
+  return { owner, organizationId: organization.id, workspaceId, boardId };
 }
 
-/** An organization member who holds a current episode in one workspace. */
+/**
+ * An organization member who holds a current episode in one workspace, and is the assignee of
+ * one card and the reviewer of another on the scene's board.
+ */
 async function memberScene() {
   const scene = await organizationScene();
   const member = await workspaceActorIn(
@@ -101,6 +120,17 @@ async function memberScene() {
     scene.organizationId,
     'workspace member',
   );
+  const base = { boardId: scene.boardId, createdByUserId: scene.owner.userId };
+  await insertCard(fixtureClient(), {
+    ...base,
+    assigneeUserId: member.userId,
+    reviewerUserId: scene.owner.userId,
+  });
+  await insertCard(fixtureClient(), {
+    ...base,
+    assigneeUserId: scene.owner.userId,
+    reviewerUserId: member.userId,
+  });
   return { ...scene, member };
 }
 
@@ -436,6 +466,7 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
   'board.update': async () => {
     const { boardId, owner } = await cardScene();
     return {
+      boardId,
       act: () =>
         expectStatus(
           as(owner.token).patch(`/boards/${boardId}`).send({ name: uniqueBoardName() }),
@@ -446,6 +477,7 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
   'board.preference': async () => {
     const { boardId, assignee } = await cardScene();
     return {
+      boardId,
       act: () =>
         expectStatus(
           api()
@@ -815,12 +847,16 @@ describe('the path table', () => {
     '%s: the path locks as its row, under its own label, and moves the board revision as its row says',
     async (key) => {
       const row = PATHS[key];
+      sceneBoards.length = 0;
       const prepared = await RUNNERS[key]();
       // A board that must keep its revision, so the check below is never vacuous.
       const { workspaceId, owner } = await ownedWorkspace();
       await insertBoard(fixtureClient(), { workspaceId, createdByUserId: owner.userId });
       const before = await revisionTotal();
       const own = prepared.boardId === undefined ? -1 : await boardRevision(prepared.boardId);
+      const kept =
+        prepared.boardId === undefined ? sceneBoards : [...sceneBoards, prepared.boardId];
+      const keptBefore = await Promise.all(kept.map(boardRevision));
       const events: LockEvent[] = [];
       useTransactionHooks({ beforeLock: (event) => void events.push(event) });
 
@@ -837,6 +873,10 @@ describe('the path table', () => {
       } else {
         expect(before.boards).toBeGreaterThan(0);
         expect(after.total).toBe(before.total);
+        // A path that locks an organization or a workspace keeps a board of that scope as it was.
+        const scoped = row.locks.some((lock) => ['organization', 'workspace'].includes(lock.level));
+        if (scoped) expect(kept.length).toBeGreaterThan(0);
+        expect(await Promise.all(kept.map(boardRevision))).toEqual(keptBefore);
       }
       if (prepared.columnCards !== undefined) {
         const cardLock = events.find((event) => event.level === 'card');
