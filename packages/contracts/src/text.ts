@@ -35,9 +35,14 @@ export function codePointLength(text: string): number {
   return Array.from(text).length;
 }
 
+// Unicode White_Space is what `String.prototype.trim` strips plus U+0085 (NEXT LINE), which it
+// leaves; without it a text of NEL only would count as nonblank (FR-18).
+const EDGE_WHITESPACE = /^[\s\u0085]+|[\s\u0085]+$/g;
+
 /**
- * A string trimmed of leading and trailing whitespace (`String.prototype.trim`) whose trimmed
- * length is at most `maxCodePoints` Unicode code points. The output is the trimmed text.
+ * A string trimmed of leading and trailing whitespace (`String.prototype.trim`, and U+0085)
+ * whose trimmed length is at most `maxCodePoints` Unicode code points. The output is the trimmed
+ * text.
  * Blank text passes; a field that must be nonblank adds `.min(1)`, which then also checks
  * the trimmed text. A longer text fails with a `too_big` issue, as `z.string().max()` does.
  * Text that contains U+0000 fails with a `custom` issue: PostgreSQL `text` cannot store it.
@@ -48,7 +53,7 @@ export function limitedText(maxCodePoints: number) {
   }
   return z
     .string()
-    .trim()
+    .overwrite((text) => text.replace(EDGE_WHITESPACE, ''))
     .superRefine((text, ctx) => {
       if (text.includes('\u0000')) {
         ctx.addIssue({ code: 'custom', message: 'Text must not contain a null character' });

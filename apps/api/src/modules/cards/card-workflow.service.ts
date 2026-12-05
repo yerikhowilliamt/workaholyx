@@ -17,9 +17,9 @@ import { COMMAND_WRITE_SETS, refuseStale } from './card-staleness';
 
 // The workflow transitions of FR-16 (System Design §5.1), in the command order of
 // card-commands.service.ts. Inside the receipt the checks run as step 1 then steps 2 and 3 of
-// System Design §4.8.2: the actor's assignment, the workspace and the board, the stale rule, then
-// whether the step applies to the card's status in this review policy. Not checked yet: the hold
-// of an invalid assignment (FR-20).
+// System Design §4.8.2: the actor's assignment, the workspace, the board and the review policy,
+// none of which a change since the base can alter; then the stale rule; then whether the step
+// applies to the card's status. Not checked yet: the hold of an invalid assignment (FR-20).
 
 export type TransitionCommand = keyof typeof COMMAND_WRITE_SETS;
 
@@ -129,6 +129,9 @@ export class CardWorkflowService {
           await requireAssigned(tx, scope.workspace.id, card, step.role, userId);
           if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
           if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
+          if (step.reviewRequired !== 'either' && step.reviewRequired !== card.reviewRequired) {
+            throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');
+          }
           await refuseStale(
             tx,
             cardId,
@@ -136,11 +139,7 @@ export class CardWorkflowService {
             input.expectedVersion,
             COMMAND_WRITE_SETS[command],
           );
-          const inPolicy =
-            step.reviewRequired === 'either' || step.reviewRequired === card.reviewRequired;
-          if (card.status !== step.from || !inPolicy) {
-            throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');
-          }
+          if (card.status !== step.from) throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');
         });
         if (refusal !== null) return refusal;
 
@@ -154,7 +153,8 @@ export class CardWorkflowService {
           toStatus: step.to,
           workSummary: input.workSummary ?? null,
           reason: input.reason ?? null,
-          baseVersion: card.version,
+          baseVersion: input.expectedVersion,
+          resultingVersion: version,
           at,
         });
         changeIds.push(changeId);

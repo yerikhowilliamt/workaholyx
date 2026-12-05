@@ -93,6 +93,17 @@ describe('limitedText', () => {
     expect(nonblank.safeParse('  x  ')).toEqual({ success: true, data: 'x' });
   });
 
+  // U+0085 is Unicode White_Space, but String.prototype.trim keeps it.
+  it('trims NEXT LINE (U+0085) at the edges like any other whitespace, and keeps it inside', () => {
+    const nonblank = limitedText(5).min(1);
+    expect(nonblank.safeParse('\u0085').success).toBe(false);
+    expect(nonblank.safeParse(' \u0085\t\u0085 ').success).toBe(false);
+    expect(nonblank.safeParse('\u0085a\u0085b\u0085')).toEqual({
+      success: true,
+      data: 'a\u0085b',
+    });
+  });
+
   it.each([
     ['inside the text', 'a\u0000b'],
     ['as the whole text', '\u0000'],

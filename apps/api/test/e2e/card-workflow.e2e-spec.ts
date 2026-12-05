@@ -13,7 +13,7 @@ import {
 } from '@workaholyx/contracts';
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
-import { TRANSITIONS, type TransitionCommand } from '../../src/modules/cards/card-workflow.service';
+import type { TransitionCommand } from '../../src/modules/cards/card-workflow.service';
 import { CARD_PATHS, type PathLock } from '../support/card-paths';
 import {
   insertBoard,
@@ -53,7 +53,6 @@ setupGovernanceApp();
 
 const resultEnvelope = successEnvelopeSchema(cardCommandResultSchema);
 
-const COMMANDS = Object.keys(TRANSITIONS) as TransitionCommand[];
 const ROUTE: Record<TransitionCommand, string> = {
   'card.start': 'start',
   'card.submit': 'submit',
@@ -64,6 +63,39 @@ const ROUTE: Record<TransitionCommand, string> = {
 };
 
 type Status = 'TO_DO' | 'IN_PROGRESS' | 'AWAITING_REVIEW' | 'IN_REVIEW' | 'DONE' | 'CANCELLED';
+
+interface Step {
+  readonly role: 'ASSIGNEE' | 'REVIEWER';
+  readonly type: string;
+  readonly from: Exclude<Status, 'CANCELLED'>;
+  readonly to: Status;
+}
+
+/** FR-16's steps and the change type ERD §2.3 records for each, written from the documents. */
+const STEP: Record<TransitionCommand, Step> = {
+  'card.start': { role: 'ASSIGNEE', type: 'STARTED', from: 'TO_DO', to: 'IN_PROGRESS' },
+  'card.submit': {
+    role: 'ASSIGNEE',
+    type: 'SUBMITTED',
+    from: 'IN_PROGRESS',
+    to: 'AWAITING_REVIEW',
+  },
+  'card.complete': { role: 'ASSIGNEE', type: 'COMPLETED', from: 'IN_PROGRESS', to: 'DONE' },
+  'card.begin-review': {
+    role: 'REVIEWER',
+    type: 'REVIEW_STARTED',
+    from: 'AWAITING_REVIEW',
+    to: 'IN_REVIEW',
+  },
+  'card.request-revision': {
+    role: 'REVIEWER',
+    type: 'REVISION_REQUESTED',
+    from: 'IN_REVIEW',
+    to: 'IN_PROGRESS',
+  },
+  'card.approve': { role: 'REVIEWER', type: 'APPROVED', from: 'IN_REVIEW', to: 'DONE' },
+};
+const COMMANDS = Object.keys(STEP) as TransitionCommand[];
 
 /** The commands that reach each status from To Do, per review policy (FR-16). */
 const REVIEW_PATH: Record<Exclude<Status, 'CANCELLED'>, TransitionCommand[]> = {
@@ -196,7 +228,7 @@ const send = (token: string, cardId: string, command: TransitionCommand, body: o
   as(token).post(`/cards/${cardId}/${ROUTE[command]}`).send(body);
 
 const holder = (s: Setup, command: TransitionCommand): WorkspaceActor =>
-  TRANSITIONS[command].role === 'ASSIGNEE' ? s.assignee : s.reviewer;
+  STEP[command].role === 'ASSIGNEE' ? s.assignee : s.reviewer;
 
 interface CardRow {
   readonly status: Status;
@@ -360,8 +392,13 @@ describe('the workflow of FR-16', () => {
         outcomeCode: 'OK',
         resultRef: { cardId, version: index + 1 },
       });
+      const after = await cardRow(cardId);
       // The revision indicator is set by a request for revision and cleared by the resubmission.
-      expect((await cardRow(cardId)).revisionRequested).toBe(command === 'card.request-revision');
+      expect(after.revisionRequested).toBe(command === 'card.request-revision');
+      // Only the approval completes the card.
+      if (command !== 'card.approve') {
+        expect([after.effectiveCompletedAt, after.outcomeChangeId]).toEqual([null, null]);
+      }
     }
 
     const changes = await changesOf(cardId);
@@ -379,10 +416,10 @@ describe('the workflow of FR-16', () => {
       expect.objectContaining({ sequence: 1, type: 'CREATED' }),
       ...steps.map((command, index) => ({
         sequence: index + 2,
-        type: TRANSITIONS[command].changeType,
+        type: STEP[command].type,
         actor: holder(s, command).userId,
-        fromStatus: TRANSITIONS[command].from,
-        toStatus: TRANSITIONS[command].to,
+        fromStatus: STEP[command].from,
+        toStatus: STEP[command].to,
         base: index,
         result: index + 1,
       })),
@@ -425,6 +462,10 @@ describe('the workflow of FR-16', () => {
     const s = await setup(false);
     const cardId = await newCard(s);
     await walk(s, cardId, ['card.start']);
+    expect(await cardRow(cardId)).toMatchObject({
+      effectiveCompletedAt: null,
+      outcomeChangeId: null,
+    });
     const body = bodyFor('card.complete', 1);
     expect(expectResult(await send(s.assignee.token, cardId, 'card.complete', body))).toEqual({
       cardId,
@@ -572,8 +613,7 @@ describe('a step the status does not allow', () => {
       const allowed = ALLOWED[review ? 'review' : 'noReview'][status] ?? [];
       // Where review is off no one holds a review assignment: those steps are 403, tested above.
       const refused = COMMANDS.filter(
-        (command) =>
-          !allowed.includes(command) && (review || TRANSITIONS[command].role === 'ASSIGNEE'),
+        (command) => !allowed.includes(command) && (review || STEP[command].role === 'ASSIGNEE'),
       );
       expect(refused.length).toBeGreaterThan(0);
       const before = await stateOf(s, cardId);
@@ -633,6 +673,27 @@ describe('every caller of the authorization matrix', () => {
       expect((await cardRow(cardId)).status).toBe('IN_REVIEW');
     },
   );
+
+  it.each(WORKSPACE_ACTOR_STATES)(
+    'where review is off, a caller who is %s and not assigned gets the matrix cell for complete',
+    async (state) => {
+      const s = await setup(false);
+      const caller = await workspaceActorIn(s.workspaceId, s.organizationId, state);
+      const [status, code, stored] = MATRIX[state];
+      const cardId = await newCard(s);
+      await walk(s, cardId, ['card.start']);
+      const before = await stateOf(s, cardId);
+      const body = bodyFor('card.complete', 1);
+      expectError(await send(caller.token, cardId, 'card.complete', body), code, status);
+      expect(await stateOf(s, cardId)).toEqual(before);
+      const receipt = await receiptOf(body.operationId);
+      if (stored) {
+        expect(receipt).toMatchObject({ status: 'REJECTED', outcomeCode: code });
+      } else {
+        expect(receipt).toBeUndefined();
+      }
+    },
+  );
 });
 
 describe('texts required with their step (V-02, AC-09)', () => {
@@ -645,10 +706,10 @@ describe('texts required with their step (V-02, AC-09)', () => {
     async (command, field, review) => {
       const s = await setup(review);
       const cardId = await newCard(s);
-      await walk(s, cardId, review ? REVIEW_PATH[TRANSITIONS[command].from] : ['card.start']);
+      await walk(s, cardId, review ? REVIEW_PATH[STEP[command].from] : ['card.start']);
       const before = await stateOf(s, cardId);
       const { version } = await cardRow(cardId);
-      for (const text of [undefined, '', '   ', ' \n\t ']) {
+      for (const text of [undefined, '', '   ', ' \n\t ', '\u0085']) {
         const body = bodyFor(command, version, { [field]: text });
         expectFields(await send(holder(s, command).token, cardId, command, body), [
           `body.${field}`,
@@ -730,8 +791,8 @@ describe('a command based on an older version (System Design §4.8.2 steps 2 and
       cardId,
       version: 2,
     });
-    // The change applies to the card as it is now.
-    expect((await changesOf(cardId)).at(-1)).toMatchObject({ type: 'STARTED', base: 1, result: 2 });
+    // It applies to the card as it is now and records the version it was based on (ERD §2.3).
+    expect((await changesOf(cardId)).at(-1)).toMatchObject({ type: 'STARTED', base: 0, result: 2 });
   });
 
   it.each(['TITLE', 'PRIORITY'] as const)(
@@ -755,6 +816,24 @@ describe('a command based on an older version (System Design §4.8.2 steps 2 and
     const body = bodyFor('card.start', 1);
     expectError(await send(s.assignee.token, cardId, 'card.start', body), 'STALE_REFRESH', 409);
     expect((await cardRow(cardId)).status).toBe('TO_DO');
+  });
+
+  it('checks the review policy before the version: a stale completion where review is on is not a step', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await walk(s, cardId, ['card.start']);
+    const body = bodyFor('card.complete', 0);
+    const before = await stateOf(s, cardId);
+    expectError(
+      await send(s.assignee.token, cardId, 'card.complete', body),
+      'CARD_TRANSITION_NOT_ALLOWED',
+      409,
+    );
+    expect(await receiptOf(body.operationId)).toMatchObject({
+      status: 'REJECTED',
+      outcomeCode: 'CARD_TRANSITION_NOT_ALLOWED',
+    });
+    expect(await stateOf(s, cardId)).toEqual(before);
   });
 
   it('checks the authority before the version: a stale caller without it gets 403', async () => {
@@ -919,7 +998,7 @@ describe('the route', () => {
   it.each(COMMANDS)('%s follows its row of the path table', async (command) => {
     const s = await setup(command !== 'card.complete');
     const cardId = await newCard(s);
-    const from = TRANSITIONS[command].from;
+    const from = STEP[command].from;
     await walk(s, cardId, command === 'card.complete' ? ['card.start'] : REVIEW_PATH[from]);
     const locks: PathLock[] = [];
     useTransactionHooks({
@@ -978,6 +1057,18 @@ describe('the route', () => {
     const refused = bodyFor('card.submit', 1);
     expectLimited(await send(s.assignee.token, cardId, 'card.submit', refused), 3600);
     expect(await receiptOf(refused.operationId)).toBeUndefined();
+  });
+
+  it.each(COMMANDS)('%s counts against card.write: a full limiter answers 429', async (command) => {
+    const s = await setup(command !== 'card.complete');
+    const cardId = await newCard(s);
+    const caller = holder(s, command);
+    for (let count = 0; count < 600; count += 1) {
+      rateLimiter().consume('card.write', caller.userId, 600, 3600);
+    }
+    const body = bodyFor(command, 0);
+    expectLimited(await send(caller.token, cardId, command, body), 3600);
+    expect(await receiptOf(body.operationId)).toBeUndefined();
   });
 });
 

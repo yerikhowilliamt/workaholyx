@@ -12,7 +12,7 @@ import {
 } from '../../../test/integration/database';
 import { quoteName } from '../../../test/integration/global-setup';
 import { uuidv7 } from '../ids/uuidv7';
-import { ApiLogger, createJsonLogger } from '../logging/logger.module';
+import { API_SERVICE, ApiLogger, createJsonLogger, WORKER_SERVICE } from '../logging/logger.module';
 import { LockOrderError } from './lock-order';
 import {
   MAX_TRANSACTION_ATTEMPTS,
@@ -27,13 +27,17 @@ let db: TestDatabase;
 let prisma: PrismaClient;
 let lines: string[] = [];
 
+/** Gives Nest the logger the API or the worker uses, so a test reads the line it would write. */
+function captureLogs(service: string): void {
+  Logger.overrideLogger(
+    new ApiLogger(createJsonLogger({ write: (line: string) => lines.push(line) }, service)),
+  );
+}
+
 beforeAll(async () => {
   db = await connectTestDatabase();
   prisma = db.prisma;
-  // The logger the API and the worker give Nest, so a test reads the line they would write.
-  Logger.overrideLogger(
-    new ApiLogger(createJsonLogger({ write: (line: string) => lines.push(line) })),
-  );
+  captureLogs(API_SERVICE);
 });
 
 afterAll(async () => {
@@ -439,6 +443,41 @@ describe('runInTransaction: deadlock retry', () => {
     expect(ran).toEqual([]);
     // Both peers committed (+10 each); neither victim attempt did.
     expect(await values([a, b])).toEqual([20, 20]);
+  });
+
+  it('writes both events through the worker logger as well', async () => {
+    captureLogs(WORKER_SERVICE);
+    try {
+      const [a = '', b = ''] = await seed(2);
+      const peers: Promise<unknown>[] = [];
+      const waits: { victimPid: number; peer: LockWait }[] = [];
+      let attempts = 0;
+      await runInTransaction(
+        prisma,
+        async (context) => {
+          attempts += 1;
+          if (attempts === 1) await deadlockVictim(context, [a, b], peers, waits);
+          context.afterCommit(() => {
+            throw new TypeError('publish failed');
+          });
+        },
+        { label: 'test.worker-events' },
+      );
+      await Promise.all(peers);
+      expect(logged()).toEqual([
+        { ...deadlockLine('test.worker-events', 1, 'retrying'), service: WORKER_SERVICE },
+        {
+          level: ERROR_LEVEL,
+          service: WORKER_SERVICE,
+          event: 'transaction.after_commit_failed',
+          msg: 'After-commit callback failed',
+          label: 'test.worker-events',
+          errorType: 'TypeError',
+        },
+      ]);
+    } finally {
+      captureLogs(API_SERVICE);
+    }
   });
 });
 

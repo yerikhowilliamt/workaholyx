@@ -68,8 +68,13 @@ export interface TransitionChange {
   readonly workSummary: string | null;
   /** Required by REVISION_REQUESTED (FR-19), else null. */
   readonly reason: string | null;
-  /** The card version the change applies to; the change results in the next one. */
+  /**
+   * The version the command was based on (ERD §2.3): its `expectedVersion`, which is behind the
+   * card's when step 3 of System Design §4.8.2 applied it.
+   */
   readonly baseVersion: number;
+  /** The card's version after the change: its current version plus one. */
+  readonly resultingVersion: number;
   /** The write time, read after the last lock; replaced by the anchor. */
   readonly at: Prisma.Sql;
 }
@@ -93,7 +98,7 @@ export async function recordTransitionChange(
            ${change.changeType}::card_change_type, ${change.actorUserId}::uuid,
            ${change.fromStatus}::card_status, ${change.toStatus}::card_status,
            ${change.workSummary}, ${change.reason}, ${change.baseVersion},
-           ${change.baseVersion + 1}, ${change.at}, ${change.at}, 'OPEN', ${change.at}
+           ${change.resultingVersion}, ${change.at}, ${change.at}, 'OPEN', ${change.at}
       FROM card_changes WHERE card_id = ${change.cardId}::uuid`;
   await enqueueAnchorJob(tx, changeId, change.cardId);
   return changeId;
