@@ -49,7 +49,8 @@ export type CardCommand =
   | 'card.request-revision'
   | 'card.approve'
   | 'card.cancel'
-  | 'card.edit-metadata';
+  | 'card.edit-metadata'
+  | 'card.replace-assignment';
 
 /** The IDs a log line carries; creation learns its card ID from the applied outcome. */
 export interface CommandTarget {

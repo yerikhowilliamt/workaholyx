@@ -72,7 +72,8 @@ export function writeSetOf(change: LaterChange): readonly WriteElement[] {
  * because the submission locks metadata"): their summary is about the fields the owner set. A
  * cancellation writes the status only: whether a card may be cancelled does not depend on its
  * fields, so an edit made since does not refresh it, while a cancellation made since refreshes an
- * edit through the field lock.
+ * edit through the field lock. The metadata edit writes the fields its body names and a
+ * replacement the role it names, so theirs are not listed here.
  */
 export const COMMAND_WRITE_SETS = {
   'card.start': ['STATUS'],

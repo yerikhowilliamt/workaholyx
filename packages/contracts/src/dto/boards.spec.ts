@@ -170,6 +170,7 @@ describe('boardSummarySchema', () => {
     createdAt: TIME,
     assignee: person,
     reviewer: null,
+    heldRoles: [],
   };
   const summary = {
     board: {
@@ -188,7 +189,7 @@ describe('boardSummarySchema', () => {
 
   it('accepts a summary, with or without a reviewer and a due time', () => {
     expect(boardSummarySchema.parse(summary)).toEqual(summary);
-    const other = { ...card, reviewer: person, dueAt: null };
+    const other = { ...card, reviewer: person, dueAt: null, heldRoles: ['ASSIGNEE', 'REVIEWER'] };
     expect(
       boardSummarySchema.parse({
         ...summary,

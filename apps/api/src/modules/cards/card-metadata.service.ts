@@ -11,13 +11,13 @@ import {
 } from '../organizations/access';
 import { anchorChanges, type FieldValue, recordMetadataChange } from './card-changes';
 import { CardCommandsService, refusalOf } from './card-commands.service';
-import { findCardScope, lockCard } from './card-policy';
+import { findCardScope, lockCard, requireNotHeld } from './card-policy';
 import { refuseStale, statusAtBase } from './card-staleness';
 
 // The metadata edit of FR-15, in the command order of card-commands.service.ts. Inside the
 // receipt: the owner's authority, the workspace and the board (step 1 of System Design §4.8.2);
-// the stale rule on the fields the body names; the field lock of the current status; and whether
-// anything changes. Not checked yet: the hold of an invalid assignment (FR-20).
+// the hold of an invalid assignment (FR-20, an edit of a held card is refused); the stale rule on
+// the fields the body names; the field lock of the current status; and whether anything changes.
 
 /** The statuses whose fields may be edited (FR-15); every later status locks them. */
 const EDITABLE: readonly CardStatus[] = ['TO_DO', 'IN_PROGRESS'];
@@ -43,7 +43,8 @@ export class CardMetadataService {
    * change; an edit that changes nothing is refused with CARD_UNCHANGED); `version` advances, and
    * `boardRevision` unless only the description changed, which the board summary does not show.
    * A field locked by a status change made after the command's base answers STALE_REFRESH; one
-   * already locked at the base answers CARD_FIELDS_LOCKED.
+   * already locked at the base answers CARD_FIELDS_LOCKED. A card with an assignment on hold
+   * answers ASSIGNMENT_ON_HOLD.
    */
   edit(userId: string, cardId: string, input: CardMetadataEditRequest): Promise<CardCommandResult> {
     const intent: Intent = {
@@ -69,6 +70,7 @@ export class CardMetadataService {
           await requireWorkspaceOwner(tx, scope.workspace, userId);
           if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
           if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
+          await requireNotHeld(tx, scope.workspace.id, card);
           const later = await refuseStale(
             tx,
             cardId,

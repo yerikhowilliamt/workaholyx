@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { CardAssignmentsService } from './card-assignments.service';
 import { CardCommandsService } from './card-commands.service';
 import { CardMetadataService } from './card-metadata.service';
 import { CardReadsService } from './card-reads.service';
@@ -8,6 +9,12 @@ import { CardsController } from './cards.controller';
 /** Card workflow (System Design §4.1): card commands and card reads. */
 @Module({
   controllers: [CardsController],
-  providers: [CardCommandsService, CardMetadataService, CardReadsService, CardWorkflowService],
+  providers: [
+    CardAssignmentsService,
+    CardCommandsService,
+    CardMetadataService,
+    CardReadsService,
+    CardWorkflowService,
+  ],
 })
 export class CardsModule {}

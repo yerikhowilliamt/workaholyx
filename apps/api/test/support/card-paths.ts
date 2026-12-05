@@ -41,7 +41,7 @@ const CARD_WRITE_LOCKS = [
   { level: 'card', table: 'cards', mode: 'UPDATE' },
 ] as const satisfies readonly PathLock[];
 
-/** A workflow transition (FR-16): the hold of an invalid assignment is not checked yet. */
+/** A workflow transition (FR-16), held while an assignment is invalid (FR-20). */
 const TRANSITION: CardPath = {
   locks: CARD_WRITE_LOCKS,
   advancesBoardRevision: true,
@@ -50,6 +50,7 @@ const TRANSITION: CardPath = {
     'FORBIDDEN',
     'WORKSPACE_NOT_ACTIVE',
     'BOARD_ARCHIVED',
+    'ASSIGNMENT_ON_HOLD',
     'STALE_REFRESH',
     'CARD_TRANSITION_NOT_ALLOWED',
   ],
@@ -76,7 +77,16 @@ export const CARD_PATHS = {
   'card.approve': TRANSITION,
   // FR-32: any Workspace Owner; the hold of an invalid assignment does not stop it (cancellation
   // of a held card is allowed).
-  'card.cancel': TRANSITION,
+  'card.cancel': {
+    ...TRANSITION,
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_REFRESH',
+      'CARD_TRANSITION_NOT_ALLOWED',
+    ],
+  },
   // FR-15. A description-only edit holds the board row FOR UPDATE too and does not advance the
   // revision: the board summary does not show the description.
   'card.edit-metadata': {
@@ -87,9 +97,25 @@ export const CARD_PATHS = {
       'FORBIDDEN',
       'WORKSPACE_NOT_ACTIVE',
       'BOARD_ARCHIVED',
+      'ASSIGNMENT_ON_HOLD',
       'STALE_REFRESH',
       'CARD_FIELDS_LOCKED',
       'CARD_UNCHANGED',
+    ],
+  },
+  // FR-20: an owner replaces an assignment on hold; replacement is how a hold ends, so the hold
+  // does not stop it.
+  'card.replace-assignment': {
+    locks: CARD_WRITE_LOCKS,
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_REFRESH',
+      'REPLACEMENT_NOT_ALLOWED',
+      'ASSIGNMENT_INVALID',
     ],
   },
 } as const satisfies Record<string, CardPath>;

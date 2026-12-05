@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { boardStatusSchema, cardPersonSchema, cardPrioritySchema } from './boards.js';
+import {
+  assignmentRoleSchema,
+  boardStatusSchema,
+  cardPersonSchema,
+  cardPrioritySchema,
+} from './boards.js';
 import { cardStatusSchema } from './workspaces.js';
 
 const timestampSchema = z.iso.datetime({ precision: 3 });
@@ -10,10 +15,6 @@ export const cardCommandResultSchema = z.strictObject({
   version: z.number().int().nonnegative(),
 });
 export type CardCommandResult = z.output<typeof cardCommandResultSchema>;
-
-/** ERD AssignmentRole: the role of an assignment that is on hold. */
-export const assignmentRoleSchema = z.enum(['ASSIGNEE', 'REVIEWER']);
-export type AssignmentRole = z.output<typeof assignmentRoleSchema>;
 
 /**
  * `GET /cards/:cardId`: one consistent view of the card. `createdAt` is when its CREATED change

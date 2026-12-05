@@ -6,6 +6,8 @@ import {
   type CardDetail,
   type CardMetadataEditRequest,
   cardMetadataEditRequestSchema,
+  type CardReplaceAssignmentRequest,
+  cardReplaceAssignmentRequestSchema,
   type CardRevisionRequest,
   cardRevisionRequestSchema,
   type CardSubmissionRequest,
@@ -19,6 +21,7 @@ import {
 import { RateLimit, type RateLimitOptions } from '../../common/http/rate-limit';
 import { CurrentUser } from '../identity/session.guard';
 import type { FoundSession } from '../identity/sessions';
+import { CardAssignmentsService } from './card-assignments.service';
 import { CardCommandsService } from './card-commands.service';
 import { CardMetadataService } from './card-metadata.service';
 import { CardReadsService } from './card-reads.service';
@@ -46,6 +49,7 @@ export class CardsController {
     private readonly reads: CardReadsService,
     private readonly workflow: CardWorkflowService,
     private readonly metadata: CardMetadataService,
+    private readonly assignments: CardAssignmentsService,
   ) {}
 
   @Post('boards/:boardId/cards')
@@ -144,6 +148,17 @@ export class CardsController {
     @Body({ schema: cardMetadataEditRequestSchema }) input: CardMetadataEditRequest,
   ): Promise<CardCommandResult> {
     return this.metadata.edit(session.userId, cardId, input);
+  }
+
+  @Post('cards/:cardId/replace-assignment')
+  @HttpCode(200)
+  @RateLimit(CARD_WRITE_LIMIT)
+  replaceAssignment(
+    @CurrentUser() session: FoundSession,
+    @Param('cardId', { schema: idParamSchema }) cardId: string,
+    @Body({ schema: cardReplaceAssignmentRequestSchema }) input: CardReplaceAssignmentRequest,
+  ): Promise<CardCommandResult> {
+    return this.assignments.replace(session.userId, cardId, input);
   }
 
   @Get('cards/:cardId')

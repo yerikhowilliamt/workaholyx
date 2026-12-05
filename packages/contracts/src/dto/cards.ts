@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { cardPrioritySchema } from '../models/boards.js';
+import { assignmentRoleSchema, cardPrioritySchema } from '../models/boards.js';
 import { limitedText, TEXT_LIMITS } from '../text.js';
 import { operationIdSchema } from './operations.js';
 import { idParamSchema } from './organizations.js';
@@ -98,3 +98,15 @@ export const cardMetadataEditRequestSchema = z
     'At least one of title, description, dueAt and priority',
   );
 export type CardMetadataEditRequest = z.output<typeof cardMetadataEditRequestSchema>;
+
+/**
+ * `POST /cards/:cardId/replace-assignment` (FR-20): the role whose invalid assignment is replaced
+ * and the user who takes it, who may be the owner sending it. The reason is the server's.
+ */
+export const cardReplaceAssignmentRequestSchema = z.strictObject({
+  ...cardTransitionRequestSchema.shape,
+  role: assignmentRoleSchema,
+  // Lower-cased like a path ID, as the creation's user IDs.
+  newUserId: idParamSchema,
+});
+export type CardReplaceAssignmentRequest = z.output<typeof cardReplaceAssignmentRequestSchema>;

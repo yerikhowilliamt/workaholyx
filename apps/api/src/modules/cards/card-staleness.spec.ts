@@ -135,3 +135,20 @@ describe('an edit is stale on the fields it names only (System Design §4.8.2)',
     expect(isStale(1, 2, [change('SUBMITTED', [], [], 'IN_PROGRESS')], ['TITLE'])).toBe(false);
   });
 });
+
+describe('a replacement is stale on the role it names only (FR-20, System Design §4.8.2)', () => {
+  it('a reviewer replacement runs after an assignee replacement, a move or an edit', () => {
+    const later = [
+      change('ASSIGNMENT_REPLACED', [], ['ASSIGNEE']),
+      change('STARTED', [], [], 'TO_DO'),
+      change('METADATA_EDITED', ['TITLE']),
+    ];
+    expect(isStale(0, 3, later, ['REVIEWER'])).toBe(false);
+  });
+
+  it('refreshes after a replacement of the same role', () => {
+    expect(isStale(0, 1, [change('ASSIGNMENT_REPLACED', [], ['REVIEWER'])], ['REVIEWER'])).toBe(
+      true,
+    );
+  });
+});

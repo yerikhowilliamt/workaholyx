@@ -4,6 +4,7 @@ import { PrismaService } from '../../common/database/prisma.service';
 import { ApiException } from '../../common/http/exception.filter';
 import { requireWorkspaceMember, type WorkspaceRef } from '../organizations/access';
 import { inReadOnlySnapshot } from '../workspaces/board-summary.service';
+import { effectiveMembers, heldRolesOf } from './card-policy';
 
 interface CardDetailRow {
   readonly id: string;
@@ -25,6 +26,7 @@ interface CardDetailRow {
   readonly effectiveCompletedAt: Date | null;
   readonly createdAt: Date;
   readonly boardStatus: BoardStatus;
+  readonly reviewRequired: boolean;
 }
 
 @Injectable()
@@ -34,8 +36,8 @@ export class CardReadsService {
   /**
    * The card for a reader of its workspace (FR-10), in one snapshot with no lock, as the board
    * summary is read. An unknown card answers 404 NOT_FOUND, and a caller who cannot read the
-   * workspace the answers of requireWorkspaceMember. No assignment is on hold yet: `heldRoles`
-   * stays empty until holds are derived (FR-20).
+   * workspace the answers of requireWorkspaceMember. `heldRoles` is derived from the memberships
+   * in the same snapshot (FR-20).
    */
   read(userId: string, cardId: string): Promise<CardDetail> {
     return inReadOnlySnapshot(this.prisma, async (tx) => {
@@ -49,7 +51,8 @@ export class CardReadsService {
                c.revision_requested AS "revisionRequested", c.column_position AS "columnPosition",
                c.version, c.first_started_at AS "firstStartedAt",
                c.effective_completed_at AS "effectiveCompletedAt",
-               created.persisted_at AS "createdAt", b.status::text AS "boardStatus"
+               created.persisted_at AS "createdAt", b.status::text AS "boardStatus",
+               w.review_required AS "reviewRequired"
           FROM cards c
           JOIN boards b ON b.id = c.board_id
           JOIN workspaces w ON w.id = c.workspace_id
@@ -59,6 +62,7 @@ export class CardReadsService {
          WHERE c.id = ${cardId}::uuid`;
       if (row === undefined) throw new ApiException('NOT_FOUND');
       await requireWorkspaceMember(tx, row.workspace, userId);
+      const members = await effectiveMembers(tx, row.workspace.id);
       return {
         id: row.id,
         boardId: row.boardId,
@@ -79,7 +83,11 @@ export class CardReadsService {
         firstStartedAt: row.firstStartedAt?.toISOString() ?? null,
         effectiveCompletedAt: row.effectiveCompletedAt?.toISOString() ?? null,
         createdAt: row.createdAt.toISOString(),
-        heldRoles: [],
+        heldRoles: heldRolesOf(members, row.reviewRequired, {
+          status: row.status,
+          assigneeUserId: row.assigneeId,
+          reviewerUserId: row.reviewerId,
+        }),
         boardStatus: row.boardStatus,
       };
     });

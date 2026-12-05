@@ -10,9 +10,9 @@
 //
 // Every change gets its VERIFY_CHANGE_ANCHOR job in the same transaction. Its handler belongs to
 // the dispute module; until it exists the jobs stay PENDING.
-import type { CardStatus } from '@workaholyx/contracts';
+import type { AssignmentRole, CardStatus } from '@workaholyx/contracts';
 import { uuidv7 } from '../../common/ids/uuidv7';
-import type { Prisma } from '../../generated/prisma/client';
+import type { Prisma, ReplacementReason } from '../../generated/prisma/client';
 import { enqueueJob } from '../jobs/job-queue';
 
 /** The seven-day dispute window as exactly 168 elapsed hours (System Design §4.4). */
@@ -155,6 +155,49 @@ export async function recordMetadataChange(
            ${change.at}
       FROM jsonb_to_recordset(${JSON.stringify(change.fields)}::jsonb)
            AS f (field text, before text, after text)`;
+  await enqueueAnchorJob(tx, changeId, change.cardId);
+  return changeId;
+}
+
+/** A replacement (FR-20): the role, who held it, who takes it, and the derived reason. */
+export interface ReplacementChange {
+  readonly cardId: string;
+  readonly actorUserId: string;
+  readonly role: AssignmentRole;
+  readonly previousUserId: string;
+  readonly newUserId: string;
+  readonly reason: Exclude<ReplacementReason, 'INITIAL'>;
+  /** The command's `expectedVersion` (ERD §2.3). */
+  readonly baseVersion: number;
+  /** The card's current version plus one. */
+  readonly resultingVersion: number;
+  /** The write time, read after the last lock; replaced by the anchor. */
+  readonly at: Prisma.Sql;
+}
+
+/**
+ * Records an ASSIGNMENT_REPLACED change as the card's next change, with one assignment row for
+ * the replaced role (FR-20: the replacement is recorded; the previous holder stays in history),
+ * and enqueues its anchor job. The caller holds the card row FOR UPDATE. Returns the change ID.
+ */
+export async function recordReplacementChange(
+  tx: Prisma.TransactionClient,
+  change: ReplacementChange,
+): Promise<string> {
+  const changeId = uuidv7();
+  await tx.$executeRaw`
+    INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id,
+                              base_card_version, resulting_card_version, persisted_at,
+                              dispute_closes_at, finality, created_at)
+    SELECT ${changeId}::uuid, ${change.cardId}::uuid, MAX(sequence) + 1, 'ASSIGNMENT_REPLACED',
+           ${change.actorUserId}::uuid, ${change.baseVersion}, ${change.resultingVersion},
+           ${change.at}, ${change.at}, 'OPEN', ${change.at}
+      FROM card_changes WHERE card_id = ${change.cardId}::uuid`;
+  await tx.$executeRaw`
+    INSERT INTO card_assignment_changes (change_id, role, previous_user_id, new_user_id, reason,
+                                         created_at)
+    VALUES (${changeId}::uuid, ${change.role}::assignment_role, ${change.previousUserId}::uuid,
+            ${change.newUserId}::uuid, ${change.reason}::replacement_reason, ${change.at})`;
   await enqueueAnchorJob(tx, changeId, change.cardId);
   return changeId;
 }

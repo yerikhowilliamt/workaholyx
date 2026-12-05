@@ -19,15 +19,21 @@ import {
 import { anchorChanges, recordTransitionChange, type TransitionChange } from './card-changes';
 import { CardCommandsService, refusalOf } from './card-commands.service';
 import { closeGap, endOfColumn } from './card-placement';
-import { findCardScope, type LockedCard, lockCard, requireAssigned } from './card-policy';
+import {
+  findCardScope,
+  type LockedCard,
+  lockCard,
+  requireAssigned,
+  requireNotHeld,
+} from './card-policy';
 import { COMMAND_WRITE_SETS, refuseStale } from './card-staleness';
 
 // The workflow transitions of FR-16 (System Design §5.1), in the command order of
 // card-commands.service.ts. Inside the receipt the checks run as step 1 then steps 2 and 3 of
 // System Design §4.8.2: step 1, judged on the current state, is the actor's assignment, the
-// workspace, the board and the review policy; then the stale rule; then whether the step applies
-// to the card's status. Cancellation (FR-32) follows the same order with the owner's authority.
-// Not checked yet: the hold of an invalid assignment (FR-20).
+// workspace, the board, the hold of an invalid assignment (FR-20) and the review policy; then the
+// stale rule; then whether the step applies to the card's status. Cancellation (FR-32) follows the
+// same order with the owner's authority and without the hold: an owner may cancel a held card.
 
 export type TransitionCommand = Exclude<keyof typeof COMMAND_WRITE_SETS, 'card.cancel'>;
 
@@ -110,6 +116,7 @@ export class CardWorkflowService {
    * closes up; one change records the step with its text; `version` and `boardRevision` advance;
    * a request for revision sets the revision indicator and every other step clears it (FR-19);
    * a completion or an approval records the card's outcome and its effective completion time.
+   * A card with an assignment on hold answers ASSIGNMENT_ON_HOLD.
    */
   transition(
     command: TransitionCommand,
@@ -122,6 +129,7 @@ export class CardWorkflowService {
       await requireAssigned(tx, workspace.id, card, step.role, userId);
       if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
       if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
+      await requireNotHeld(tx, workspace.id, card);
       if (step.reviewRequired !== 'either' && step.reviewRequired !== card.reviewRequired) {
         throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');
       }

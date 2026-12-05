@@ -1,8 +1,9 @@
 // Card policy (System Design §4.2): the hierarchy of a card or a board is read from the stored
 // rows, never from the payload, and every assignment rule is read under the command's locks.
-import type { CardStatus } from '@workaholyx/contracts';
+import type { AssignmentRole, CardStatus } from '@workaholyx/contracts';
 import type { TransactionContext } from '../../common/database/transaction';
 import { ApiException } from '../../common/http/exception.filter';
+import type { ReplacementReason } from '../../generated/prisma/client';
 import { currentWorkspaceEpisode, type PolicyDb, type WorkspaceRef } from '../organizations/access';
 
 /** A board with its workspace: what a card command locks and checks. */
@@ -99,18 +100,122 @@ export async function requireAssigned(
   }
 }
 
-interface EffectiveMember {
-  readonly userId: string;
+/** An effective member of a workspace: its episode and its organization episode both ACTIVE. */
+export interface EffectiveMember {
   readonly role: 'OWNER' | 'MEMBER';
   readonly reviewerEligible: boolean;
 }
 
+/** The effective members of a workspace by user ID: one query, whatever the card count (Q-05). */
+export async function effectiveMembers(
+  db: PolicyDb,
+  workspaceId: string,
+): Promise<ReadonlyMap<string, EffectiveMember>> {
+  const rows = await db.$queryRaw<(EffectiveMember & { userId: string })[]>`
+    SELECT w.user_id AS "userId", w.role::text AS role, w.reviewer_eligible AS "reviewerEligible"
+      FROM workspace_memberships w
+      JOIN organization_memberships o ON o.id = w.organization_membership_id
+     WHERE w.workspace_id = ${workspaceId}::uuid AND w.status = 'ACTIVE' AND o.status = 'ACTIVE'`;
+  return new Map(rows.map(({ userId, ...member }) => [userId, member]));
+}
+
+/** A card's two assignments. */
+export interface Assignment {
+  readonly assigneeUserId: string;
+  readonly reviewerUserId: string | null;
+}
+
+/**
+ * The roles whose assignment is invalid (FR-12, FR-17, FR-20): a holder who is not an effective
+ * member; a reviewer who is not an eligible reviewer in a review-required workspace; and both
+ * roles when one person holds them without the current role OWNER (returning as MEMBER does not
+ * restore the owner exception).
+ */
+export function invalidRoles(
+  members: ReadonlyMap<string, EffectiveMember>,
+  reviewRequired: boolean,
+  { assigneeUserId, reviewerUserId }: Assignment,
+): AssignmentRole[] {
+  const assignee = members.get(assigneeUserId);
+  const reviewer = reviewerUserId === null ? undefined : members.get(reviewerUserId);
+  const selfReview = reviewerUserId === assigneeUserId && assignee?.role !== 'OWNER';
+  const invalid: AssignmentRole[] = [];
+  if (assignee === undefined || selfReview) invalid.push('ASSIGNEE');
+  if (
+    reviewerUserId !== null &&
+    (reviewer === undefined || (reviewRequired && !reviewer.reviewerEligible) || selfReview)
+  ) {
+    invalid.push('REVIEWER');
+  }
+  return invalid;
+}
+
+/** The statuses no workflow step leaves: their cards do not change when a member leaves (FR-21). */
+export const FINISHED: readonly CardStatus[] = ['DONE', 'CANCELLED'];
+
+/**
+ * The card's assignments on hold (FR-20): its invalid ones. A reviewer exists only where review
+ * is required, since the policy locks at the first card (FR-11). Derived from the memberships on
+ * every read, never stored (ERD §2.3), so a returning, unreplaced member resumes with no command
+ * (FR-21). A finished card holds nothing.
+ */
+export function heldRolesOf(
+  members: ReadonlyMap<string, EffectiveMember>,
+  reviewRequired: boolean,
+  card: Assignment & { readonly status: CardStatus },
+): AssignmentRole[] {
+  if (FINISHED.includes(card.status)) return [];
+  return invalidRoles(members, reviewRequired, card);
+}
+
+/** 409 ASSIGNMENT_ON_HOLD while any assignment of the locked card is on hold. */
+export async function requireNotHeld(
+  db: PolicyDb,
+  workspaceId: string,
+  card: LockedCard,
+): Promise<void> {
+  const members = await effectiveMembers(db, workspaceId);
+  if (heldRolesOf(members, card.reviewRequired, card).length > 0) {
+    throw new ApiException('ASSIGNMENT_ON_HOLD');
+  }
+}
+
+/**
+ * Why the user's assignment of `role` is invalid, from the current state (FR-20; the reason is
+ * the server's, never the caller's): a DEACTIVATED episode at either level; an effective member
+ * who lost reviewer eligibility; otherwise the latest ended episode, LEFT as MEMBER_LEFT and
+ * REMOVED or ORGANIZATION_ENDED as MEMBER_REMOVED. A person who lost the owner exception can only
+ * have lost it by ending an episode, since demotion is not a feature, so that episode decides.
+ */
+export async function replacementReason(
+  db: PolicyDb,
+  workspaceId: string,
+  members: ReadonlyMap<string, EffectiveMember>,
+  reviewRequired: boolean,
+  role: AssignmentRole,
+  userId: string,
+): Promise<Exclude<ReplacementReason, 'INITIAL'>> {
+  const episode = await currentWorkspaceEpisode(db, workspaceId, userId);
+  if (episode?.status === 'DEACTIVATED' || episode?.organizationStatus === 'DEACTIVATED') {
+    return 'MEMBER_DEACTIVATED';
+  }
+  const member = members.get(userId);
+  if (role === 'REVIEWER' && reviewRequired && member?.reviewerEligible === false) {
+    return 'REVIEWER_ELIGIBILITY_REVOKED';
+  }
+  const [ended] = await db.$queryRaw<{ endReason: string }[]>`
+    SELECT end_reason::text AS "endReason" FROM workspace_memberships
+     WHERE workspace_id = ${workspaceId}::uuid AND user_id = ${userId}::uuid AND status = 'ENDED'
+     ORDER BY ended_at DESC, id DESC LIMIT 1`;
+  if (ended === undefined) throw new Error('An invalid assignment has no ended episode.');
+  return ended.endReason === 'LEFT' ? 'MEMBER_LEFT' : 'MEMBER_REMOVED';
+}
+
 /**
  * The assignment rules of card creation (FR-12, FR-14, FR-17): the assignee is an effective
- * member of the workspace (its episode and its organization episode both ACTIVE; an Organization
- * Owner without a workspace episode is not one); a reviewer is present exactly when review is
- * required, and is an effective member who is an eligible reviewer; one person as both is allowed
- * only for a current OWNER. Throws 409 ASSIGNMENT_INVALID with the path of the failing field.
+ * member of the workspace (an Organization Owner without a workspace episode is not one); a
+ * reviewer is present exactly when review is required, and is valid by invalidRoles. Throws 409
+ * ASSIGNMENT_INVALID with the path of the failing field.
  */
 export async function requireValidAssignments(
   db: PolicyDb,
@@ -119,26 +224,12 @@ export async function requireValidAssignments(
   assigneeUserId: string,
   reviewerUserId: string | null,
 ): Promise<void> {
-  const members = await db.$queryRaw<EffectiveMember[]>`
-    SELECT w.user_id AS "userId", w.role::text AS role, w.reviewer_eligible AS "reviewerEligible"
-      FROM workspace_memberships w
-      JOIN organization_memberships o ON o.id = w.organization_membership_id
-     WHERE w.workspace_id = ${workspaceId}::uuid
-       AND w.user_id = ANY(${[assigneeUserId, reviewerUserId ?? assigneeUserId]}::uuid[])
-       AND w.status = 'ACTIVE' AND o.status = 'ACTIVE'`;
-  const member = (userId: string) => members.find((row) => row.userId === userId);
-  const assignee = member(assigneeUserId);
-  if (assignee === undefined) throw new ApiException('ASSIGNMENT_INVALID', 'body.assigneeUserId');
-  if (reviewerUserId === null) {
-    if (reviewRequired) throw new ApiException('ASSIGNMENT_INVALID', 'body.reviewerUserId');
-    return;
+  const members = await effectiveMembers(db, workspaceId);
+  if (!members.has(assigneeUserId)) {
+    throw new ApiException('ASSIGNMENT_INVALID', 'body.assigneeUserId');
   }
-  const reviewer = member(reviewerUserId);
-  if (
-    !reviewRequired ||
-    reviewer?.reviewerEligible !== true ||
-    (reviewerUserId === assigneeUserId && reviewer.role !== 'OWNER')
-  ) {
+  const invalid = invalidRoles(members, reviewRequired, { assigneeUserId, reviewerUserId });
+  if ((reviewerUserId === null) === reviewRequired || invalid.length > 0) {
     throw new ApiException('ASSIGNMENT_INVALID', 'body.reviewerUserId');
   }
 }

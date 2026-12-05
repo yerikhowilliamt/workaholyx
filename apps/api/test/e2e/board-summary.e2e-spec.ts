@@ -439,6 +439,8 @@ describe('GET /boards/:boardId', () => {
         createdAt: '2026-01-02T03:04:05.678Z',
         assignee: { id: assignee.userId, name: names[0] },
         reviewer: { id: reviewer.userId, name: names[1] },
+        // Neither user is a member of the workspace (FR-20).
+        heldRoles: ['ASSIGNEE', 'REVIEWER'],
       },
     ]);
     expect(summary.columns[0]?.cards).toEqual([
@@ -452,6 +454,48 @@ describe('GET /boards/:boardId', () => {
         reviewer: null,
       }),
     ]);
+  });
+
+  // The fixed query count with many cards is proven by board-summary.int-spec.ts.
+  it('derives heldRoles of every card from the memberships (FR-20, Q-05)', async () => {
+    const { organizationId, workspaceId, owner } = await ownedWorkspace();
+    const boardId = await boardIn(workspaceId, owner.userId);
+    const member = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
+    await fixtureClient().query(
+      'UPDATE workspace_memberships SET reviewer_eligible = true WHERE id = $1',
+      [member.workspaceEpisodeId],
+    );
+    const gone = await account();
+    const valid = await cardIn(boardId, {
+      status: 'IN_PROGRESS',
+      columnPosition: 0,
+      assigneeUserId: member.userId,
+      reviewerUserId: owner.userId,
+    });
+    await fixtureClient().query(
+      'UPDATE workspace_memberships SET reviewer_eligible = true WHERE id = $1',
+      [owner.workspaceEpisodeId],
+    );
+    for (let position = 1; position <= 40; position += 1) {
+      await cardIn(boardId, {
+        status: 'IN_PROGRESS',
+        columnPosition: position,
+        assigneeUserId: position % 2 === 0 ? gone.userId : member.userId,
+        reviewerUserId: position % 3 === 0 ? gone.userId : owner.userId,
+      });
+    }
+    const summary = expectSummary(await read(owner.token, boardId));
+    const cards = summary.columns.find((column) => column.status === 'IN_PROGRESS')?.cards ?? [];
+    expect(cards).toHaveLength(41);
+    expect(cards[0]).toMatchObject({ id: valid, heldRoles: [] });
+    for (const [position, card] of cards.entries()) {
+      if (position === 0) continue;
+      const held = [
+        ...(position % 2 === 0 ? ['ASSIGNEE'] : []),
+        ...(position % 3 === 0 ? ['REVIEWER'] : []),
+      ];
+      expect(card.heldRoles).toEqual(held);
+    }
   });
 
   it('shows a label change in the next summary', async () => {

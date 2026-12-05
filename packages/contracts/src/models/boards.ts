@@ -38,6 +38,10 @@ export type CardPriority = z.output<typeof cardPrioritySchema>;
 export const boardSortModeSchema = z.enum(['MANUAL', 'AUTOMATIC']);
 export type BoardSortMode = z.output<typeof boardSortModeSchema>;
 
+/** ERD AssignmentRole: the role of an assignment, as a card's `heldRoles` names it. */
+export const assignmentRoleSchema = z.enum(['ASSIGNEE', 'REVIEWER']);
+export type AssignmentRole = z.output<typeof assignmentRoleSchema>;
+
 /** A user a card names: the assignee or the reviewer. */
 export const cardPersonSchema = z.strictObject({ id: z.uuid(), name: z.string().min(1) });
 export type CardPerson = z.output<typeof cardPersonSchema>;
@@ -58,6 +62,8 @@ export const boardCardSchema = z.strictObject({
   createdAt: timestampSchema,
   assignee: cardPersonSchema,
   reviewer: cardPersonSchema.nullable(),
+  /** The assignments on hold (FR-20), derived from the memberships when the summary is read. */
+  heldRoles: z.array(assignmentRoleSchema),
 });
 export type BoardCard = z.output<typeof boardCardSchema>;
 

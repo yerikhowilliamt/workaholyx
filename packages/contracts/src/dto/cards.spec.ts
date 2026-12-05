@@ -4,6 +4,7 @@ import {
   cardCommandResultSchema,
   cardDetailSchema,
   cardMetadataEditRequestSchema,
+  cardReplaceAssignmentRequestSchema,
   cardRevisionRequestSchema,
   cardSubmissionRequestSchema,
   cardTransitionRequestSchema,
@@ -288,5 +289,33 @@ describe('card response models', () => {
   it.each(Object.keys(detail))('the card detail refuses a detail without %s', (field) => {
     const partial = Object.fromEntries(Object.entries(detail).filter(([key]) => key !== field));
     expect(cardDetailSchema.safeParse(partial).success).toBe(false);
+  });
+});
+
+describe('cardReplaceAssignmentRequestSchema (FR-20)', () => {
+  const base = { operationId: OPERATION, expectedVersion: 1, role: 'REVIEWER', newUserId: USER };
+
+  it('accepts either role and lower-cases the new user ID', () => {
+    expect(cardReplaceAssignmentRequestSchema.parse(base)).toEqual(base);
+    expect(
+      cardReplaceAssignmentRequestSchema.parse({
+        ...base,
+        role: 'ASSIGNEE',
+        newUserId: USER.toUpperCase(),
+      }),
+    ).toEqual({ ...base, role: 'ASSIGNEE' });
+  });
+
+  it.each([
+    ['an unknown role', { role: 'OWNER' }],
+    ['a missing role', { role: undefined }],
+    ['a new user that is not a UUID', { newUserId: 'someone' }],
+    ['a missing new user', { newUserId: undefined }],
+    ['a missing expected version', { expectedVersion: undefined }],
+    ['a reason, which only the server derives', { reason: 'MEMBER_LEFT' }],
+  ])('refuses %s', (_name, fields) => {
+    expect(cardReplaceAssignmentRequestSchema.safeParse({ ...base, ...fields }).success).toBe(
+      false,
+    );
   });
 });

@@ -42,6 +42,8 @@ const MESSAGES = {
   STALE_REFRESH: 'The card changed since it was read; refresh it',
   CARD_FIELDS_LOCKED: "The card's fields cannot be edited in its current status",
   CARD_UNCHANGED: 'The edit changes no field of the card',
+  ASSIGNMENT_ON_HOLD: 'An assignment of the card is on hold',
+  REPLACEMENT_NOT_ALLOWED: 'The assignment is not on hold and cannot be replaced',
 } as const satisfies Record<ErrorCode, string>;
 
 /**
