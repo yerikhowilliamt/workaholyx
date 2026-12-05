@@ -361,9 +361,47 @@ describe('an edit records the before and after value of each changed field (FR-1
     expect(await boardRevision(s.boardId)).toBe(start + 2);
     await editNow(s, cardId, { dueAt: null });
     expect(await boardRevision(s.boardId)).toBe(start + 3);
+    // A changed description sent with its current title and priority: only the description changed.
+    const change = await editNow(s, cardId, {
+      description: 'Last',
+      title: 'Visible',
+      priority: 'HIGH',
+    });
+    expect(change?.fields).toEqual([{ field: 'DESCRIPTION', before: 'Again', after: 'Last' }]);
+    expect(await boardRevision(s.boardId)).toBe(start + 3);
   });
 
-  // Accepted from the B6.1 review: a due time at the edge of the bound reads back unchanged.
+  it('keeps the revision indicator and the status of a card under revision', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await walk(s, cardId, ['start', 'submit', 'begin-review', 'request-revision']);
+    await editNow(s, cardId, { title: 'Revised' });
+    const [row] = await testDb().prisma.$queryRaw<{ status: string; revision: boolean }[]>`
+      SELECT status::text AS status, revision_requested AS revision FROM cards
+       WHERE id = ${cardId}::uuid`;
+    expect(row).toEqual({ status: 'IN_PROGRESS', revision: true });
+  });
+
+  // A lone UTF-16 surrogate is not valid Unicode: the card and its history store U+FFFD in its
+  // place, as card creation does, and a resend of the same text is not a change.
+  it.each([
+    ['title', 'TITLE', TITLE],
+    ['description', 'DESCRIPTION', DESCRIPTION],
+  ])(
+    'stores a %s with a lone surrogate as U+FFFD in the card and the field row',
+    async (key, field, before) => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      const text = 'Broken \uD800 text';
+      const change = await editNow(s, cardId, { [key]: text });
+      expect(change?.fields).toEqual([{ field, before, after: 'Broken \uFFFD text' }]);
+      expect((await cardRow(cardId))[key as 'title' | 'description']).toBe('Broken \uFFFD text');
+      const body = editBody(1, { [key]: text });
+      expectError(await edit(s.owner.token, cardId, body), 'CARD_UNCHANGED', 409);
+    },
+  );
+
+  // A due time at either edge of the bound reads back unchanged through both reads.
   it.each([
     ['9999-12-31T23:59:59.999Z', '9999-12-31T23:59:59.999Z'],
     ['0001-01-01T00:00:00Z', '0001-01-01T00:00:00.000Z'],
@@ -575,6 +613,28 @@ describe('an edit based on an older version (System Design §4.8.2)', () => {
       403,
     );
   });
+
+  it('checks the version before the field lock: a locked card at a version it never had refreshes', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await walk(s, cardId, ['start', 'submit']);
+    expectError(
+      await edit(s.owner.token, cardId, editBody(5, { title: 'Ahead' })),
+      'STALE_REFRESH',
+      409,
+    );
+  });
+
+  it('checks the version before the change: an unchanged edit that overlaps refreshes', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    expectResult(await edit(s.owner.token, cardId, editBody(0, { title: 'Other' })));
+    expectError(
+      await edit(s.owner.token, cardId, editBody(0, { title: 'Other' })),
+      'STALE_REFRESH',
+      409,
+    );
+  });
 });
 
 describe('every caller of the authorization matrix', () => {
@@ -644,6 +704,17 @@ describe('the board, the workspace, the operation ID and the route', () => {
     expectError(await edit(s.owner.token, cardId, body), 'BOARD_ARCHIVED', 409);
     expect(await receiptOf(body.operationId)).toMatchObject({ outcomeCode: 'BOARD_ARCHIVED' });
     expect(await stateOf(s, cardId)).toEqual(before);
+    // The authority before the board, the board before the version.
+    expectError(
+      await edit(s.assignee.token, cardId, editBody(0, { title: 'Member' })),
+      'FORBIDDEN',
+      403,
+    );
+    expectError(
+      await edit(s.owner.token, cardId, editBody(7, { title: 'Stale' })),
+      'BOARD_ARCHIVED',
+      409,
+    );
   });
 
   it('refuses a card of a pending workspace with WORKSPACE_NOT_ACTIVE, before the board', async () => {

@@ -69,7 +69,10 @@ export function writeSetOf(change: LaterChange): readonly WriteElement[] {
 /**
  * The elements each command writes. A submission and a completion also lock the metadata fields
  * (System Design §4.8.2: "assignee submit versus owner title edit from the same base is step 4,
- * because the submission locks metadata").
+ * because the submission locks metadata"): their summary is about the fields the owner set. A
+ * cancellation writes the status only: whether a card may be cancelled does not depend on its
+ * fields, so an edit made since does not refresh it, while a cancellation made since refreshes an
+ * edit through the field lock.
  */
 export const COMMAND_WRITE_SETS = {
   'card.start': ['STATUS'],

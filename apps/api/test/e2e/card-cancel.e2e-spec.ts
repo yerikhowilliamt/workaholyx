@@ -438,6 +438,19 @@ describe('a cancellation based on an older version (System Design §4.8.2)', () 
     const cardId = await newCard(s);
     expectError(await cancel(s.assignee.token, cardId, cancelBody(9)), 'FORBIDDEN', 403);
   });
+
+  // Valid at its base (in progress) and invalid now (done) only because of the completion: a
+  // refresh, not the refusal of a finished card (System Design §4.8.2).
+  it('refreshes a cancellation based before the card was completed', async () => {
+    const s = await setup(false);
+    const cardId = await newCard(s);
+    await walk(s, cardId, ['start', 'complete']);
+    const before = await stateOf(s, cardId);
+    const body = cancelBody(1);
+    expectError(await cancel(s.owner.token, cardId, body), 'STALE_REFRESH', 409);
+    expect(await receiptOf(body.operationId)).toMatchObject({ outcomeCode: 'STALE_REFRESH' });
+    expect(await stateOf(s, cardId)).toEqual(before);
+  });
 });
 
 describe('the board and the workspace', () => {
@@ -457,6 +470,9 @@ describe('the board and the workspace', () => {
     expectError(await cancel(s.owner.token, cardId, body), 'BOARD_ARCHIVED', 409);
     expect(await receiptOf(body.operationId)).toMatchObject({ outcomeCode: 'BOARD_ARCHIVED' });
     expect(await stateOf(s, cardId)).toEqual(before);
+    // The authority before the board, the board before the version.
+    expectError(await cancel(s.assignee.token, cardId, cancelBody(0)), 'FORBIDDEN', 403);
+    expectError(await cancel(s.owner.token, cardId, cancelBody(7)), 'BOARD_ARCHIVED', 409);
   });
 
   // No route returns a workspace to pending; the check guards the command all the same.

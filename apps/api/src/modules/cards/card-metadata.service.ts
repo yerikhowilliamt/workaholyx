@@ -98,16 +98,17 @@ export class CardMetadataService {
           }),
         );
         const changed = (field: FieldValue['field']) => fields.some((f) => f.field === field);
+        const after = (field: FieldValue['field']) => fields.find((f) => f.field === field)?.after;
         // dueAt is written as sent; PostgreSQL stores the instant (System Design §6.2).
         await tx.$executeRaw`
           UPDATE cards
-             SET title = CASE WHEN ${changed('TITLE')} THEN ${input.title ?? null} ELSE title END,
-                 description = CASE WHEN ${changed('DESCRIPTION')} THEN ${input.description ?? null}
+             SET title = CASE WHEN ${changed('TITLE')} THEN ${after('TITLE') ?? null} ELSE title END,
+                 description = CASE WHEN ${changed('DESCRIPTION')} THEN ${after('DESCRIPTION') ?? null}
                                     ELSE description END,
                  due_at = CASE WHEN ${changed('DUE_AT')} THEN ${input.dueAt ?? null}::timestamptz
                                ELSE due_at END,
                  priority = CASE WHEN ${changed('PRIORITY')}
-                                 THEN ${input.priority ?? null}::card_priority ELSE priority END,
+                                 THEN ${after('PRIORITY') ?? null}::card_priority ELSE priority END,
                  version = ${version},
                  updated_at = ${at}
            WHERE id = ${cardId}::uuid`;
@@ -128,12 +129,16 @@ export class CardMetadataService {
   }
 }
 
-/** The fields the body names, with the value it sends; `DUE_AT` as an ISO-8601 UTC instant. */
+/**
+ * The fields the body names, with the value it sends; `DUE_AT` as an ISO-8601 UTC instant. A lone
+ * UTF-16 surrogate becomes U+FFFD, as the database stores it in a text column: jsonb refuses it,
+ * and the compared value must be the stored one.
+ */
 function sentFields(input: CardMetadataEditRequest): Omit<FieldValue, 'before'>[] {
   const sent: Omit<FieldValue, 'before'>[] = [];
-  if (input.title !== undefined) sent.push({ field: 'TITLE', after: input.title });
+  if (input.title !== undefined) sent.push({ field: 'TITLE', after: input.title.toWellFormed() });
   if (input.description !== undefined) {
-    sent.push({ field: 'DESCRIPTION', after: input.description });
+    sent.push({ field: 'DESCRIPTION', after: input.description?.toWellFormed() ?? null });
   }
   if (input.dueAt !== undefined) {
     sent.push({
