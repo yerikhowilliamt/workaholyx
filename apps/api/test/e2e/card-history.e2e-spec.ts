@@ -28,6 +28,7 @@ import {
   as,
   expectError,
   expectFields,
+  expectNoSecretLogged,
   fixtureClient,
   lockWaiterPid,
   openClient,
@@ -372,6 +373,21 @@ describe('GET /cards/:cardId/changes', () => {
     },
   );
 
+  it.each(WORKSPACE_ACTOR_STATES.filter((state) => READ[state][1] !== 'OK'))(
+    'answers a caller who is %s by the matrix before it reads the cursor',
+    async (state) => {
+      const card = await createdCard();
+      const other = await createdCard();
+      const [foreign] = expectPage(await history(other.owner.token, other.cardId)).items;
+      const caller = await workspaceActorIn(card.workspaceId, card.organizationId, state);
+      const [status, code] = READ[state];
+      for (const cursor of [foreign?.id ?? '', uuidv7()]) {
+        const response = await history(caller.token, card.cardId, { cursor });
+        expectError(response, code as 'NOT_FOUND' | 'FORBIDDEN', status);
+      }
+    },
+  );
+
   it('answers 404 for a card of another organization, even to its owner, and for an unknown card', async () => {
     const card = await createdCard();
     const other = await createdCard();
@@ -418,6 +434,12 @@ describe('GET /cards/:cardId/changes', () => {
     expect(
       expectPage(await history(card.owner.token, card.cardId)).items.map((item) => item.sequence),
     ).toEqual([1, 2]);
+  });
+
+  it('writes no title, summary, reason or other recorded secret to a log line', async () => {
+    const { card } = await workedCard();
+    expect(expectPage(await history(card.owner.token, card.cardId)).items).toHaveLength(10);
+    expectNoSecretLogged();
   });
 
   it('runs the same number of queries for one change as for a page of 41 with field and assignment rows', async () => {

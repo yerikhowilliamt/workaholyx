@@ -189,17 +189,21 @@ const WORKSPACE_MEMBERSHIP: CardPath = {
   ...ORGANIZATION_MEMBERSHIP,
   locks: [ORGANIZATION_UPDATE, WORKSPACE_UPDATE, EPISODE_UPDATE],
 };
-/** An invitation at organization scope: the organization row, then the invitation row. */
+/**
+ * An invitation at organization scope: the organization row, then the invitation row. The
+ * organization's invitation list changes, so its readers refetch.
+ */
 const ORGANIZATION_INVITATION: CardPath = {
   locks: [ORGANIZATION_UPDATE, INVITATION_UPDATE],
   advancesBoardRevision: false,
-  invalidates: [],
+  invalidates: ['organization'],
   checks: [],
 };
 /** The same at workspace scope, with its workspace row between the two. */
 const WORKSPACE_INVITATION: CardPath = {
   ...ORGANIZATION_INVITATION,
   locks: [ORGANIZATION_UPDATE, WORKSPACE_UPDATE, INVITATION_UPDATE],
+  invalidates: ['workspace'],
 };
 /** Workspace settings and reviewer eligibility: the workspace row exclusively, under a shared organization. */
 const WORKSPACE_SETTINGS: CardPath = {
@@ -215,6 +219,7 @@ const WORKSPACE_SETTINGS: CardPath = {
  */
 const GOVERNANCE_AND_ACCOUNT_PATHS = {
   // B3: organizations.
+  // A new organization: no other client shows it yet.
   'organization.create': UNLOCKED,
   'organization.update': {
     locks: [ORGANIZATION_UPDATE],

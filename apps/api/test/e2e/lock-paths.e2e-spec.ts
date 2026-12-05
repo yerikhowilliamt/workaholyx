@@ -1,10 +1,15 @@
 // The lock order of every path (System Design §4.8.3, ADR-0002): each path of the path table is run
 // once, with every lock request of the process captured, and must lock exactly as its row says,
 // top down, under its own transaction label, and move the board revision only as its row says.
-// Each runner prepares its path without the hooks, then `act` runs the path alone with them.
+// Each runner prepares its path without the hooks, then `act` runs the path alone with them. The
+// table is complete when every non-GET route of the application and every job type the worker
+// handles is the route or the job of a row (ROUTES).
+import { RequestMethod } from '@nestjs/common';
+import { METHOD_METADATA, MODULE_METADATA, PATH_METADATA } from '@nestjs/common/constants.js';
 import type { Response } from 'supertest';
+import { AppModule } from '../../src/app.module';
 import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
-import { parseEnvironment } from '../../src/common/config/config.module';
+import { AppConfig, parseEnvironment } from '../../src/common/config/config.module';
 import { LockOrderTracker } from '../../src/common/database/lock-order';
 import type { LockEvent } from '../../src/common/database/transaction';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
@@ -13,8 +18,9 @@ import {
   createJsonLogger,
   WORKER_SERVICE,
 } from '../../src/common/logging/logger.module';
-import { JOB_RUNNER_DEFAULTS, JobRunner } from '../../src/modules/jobs/job-runner';
+import { JOB_HANDLERS, JOB_RUNNER_DEFAULTS, JobRunner } from '../../src/modules/jobs/job-runner';
 import { createSendEmailHandler } from '../../src/modules/jobs/send-email.handler';
+import { WorkerModule } from '../../src/worker.module';
 import { type PathKey, PATHS } from '../support/card-paths';
 import { insertBoard } from '../support/fixtures';
 import { fakeSubject } from '../support/google-id-tokens';
@@ -76,9 +82,14 @@ const dataOf = (response: Response): Record<string, unknown> =>
 // ---------------------------------------------------------------------------------------------
 // Governance scenes.
 
+/**
+ * An organization with one workspace that holds a board, so a governance path that moved the
+ * revision of a board it touches would change the total the test compares.
+ */
 async function organizationScene() {
   const { owner, organization } = await ownedOrganization();
   const workspaceId = await workspaceIn(organization.id, owner.userId);
+  await insertBoard(fixtureClient(), { workspaceId, createdByUserId: owner.userId });
   return { owner, organizationId: organization.id, workspaceId };
 }
 
@@ -644,6 +655,127 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
   },
 };
 
+/** The route each row's runner sends, or the job type its run handles; `jobs.claim` is the claim. */
+const ROUTES: Record<PathKey, string> = {
+  'organization.create': 'POST /organizations',
+  'organization.update': 'PATCH /organizations/:organizationId',
+  'membership.remove (organization)':
+    'POST /organizations/:organizationId/members/:membershipId/remove',
+  'membership.deactivate (organization)':
+    'POST /organizations/:organizationId/members/:membershipId/deactivate',
+  'membership.reactivate (organization)':
+    'POST /organizations/:organizationId/members/:membershipId/reactivate',
+  'membership.leave (organization)': 'POST /organizations/:organizationId/leave',
+  'membership.remove (workspace)': 'POST /workspaces/:workspaceId/members/:membershipId/remove',
+  'membership.deactivate (workspace)':
+    'POST /workspaces/:workspaceId/members/:membershipId/deactivate',
+  'membership.reactivate (workspace)':
+    'POST /workspaces/:workspaceId/members/:membershipId/reactivate',
+  'membership.leave (workspace)': 'POST /workspaces/:workspaceId/leave',
+  'invitation.create (organization)': 'POST /organizations/:organizationId/invitations',
+  'invitation.create (organization, pending)': 'POST /organizations/:organizationId/invitations',
+  'invitation.create (workspace)': 'POST /workspaces/:workspaceId/invitations',
+  'invitation.create (workspace, pending)': 'POST /workspaces/:workspaceId/invitations',
+  'invitation.cancel (organization)':
+    'POST /organizations/:organizationId/invitations/:invitationId/cancel',
+  'invitation.cancel (workspace)': 'POST /workspaces/:workspaceId/invitations/:invitationId/cancel',
+  'invitation.resend (organization)':
+    'POST /organizations/:organizationId/invitations/:invitationId/resend',
+  'invitation.resend (workspace)': 'POST /workspaces/:workspaceId/invitations/:invitationId/resend',
+  'invitation.accept (organization)': 'POST /invitations/accept',
+  'invitation.accept (workspace)': 'POST /invitations/accept',
+  'workspace.create': 'POST /organizations/:organizationId/workspaces',
+  'workspace.update': 'PATCH /workspaces/:workspaceId',
+  'workspace.labels': 'PATCH /workspaces/:workspaceId/status-labels',
+  'workspace.reviewer_grant': 'POST /workspaces/:workspaceId/members/:membershipId/grant-reviewer',
+  'workspace.reviewer_revoke':
+    'POST /workspaces/:workspaceId/members/:membershipId/revoke-reviewer',
+  'board.create': 'POST /workspaces/:workspaceId/boards',
+  'board.update': 'PATCH /boards/:boardId',
+  'board.preference': 'PUT /boards/:boardId/preference',
+  'auth.register': 'POST /auth/register',
+  'auth.login': 'POST /auth/login',
+  'auth.logout': 'POST /auth/logout',
+  'auth.email-verification.confirm': 'POST /auth/email-verification/confirm',
+  'auth.email-verification.resend': 'POST /me/email-verification',
+  'auth.password-reset.request': 'POST /auth/password-reset',
+  'auth.password-reset.confirm': 'POST /auth/password-reset/confirm',
+  'auth.password.change': 'PUT /me/password',
+  'auth.password.add': 'POST /me/password',
+  'auth.google.link-start': 'POST /me/google-link/start',
+  'auth.google.link': 'POST /me/google-link',
+  'auth.google (new account)': 'POST /auth/google',
+  'auth.google (existing account)': 'POST /auth/google',
+  'jobs.claim': 'job claim',
+  'job.SEND_EMAIL': 'job SEND_EMAIL',
+  'operation.reconcile': 'POST /operations/:operationId/reconcile',
+  'card.create': 'POST /boards/:boardId/cards',
+  'card.start': 'POST /cards/:cardId/start',
+  'card.submit': 'POST /cards/:cardId/submit',
+  'card.complete': 'POST /cards/:cardId/complete',
+  'card.begin-review': 'POST /cards/:cardId/begin-review',
+  'card.request-revision': 'POST /cards/:cardId/request-revision',
+  'card.approve': 'POST /cards/:cardId/approve',
+  'card.cancel': 'POST /cards/:cardId/cancel',
+  'card.edit-metadata': 'PATCH /cards/:cardId',
+  'card.replace-assignment': 'POST /cards/:cardId/replace-assignment',
+  'card.move': 'POST /cards/:cardId/move',
+};
+
+type ModuleEntry = { readonly module?: unknown; readonly imports?: unknown[] } | undefined;
+
+/** Every route of the application that is not a GET, as `METHOD /path`, read from Nest's metadata. */
+function writeRoutes(): string[] {
+  const routes: string[] = [];
+  const seen = new Set<unknown>();
+  const join = (...parts: (string | undefined)[]) =>
+    '/' +
+    parts
+      .map((part) => (part ?? '').replace(/^\/+|\/+$/g, ''))
+      .filter((part) => part !== '')
+      .join('/');
+  const visit = (entry: unknown): void => {
+    // A dynamic module is an object naming its class; its own imports come with it.
+    const dynamic =
+      typeof entry === 'object' && entry !== null ? (entry as ModuleEntry) : undefined;
+    const target = dynamic?.module ?? entry;
+    if (typeof target !== 'function' || seen.has(target)) return;
+    seen.add(target);
+    const metadata = (key: string) => (Reflect.getMetadata(key, target) ?? []) as unknown[];
+    for (const imported of [...metadata(MODULE_METADATA.IMPORTS), ...(dynamic?.imports ?? [])]) {
+      visit(imported);
+    }
+    for (const controller of metadata(MODULE_METADATA.CONTROLLERS) as (new () => object)[]) {
+      const prefix = Reflect.getMetadata(PATH_METADATA, controller) as string | undefined;
+      const prototype = controller.prototype as Record<string, unknown>;
+      for (const name of Object.getOwnPropertyNames(prototype)) {
+        const handler = prototype[name];
+        if (name === 'constructor' || typeof handler !== 'function') continue;
+        const path = Reflect.getMetadata(PATH_METADATA, handler) as string | undefined;
+        const method = Reflect.getMetadata(METHOD_METADATA, handler) as RequestMethod | undefined;
+        if (path === undefined || method === undefined || method === RequestMethod.GET) continue;
+        routes.push(`${RequestMethod[method]} ${join(prefix, path)}`);
+      }
+    }
+  };
+  visit(AppModule);
+  return routes;
+}
+
+/** The job types the worker handles when email is configured, from its JOB_HANDLERS provider. */
+function handledJobTypes(): string[] {
+  const providers = (Reflect.getMetadata(MODULE_METADATA.PROVIDERS, WorkerModule) ?? []) as {
+    provide?: unknown;
+    useFactory?: (...args: unknown[]) => Record<string, unknown>;
+  }[];
+  const factory = providers.find((provider) => provider.provide === JOB_HANDLERS)?.useFactory;
+  if (factory === undefined) throw new Error('The worker has no JOB_HANDLERS factory.');
+  const config = new AppConfig(parseEnvironment(process.env), CONFIGURED_VALUES);
+  if (config.env.email === undefined) throw new Error('SMTP_URL and MAIL_FROM must be set.');
+  const logger = new ApiLogger(createJsonLogger({ write: () => undefined }, WORKER_SERVICE));
+  return Object.keys(factory(config, testDb().prisma, { ...JOB_RUNNER_DEFAULTS, logger }));
+}
+
 const KEYS = Object.keys(PATHS) as PathKey[];
 
 async function revisionTotal(): Promise<{ boards: number; total: number }> {
@@ -655,6 +787,20 @@ async function revisionTotal(): Promise<{ boards: number; total: number }> {
 describe('the path table', () => {
   it('has one runner per row and one row per runner', () => {
     expect(Object.keys(RUNNERS).sort()).toEqual([...KEYS].sort());
+  });
+
+  it('has a row for every non-GET route of the application and every job type the worker handles', () => {
+    const named = new Set(Object.values(ROUTES));
+    expect([...new Set(writeRoutes())].sort()).toEqual(
+      [...named].filter((route) => !route.startsWith('job ')).sort(),
+    );
+    expect(
+      handledJobTypes()
+        .map((type) => `job ${type}`)
+        .sort(),
+    ).toEqual(
+      [...named].filter((route) => route.startsWith('job ') && route !== 'job claim').sort(),
+    );
   });
 
   it.each(KEYS)('%s: its row takes the hierarchy top down (ADR-0002)', (key) => {
