@@ -57,9 +57,9 @@ export * from './accounts-app';
 
 let fixtures: Client | undefined;
 
-/** Starts the application as setupAccountsApp does and opens the fixture connection. */
-export function setupGovernanceApp(): void {
-  setupAccountsApp();
+/** Starts the application as setupAccountsApp does, with its options, and opens the fixture connection. */
+export function setupGovernanceApp(options?: Parameters<typeof setupAccountsApp>[0]): void {
+  setupAccountsApp(options);
   beforeAll(async () => {
     fixtures = await openClient();
   });

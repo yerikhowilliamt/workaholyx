@@ -49,3 +49,68 @@ export const cardDetailSchema = z.strictObject({
   boardStatus: boardStatusSchema,
 });
 export type CardDetail = z.output<typeof cardDetailSchema>;
+
+/** ERD §2.8 CardChangeType: every kind of change a card's history can hold. */
+export const cardChangeTypeSchema = z.enum([
+  'CREATED',
+  'STARTED',
+  'SUBMITTED',
+  'COMPLETED',
+  'REVIEW_STARTED',
+  'REVISION_REQUESTED',
+  'APPROVED',
+  'CANCELLED',
+  'METADATA_EDITED',
+  'ASSIGNMENT_REPLACED',
+  'ATTACHMENT_ADDED',
+  'ATTACHMENT_REMOVED',
+  'COMMENT_EDITED',
+  'COMMENT_DELETED',
+  'DELETION_REQUESTED',
+  'RESOLUTION_APPLIED',
+]);
+export type CardChangeType = z.output<typeof cardChangeTypeSchema>;
+
+/** ERD §2.8 ReplacementReason; `INITIAL` marks the assignments a card was created with. */
+export const replacementReasonSchema = z.enum([
+  'INITIAL',
+  'MEMBER_LEFT',
+  'MEMBER_REMOVED',
+  'MEMBER_DEACTIVATED',
+  'REVIEWER_ELIGIBILITY_REVOKED',
+]);
+export type ReplacementReason = z.output<typeof replacementReasonSchema>;
+
+/**
+ * One change of `GET /cards/:cardId/changes` (FR-24), in `sequence` order. `fields` holds the
+ * before and after values of a metadata edit (a `DUE_AT` value as an ISO-8601 UTC instant),
+ * `assignments` the initial assignments and the replacements. Finality is not shown yet.
+ */
+export const cardHistoryItemSchema = z.strictObject({
+  id: z.uuid(),
+  sequence: z.number().int().positive(),
+  changeType: cardChangeTypeSchema,
+  actor: cardPersonSchema,
+  fromStatus: cardStatusSchema.nullable(),
+  toStatus: cardStatusSchema.nullable(),
+  workSummary: z.string().min(1).nullable(),
+  reason: z.string().min(1).nullable(),
+  fields: z.array(
+    z.strictObject({
+      field: z.enum(['TITLE', 'DESCRIPTION', 'DUE_AT', 'PRIORITY']),
+      before: z.string().nullable(),
+      after: z.string().nullable(),
+    }),
+  ),
+  assignments: z.array(
+    z.strictObject({
+      role: assignmentRoleSchema,
+      previous: cardPersonSchema.nullable(),
+      next: cardPersonSchema,
+      reason: replacementReasonSchema,
+    }),
+  ),
+  persistedAt: timestampSchema,
+  disputeClosesAt: timestampSchema.nullable(),
+});
+export type CardHistoryItem = z.output<typeof cardHistoryItemSchema>;

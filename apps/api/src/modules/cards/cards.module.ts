@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { CardAssignmentsService } from './card-assignments.service';
 import { CardCommandsService } from './card-commands.service';
+import { CardHistoryService } from './card-history.service';
 import { CardMetadataService } from './card-metadata.service';
 import { CardReadsService } from './card-reads.service';
 import { CardReorderService } from './card-reorder.service';
@@ -13,6 +14,7 @@ import { CardsController } from './cards.controller';
   providers: [
     CardAssignmentsService,
     CardCommandsService,
+    CardHistoryService,
     CardMetadataService,
     CardReadsService,
     CardReorderService,

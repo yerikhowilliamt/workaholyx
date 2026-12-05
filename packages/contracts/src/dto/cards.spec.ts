@@ -3,6 +3,7 @@ import {
   cardCancelRequestSchema,
   cardCommandResultSchema,
   cardDetailSchema,
+  cardHistoryItemSchema,
   cardMetadataEditRequestSchema,
   cardMoveRequestSchema,
   cardMoveResultSchema,
@@ -11,6 +12,7 @@ import {
   cardSubmissionRequestSchema,
   cardTransitionRequestSchema,
   createCardRequestSchema,
+  pageQuerySchema,
   TEXT_LIMITS,
 } from '../index.js';
 
@@ -346,6 +348,56 @@ describe('card response models', () => {
   it.each(Object.keys(detail))('the card detail refuses a detail without %s', (field) => {
     const partial = Object.fromEntries(Object.entries(detail).filter(([key]) => key !== field));
     expect(cardDetailSchema.safeParse(partial).success).toBe(false);
+  });
+});
+
+describe('card history (FR-24)', () => {
+  const person = { id: USER, name: 'Person' };
+  const item = {
+    id: OPERATION,
+    sequence: 1,
+    changeType: 'ASSIGNMENT_REPLACED',
+    actor: person,
+    fromStatus: null,
+    toStatus: null,
+    workSummary: null,
+    reason: null,
+    fields: [{ field: 'DUE_AT', before: null, after: '2026-12-05T10:00:00+07:00' }],
+    assignments: [{ role: 'REVIEWER', previous: person, next: person, reason: 'MEMBER_LEFT' }],
+    persistedAt: '2026-12-05T03:00:00.000Z',
+    disputeClosesAt: '2026-12-12T03:01:00.000Z',
+  };
+
+  it('an item accepts its listed fields and refuses an unknown one, also in a row', () => {
+    expect(cardHistoryItemSchema.safeParse(item).success).toBe(true);
+    expect(cardHistoryItemSchema.safeParse({ ...item, finality: 'OPEN' }).success).toBe(false);
+    const field = { ...item.fields[0], x: 1 };
+    expect(cardHistoryItemSchema.safeParse({ ...item, fields: [field] }).success).toBe(false);
+    const row = { ...item.assignments[0], x: 1 };
+    expect(cardHistoryItemSchema.safeParse({ ...item, assignments: [row] }).success).toBe(false);
+  });
+
+  it.each(Object.keys(item))('an item without %s is refused', (key) => {
+    const partial = Object.fromEntries(Object.entries(item).filter(([name]) => name !== key));
+    expect(cardHistoryItemSchema.safeParse(partial).success).toBe(false);
+  });
+
+  it('refuses an unknown change type, field, role or reason', () => {
+    for (const changed of [
+      { changeType: 'MOVED' },
+      { fields: [{ field: 'STATUS', before: null, after: null }] },
+      { assignments: [{ ...item.assignments[0], role: 'OWNER' }] },
+      { assignments: [{ ...item.assignments[0], reason: 'VACATION' }] },
+    ]) {
+      expect(cardHistoryItemSchema.safeParse({ ...item, ...changed }).success).toBe(false);
+    }
+  });
+
+  it('the page query is the strict cursor query of every list', () => {
+    expect(pageQuerySchema.safeParse({ limit: '2', cursor: OPERATION }).success).toBe(true);
+    expect(pageQuerySchema.safeParse({ order: 'desc' }).success).toBe(false);
+    expect(pageQuerySchema.safeParse({ limit: '0' }).success).toBe(false);
+    expect(pageQuerySchema.safeParse({ cursor: '7' }).success).toBe(false);
   });
 });
 

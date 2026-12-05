@@ -1,0 +1,701 @@
+// The lock order of every path (System Design §4.8.3, ADR-0002): each path of the path table is run
+// once, with every lock request of the process captured, and must lock exactly as its row says,
+// top down, under its own transaction label, and move the board revision only as its row says.
+// Each runner prepares its path without the hooks, then `act` runs the path alone with them.
+import type { Response } from 'supertest';
+import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
+import { parseEnvironment } from '../../src/common/config/config.module';
+import { LockOrderTracker } from '../../src/common/database/lock-order';
+import type { LockEvent } from '../../src/common/database/transaction';
+import { uuidv7 } from '../../src/common/ids/uuidv7';
+import {
+  ApiLogger,
+  createJsonLogger,
+  WORKER_SERVICE,
+} from '../../src/common/logging/logger.module';
+import { JOB_RUNNER_DEFAULTS, JobRunner } from '../../src/modules/jobs/job-runner';
+import { createSendEmailHandler } from '../../src/modules/jobs/send-email.handler';
+import { type PathKey, PATHS } from '../support/card-paths';
+import { insertBoard } from '../support/fixtures';
+import { fakeSubject } from '../support/google-id-tokens';
+import {
+  accept,
+  account,
+  api,
+  as,
+  cookie,
+  expectInvitation,
+  fakeEmail,
+  fixtureClient,
+  gmailAddress,
+  googleIdToken,
+  googleOnlyUser,
+  latestToken,
+  NEW_PASSWORD,
+  ownedOrganization,
+  ownedWorkspace,
+  PASSWORD,
+  recordSecret,
+  setupGovernanceApp,
+  signIn,
+  testDb,
+  tokenOfInvitation,
+  uniqueBoardName,
+  uniqueName,
+  useTransactionHooks,
+  verifiedAccount,
+  workspaceActorIn,
+  workspaceIn,
+} from '../support/governance-app';
+
+jest.setTimeout(60_000);
+
+setupGovernanceApp({ google: true });
+
+/** A path made ready to run: `act` runs it alone; `boardId` is the board it may advance. */
+interface Prepared {
+  readonly act: () => Promise<unknown>;
+  readonly boardId?: string;
+  /** For a move: how many cards the column's card lock must name. */
+  readonly columnCards?: number;
+}
+
+/** Sends a request and fails unless it answers `status`; returns the response. */
+async function expectStatus(request: PromiseLike<Response>, status: number): Promise<Response> {
+  const response = await request;
+  expect({
+    status: response.status,
+    body: response.status === status ? null : (response.body as unknown),
+  }).toEqual({ status, body: null });
+  return response;
+}
+
+const dataOf = (response: Response): Record<string, unknown> =>
+  (response.body as { data: Record<string, unknown> }).data;
+
+// ---------------------------------------------------------------------------------------------
+// Governance scenes.
+
+async function organizationScene() {
+  const { owner, organization } = await ownedOrganization();
+  const workspaceId = await workspaceIn(organization.id, owner.userId);
+  return { owner, organizationId: organization.id, workspaceId };
+}
+
+/** An organization member who holds a current episode in one workspace. */
+async function memberScene() {
+  const scene = await organizationScene();
+  const member = await workspaceActorIn(
+    scene.workspaceId,
+    scene.organizationId,
+    'workspace member',
+  );
+  return { ...scene, member };
+}
+
+async function workspaceOwnerScene() {
+  const scene = await memberScene();
+  const workspaceOwner = await workspaceActorIn(
+    scene.workspaceId,
+    scene.organizationId,
+    'workspace owner',
+  );
+  return { ...scene, workspaceOwner };
+}
+
+const organizationMember = (organizationId: string, membershipId: string | null, command: string) =>
+  `/organizations/${organizationId}/members/${String(membershipId)}/${command}`;
+const workspaceMember = (workspaceId: string, membershipId: string | null, command: string) =>
+  `/workspaces/${workspaceId}/members/${String(membershipId)}/${command}`;
+
+function organizationMembership(command: 'remove' | 'deactivate' | 'reactivate') {
+  return async (): Promise<Prepared> => {
+    const { owner, organizationId, member } = await memberScene();
+    if (command === 'reactivate') {
+      await expectStatus(
+        as(owner.token).post(organizationMember(organizationId, member.episodeId, 'deactivate')),
+        200,
+      );
+    }
+    return {
+      act: () =>
+        expectStatus(
+          as(owner.token).post(organizationMember(organizationId, member.episodeId, command)),
+          200,
+        ),
+    };
+  };
+}
+
+function workspaceMembership(command: 'remove' | 'deactivate' | 'reactivate') {
+  return async (): Promise<Prepared> => {
+    const { workspaceId, member, workspaceOwner } = await workspaceOwnerScene();
+    const path = (name: string) => workspaceMember(workspaceId, member.workspaceEpisodeId, name);
+    if (command === 'reactivate') {
+      await expectStatus(as(workspaceOwner.token).post(path('deactivate')), 200);
+    }
+    return { act: () => expectStatus(as(workspaceOwner.token).post(path(command)), 200) };
+  };
+}
+
+type Scope = 'organization' | 'workspace';
+
+/** The inviter and the invitation route of a scope. */
+async function invitationScene(scope: Scope) {
+  const scene = await workspaceOwnerScene();
+  return scope === 'organization'
+    ? { ...scene, inviter: scene.owner, base: `/organizations/${scene.organizationId}/invitations` }
+    : {
+        ...scene,
+        inviter: scene.workspaceOwner,
+        base: `/workspaces/${scene.workspaceId}/invitations`,
+      };
+}
+
+function invitationCreate(scope: Scope, pending: boolean) {
+  return async (): Promise<Prepared> => {
+    const { inviter, base } = await invitationScene(scope);
+    const body = { email: fakeEmail(), role: 'MEMBER' };
+    if (pending) await expectStatus(as(inviter.token).post(base).send(body), 201);
+    return {
+      act: () => expectStatus(as(inviter.token).post(base).send(body), pending ? 200 : 201),
+    };
+  };
+}
+
+function invitationCommand(scope: Scope, command: 'cancel' | 'resend') {
+  return async (): Promise<Prepared> => {
+    const { inviter, base } = await invitationScene(scope);
+    const invitation = expectInvitation(
+      await as(inviter.token).post(base).send({ email: fakeEmail(), role: 'MEMBER' }),
+      201,
+    );
+    return {
+      act: () =>
+        expectStatus(
+          as(inviter.token).post(`${base}/${invitation.id}/${command}`),
+          command === 'resend' ? 201 : 200,
+        ),
+    };
+  };
+}
+
+function invitationAccept(scope: Scope) {
+  return async (): Promise<Prepared> => {
+    const { inviter, base } = await invitationScene(scope);
+    const invitee = await verifiedAccount();
+    const invitation = expectInvitation(
+      await as(inviter.token).post(base).send({ email: invitee.email, role: 'MEMBER' }),
+      201,
+    );
+    const token = await tokenOfInvitation(invitation.id);
+    return { act: () => expectStatus(accept(invitee.token, token), 200) };
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Card scenes.
+
+async function boardRevision(boardId: string): Promise<number> {
+  const [row] = await testDb().prisma.$queryRaw<{ revision: bigint }[]>`
+    SELECT board_revision AS revision FROM boards WHERE id = ${boardId}::uuid`;
+  return Number(row?.revision ?? -1);
+}
+
+/** A board of an eligible Workspace Owner, a member to assign, and a way to create cards. */
+async function cardScene(reviewRequired = true) {
+  const { organizationId, workspaceId, owner } = await ownedWorkspace();
+  await fixtureClient().query(
+    'UPDATE workspace_memberships SET reviewer_eligible = true WHERE id = $1',
+    [owner.workspaceEpisodeId],
+  );
+  await fixtureClient().query('UPDATE workspaces SET review_required = $2 WHERE id = $1', [
+    workspaceId,
+    reviewRequired,
+  ]);
+  const boardId = await insertBoard(fixtureClient(), {
+    workspaceId,
+    createdByUserId: owner.userId,
+    name: uniqueBoardName(),
+  });
+  const assignee = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
+  const createBody = () => ({
+    operationId: uuidv7(),
+    title: recordSecret(`Card ${uuidv7()}`),
+    assigneeUserId: assignee.userId,
+    ...(reviewRequired ? { reviewerUserId: owner.userId } : {}),
+  });
+  const create = async (): Promise<string> =>
+    String(
+      dataOf(
+        await expectStatus(
+          as(owner.token).post(`/boards/${boardId}/cards`).send(createBody()),
+          200,
+        ),
+      ).cardId,
+    );
+  return { organizationId, workspaceId, boardId, owner, assignee, createBody, create };
+}
+
+type CardScene = Awaited<ReturnType<typeof cardScene>>;
+
+const command = (
+  token: string,
+  cardId: string,
+  name: string,
+  expectedVersion: number,
+  body: Record<string, unknown> = {},
+) =>
+  expectStatus(
+    as(token)
+      .post(`/cards/${cardId}/${name}`)
+      .send({ operationId: uuidv7(), expectedVersion, ...body }),
+    200,
+  );
+
+const SUMMARY = () => ({ workSummary: recordSecret(`Summary ${uuidv7()}`) });
+
+/** The card brought, through the commands, to the status the step needs. */
+async function cardAt(
+  scene: CardScene,
+  steps: readonly ('start' | 'submit' | 'begin-review')[],
+): Promise<string> {
+  const cardId = await scene.create();
+  let version = 0;
+  for (const step of steps) {
+    const token = step === 'begin-review' ? scene.owner.token : scene.assignee.token;
+    const body = step === 'submit' ? SUMMARY() : {};
+    version = Number(dataOf(await command(token, cardId, step, version, body)).version);
+  }
+  return cardId;
+}
+
+function cardCommand(
+  name: string,
+  steps: readonly ('start' | 'submit' | 'begin-review')[],
+  actor: 'owner' | 'assignee',
+  body: () => Record<string, unknown> = () => ({}),
+  reviewRequired = true,
+) {
+  return async (): Promise<Prepared> => {
+    const scene = await cardScene(reviewRequired);
+    const cardId = await cardAt(scene, steps);
+    const token = actor === 'owner' ? scene.owner.token : scene.assignee.token;
+    return {
+      boardId: scene.boardId,
+      act: () => command(token, cardId, name, steps.length, body()),
+    };
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Jobs.
+
+function jobRunner(): JobRunner {
+  const environment = parseEnvironment(process.env);
+  if (environment.email === undefined) throw new Error('SMTP_URL and MAIL_FROM must be set.');
+  // Its lines may hold addresses; nothing reads them.
+  const logger = new ApiLogger(createJsonLogger({ write: () => undefined }, WORKER_SERVICE));
+  const handler = createSendEmailHandler({
+    prisma: testDb().prisma,
+    config: {
+      env: {
+        publicOrigin: environment.publicOrigin,
+        emailedTokenKeys: environment.emailedTokenKeys,
+        email: environment.email,
+      },
+      values: CONFIGURED_VALUES,
+    },
+    logger,
+  });
+  return new JobRunner(
+    testDb().prisma,
+    { current: () => 'ready' },
+    { SEND_EMAIL: handler },
+    { ...JOB_RUNNER_DEFAULTS, logger },
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// One runner per row.
+
+const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
+  'organization.create': async () => {
+    const creator = await verifiedAccount();
+    return {
+      act: () =>
+        expectStatus(as(creator.token).post('/organizations').send({ name: uniqueName() }), 201),
+    };
+  },
+  'organization.update': async () => {
+    const { owner, organizationId } = await organizationScene();
+    return {
+      act: () =>
+        expectStatus(
+          as(owner.token).patch(`/organizations/${organizationId}`).send({ name: uniqueName() }),
+          200,
+        ),
+    };
+  },
+  'membership.remove (organization)': organizationMembership('remove'),
+  'membership.deactivate (organization)': organizationMembership('deactivate'),
+  'membership.reactivate (organization)': organizationMembership('reactivate'),
+  'membership.leave (organization)': async () => {
+    const { organizationId, member } = await memberScene();
+    return {
+      act: () => expectStatus(as(member.token).post(`/organizations/${organizationId}/leave`), 204),
+    };
+  },
+  'membership.remove (workspace)': workspaceMembership('remove'),
+  'membership.deactivate (workspace)': workspaceMembership('deactivate'),
+  'membership.reactivate (workspace)': workspaceMembership('reactivate'),
+  'membership.leave (workspace)': async () => {
+    const { workspaceId, member } = await memberScene();
+    return {
+      act: () => expectStatus(as(member.token).post(`/workspaces/${workspaceId}/leave`), 204),
+    };
+  },
+  'invitation.create (organization)': invitationCreate('organization', false),
+  'invitation.create (organization, pending)': invitationCreate('organization', true),
+  'invitation.create (workspace)': invitationCreate('workspace', false),
+  'invitation.create (workspace, pending)': invitationCreate('workspace', true),
+  'invitation.cancel (organization)': invitationCommand('organization', 'cancel'),
+  'invitation.cancel (workspace)': invitationCommand('workspace', 'cancel'),
+  'invitation.resend (organization)': invitationCommand('organization', 'resend'),
+  'invitation.resend (workspace)': invitationCommand('workspace', 'resend'),
+  'invitation.accept (organization)': invitationAccept('organization'),
+  'invitation.accept (workspace)': invitationAccept('workspace'),
+  'workspace.create': async () => {
+    const { owner, organizationId } = await organizationScene();
+    return {
+      act: () =>
+        expectStatus(
+          as(owner.token)
+            .post(`/organizations/${organizationId}/workspaces`)
+            .send({ name: uniqueName() }),
+          201,
+        ),
+    };
+  },
+  'workspace.update': async () => {
+    const { workspaceId, workspaceOwner } = await workspaceOwnerScene();
+    return {
+      act: () =>
+        expectStatus(
+          as(workspaceOwner.token).patch(`/workspaces/${workspaceId}`).send({ name: uniqueName() }),
+          200,
+        ),
+    };
+  },
+  'workspace.labels': async () => {
+    const { workspaceId, workspaceOwner } = await workspaceOwnerScene();
+    return {
+      act: () =>
+        expectStatus(
+          as(workspaceOwner.token)
+            .patch(`/workspaces/${workspaceId}/status-labels`)
+            .send({ labels: { TO_DO: recordSecret(`Label ${uuidv7().slice(-8)}`) } }),
+          200,
+        ),
+    };
+  },
+  'workspace.reviewer_grant': async () => {
+    const { workspaceId, member, workspaceOwner } = await workspaceOwnerScene();
+    const path = workspaceMember(workspaceId, member.workspaceEpisodeId, 'grant-reviewer');
+    return { act: () => expectStatus(as(workspaceOwner.token).post(path), 200) };
+  },
+  'workspace.reviewer_revoke': async () => {
+    const { workspaceId, member, workspaceOwner } = await workspaceOwnerScene();
+    const path = (name: string) => workspaceMember(workspaceId, member.workspaceEpisodeId, name);
+    await expectStatus(as(workspaceOwner.token).post(path('grant-reviewer')), 200);
+    return { act: () => expectStatus(as(workspaceOwner.token).post(path('revoke-reviewer')), 200) };
+  },
+  'board.create': async () => {
+    const { workspaceId, workspaceOwner } = await workspaceOwnerScene();
+    return {
+      act: () =>
+        expectStatus(
+          as(workspaceOwner.token)
+            .post(`/workspaces/${workspaceId}/boards`)
+            .send({ name: uniqueBoardName() }),
+          201,
+        ),
+    };
+  },
+  'board.update': async () => {
+    const { boardId, owner } = await cardScene();
+    return {
+      act: () =>
+        expectStatus(
+          as(owner.token).patch(`/boards/${boardId}`).send({ name: uniqueBoardName() }),
+          200,
+        ),
+    };
+  },
+  'board.preference': async () => {
+    const { boardId, assignee } = await cardScene();
+    return {
+      act: () =>
+        expectStatus(
+          api()
+            .put(`/boards/${boardId}/preference`)
+            .set('Cookie', cookie(assignee.token))
+            .send({ sortMode: 'AUTOMATIC' }),
+          200,
+        ),
+    };
+  },
+  'auth.register': () =>
+    Promise.resolve({
+      act: () =>
+        expectStatus(
+          api()
+            .post('/auth/register')
+            .send({ name: 'Lock Path', email: fakeEmail(), password: PASSWORD }),
+          201,
+        ),
+    }),
+  'auth.login': async () => {
+    const { email } = await verifiedAccount();
+    return { act: () => expectStatus(signIn(email), 200) };
+  },
+  'auth.logout': async () => {
+    const { token } = await verifiedAccount();
+    return { act: () => expectStatus(as(token).post('/auth/logout'), 204) };
+  },
+  'auth.email-verification.confirm': async () => {
+    const { userId } = await account();
+    const token = await latestToken(userId, 'EMAIL_VERIFICATION');
+    return {
+      act: () => expectStatus(api().post('/auth/email-verification/confirm').send({ token }), 204),
+    };
+  },
+  'auth.email-verification.resend': async () => {
+    const { token } = await account();
+    return { act: () => expectStatus(as(token).post('/me/email-verification'), 202) };
+  },
+  'auth.password-reset.request': async () => {
+    const { email } = await verifiedAccount();
+    return { act: () => expectStatus(api().post('/auth/password-reset').send({ email }), 202) };
+  },
+  'auth.password-reset.confirm': async () => {
+    const { userId, email } = await verifiedAccount();
+    await expectStatus(api().post('/auth/password-reset').send({ email }), 202);
+    const token = await latestToken(userId, 'PASSWORD_RESET');
+    return {
+      act: () =>
+        expectStatus(
+          api().post('/auth/password-reset/confirm').send({ token, newPassword: NEW_PASSWORD }),
+          204,
+        ),
+    };
+  },
+  'auth.password.change': async () => {
+    const { token } = await verifiedAccount();
+    return {
+      act: () =>
+        expectStatus(
+          api()
+            .put('/me/password')
+            .set('Cookie', cookie(token))
+            .send({ currentPassword: PASSWORD, newPassword: NEW_PASSWORD }),
+          204,
+        ),
+    };
+  },
+  'auth.password.add': async () => {
+    const { token } = await googleOnlyUser();
+    return {
+      act: () =>
+        expectStatus(as(token).post('/me/password').send({ newPassword: NEW_PASSWORD }), 204),
+    };
+  },
+  'auth.google.link-start': async () => {
+    const { token } = await verifiedAccount();
+    return {
+      act: () =>
+        expectStatus(api().post('/me/google-link/start').set('Cookie', cookie(token)), 200),
+    };
+  },
+  'auth.google.link': async () => {
+    const { token } = await verifiedAccount();
+    const started = await expectStatus(
+      api().post('/me/google-link/start').set('Cookie', cookie(token)),
+      200,
+    );
+    const nonce = recordSecret(String(dataOf(started).nonce));
+    const idToken = await googleIdToken({ sub: fakeSubject(), email: gmailAddress(), nonce });
+    return {
+      act: () =>
+        expectStatus(
+          api().post('/me/google-link').set('Cookie', cookie(token)).send({ idToken }),
+          200,
+        ),
+    };
+  },
+  'auth.google (new account)': async () => {
+    const idToken = await googleIdToken({ sub: fakeSubject(), email: gmailAddress() });
+    return { act: () => expectStatus(api().post('/auth/google').send({ idToken }), 201) };
+  },
+  'auth.google (existing account)': async () => {
+    const { userId } = await googleOnlyUser();
+    const idToken = await googleIdToken({
+      sub: `fake-google-subject-${userId}`,
+      email: gmailAddress(),
+    });
+    return { act: () => expectStatus(api().post('/auth/google').send({ idToken }), 200) };
+  },
+  'jobs.claim': () => Promise.resolve({ act: () => jobRunner().runOnce() }),
+  'job.SEND_EMAIL': async () => {
+    // Registration enqueues the verification email this run claims and sends to Mailpit.
+    await account();
+    const runner = jobRunner();
+    return {
+      act: async () => {
+        expect(await runner.runOnce()).toBeGreaterThan(0);
+      },
+    };
+  },
+  'operation.reconcile': async () => {
+    const { token } = await verifiedAccount();
+    return { act: () => expectStatus(as(token).post(`/operations/${uuidv7()}/reconcile`), 200) };
+  },
+  'card.create': async () => {
+    const scene = await cardScene();
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        expectStatus(
+          as(scene.owner.token).post(`/boards/${scene.boardId}/cards`).send(scene.createBody()),
+          200,
+        ),
+    };
+  },
+  'card.start': cardCommand('start', [], 'assignee'),
+  'card.submit': cardCommand('submit', ['start'], 'assignee', SUMMARY),
+  'card.complete': cardCommand('complete', ['start'], 'assignee', SUMMARY, false),
+  'card.begin-review': cardCommand('begin-review', ['start', 'submit'], 'owner'),
+  'card.request-revision': cardCommand(
+    'request-revision',
+    ['start', 'submit', 'begin-review'],
+    'owner',
+    () => ({ reason: recordSecret(`Reason ${uuidv7()}`) }),
+  ),
+  'card.approve': cardCommand('approve', ['start', 'submit', 'begin-review'], 'owner'),
+  'card.cancel': cardCommand('cancel', [], 'owner', () => ({
+    reason: recordSecret(`Reason ${uuidv7()}`),
+  })),
+  'card.edit-metadata': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        expectStatus(
+          as(scene.owner.token)
+            .patch(`/cards/${cardId}`)
+            .send({ operationId: uuidv7(), expectedVersion: 0, priority: 'HIGH' }),
+          200,
+        ),
+    };
+  },
+  'card.replace-assignment': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    const next = await workspaceActorIn(
+      scene.workspaceId,
+      scene.organizationId,
+      'workspace member',
+    );
+    await fixtureClient().query(
+      `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'LEFT', ended_at = now()
+        WHERE id = $1`,
+      [scene.assignee.workspaceEpisodeId],
+    );
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        command(scene.owner.token, cardId, 'replace-assignment', 0, {
+          role: 'ASSIGNEE',
+          newUserId: next.userId,
+        }),
+    };
+  },
+  'card.move': async () => {
+    const scene = await cardScene();
+    const first = await scene.create();
+    await scene.create();
+    const last = await scene.create();
+    const revision = await boardRevision(scene.boardId);
+    return {
+      boardId: scene.boardId,
+      columnCards: 3,
+      act: () =>
+        expectStatus(
+          as(scene.owner.token).post(`/cards/${last}/move`).send({
+            operationId: uuidv7(),
+            boardRevision: revision,
+            previousCardId: null,
+            nextCardId: first,
+          }),
+          200,
+        ),
+    };
+  },
+};
+
+const KEYS = Object.keys(PATHS) as PathKey[];
+
+async function revisionTotal(): Promise<{ boards: number; total: number }> {
+  const [row] = await testDb().prisma.$queryRaw<{ boards: number; total: bigint }[]>`
+    SELECT count(*)::int AS boards, COALESCE(sum(board_revision), 0)::bigint AS total FROM boards`;
+  return { boards: row?.boards ?? 0, total: Number(row?.total ?? 0) };
+}
+
+describe('the path table', () => {
+  it('has one runner per row and one row per runner', () => {
+    expect(Object.keys(RUNNERS).sort()).toEqual([...KEYS].sort());
+  });
+
+  it.each(KEYS)('%s: its row takes the hierarchy top down (ADR-0002)', (key) => {
+    const tracker = new LockOrderTracker();
+    // One fresh ID per request: the order of levels and modes is what the row states.
+    for (const lock of PATHS[key].locks) {
+      expect(() => tracker.admit({ ...lock, ids: [uuidv7()] })).not.toThrow();
+    }
+  });
+
+  it.each(KEYS)(
+    '%s: the path locks as its row, under its own label, and moves the board revision as its row says',
+    async (key) => {
+      const row = PATHS[key];
+      const prepared = await RUNNERS[key]();
+      // A board that must keep its revision, so the check below is never vacuous.
+      const { workspaceId, owner } = await ownedWorkspace();
+      await insertBoard(fixtureClient(), { workspaceId, createdByUserId: owner.userId });
+      const before = await revisionTotal();
+      const own = prepared.boardId === undefined ? -1 : await boardRevision(prepared.boardId);
+      const events: LockEvent[] = [];
+      useTransactionHooks({ beforeLock: (event) => void events.push(event) });
+
+      await prepared.act();
+
+      const label = 'label' in row ? row.label : key;
+      expect(events.map((event) => event.label)).toEqual(events.map(() => label));
+      expect(events.map(({ level, table, mode }) => ({ level, table, mode }))).toEqual(row.locks);
+      const after = await revisionTotal();
+      if (row.advancesBoardRevision) {
+        if (prepared.boardId === undefined) throw new Error(`${key} names no board.`);
+        expect(await boardRevision(prepared.boardId)).toBe(own + 1);
+        expect(after.total).toBe(before.total + 1);
+      } else {
+        expect(before.boards).toBeGreaterThan(0);
+        expect(after.total).toBe(before.total);
+      }
+      if (prepared.columnCards !== undefined) {
+        const cardLock = events.find((event) => event.level === 'card');
+        expect(cardLock?.ids).toHaveLength(prepared.columnCards);
+      }
+    },
+  );
+});

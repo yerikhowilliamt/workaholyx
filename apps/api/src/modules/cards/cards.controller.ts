@@ -1,9 +1,10 @@
-import { Body, Controller, Get, HttpCode, Param, Patch, Post } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, Patch, Post, Query } from '@nestjs/common';
 import {
   type CardCancelRequest,
   cardCancelRequestSchema,
   type CardCommandResult,
   type CardDetail,
+  type CardHistoryItem,
   type CardMetadataEditRequest,
   cardMetadataEditRequestSchema,
   type CardMoveRequest,
@@ -20,12 +21,16 @@ import {
   type CreateCardRequest,
   createCardRequestSchema,
   idParamSchema,
+  type PageQuery,
+  pageQuerySchema,
 } from '@workaholyx/contracts';
 import { RateLimit, type RateLimitOptions } from '../../common/http/rate-limit';
+import type { Page } from '../organizations/organizations.service';
 import { CurrentUser } from '../identity/session.guard';
 import type { FoundSession } from '../identity/sessions';
 import { CardAssignmentsService } from './card-assignments.service';
 import { CardCommandsService } from './card-commands.service';
+import { CardHistoryService } from './card-history.service';
 import { CardMetadataService } from './card-metadata.service';
 import { CardReadsService } from './card-reads.service';
 import { CardReorderService } from './card-reorder.service';
@@ -55,6 +60,7 @@ export class CardsController {
     private readonly metadata: CardMetadataService,
     private readonly assignments: CardAssignmentsService,
     private readonly reorder: CardReorderService,
+    private readonly history: CardHistoryService,
   ) {}
 
   @Post('boards/:boardId/cards')
@@ -183,5 +189,14 @@ export class CardsController {
     @Param('cardId', { schema: idParamSchema }) cardId: string,
   ): Promise<CardDetail> {
     return this.reads.read(session.userId, cardId);
+  }
+
+  @Get('cards/:cardId/changes')
+  changes(
+    @CurrentUser() session: FoundSession,
+    @Param('cardId', { schema: idParamSchema }) cardId: string,
+    @Query({ schema: pageQuerySchema }) query: PageQuery,
+  ): Promise<Page<CardHistoryItem>> {
+    return this.history.page(session.userId, cardId, query);
   }
 }
