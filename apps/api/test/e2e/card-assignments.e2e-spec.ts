@@ -1333,6 +1333,75 @@ describe('a replacement based on an older version (System Design §4.8.2)', () =
     );
   });
 
+  it('refuses a replacement based before the card was cancelled whose new user was invalid at its base', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await invalidate(s.assignee, 'removed');
+    expectResult(
+      await as(s.owner.token)
+        .post(`/cards/${cardId}/cancel`)
+        .send({ operationId: uuidv7(), expectedVersion: 0, reason: recordSecret('Reason') }),
+    );
+    const outsider = await workspaceActorIn(s.workspaceId, s.organizationId, 'organization member');
+    const body = replaceBody(0, 'ASSIGNEE', outsider.userId);
+    await expectRefused(
+      await replace(s.owner.token, cardId, body),
+      body.operationId,
+      'ASSIGNMENT_INVALID',
+      'body.newUserId',
+    );
+  });
+
+  it('answers the refusal of its base when it differs from the refusal of the current state', async () => {
+    const s = await setup();
+    const person = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace owner');
+    await makeEligible(person);
+    const cardId = await newCard(s, {
+      assigneeUserId: person.userId,
+      reviewerUserId: person.userId,
+    });
+    await endEpisode(person, 'REMOVED');
+    await reenter(s, person, 'MEMBER', true);
+    expectResult(
+      await replace(s.owner.token, cardId, replaceBody(0, 'ASSIGNEE', (await memberOf(s)).userId)),
+    );
+    // Now the reviewer is valid (REPLACEMENT_NOT_ALLOWED); at the base the person would review
+    // their own card as a MEMBER (ASSIGNMENT_INVALID).
+    const body = replaceBody(0, 'REVIEWER', person.userId);
+    await expectRefused(
+      await replace(s.owner.token, cardId, body),
+      body.operationId,
+      'ASSIGNMENT_INVALID',
+      'body.newUserId',
+    );
+  });
+
+  // Step 3: no change since the base wrote the role, so the command runs on the current state.
+  it('applies a replacement refused on the state at its base and valid on the current one', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await invalidate(s.assignee, 'removed');
+    await invalidate(s.reviewer, 'removed');
+    const person = await memberOf(s);
+    expectResult(await replace(s.owner.token, cardId, replaceBody(0, 'REVIEWER', person.userId)));
+    await invalidate(person, 'no longer an eligible reviewer');
+    const successor = await memberOf(s);
+    expectResult(
+      await replace(s.owner.token, cardId, replaceBody(1, 'REVIEWER', successor.userId)),
+    );
+    // At version 1 the person reviewed the card, so assigning them to it was a self-review.
+    const body = replaceBody(1, 'ASSIGNEE', person.userId);
+    expect(expectResult(await replace(s.owner.token, cardId, body))).toEqual({
+      cardId,
+      version: 3,
+    });
+    expect(await cardRow(cardId)).toMatchObject({
+      assignee: person.userId,
+      reviewer: successor.userId,
+    });
+    expect((await changesOf(cardId)).at(-1)).toMatchObject({ base: 1, result: 3 });
+  });
+
   it('refreshes a version the card never had, after the authority', async () => {
     const s = await setup();
     const cardId = await newCard(s);
