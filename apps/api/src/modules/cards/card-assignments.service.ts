@@ -13,19 +13,21 @@ import { CardCommandsService, refusalOf } from './card-commands.service';
 import {
   effectiveMembers,
   findCardScope,
-  FINISHED,
   heldRolesOf,
   invalidRoles,
+  type LockedCard,
   lockCard,
   replacementReason,
 } from './card-policy';
-import { refuseStale, statusAtBase } from './card-staleness';
+import { assignmentsAtBase, refuseStale, statusAtBase } from './card-staleness';
 
 // The replacement of FR-20, in the command order of card-commands.service.ts. Inside the receipt:
 // the owner's authority, the workspace and the board (step 1 of System Design §4.8.2); the stale
 // rule on the role the body names; the role must be on hold; the new holder must satisfy the
-// creation rules for it. The hold check of the other commands does not apply: replacement is how
-// a hold ends. The handler-only repair during a case (FR-37) is not here.
+// creation rules for it. A replacement behind the card's version that fails the last two only
+// because of a change since its base refreshes instead. The hold check of the other commands does
+// not apply: replacement is how a hold ends. The handler-only repair during a case (FR-37) is not
+// here.
 
 @Injectable()
 export class CardAssignmentsService {
@@ -74,19 +76,28 @@ export class CardAssignmentsService {
           if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
           if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
           const later = await refuseStale(tx, cardId, card.version, input.expectedVersion, [role]);
-          // Judged with the status at the base: a card finished since was replaceable there.
-          const atBase = { ...card, status: statusAtBase(card.status, later) };
-          if (!heldRolesOf(members, card.reviewRequired, atBase).includes(role)) {
-            throw new ApiException('REPLACEMENT_NOT_ALLOWED');
-          }
-          if (FINISHED.includes(card.status)) throw new ApiException('STALE_REFRESH');
-          const next =
-            role === 'ASSIGNEE'
-              ? { ...card, assigneeUserId: newUserId }
-              : { ...card, reviewerUserId: newUserId };
-          if (invalidRoles(members, card.reviewRequired, next).includes(role)) {
-            throw new ApiException('ASSIGNMENT_INVALID', 'body.newUserId');
-          }
+          // Judged on the current state, and when refused there, on the state at the base: the
+          // status and the assignments the later changes replaced. Valid at the base and invalid
+          // now only because of a later change is step 4 of System Design §4.8.2 (STALE_REFRESH
+          // until disputes exist); invalid at the base already answers its own refusal.
+          const refusalOn = (state: LockedCard): ApiException | null => {
+            if (!heldRolesOf(members, card.reviewRequired, state).includes(role)) {
+              return new ApiException('REPLACEMENT_NOT_ALLOWED');
+            }
+            const next =
+              role === 'ASSIGNEE'
+                ? { ...state, assigneeUserId: newUserId }
+                : { ...state, reviewerUserId: newUserId };
+            return invalidRoles(members, card.reviewRequired, next).includes(role)
+              ? new ApiException('ASSIGNMENT_INVALID', 'body.newUserId')
+              : null;
+          };
+          if (refusalOn(card) === null) return;
+          const atBase = {
+            ...assignmentsAtBase(card, later),
+            status: statusAtBase(card.status, later),
+          };
+          throw refusalOn(atBase) ?? new ApiException('STALE_REFRESH');
         });
         if (refusal !== null) return refusal;
         if (previousUserId === null) throw new Error('A held assignment names its holder.');

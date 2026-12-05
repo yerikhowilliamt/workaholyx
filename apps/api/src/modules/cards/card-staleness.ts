@@ -31,6 +31,8 @@ export interface LaterChange {
   readonly fromStatus: CardStatus | null;
   readonly fields: readonly string[];
   readonly roles: readonly string[];
+  /** The holder each assignment row replaced, for a replacement; else empty. */
+  readonly replaced: readonly { readonly role: AssignmentRole; readonly previousUserId: string }[];
 }
 
 /**
@@ -107,6 +109,24 @@ export function statusAtBase(current: CardStatus, later: readonly LaterChange[])
 }
 
 /**
+ * The card's assignments at the command's base version: for each role, the holder the first later
+ * replacement of it replaced, or the current one when none did. A replacement uses it, as a status
+ * rule uses statusAtBase, to tell a command valid at its base and invalid now from one that was
+ * invalid already.
+ */
+export function assignmentsAtBase<
+  T extends { assigneeUserId: string; reviewerUserId: string | null },
+>(current: T, later: readonly LaterChange[]): T {
+  const first = (role: AssignmentRole) =>
+    later.flatMap((change) => change.replaced).find((row) => row.role === role)?.previousUserId;
+  return {
+    ...current,
+    assigneeUserId: first('ASSIGNEE') ?? current.assigneeUserId,
+    reviewerUserId: first('REVIEWER') ?? current.reviewerUserId,
+  };
+}
+
+/**
  * 409 STALE_REFRESH when the command based on `expectedVersion` overlaps a change recorded since,
  * or names a version the card never had. Read under the card's row lock. Returns the changes
  * recorded since, oldest first (none at the current version).
@@ -127,7 +147,12 @@ export async function refuseStale(
                  ARRAY(SELECT f.field::text FROM card_field_changes f
                         WHERE f.change_id = ch.id) AS fields,
                  ARRAY(SELECT a.role::text FROM card_assignment_changes a
-                        WHERE a.change_id = ch.id) AS roles
+                        WHERE a.change_id = ch.id) AS roles,
+                 COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                                    'role', a.role, 'previousUserId', a.previous_user_id))
+                             FROM card_assignment_changes a
+                            WHERE a.change_id = ch.id AND a.previous_user_id IS NOT NULL),
+                          '[]'::jsonb) AS replaced
             FROM card_changes ch
            WHERE ch.card_id = ${cardId}::uuid
              AND ch.resulting_card_version > ${expectedVersion}

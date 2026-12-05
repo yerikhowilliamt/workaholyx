@@ -14,8 +14,10 @@ import {
   type ErrorCode,
   successEnvelopeSchema,
 } from '@workaholyx/contracts';
+import type { Client } from 'pg';
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
+import { waitUntilBlocked } from '../support/barrier';
 import { CARD_PATHS, type PathLock } from '../support/card-paths';
 import { insertBoard, insertWorkspaceMembership } from '../support/fixtures';
 import {
@@ -26,8 +28,10 @@ import {
   expectNoSecretLogged,
   fixtureClient,
   INFO,
+  lockWaiterPid,
   logged,
   logMark,
+  openClient,
   ownedWorkspace,
   rateLimiter,
   recordSecret,
@@ -40,6 +44,7 @@ import {
   type WorkspaceActor,
   type WorkspaceActorState,
   workspaceActorIn,
+  workspaceIn,
 } from '../support/governance-app';
 
 jest.setTimeout(30_000);
@@ -242,11 +247,16 @@ async function invalidate(actor: WorkspaceActor, cause: ReviewerCause): Promise<
   }
 }
 
-/** A new ACTIVE workspace episode of the same person, after an ended one (FR-21: re-entry). */
+/**
+ * A new ACTIVE workspace episode of the same person, after an ended one (FR-21: re-entry). A new
+ * episode starts without reviewer eligibility (ERD §2.2); `eligible` stands for an owner granting
+ * it afterwards.
+ */
 const reenter = (
   s: Setup,
   actor: WorkspaceActor,
   role: 'OWNER' | 'MEMBER' = 'MEMBER',
+  eligible = false,
 ): Promise<string> =>
   insertWorkspaceMembership(fixtureClient(), {
     workspaceId: s.workspaceId,
@@ -254,8 +264,41 @@ const reenter = (
     userId: actor.userId,
     organizationMembershipId: actor.episodeId ?? undefined,
     role,
-    reviewerEligible: true,
+    reviewerEligible: eligible,
   });
+
+/** The backend process of a raw connection, as pg_blocking_pids names it. */
+function holderPid(client: Client): number {
+  return (client as unknown as { processID: number }).processID;
+}
+
+/**
+ * Runs `change` in a transaction that holds the organization row FOR UPDATE, as a governance
+ * route does, sends `command` while it is open, proves from PostgreSQL that the command waits on
+ * that transaction, then commits and returns the answer: the command reads the memberships the
+ * change committed, not the ones before it.
+ */
+async function afterLockedChange(
+  s: Setup,
+  change: (holder: Client) => Promise<unknown>,
+  command: () => PromiseLike<Response>,
+): Promise<Response> {
+  const holder = await openClient();
+  try {
+    await holder.query('BEGIN');
+    await holder.query('SELECT id FROM organizations WHERE id = $1 FOR UPDATE', [s.organizationId]);
+    await change(holder);
+    // supertest sends a request only once it is awaited or then'd.
+    const answer = command().then((r) => r);
+    const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+    expect(wait.blockingPids).toEqual([holderPid(holder)]);
+    await holder.query('COMMIT');
+    return await answer;
+  } finally {
+    await holder.query('ROLLBACK').catch(() => undefined);
+    await holder.end();
+  }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Reads of the stored state.
@@ -469,6 +512,42 @@ describe('the hold of an invalid assignment (FR-20, AC-10, AC-30)', () => {
     expect(await stateOf(s, cardId)).toEqual(before);
   });
 
+  it.each([
+    ['approve', ['start', 'submit', 'begin-review']],
+    ['request-revision', ['start', 'submit', 'begin-review']],
+  ] as const)(
+    'refuses %s by the reviewer while only the assignee is invalid, and stores it',
+    async (step, path) => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      await walk(cardId, path, s);
+      await invalidate(s.assignee, 'removed');
+      expect(await heldRoles(s, cardId)).toEqual(['ASSIGNEE']);
+      const before = await stateOf(s, cardId);
+      const body = stepBody(step, path.length);
+      await expectRefused(
+        await send(s.reviewer.token, cardId, step, body),
+        body.operationId,
+        'ASSIGNMENT_ON_HOLD',
+      );
+      expect(await stateOf(s, cardId)).toEqual(before);
+    },
+  );
+
+  it('refuses the metadata edit while only the assignee is invalid', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await invalidate(s.assignee, 'deactivated in the organization');
+    const before = await stateOf(s, cardId);
+    const body = { operationId: uuidv7(), expectedVersion: 0, priority: 'HIGH' };
+    await expectRefused(
+      await as(s.owner.token).patch(`/cards/${cardId}`).send(body),
+      body.operationId,
+      'ASSIGNMENT_ON_HOLD',
+    );
+    expect(await stateOf(s, cardId)).toEqual(before);
+  });
+
   // Without review only the assignee can hold the card, and only the assignee completes it: a
   // held completion is refused by the authority check first.
   it('refuses the completion of a card whose assignee left with FORBIDDEN', async () => {
@@ -583,6 +662,60 @@ describe('the hold of an invalid assignment (FR-20, AC-10, AC-30)', () => {
   });
 });
 
+describe('the hold read under the command locks (System Design §4.8.2)', () => {
+  it('a start waits for a membership change in progress, then answers ASSIGNMENT_ON_HOLD', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const body = stepBody('start', 0);
+    const response = await afterLockedChange(
+      s,
+      (holder) =>
+        holder.query(
+          `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+            WHERE id = $1`,
+          [s.reviewer.workspaceEpisodeId],
+        ),
+      () => send(s.assignee.token, cardId, 'start', body),
+    );
+    await expectRefused(response, body.operationId, 'ASSIGNMENT_ON_HOLD');
+    expect((await cardRow(cardId)).status).toBe('TO_DO');
+  });
+
+  it('an edit waits for a membership change in progress, then answers ASSIGNMENT_ON_HOLD', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const body = { operationId: uuidv7(), expectedVersion: 0, priority: 'HIGH' };
+    const response = await afterLockedChange(
+      s,
+      (holder) =>
+        holder.query('UPDATE workspace_memberships SET reviewer_eligible = false WHERE id = $1', [
+          s.reviewer.workspaceEpisodeId,
+        ]),
+      () => as(s.owner.token).patch(`/cards/${cardId}`).send(body),
+    );
+    await expectRefused(response, body.operationId, 'ASSIGNMENT_ON_HOLD');
+    expect((await cardRow(cardId)).version).toBe(0);
+  });
+
+  it('a replacement waits for a reactivation in progress, then answers REPLACEMENT_NOT_ALLOWED', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await invalidate(s.assignee, 'deactivated in the workspace');
+    const body = replaceBody(0, 'ASSIGNEE', (await memberOf(s)).userId);
+    const response = await afterLockedChange(
+      s,
+      (holder) =>
+        holder.query(
+          `UPDATE workspace_memberships SET status = 'ACTIVE', deactivated_at = NULL WHERE id = $1`,
+          [s.assignee.workspaceEpisodeId],
+        ),
+      () => replace(s.owner.token, cardId, body),
+    );
+    await expectRefused(response, body.operationId, 'REPLACEMENT_NOT_ALLOWED');
+    expect((await cardRow(cardId)).assignee).toBe(s.assignee.userId);
+  });
+});
+
 describe('return of an unreplaced member (FR-21, AC-10)', () => {
   it('resumes a reactivated assignee with no command', async () => {
     const s = await setup();
@@ -597,14 +730,27 @@ describe('return of an unreplaced member (FR-21, AC-10)', () => {
     expectResult(await send(s.assignee.token, cardId, 'start', stepBody('start', 0)));
   });
 
-  it('resumes a removed reviewer who joins again, from the status and the notes they left', async () => {
+  it('resumes a removed reviewer who joins again and is made eligible, from the status and the notes they left', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     await walk(cardId, ['start', 'submit', 'begin-review'], s);
     const before = await changesOf(cardId);
     await invalidate(s.reviewer, 'removed');
     expect(await heldRoles(s, cardId)).toEqual(['REVIEWER']);
+    // Joining again does not give eligibility back: the card stays held until an owner does.
     await reenter(s, s.reviewer);
+    expect(await heldRoles(s, cardId)).toEqual(['REVIEWER']);
+    const held = stepBody('approve', 3);
+    await expectRefused(
+      await send(s.reviewer.token, cardId, 'approve', held),
+      held.operationId,
+      'ASSIGNMENT_ON_HOLD',
+    );
+    await fixtureClient().query(
+      `UPDATE workspace_memberships SET reviewer_eligible = true
+        WHERE workspace_id = $1 AND user_id = $2 AND status = 'ACTIVE'`,
+      [s.workspaceId, s.reviewer.userId],
+    );
     expect(await heldRoles(s, cardId)).toEqual([]);
     expect(await changesOf(cardId)).toEqual(before);
     expectResult(await send(s.reviewer.token, cardId, 'approve', stepBody('approve', 3)));
@@ -745,7 +891,7 @@ describe('replacement of a held assignment (FR-20)', () => {
       reviewerUserId: person.userId,
     });
     await endEpisode(person, 'LEFT');
-    await reenter(s, person, 'MEMBER');
+    await reenter(s, person, 'MEMBER', true);
     // The person may keep one of the two roles once the other is someone else's.
     expectResult(
       await replace(s.owner.token, cardId, replaceBody(0, 'REVIEWER', s.reviewer.userId)),
@@ -755,6 +901,61 @@ describe('replacement of a held assignment (FR-20)', () => {
     expect(await assignmentsOf(String(last?.id))).toEqual([
       { role: 'REVIEWER', previous: person.userId, next: s.reviewer.userId, reason: 'MEMBER_LEFT' },
     ]);
+  });
+
+  describe('the derived reason (FR-20, ERD ReplacementReason)', () => {
+    const replacedReason = async (s: Setup, cardId: string, role: AssignmentRole) => {
+      const version = (await cardRow(cardId)).version;
+      expectResult(
+        await replace(
+          s.owner.token,
+          cardId,
+          replaceBody(version, role, (await memberOf(s)).userId),
+        ),
+      );
+      const last = (await changesOf(cardId)).at(-1);
+      return (await assignmentsOf(String(last?.id)))[0]?.reason;
+    };
+
+    it('is the end reason of the latest ended episode in the workspace', async () => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      await endEpisode(s.assignee, 'LEFT');
+      const second = await reenter(s, s.assignee);
+      await fixtureClient().query(
+        `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'REMOVED',
+                ended_at = now() + interval '1 minute'
+          WHERE id = $1`,
+        [second],
+      );
+      expect(await replacedReason(s, cardId, 'ASSIGNEE')).toBe('MEMBER_REMOVED');
+    });
+
+    it('ignores an episode of the same person in another workspace that ended later', async () => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      await endEpisode(s.assignee, 'REMOVED');
+      const elsewhere = await workspaceIn(s.organizationId, s.owner.userId);
+      await insertWorkspaceMembership(fixtureClient(), {
+        workspaceId: elsewhere,
+        organizationId: s.organizationId,
+        userId: s.assignee.userId,
+        organizationMembershipId: s.assignee.episodeId ?? undefined,
+        status: 'ENDED',
+        endReason: 'LEFT',
+        endedAt: new Date(Date.now() + 60_000),
+      });
+      expect(await replacedReason(s, cardId, 'ASSIGNEE')).toBe('MEMBER_REMOVED');
+    });
+
+    it('is the revoked eligibility of a reviewer who joined again without it, before the ended episode', async () => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      await endEpisode(s.reviewer, 'REMOVED');
+      await reenter(s, s.reviewer);
+      expect(await heldRoles(s, cardId)).toEqual(['REVIEWER']);
+      expect(await replacedReason(s, cardId, 'REVIEWER')).toBe('REVIEWER_ELIGIBILITY_REVOKED');
+    });
   });
 
   it('refuses to replace a valid assignment with REPLACEMENT_NOT_ALLOWED, and stores it', async () => {
@@ -1041,6 +1242,95 @@ describe('a replacement based on an older version (System Design §4.8.2)', () =
     expect(
       expectResult(await send(s.assignee.token, cardId, 'start', stepBody('start', 0))),
     ).toEqual({ cardId, version: 2 });
+  });
+
+  it('checks the version before the hold, and the hold before the new user', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const outsider = await workspaceActorIn(s.workspaceId, s.organizationId, 'organization member');
+    const ahead = replaceBody(5, 'ASSIGNEE', outsider.userId);
+    await expectRefused(
+      await replace(s.owner.token, cardId, ahead),
+      ahead.operationId,
+      'STALE_REFRESH',
+    );
+    const valid = replaceBody(0, 'ASSIGNEE', outsider.userId);
+    await expectRefused(
+      await replace(s.owner.token, cardId, valid),
+      valid.operationId,
+      'REPLACEMENT_NOT_ALLOWED',
+    );
+  });
+
+  // Step 4: a replacement valid at its base and refused now only because of a change since then.
+  it('refreshes a replacement whose new user is invalid only because of a replacement since its base', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await invalidate(s.assignee, 'left');
+    await invalidate(s.reviewer, 'left');
+    const person = await memberOf(s);
+    expectResult(await replace(s.owner.token, cardId, replaceBody(0, 'ASSIGNEE', person.userId)));
+    const before = await stateOf(s, cardId);
+    // At the base the assignee was the person who left, so the same person reviewing was valid.
+    const stale = replaceBody(0, 'REVIEWER', person.userId);
+    await expectRefused(
+      await replace(s.owner.token, cardId, stale),
+      stale.operationId,
+      'STALE_REFRESH',
+    );
+    const current = replaceBody(1, 'REVIEWER', person.userId);
+    await expectRefused(
+      await replace(s.owner.token, cardId, current),
+      current.operationId,
+      'ASSIGNMENT_INVALID',
+      'body.newUserId',
+    );
+    expect(await stateOf(s, cardId)).toEqual(before);
+  });
+
+  it('refreshes a replacement of a role held at its base and valid only because of a replacement since', async () => {
+    const s = await setup();
+    const person = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace owner');
+    await makeEligible(person);
+    const cardId = await newCard(s, {
+      assigneeUserId: person.userId,
+      reviewerUserId: person.userId,
+    });
+    await endEpisode(person, 'REMOVED');
+    await reenter(s, person, 'MEMBER', true);
+    expectResult(
+      await replace(s.owner.token, cardId, replaceBody(0, 'REVIEWER', s.reviewer.userId)),
+    );
+    const stale = replaceBody(0, 'ASSIGNEE', (await memberOf(s)).userId);
+    await expectRefused(
+      await replace(s.owner.token, cardId, stale),
+      stale.operationId,
+      'STALE_REFRESH',
+    );
+    const current = replaceBody(1, 'ASSIGNEE', (await memberOf(s)).userId);
+    await expectRefused(
+      await replace(s.owner.token, cardId, current),
+      current.operationId,
+      'REPLACEMENT_NOT_ALLOWED',
+    );
+  });
+
+  it('refuses a stale replacement already invalid at its base with its own code', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await invalidate(s.assignee, 'left');
+    await invalidate(s.reviewer, 'left');
+    expectResult(
+      await replace(s.owner.token, cardId, replaceBody(0, 'ASSIGNEE', (await memberOf(s)).userId)),
+    );
+    const outsider = await workspaceActorIn(s.workspaceId, s.organizationId, 'organization member');
+    const invalid = replaceBody(0, 'REVIEWER', outsider.userId);
+    await expectRefused(
+      await replace(s.owner.token, cardId, invalid),
+      invalid.operationId,
+      'ASSIGNMENT_INVALID',
+      'body.newUserId',
+    );
   });
 
   it('refreshes a version the card never had, after the authority', async () => {

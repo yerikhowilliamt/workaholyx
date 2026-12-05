@@ -1,6 +1,7 @@
 // The write sets of System Design §4.8.2 and the stale rule of steps 2 and 3, without a database.
 import type { CardStatus } from '@workaholyx/contracts';
 import {
+  assignmentsAtBase,
   COMMAND_WRITE_SETS,
   isStale,
   type LaterChange,
@@ -13,7 +14,7 @@ const change = (
   fields: string[] = [],
   roles: string[] = [],
   fromStatus: CardStatus | null = null,
-): LaterChange => ({ changeType, fromStatus, fields, roles });
+): LaterChange => ({ changeType, fromStatus, fields, roles, replaced: [] });
 
 const EVERY = [
   'STATUS',
@@ -150,5 +151,31 @@ describe('a replacement is stale on the role it names only (FR-20, System Design
     expect(isStale(0, 1, [change('ASSIGNMENT_REPLACED', [], ['REVIEWER'])], ['REVIEWER'])).toBe(
       true,
     );
+  });
+});
+
+describe('assignmentsAtBase: the assignments a stale replacement was based on (FR-20)', () => {
+  const current = { assigneeUserId: 'a2', reviewerUserId: 'r3', status: 'TO_DO' as const };
+  const replaced = (role: 'ASSIGNEE' | 'REVIEWER', previousUserId: string): LaterChange => ({
+    ...change('ASSIGNMENT_REPLACED', [], [role]),
+    replaced: [{ role, previousUserId }],
+  });
+
+  it('is the current assignment when no later change replaced it', () => {
+    expect(assignmentsAtBase(current, [change('STARTED', [], [], 'TO_DO')])).toEqual(current);
+  });
+
+  it('is the holder the first later replacement of each role replaced, not a later one', () => {
+    const later = [
+      replaced('REVIEWER', 'r1'),
+      change('METADATA_EDITED', ['TITLE']),
+      replaced('ASSIGNEE', 'a1'),
+      replaced('REVIEWER', 'r2'),
+    ];
+    expect(assignmentsAtBase(current, later)).toEqual({
+      assigneeUserId: 'a1',
+      reviewerUserId: 'r1',
+      status: 'TO_DO',
+    });
   });
 });
