@@ -26,6 +26,8 @@ describe('resolveMove', () => {
     ['no neighbor in a column with other cards', 'a', null, null],
     ['a previous card outside the column', 'a', 'x', null],
     ['a next card outside the column', 'a', null, 'x'],
+    ['a previous card outside the column with a next card inside', 'a', 'x', 'c'],
+    ['a next card outside the column with a previous card inside', 'a', 'b', 'x'],
     ['the card itself as previous', 'a', 'a', null],
     ['the card itself as next', 'a', null, 'a'],
     ['next before previous', 'a', 'd', 'b'],

@@ -11,8 +11,10 @@ import {
   type ErrorCode,
   successEnvelopeSchema,
 } from '@workaholyx/contracts';
+import type { Client } from 'pg';
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
+import { waitUntilBlocked } from '../support/barrier';
 import { CARD_PATHS, type PathLock } from '../support/card-paths';
 import { insertBoard } from '../support/fixtures';
 import {
@@ -27,7 +29,9 @@ import {
   fixtureClient,
   INFO,
   logged,
+  lockWaiterPid,
   logMark,
+  openClient,
   ownedWorkspace,
   rateLimiter,
   recordSecret,
@@ -323,24 +327,43 @@ describe('a move within the column (FR-39, System Design §6.2)', () => {
   });
 
   // FR-12 holds status changes; a move changes no status (System Design §4.6).
-  it('moves a card whose assignment is on hold', async () => {
+  it.each(['ASSIGNEE', 'REVIEWER'] as const)(
+    'moves a card whose %s assignment is on hold',
+    async (role) => {
+      const s = await setup();
+      const cards = await newCards(s, 2);
+      const holder = role === 'ASSIGNEE' ? s.assignee : s.reviewer;
+      await fixtureClient().query(
+        `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+          WHERE id = $1`,
+        [holder.workspaceEpisodeId],
+      );
+      const detail = await as(s.owner.token).get(`/cards/${cards[1] ?? ''}`);
+      expect((detail.body as { data: { heldRoles: string[] } }).data.heldRoles).toEqual([role]);
+      expectMoved(
+        await move(
+          s.owner.token,
+          cards[1] ?? '',
+          moveBody(await boardRevision(s.boardId), null, cards[0] ?? null),
+        ),
+      );
+      expect(await positions(s.boardId)).toEqual({ TO_DO: [cards[1], cards[0]] });
+    },
+  );
+
+  // Every earlier test moves once in a fresh column, where the order of the IDs is the shared
+  // order; the second move here meets a column whose shared order differs from it.
+  it('resolves a second move against the stored order', async () => {
     const s = await setup();
-    const cards = await newCards(s, 2);
-    await fixtureClient().query(
-      `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now()
-        WHERE id = $1`,
-      [s.assignee.workspaceEpisodeId],
-    );
-    const detail = await as(s.owner.token).get(`/cards/${cards[1] ?? ''}`);
-    expect((detail.body as { data: { heldRoles: string[] } }).data.heldRoles).toEqual(['ASSIGNEE']);
-    expectMoved(
-      await move(
-        s.owner.token,
-        cards[1] ?? '',
-        moveBody(await boardRevision(s.boardId), null, cards[0] ?? null),
-      ),
-    );
-    expect(await positions(s.boardId)).toEqual({ TO_DO: [cards[1], cards[0]] });
+    const [a = '', b = '', c = '', d = ''] = await newCards(s, 4);
+    expectMoved(await move(s.owner.token, d, moveBody(await boardRevision(s.boardId), null, a)));
+    expect(await positions(s.boardId)).toEqual({ TO_DO: [d, a, b, c] });
+    expectMoved(await move(s.owner.token, a, moveBody(await boardRevision(s.boardId), c, null)));
+    expect(await positions(s.boardId)).toEqual({ TO_DO: [d, b, c, a] });
+    expectMoved(await move(s.owner.token, b, moveBody(await boardRevision(s.boardId), d, c)));
+    expect(await positions(s.boardId)).toEqual({ TO_DO: [d, b, c, a] });
+    expectMoved(await move(s.owner.token, c, moveBody(await boardRevision(s.boardId), null, d)));
+    expect(await positions(s.boardId)).toEqual({ TO_DO: [c, d, b, a] });
   });
 });
 
@@ -370,6 +393,10 @@ describe('an order that does not match the board (D-17): ORDER_STALE', () => {
     const cases: [string | null, string | null][] = [
       [d, null], // a neighbor in another column of the board
       [null, d],
+      [d, b], // one neighbor in the column, the other not
+      [b, d],
+      [elsewhere, b],
+      [b, uuidv7()],
       [elsewhere, null], // a neighbor on another board
       [null, uuidv7()], // a card that does not exist
       [a, null], // the moved card itself
@@ -493,6 +520,75 @@ describe('the board, the workspace and the order of the checks', () => {
     );
     const body = moveBody(await boardRevision(s.boardId), null, cards[0] ?? null);
     await expectStoredRefusal(s, s.owner.token, cards[1] ?? '', body, 'WORKSPACE_NOT_ACTIVE');
+    // The authority before the workspace (the order of the stored refusals of every card command).
+    const member = moveBody(await boardRevision(s.boardId), null, cards[0] ?? null);
+    await expectStoredRefusal(s, s.assignee.token, cards[1] ?? '', member, 'FORBIDDEN', 403);
+  });
+});
+
+/**
+ * Runs `change` in a transaction that holds the organization row FOR UPDATE, as a governance
+ * route does, sends `command` while it is open, proves from PostgreSQL that the command waits on
+ * that transaction, then commits and returns the answer: the command reads the memberships the
+ * change committed, not the ones before it.
+ */
+async function afterLockedChange(
+  s: Setup,
+  change: (holder: Client) => Promise<unknown>,
+  command: () => PromiseLike<Response>,
+): Promise<Response> {
+  const holder = await openClient();
+  try {
+    await holder.query('BEGIN');
+    await holder.query('SELECT id FROM organizations WHERE id = $1 FOR UPDATE', [s.organizationId]);
+    await change(holder);
+    // supertest sends a request only once it is awaited or then'd.
+    const answer = command().then((response) => response);
+    const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+    expect(wait.blockingPids).toEqual([(holder as unknown as { processID: number }).processID]);
+    await holder.query('COMMIT');
+    return await answer;
+  } finally {
+    await holder.query('ROLLBACK').catch(() => undefined);
+    await holder.end();
+  }
+}
+
+describe('the authority read under the lock chain (System Design §4.8.3)', () => {
+  it('a move waits for the deactivation of its owner, then answers 403 and stores nothing', async () => {
+    const s = await setup();
+    const [a = '', b = ''] = await newCards(s, 2);
+    const before = await stateOf(s.boardId);
+    const body = moveBody(await boardRevision(s.boardId), null, a);
+    const response = await afterLockedChange(
+      s,
+      (holder) =>
+        holder.query(
+          `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+            WHERE id = $1`,
+          [s.owner.workspaceEpisodeId],
+        ),
+      () => move(s.owner.token, b, body),
+    );
+    expectError(response, 'FORBIDDEN', 403);
+    expect(await receiptOf(body.operationId)).toBeUndefined();
+    expect(await stateOf(s.boardId)).toEqual(before);
+  });
+
+  it('a move waits for the promotion of a member to owner, then applies', async () => {
+    const s = await setup();
+    const [a = '', b = ''] = await newCards(s, 2);
+    const body = moveBody(await boardRevision(s.boardId), null, a);
+    const response = await afterLockedChange(
+      s,
+      (holder) =>
+        holder.query(`UPDATE workspace_memberships SET role = 'OWNER' WHERE id = $1`, [
+          s.assignee.workspaceEpisodeId,
+        ]),
+      () => move(s.assignee.token, b, body),
+    );
+    expectMoved(response);
+    expect(await positions(s.boardId)).toEqual({ TO_DO: [b, a] });
   });
 });
 
@@ -522,6 +618,31 @@ describe('the operation ID and the route', () => {
     );
     expect(await boardRevision(s.boardId)).toBe(stale.boardRevision);
     expectError(await move(s.owner.token, cards[1] ?? '', stale), 'ORDER_STALE', 409);
+  });
+
+  it('answers an operation ID reused for another card with OPERATION_ID_REUSED', async () => {
+    const s = await setup();
+    const [a = '', b = '', c = ''] = await newCards(s, 3);
+    const body = moveBody(await boardRevision(s.boardId), null, a);
+    expectMoved(await move(s.owner.token, c, body));
+    const after = await stateOf(s.boardId);
+    expectError(await move(s.owner.token, b, body), 'OPERATION_ID_REUSED', 409);
+    expect(await stateOf(s.boardId)).toEqual(after);
+  });
+
+  // The read check runs before the receipt, so a duplicate reaches only an actor who may still
+  // read the card (System Design §4.3).
+  it('answers a duplicate 403 once its actor is deactivated, not the stored outcome', async () => {
+    const s = await setup();
+    const [a = '', b = ''] = await newCards(s, 2);
+    const body = moveBody(await boardRevision(s.boardId), null, a);
+    expectMoved(await move(s.owner.token, b, body));
+    await fixtureClient().query(
+      `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+        WHERE id = $1`,
+      [s.owner.workspaceEpisodeId],
+    );
+    expectError(await move(s.owner.token, b, body), 'FORBIDDEN', 403);
   });
 
   it.each([
