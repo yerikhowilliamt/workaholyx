@@ -17,9 +17,9 @@ import { COMMAND_WRITE_SETS, refuseStale } from './card-staleness';
 
 // The workflow transitions of FR-16 (System Design §5.1), in the command order of
 // card-commands.service.ts. Inside the receipt the checks run as step 1 then steps 2 and 3 of
-// System Design §4.8.2: the actor's assignment, the workspace, the board and the review policy,
-// none of which a change since the base can alter; then the stale rule; then whether the step
-// applies to the card's status. Not checked yet: the hold of an invalid assignment (FR-20).
+// System Design §4.8.2: step 1, judged on the current state, is the actor's assignment, the
+// workspace, the board and the review policy; then the stale rule; then whether the step applies
+// to the card's status. Not checked yet: the hold of an invalid assignment (FR-20).
 
 export type TransitionCommand = keyof typeof COMMAND_WRITE_SETS;
 

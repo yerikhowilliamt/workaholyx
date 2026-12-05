@@ -104,6 +104,17 @@ describe('limitedText', () => {
     });
   });
 
+  // Jest cannot interrupt synchronous code, so the bound is measured: a linear trim takes a few
+  // milliseconds on these inputs, a quadratic one (a backtracking regex) tens of seconds.
+  it('trims in linear time when a long run of whitespace sits inside the text', () => {
+    for (const run of [' '.repeat(100_000), '\u0085'.repeat(100_000)]) {
+      const started = performance.now();
+      const result = limitedText(500_000).safeParse(` a${run}b `);
+      expect(performance.now() - started).toBeLessThan(1_000);
+      expect(result).toEqual({ success: true, data: `a${run}b` });
+    }
+  });
+
   it.each([
     ['inside the text', 'a\u0000b'],
     ['as the whole text', '\u0000'],

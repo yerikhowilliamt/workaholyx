@@ -793,6 +793,11 @@ describe('a command based on an older version (System Design §4.8.2 steps 2 and
     });
     // It applies to the card as it is now and records the version it was based on (ERD §2.3).
     expect((await changesOf(cardId)).at(-1)).toMatchObject({ type: 'STARTED', base: 0, result: 2 });
+    // A later command is judged against the versions a change resulted in, not its base: the
+    // start (base 0, result 2) wrote the status after version 1.
+    const stale = bodyFor('card.submit', 1);
+    expectError(await send(s.assignee.token, cardId, 'card.submit', stale), 'STALE_REFRESH', 409);
+    expect((await cardRow(cardId)).status).toBe('IN_PROGRESS');
   });
 
   it.each(['TITLE', 'PRIORITY'] as const)(
@@ -818,23 +823,29 @@ describe('a command based on an older version (System Design §4.8.2 steps 2 and
     expect((await cardRow(cardId)).status).toBe('TO_DO');
   });
 
-  it('checks the review policy before the version: a stale completion where review is on is not a step', async () => {
-    const s = await setup();
-    const cardId = await newCard(s);
-    await walk(s, cardId, ['card.start']);
-    const body = bodyFor('card.complete', 0);
-    const before = await stateOf(s, cardId);
-    expectError(
-      await send(s.assignee.token, cardId, 'card.complete', body),
-      'CARD_TRANSITION_NOT_ALLOWED',
-      409,
-    );
-    expect(await receiptOf(body.operationId)).toMatchObject({
-      status: 'REJECTED',
-      outcomeCode: 'CARD_TRANSITION_NOT_ALLOWED',
-    });
-    expect(await stateOf(s, cardId)).toEqual(before);
-  });
+  it.each([
+    ['card.complete', true],
+    ['card.submit', false],
+  ] as const)(
+    'checks the review policy before the version: a stale %s where it is not a step (review %s)',
+    async (command, review) => {
+      const s = await setup(review);
+      const cardId = await newCard(s);
+      await walk(s, cardId, ['card.start']);
+      const body = bodyFor(command, 0);
+      const before = await stateOf(s, cardId);
+      expectError(
+        await send(s.assignee.token, cardId, command, body),
+        'CARD_TRANSITION_NOT_ALLOWED',
+        409,
+      );
+      expect(await receiptOf(body.operationId)).toMatchObject({
+        status: 'REJECTED',
+        outcomeCode: 'CARD_TRANSITION_NOT_ALLOWED',
+      });
+      expect(await stateOf(s, cardId)).toEqual(before);
+    },
+  );
 
   it('checks the authority before the version: a stale caller without it gets 403', async () => {
     const s = await setup();
