@@ -871,6 +871,43 @@ describe('replacement of a held assignment (FR-20)', () => {
     expect(await heldRoles(s, cardId)).toEqual([]);
   });
 
+  // System Design §4.8.1: the anchor is the last statement before COMMIT. PostgreSQL records, in
+  // each row version, the transaction (xmin) and the statement (cmin) that wrote it.
+  it('anchors the replacement change in the last statement of the transaction', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await invalidate(s.assignee, 'left');
+    const successor = await memberOf(s);
+    const body = replaceBody(0, 'ASSIGNEE', successor.userId);
+    expectResult(await replace(s.owner.token, cardId, body));
+    const rows = await testDb().prisma.$queryRaw<{ name: string; tx: string; statement: number }[]>`
+      SELECT 'change' AS name, xmin::text AS tx, cmin::text::int AS statement
+        FROM card_changes WHERE card_id = ${cardId}::uuid AND change_type = 'ASSIGNMENT_REPLACED'
+      UNION ALL SELECT 'receipt', xmin::text, cmin::text::int
+        FROM operation_receipts WHERE id = ${body.operationId}::uuid
+      UNION ALL SELECT 'card', xmin::text, cmin::text::int FROM cards WHERE id = ${cardId}::uuid
+      UNION ALL SELECT 'job', j.xmin::text, j.cmin::text::int
+        FROM jobs j JOIN card_changes ch ON ch.id::text = j.payload ->> 'changeId'
+       WHERE ch.card_id = ${cardId}::uuid AND ch.change_type = 'ASSIGNMENT_REPLACED'
+      UNION ALL SELECT 'assignment', a.xmin::text, a.cmin::text::int
+        FROM card_assignment_changes a JOIN card_changes ch ON ch.id = a.change_id
+       WHERE ch.card_id = ${cardId}::uuid AND ch.change_type = 'ASSIGNMENT_REPLACED'
+      UNION ALL SELECT 'board', xmin::text, cmin::text::int FROM boards WHERE id = ${s.boardId}::uuid`;
+    expect(rows.map((row) => row.name).sort()).toEqual(
+      ['assignment', 'board', 'card', 'change', 'job', 'receipt'].sort(),
+    );
+    expect(new Set(rows.map((row) => row.tx)).size).toBe(1);
+    const anchor = rows.find((row) => row.name === 'change')?.statement ?? -1;
+    for (const row of rows.filter((other) => other.name !== 'change')) {
+      // The card takes the anchored time in the anchor statement itself.
+      const limit = row.name === 'card' ? anchor : anchor - 1;
+      expect({ name: row.name, before: row.statement <= limit }).toEqual({
+        name: row.name,
+        before: true,
+      });
+    }
+  });
+
   it('replaces one held role of two and leaves the other on hold', async () => {
     const s = await setup();
     const cardId = await newCard(s);

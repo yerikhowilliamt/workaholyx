@@ -576,6 +576,59 @@ describe('an edit based on an older version (System Design §4.8.2)', () => {
     expect(await receiptOf(body.operationId)).toMatchObject({ status: 'APPLIED' });
   });
 
+  // The version 3 base sits inside the lock (In Review): the fields are judged on the card's
+  // current status, and the base only picks the refusal code (plan D3).
+  it('an edit based inside the lock applies once the card is back for revision', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await walk(s, cardId, ['start', 'submit', 'begin-review']);
+    const body = editBody(3, { priority: 'HIGH' });
+    expectError(await edit(s.owner.token, cardId, body), 'CARD_FIELDS_LOCKED', 409);
+    await walk(s, cardId, ['request-revision']);
+    const retry = editBody(3, { priority: 'HIGH' });
+    expect(expectResult(await edit(s.owner.token, cardId, retry))).toEqual({ cardId, version: 5 });
+    expect((await changesOf(cardId)).at(-1)).toMatchObject({
+      type: 'METADATA_EDITED',
+      base: 3,
+      result: 5,
+    });
+  });
+
+  // System Design §4.8.1: the anchor is the last statement before COMMIT. PostgreSQL records, in
+  // each row version, the transaction (xmin) and the statement (cmin) that wrote it.
+  it('anchors the METADATA_EDITED change in the last statement of the transaction', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const body = editBody(0, { title: 'Anchored title' });
+    expectResult(await edit(s.owner.token, cardId, body));
+    const rows = await testDb().prisma.$queryRaw<{ name: string; tx: string; statement: number }[]>`
+      SELECT 'change' AS name, xmin::text AS tx, cmin::text::int AS statement
+        FROM card_changes WHERE card_id = ${cardId}::uuid AND change_type = 'METADATA_EDITED'
+      UNION ALL SELECT 'receipt', xmin::text, cmin::text::int
+        FROM operation_receipts WHERE id = ${String(body.operationId)}::uuid
+      UNION ALL SELECT 'card', xmin::text, cmin::text::int FROM cards WHERE id = ${cardId}::uuid
+      UNION ALL SELECT 'job', j.xmin::text, j.cmin::text::int
+        FROM jobs j JOIN card_changes ch ON ch.id::text = j.payload ->> 'changeId'
+       WHERE ch.card_id = ${cardId}::uuid AND ch.change_type = 'METADATA_EDITED'
+      UNION ALL SELECT 'field', f.xmin::text, f.cmin::text::int
+        FROM card_field_changes f JOIN card_changes ch ON ch.id = f.change_id
+       WHERE ch.card_id = ${cardId}::uuid AND ch.change_type = 'METADATA_EDITED'
+      UNION ALL SELECT 'board', xmin::text, cmin::text::int FROM boards WHERE id = ${s.boardId}::uuid`;
+    expect(rows.map((row) => row.name).sort()).toEqual(
+      ['board', 'card', 'change', 'field', 'job', 'receipt'].sort(),
+    );
+    expect(new Set(rows.map((row) => row.tx)).size).toBe(1);
+    const anchor = rows.find((row) => row.name === 'change')?.statement ?? -1;
+    for (const row of rows.filter((other) => other.name !== 'change')) {
+      // The card takes the anchored time in the anchor statement itself.
+      const limit = row.name === 'card' ? anchor : anchor - 1;
+      expect({ name: row.name, before: row.statement <= limit }).toEqual({
+        name: row.name,
+        before: true,
+      });
+    }
+  });
+
   it('an edit based before a start applies: the fields stay editable in progress', async () => {
     const s = await setup();
     const cardId = await newCard(s);
