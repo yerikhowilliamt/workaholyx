@@ -824,15 +824,17 @@ describe('a command based on an older version (System Design §4.8.2 steps 2 and
   });
 
   it.each([
-    ['card.complete', true],
-    ['card.submit', false],
+    ['card.complete', true, 0],
+    ['card.submit', false, 0],
+    ['card.complete', true, 5],
+    ['card.submit', false, 5],
   ] as const)(
-    'checks the review policy before the version: a stale %s where it is not a step (review %s)',
-    async (command, review) => {
+    'checks the review policy before the version: %s where it is not a step (review %s), based on version %s',
+    async (command, review, expectedVersion) => {
       const s = await setup(review);
       const cardId = await newCard(s);
       await walk(s, cardId, ['card.start']);
-      const body = bodyFor(command, 0);
+      const body = bodyFor(command, expectedVersion);
       const before = await stateOf(s, cardId);
       expectError(
         await send(s.assignee.token, cardId, command, body),

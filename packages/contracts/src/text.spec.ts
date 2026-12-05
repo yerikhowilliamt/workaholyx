@@ -104,6 +104,32 @@ describe('limitedText', () => {
     });
   });
 
+  // Unicode White_Space (25 characters, U+0085 included) and U+FEFF, which trim also strips.
+  const EDGE_WHITESPACE = [
+    ...['\t', '\n', '\v', '\f', '\r', ' ', '\u0085', '\u00a0', '\u1680'],
+    ...Array.from({ length: 11 }, (_, index) => String.fromCodePoint(0x2000 + index)),
+    ...['\u2028', '\u2029', '\u202f', '\u205f', '\u3000', '\ufeff'],
+  ];
+
+  it.each(EDGE_WHITESPACE.map((char) => [char.codePointAt(0)?.toString(16), char]))(
+    'trims U+%s at both edges, and a text of it alone is blank',
+    (_, char) => {
+      expect(limitedText(5).safeParse(`${char}a${char}`)).toEqual({ success: true, data: 'a' });
+      expect(limitedText(5).min(1).safeParse(char.repeat(3)).success).toBe(false);
+    },
+  );
+
+  // Not whitespace: U+200B ZERO WIDTH SPACE, and U+180E, which Unicode 6.3 moved out of it.
+  it.each([
+    ['200b', '\u200b'],
+    ['180e', '\u180e'],
+  ])('keeps U+%s at the edges', (_, char) => {
+    expect(limitedText(5).safeParse(`${char}a${char}`)).toEqual({
+      success: true,
+      data: `${char}a${char}`,
+    });
+  });
+
   // Jest cannot interrupt synchronous code, so the bound is measured: a linear trim takes a few
   // milliseconds on these inputs, a quadratic one (a backtracking regex) tens of seconds.
   it('trims in linear time when a long run of whitespace sits inside the text', () => {

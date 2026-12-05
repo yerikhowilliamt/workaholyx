@@ -35,8 +35,9 @@ export function codePointLength(text: string): number {
   return Array.from(text).length;
 }
 
-// Unicode White_Space is what `String.prototype.trim` strips plus U+0085 (NEXT LINE), which it
-// leaves; without it a text of NEL only would count as nonblank (FR-18).
+// What `String.prototype.trim` strips (Unicode White_Space without U+0085, and U+FEFF) plus
+// U+0085 (NEXT LINE), which it leaves; without it a text of NEL only would count as nonblank
+// (FR-18).
 const isEdgeWhitespace = (char: string): boolean => char === '\u0085' || char.trim() === '';
 
 // A scan from both ends, linear in the length: a regex such as /[\s]+$/ backtracks over every
