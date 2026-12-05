@@ -384,18 +384,23 @@ describe('an edit records the before and after value of each changed field (FR-1
 
   // A lone UTF-16 surrogate is not valid Unicode: the card and its history store U+FFFD in its
   // place, as card creation does, and a resend of the same text is not a change.
-  it.each([
-    ['title', 'TITLE', TITLE],
-    ['description', 'DESCRIPTION', DESCRIPTION],
-  ])(
-    'stores a %s with a lone surrogate as U+FFFD in the card and the field row',
-    async (key, field, before) => {
+  it.each(
+    [
+      ['a high surrogate', 'Broken \uD800 text', 'Broken \uFFFD text'],
+      ['a low surrogate', 'Broken \uDC00 text', 'Broken \uFFFD text'],
+      ['a reversed pair', 'Broken \uDC00\uD800 text', 'Broken \uFFFD\uFFFD text'],
+    ].flatMap(([form, text, stored]) => [
+      ['title', form, 'TITLE', TITLE, text, stored],
+      ['description', form, 'DESCRIPTION', DESCRIPTION, text, stored],
+    ]),
+  )(
+    'stores a %s with %s as U+FFFD in the card and the field row',
+    async (key, _form, field, before, text, stored) => {
       const s = await setup();
       const cardId = await newCard(s);
-      const text = 'Broken \uD800 text';
       const change = await editNow(s, cardId, { [key]: text });
-      expect(change?.fields).toEqual([{ field, before, after: 'Broken \uFFFD text' }]);
-      expect((await cardRow(cardId))[key as 'title' | 'description']).toBe('Broken \uFFFD text');
+      expect(change?.fields).toEqual([{ field, before, after: stored }]);
+      expect((await cardRow(cardId))[key as 'title' | 'description']).toBe(stored);
       const body = editBody(1, { [key]: text });
       expectError(await edit(s.owner.token, cardId, body), 'CARD_UNCHANGED', 409);
     },
