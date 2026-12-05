@@ -40,6 +40,8 @@ const MESSAGES = {
   ASSIGNMENT_INVALID: 'Assignment not allowed for this card',
   CARD_TRANSITION_NOT_ALLOWED: "Not allowed from the card's current status",
   STALE_REFRESH: 'The card changed since it was read; refresh it',
+  CARD_FIELDS_LOCKED: "The card's fields cannot be edited in its current status",
+  CARD_UNCHANGED: 'The edit changes no field of the card',
 } as const satisfies Record<ErrorCode, string>;
 
 /**

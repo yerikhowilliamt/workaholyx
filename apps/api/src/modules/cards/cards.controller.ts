@@ -1,7 +1,11 @@
-import { Body, Controller, Get, HttpCode, Param, Post } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, Patch, Post } from '@nestjs/common';
 import {
+  type CardCancelRequest,
+  cardCancelRequestSchema,
   type CardCommandResult,
   type CardDetail,
+  type CardMetadataEditRequest,
+  cardMetadataEditRequestSchema,
   type CardRevisionRequest,
   cardRevisionRequestSchema,
   type CardSubmissionRequest,
@@ -16,6 +20,7 @@ import { RateLimit, type RateLimitOptions } from '../../common/http/rate-limit';
 import { CurrentUser } from '../identity/session.guard';
 import type { FoundSession } from '../identity/sessions';
 import { CardCommandsService } from './card-commands.service';
+import { CardMetadataService } from './card-metadata.service';
 import { CardReadsService } from './card-reads.service';
 import { CardWorkflowService } from './card-workflow.service';
 
@@ -40,6 +45,7 @@ export class CardsController {
     private readonly commands: CardCommandsService,
     private readonly reads: CardReadsService,
     private readonly workflow: CardWorkflowService,
+    private readonly metadata: CardMetadataService,
   ) {}
 
   @Post('boards/:boardId/cards')
@@ -117,6 +123,27 @@ export class CardsController {
     @Body({ schema: cardTransitionRequestSchema }) input: CardTransitionRequest,
   ): Promise<CardCommandResult> {
     return this.workflow.transition('card.approve', session.userId, cardId, input);
+  }
+
+  @Post('cards/:cardId/cancel')
+  @HttpCode(200)
+  @RateLimit(CARD_WRITE_LIMIT)
+  cancel(
+    @CurrentUser() session: FoundSession,
+    @Param('cardId', { schema: idParamSchema }) cardId: string,
+    @Body({ schema: cardCancelRequestSchema }) input: CardCancelRequest,
+  ): Promise<CardCommandResult> {
+    return this.workflow.cancel(session.userId, cardId, input);
+  }
+
+  @Patch('cards/:cardId')
+  @RateLimit(CARD_WRITE_LIMIT)
+  edit(
+    @CurrentUser() session: FoundSession,
+    @Param('cardId', { schema: idParamSchema }) cardId: string,
+    @Body({ schema: cardMetadataEditRequestSchema }) input: CardMetadataEditRequest,
+  ): Promise<CardCommandResult> {
+    return this.metadata.edit(session.userId, cardId, input);
   }
 
   @Get('cards/:cardId')

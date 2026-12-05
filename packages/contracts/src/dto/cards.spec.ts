@@ -1,7 +1,9 @@
 // Imported through the package entry, so the test also proves every name is exported.
 import {
+  cardCancelRequestSchema,
   cardCommandResultSchema,
   cardDetailSchema,
+  cardMetadataEditRequestSchema,
   cardRevisionRequestSchema,
   cardSubmissionRequestSchema,
   cardTransitionRequestSchema,
@@ -139,6 +141,7 @@ describe('transition request bodies (FR-16 to FR-19, System Design §4.8.2)', ()
   const TEXTS = [
     ['submission', cardSubmissionRequestSchema, 'workSummary', TEXT_LIMITS.workSummary],
     ['revision', cardRevisionRequestSchema, 'reason', TEXT_LIMITS.revisionReason],
+    ['cancellation', cardCancelRequestSchema, 'reason', TEXT_LIMITS.cancellationReason],
   ] as const;
 
   it('accepts the operation ID and the expected version, and nothing else', () => {
@@ -182,6 +185,90 @@ describe('transition request bodies (FR-16 to FR-19, System Design §4.8.2)', ()
   it.each(TEXTS)('the %s body counts its limit in code points', (_, schema, key, limit) => {
     expect(schema.safeParse({ ...base, [key]: GRINNING_FACE.repeat(limit) }).success).toBe(true);
     expect(schema.safeParse({ ...base, [key]: 'x'.repeat(limit + 1) }).success).toBe(false);
+  });
+});
+
+describe('cardMetadataEditRequestSchema (FR-15, System Design §6.2)', () => {
+  const base = { operationId: OPERATION, expectedVersion: 2 };
+
+  it.each([
+    { title: 'New title' },
+    { description: 'New description' },
+    { dueAt: '2026-12-24T17:00:00+07:00' },
+    { priority: 'HIGH' },
+    { title: 'T', description: 'D', dueAt: '2026-12-24T10:00:00Z', priority: 'LOW' },
+  ])('accepts %p', (fields) => {
+    expect(cardMetadataEditRequestSchema.parse({ ...base, ...fields })).toEqual({
+      ...base,
+      ...fields,
+    });
+  });
+
+  it('refuses a body that names no field, and an unknown field', () => {
+    expect(cardMetadataEditRequestSchema.safeParse(base).success).toBe(false);
+    expect(cardMetadataEditRequestSchema.safeParse({ ...base, status: 'DONE' }).success).toBe(
+      false,
+    );
+    expect(
+      cardMetadataEditRequestSchema.safeParse({ ...base, title: 'T', assigneeUserId: USER })
+        .success,
+    ).toBe(false);
+  });
+
+  it('clears the description and the due time with null, and a blank description too', () => {
+    expect(
+      cardMetadataEditRequestSchema.parse({ ...base, description: null, dueAt: null }),
+    ).toEqual({ ...base, description: null, dueAt: null });
+    expect(cardMetadataEditRequestSchema.parse({ ...base, description: '  ' })).toEqual({
+      ...base,
+      description: null,
+    });
+  });
+
+  it('trims the title and refuses a blank or null one', () => {
+    expect(cardMetadataEditRequestSchema.parse({ ...base, title: '  T  ' })).toEqual({
+      ...base,
+      title: 'T',
+    });
+    for (const title of ['', ' \u0085 ', null]) {
+      expect(cardMetadataEditRequestSchema.safeParse({ ...base, title }).success).toBe(false);
+    }
+  });
+
+  it('counts the title and the description in code points', () => {
+    const edit = (fields: object) =>
+      cardMetadataEditRequestSchema.safeParse({ ...base, ...fields });
+    expect(edit({ title: GRINNING_FACE.repeat(TEXT_LIMITS.cardTitle) }).success).toBe(true);
+    expect(edit({ title: 'x'.repeat(TEXT_LIMITS.cardTitle + 1) }).success).toBe(false);
+    expect(edit({ description: 'x'.repeat(TEXT_LIMITS.cardDescription) }).success).toBe(true);
+    expect(edit({ description: 'x'.repeat(TEXT_LIMITS.cardDescription + 1) }).success).toBe(false);
+  });
+
+  // The bound of card creation applies to the edit as well.
+  it.each([
+    '2026-12-24T17:00:00',
+    '0000-01-01T00:00:00Z',
+    '2026-12-24T17:00:00.0001Z',
+    '2026-12-24T17:00:00+16:00',
+    '0001-01-01T00:00:00+01:00',
+    '9999-12-31T23:00:00-01:00',
+  ])('refuses the due time %s', (dueAt) => {
+    expect(cardMetadataEditRequestSchema.safeParse({ ...base, dueAt }).success).toBe(false);
+  });
+
+  it.each(['9999-12-31T23:59:59.999Z', '0001-01-01T00:00:00Z'])(
+    'accepts the due time %s',
+    (dueAt) => {
+      expect(cardMetadataEditRequestSchema.parse({ ...base, dueAt })).toEqual({ ...base, dueAt });
+    },
+  );
+
+  it.each([
+    { priority: 'URGENT' },
+    { expectedVersion: -1, title: 'T' },
+    { operationId: 'x', title: 'T' },
+  ])('refuses %p', (fields) => {
+    expect(cardMetadataEditRequestSchema.safeParse({ ...base, ...fields }).success).toBe(false);
   });
 });
 

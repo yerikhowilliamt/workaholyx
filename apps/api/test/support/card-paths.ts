@@ -74,4 +74,22 @@ export const CARD_PATHS = {
   'card.begin-review': TRANSITION,
   'card.request-revision': TRANSITION,
   'card.approve': TRANSITION,
+  // FR-32: any Workspace Owner; the hold of an invalid assignment does not stop it (cancellation
+  // of a held card is allowed).
+  'card.cancel': TRANSITION,
+  // FR-15. A description-only edit holds the board row FOR UPDATE too and does not advance the
+  // revision: the board summary does not show the description.
+  'card.edit-metadata': {
+    locks: CARD_WRITE_LOCKS,
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_REFRESH',
+      'CARD_FIELDS_LOCKED',
+      'CARD_UNCHANGED',
+    ],
+  },
 } as const satisfies Record<string, CardPath>;

@@ -68,3 +68,33 @@ export const cardRevisionRequestSchema = z.strictObject({
   reason: limitedText(TEXT_LIMITS.revisionReason).min(1),
 });
 export type CardRevisionRequest = z.output<typeof cardRevisionRequestSchema>;
+
+/** `POST /cards/:cardId/cancel`: a nonblank cancellation reason (FR-32). */
+export const cardCancelRequestSchema = z.strictObject({
+  ...cardTransitionRequestSchema.shape,
+  reason: limitedText(TEXT_LIMITS.cancellationReason).min(1),
+});
+export type CardCancelRequest = z.output<typeof cardCancelRequestSchema>;
+
+/**
+ * `PATCH /cards/:cardId` (FR-15): at least one of the four fields. `description` and `dueAt` take
+ * null to clear them; the title cannot be cleared. A field sent with its current value is not a
+ * change, which only the server can tell.
+ */
+export const cardMetadataEditRequestSchema = z
+  .strictObject({
+    ...cardTransitionRequestSchema.shape,
+    title: limitedText(TEXT_LIMITS.cardTitle).min(1).optional(),
+    description: cardDescriptionSchema.nullable().optional(),
+    dueAt: dueAtSchema.nullable().optional(),
+    priority: cardPrioritySchema.optional(),
+  })
+  .refine(
+    (body) =>
+      body.title !== undefined ||
+      body.description !== undefined ||
+      body.dueAt !== undefined ||
+      body.priority !== undefined,
+    'At least one of title, description, dueAt and priority',
+  );
+export type CardMetadataEditRequest = z.output<typeof cardMetadataEditRequestSchema>;

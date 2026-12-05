@@ -1,0 +1,167 @@
+import { Injectable } from '@nestjs/common';
+import type { CardCommandResult, CardMetadataEditRequest, CardStatus } from '@workaholyx/contracts';
+import { AppConfig } from '../../common/config/config.module';
+import { ApiException } from '../../common/http/exception.filter';
+import { executeOnce, type Intent, payloadHash } from '../operations/receipts';
+import {
+  clockAfterLocks,
+  type PolicyDb,
+  requireWorkspaceMember,
+  requireWorkspaceOwner,
+} from '../organizations/access';
+import { anchorChanges, type FieldValue, recordMetadataChange } from './card-changes';
+import { CardCommandsService, refusalOf } from './card-commands.service';
+import { findCardScope, lockCard } from './card-policy';
+import { refuseStale, statusAtBase } from './card-staleness';
+
+// The metadata edit of FR-15, in the command order of card-commands.service.ts. Inside the
+// receipt: the owner's authority, the workspace and the board (step 1 of System Design §4.8.2);
+// the stale rule on the fields the body names; the field lock of the current status; and whether
+// anything changes. Not checked yet: the hold of an invalid assignment (FR-20).
+
+/** The statuses whose fields may be edited (FR-15); every later status locks them. */
+const EDITABLE: readonly CardStatus[] = ['TO_DO', 'IN_PROGRESS'];
+
+interface Metadata {
+  readonly title: string;
+  readonly description: string | null;
+  readonly dueAt: Date | null;
+  readonly priority: string;
+}
+
+@Injectable()
+export class CardMetadataService {
+  constructor(
+    private readonly commands: CardCommandsService,
+    private readonly config: AppConfig,
+  ) {}
+
+  /**
+   * Edits the title, description, due time and priority of a card in To Do or In Progress, for an
+   * effective Workspace Owner, under the locks of a transition. Applied: one METADATA_EDITED change
+   * with a before and after row per changed field (a field sent with its current value is not a
+   * change; an edit that changes nothing is refused with CARD_UNCHANGED); `version` advances, and
+   * `boardRevision` unless only the description changed, which the board summary does not show.
+   * A field locked by a status change made after the command's base answers STALE_REFRESH; one
+   * already locked at the base answers CARD_FIELDS_LOCKED.
+   */
+  edit(userId: string, cardId: string, input: CardMetadataEditRequest): Promise<CardCommandResult> {
+    const intent: Intent = {
+      operationId: input.operationId,
+      actorUserId: userId,
+      commandType: 'card.edit-metadata',
+      payloadHash: payloadHash('card.edit-metadata', { cardId }, input),
+      targetType: 'card',
+      targetId: cardId,
+      cardId,
+    };
+    const target = { operationId: input.operationId, cardId };
+    return this.commands.run('card.edit-metadata', userId, target, async (context) => {
+      const { tx } = context;
+      const scope = await findCardScope(tx, cardId);
+      const card = await lockCard(context, scope);
+      await requireWorkspaceMember(tx, scope.workspace, userId);
+
+      const changeIds: string[] = [];
+      const outcome = await executeOnce(tx, intent, async () => {
+        let fields: FieldValue[] = [];
+        const refusal = await refusalOf(async () => {
+          await requireWorkspaceOwner(tx, scope.workspace, userId);
+          if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
+          if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
+          const later = await refuseStale(
+            tx,
+            cardId,
+            card.version,
+            input.expectedVersion,
+            sentFields(input).map(({ field }) => field),
+          );
+          if (!EDITABLE.includes(card.status)) {
+            const lockedSince = EDITABLE.includes(statusAtBase(card.status, later));
+            throw new ApiException(lockedSince ? 'STALE_REFRESH' : 'CARD_FIELDS_LOCKED');
+          }
+          fields = changedFields(await metadataOf(tx, cardId), input);
+          if (fields.length === 0) throw new ApiException('CARD_UNCHANGED');
+        });
+        if (refusal !== null) return refusal;
+
+        const at = await clockAfterLocks(tx);
+        const version = card.version + 1;
+        changeIds.push(
+          await recordMetadataChange(tx, {
+            cardId,
+            actorUserId: userId,
+            fields,
+            baseVersion: input.expectedVersion,
+            resultingVersion: version,
+            at,
+          }),
+        );
+        const changed = (field: FieldValue['field']) => fields.some((f) => f.field === field);
+        // dueAt is written as sent; PostgreSQL stores the instant (System Design §6.2).
+        await tx.$executeRaw`
+          UPDATE cards
+             SET title = CASE WHEN ${changed('TITLE')} THEN ${input.title ?? null} ELSE title END,
+                 description = CASE WHEN ${changed('DESCRIPTION')} THEN ${input.description ?? null}
+                                    ELSE description END,
+                 due_at = CASE WHEN ${changed('DUE_AT')} THEN ${input.dueAt ?? null}::timestamptz
+                               ELSE due_at END,
+                 priority = CASE WHEN ${changed('PRIORITY')}
+                                 THEN ${input.priority ?? null}::card_priority ELSE priority END,
+                 version = ${version},
+                 updated_at = ${at}
+           WHERE id = ${cardId}::uuid`;
+        if (fields.some(({ field }) => field !== 'DESCRIPTION')) {
+          await tx.$executeRaw`
+            UPDATE boards SET board_revision = board_revision + 1 WHERE id = ${scope.boardId}::uuid`;
+        }
+        return { status: 'APPLIED', resultRef: { cardId, version } };
+      });
+      await anchorChanges(
+        tx,
+        input.operationId,
+        changeIds,
+        this.config.values.windowAnchorGraceSeconds,
+      );
+      return outcome;
+    });
+  }
+}
+
+/** The fields the body names, with the value it sends; `DUE_AT` as an ISO-8601 UTC instant. */
+function sentFields(input: CardMetadataEditRequest): Omit<FieldValue, 'before'>[] {
+  const sent: Omit<FieldValue, 'before'>[] = [];
+  if (input.title !== undefined) sent.push({ field: 'TITLE', after: input.title });
+  if (input.description !== undefined) {
+    sent.push({ field: 'DESCRIPTION', after: input.description });
+  }
+  if (input.dueAt !== undefined) {
+    sent.push({
+      field: 'DUE_AT',
+      after: input.dueAt === null ? null : new Date(input.dueAt).toISOString(),
+    });
+  }
+  if (input.priority !== undefined) sent.push({ field: 'PRIORITY', after: input.priority });
+  return sent;
+}
+
+/** The sent fields whose value differs from the card's; a due time compares as an instant. */
+function changedFields(current: Metadata, input: CardMetadataEditRequest): FieldValue[] {
+  const before: Record<FieldValue['field'], string | null> = {
+    TITLE: current.title,
+    DESCRIPTION: current.description,
+    DUE_AT: current.dueAt?.toISOString() ?? null,
+    PRIORITY: current.priority,
+  };
+  return sentFields(input)
+    .map((sent) => ({ ...sent, before: before[sent.field] }))
+    .filter(({ before: value, after }) => value !== after);
+}
+
+async function metadataOf(tx: PolicyDb, cardId: string): Promise<Metadata> {
+  const [row] = await tx.$queryRaw<Metadata[]>`
+    SELECT title, description, due_at AS "dueAt", priority::text AS priority
+      FROM cards WHERE id = ${cardId}::uuid`;
+  if (row === undefined) throw new Error('The locked card was not read back.');
+  return row;
+}

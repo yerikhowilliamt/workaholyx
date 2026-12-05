@@ -7,11 +7,11 @@
 //
 // The later changes are read by `resulting_card_version`, which every change of the card write set
 // advances; comment changes, which do not, write no element of it.
-import type { AssignmentRole } from '@workaholyx/contracts';
+import type { AssignmentRole, CardStatus } from '@workaholyx/contracts';
 import { ApiException } from '../../common/http/exception.filter';
 import type { PolicyDb } from '../organizations/access';
 
-const METADATA = ['TITLE', 'DESCRIPTION', 'DUE_AT', 'PRIORITY'] as const;
+export const METADATA = ['TITLE', 'DESCRIPTION', 'DUE_AT', 'PRIORITY'] as const;
 
 /** An element of the card write set: status, a metadata field, an assignment, the attachments. */
 export type WriteElement = 'STATUS' | (typeof METADATA)[number] | AssignmentRole | 'ATTACHMENT';
@@ -27,6 +27,8 @@ const EVERY_ELEMENT: readonly WriteElement[] = [
 /** A change recorded after the command's base version, with its field and assignment rows. */
 export interface LaterChange {
   readonly changeType: string;
+  /** The card's status before the change, for a change that moved it; else null. */
+  readonly fromStatus: CardStatus | null;
   readonly fields: readonly string[];
   readonly roles: readonly string[];
 }
@@ -76,6 +78,7 @@ export const COMMAND_WRITE_SETS = {
   'card.begin-review': ['STATUS'],
   'card.request-revision': ['STATUS'],
   'card.approve': ['STATUS'],
+  'card.cancel': ['STATUS'],
 } as const satisfies Record<string, readonly WriteElement[]>;
 
 /** Whether a command based on `expectedVersion` must refresh instead of running now. */
@@ -90,8 +93,19 @@ export function isStale(
 }
 
 /**
+ * The card's status at the command's base version: the status the first later change that moved
+ * the card moved it from, or the current one when none did. A rule that depends on the status
+ * uses it to tell a command that was valid at its base and is invalid now (STALE_REFRESH) from
+ * one that was invalid already (its own refusal).
+ */
+export function statusAtBase(current: CardStatus, later: readonly LaterChange[]): CardStatus {
+  return later.find((change) => change.fromStatus !== null)?.fromStatus ?? current;
+}
+
+/**
  * 409 STALE_REFRESH when the command based on `expectedVersion` overlaps a change recorded since,
- * or names a version the card never had. Read under the card's row lock.
+ * or names a version the card never had. Read under the card's row lock. Returns the changes
+ * recorded since, oldest first (none at the current version).
  */
 export async function refuseStale(
   db: PolicyDb,
@@ -99,21 +113,23 @@ export async function refuseStale(
   currentVersion: number,
   expectedVersion: number,
   writes: readonly WriteElement[],
-): Promise<void> {
-  if (expectedVersion === currentVersion) return;
+): Promise<readonly LaterChange[]> {
+  if (expectedVersion === currentVersion) return [];
   const later =
     expectedVersion > currentVersion
       ? []
       : await db.$queryRaw<LaterChange[]>`
-          SELECT ch.change_type::text AS "changeType",
+          SELECT ch.change_type::text AS "changeType", ch.from_status::text AS "fromStatus",
                  ARRAY(SELECT f.field::text FROM card_field_changes f
                         WHERE f.change_id = ch.id) AS fields,
                  ARRAY(SELECT a.role::text FROM card_assignment_changes a
                         WHERE a.change_id = ch.id) AS roles
             FROM card_changes ch
            WHERE ch.card_id = ${cardId}::uuid
-             AND ch.resulting_card_version > ${expectedVersion}`;
+             AND ch.resulting_card_version > ${expectedVersion}
+           ORDER BY ch.sequence`;
   if (isStale(expectedVersion, currentVersion, later, writes)) {
     throw new ApiException('STALE_REFRESH');
   }
+  return later;
 }

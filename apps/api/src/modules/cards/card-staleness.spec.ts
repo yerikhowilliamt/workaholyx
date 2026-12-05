@@ -1,11 +1,19 @@
 // The write sets of System Design §4.8.2 and the stale rule of steps 2 and 3, without a database.
-import { COMMAND_WRITE_SETS, isStale, type LaterChange, writeSetOf } from './card-staleness';
+import type { CardStatus } from '@workaholyx/contracts';
+import {
+  COMMAND_WRITE_SETS,
+  isStale,
+  type LaterChange,
+  statusAtBase,
+  writeSetOf,
+} from './card-staleness';
 
-const change = (changeType: string, fields: string[] = [], roles: string[] = []): LaterChange => ({
-  changeType,
-  fields,
-  roles,
-});
+const change = (
+  changeType: string,
+  fields: string[] = [],
+  roles: string[] = [],
+  fromStatus: CardStatus | null = null,
+): LaterChange => ({ changeType, fromStatus, fields, roles });
 
 const EVERY = [
   'STATUS',
@@ -55,7 +63,7 @@ describe('writeSetOf: the elements a recorded change wrote', () => {
 });
 
 describe('COMMAND_WRITE_SETS', () => {
-  it('every transition writes the status; a submission and a completion also lock the metadata', () => {
+  it('every transition and a cancellation write the status; a submission and a completion also lock the metadata', () => {
     expect(COMMAND_WRITE_SETS).toEqual({
       'card.start': ['STATUS'],
       'card.submit': ['STATUS', 'TITLE', 'DESCRIPTION', 'DUE_AT', 'PRIORITY'],
@@ -63,6 +71,7 @@ describe('COMMAND_WRITE_SETS', () => {
       'card.begin-review': ['STATUS'],
       'card.request-revision': ['STATUS'],
       'card.approve': ['STATUS'],
+      'card.cancel': ['STATUS'],
     });
   });
 });
@@ -97,5 +106,32 @@ describe('isStale (steps 2 and 3)', () => {
   it('a submission after a title edit overlaps; after an attachment it does not (System Design §4.8.2)', () => {
     expect(isStale(2, 3, [change('METADATA_EDITED', ['TITLE'])], submit)).toBe(true);
     expect(isStale(2, 3, [change('ATTACHMENT_ADDED')], submit)).toBe(false);
+  });
+});
+
+describe('statusAtBase: the status a stale command was based on', () => {
+  it('is the current status when no later change moved the card', () => {
+    expect(statusAtBase('IN_PROGRESS', [])).toBe('IN_PROGRESS');
+    expect(statusAtBase('IN_PROGRESS', [change('METADATA_EDITED', ['TITLE'])])).toBe('IN_PROGRESS');
+  });
+
+  it('is the status the first later move left, not a later one', () => {
+    const later = [
+      change('METADATA_EDITED', ['PRIORITY']),
+      change('SUBMITTED', [], [], 'IN_PROGRESS'),
+      change('REVIEW_STARTED', [], [], 'AWAITING_REVIEW'),
+    ];
+    expect(statusAtBase('IN_REVIEW', later)).toBe('IN_PROGRESS');
+  });
+});
+
+describe('an edit is stale on the fields it names only (System Design §4.8.2)', () => {
+  it('a title edit runs after a priority edit and refreshes after a title edit', () => {
+    expect(isStale(1, 2, [change('METADATA_EDITED', ['PRIORITY'])], ['TITLE'])).toBe(false);
+    expect(isStale(1, 2, [change('METADATA_EDITED', ['TITLE'])], ['TITLE'])).toBe(true);
+  });
+
+  it('a status change does not overlap an edit; the field lock decides it', () => {
+    expect(isStale(1, 2, [change('SUBMITTED', [], [], 'IN_PROGRESS')], ['TITLE'])).toBe(false);
   });
 });

@@ -56,17 +56,23 @@ export async function recordCreatedChange(
   return changeId;
 }
 
-/** A workflow transition (FR-16): its statuses and the text it requires, if any. */
+/** A workflow transition (FR-16) or a cancellation (FR-32): its statuses and its text, if any. */
 export interface TransitionChange {
   readonly cardId: string;
   readonly actorUserId: string;
   readonly changeType:
-    'STARTED' | 'SUBMITTED' | 'COMPLETED' | 'REVIEW_STARTED' | 'REVISION_REQUESTED' | 'APPROVED';
+    | 'STARTED'
+    | 'SUBMITTED'
+    | 'COMPLETED'
+    | 'REVIEW_STARTED'
+    | 'REVISION_REQUESTED'
+    | 'APPROVED'
+    | 'CANCELLED';
   readonly fromStatus: CardStatus;
   readonly toStatus: CardStatus;
   /** Required by SUBMITTED and COMPLETED (FR-18), else null. */
   readonly workSummary: string | null;
-  /** Required by REVISION_REQUESTED (FR-19), else null. */
+  /** Required by REVISION_REQUESTED (FR-19) and CANCELLED (FR-32), else null. */
   readonly reason: string | null;
   /**
    * The version the command was based on (ERD §2.3): its `expectedVersion`, which is behind the
@@ -100,6 +106,55 @@ export async function recordTransitionChange(
            ${change.workSummary}, ${change.reason}, ${change.baseVersion},
            ${change.resultingVersion}, ${change.at}, ${change.at}, 'OPEN', ${change.at}
       FROM card_changes WHERE card_id = ${change.cardId}::uuid`;
+  await enqueueAnchorJob(tx, changeId, change.cardId);
+  return changeId;
+}
+
+/** One changed field of a metadata edit, as typed JSON scalars (ERD §2.3); null for none. */
+export interface FieldValue {
+  readonly field: 'TITLE' | 'DESCRIPTION' | 'DUE_AT' | 'PRIORITY';
+  readonly before: string | null;
+  readonly after: string | null;
+}
+
+/** A metadata edit (FR-15): the fields it changed, with their values before and after. */
+export interface MetadataChange {
+  readonly cardId: string;
+  readonly actorUserId: string;
+  readonly fields: readonly FieldValue[];
+  /** The command's `expectedVersion` (ERD §2.3). */
+  readonly baseVersion: number;
+  /** The card's current version plus one. */
+  readonly resultingVersion: number;
+  /** The write time, read after the last lock; replaced by the anchor. */
+  readonly at: Prisma.Sql;
+}
+
+/**
+ * Records a METADATA_EDITED change as the card's next change, with one field row per changed
+ * field (FR-15: previous values are preserved), and enqueues its anchor job. The caller holds the
+ * card row FOR UPDATE. Returns the change ID.
+ */
+export async function recordMetadataChange(
+  tx: Prisma.TransactionClient,
+  change: MetadataChange,
+): Promise<string> {
+  const changeId = uuidv7();
+  await tx.$executeRaw`
+    INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id,
+                              base_card_version, resulting_card_version, persisted_at,
+                              dispute_closes_at, finality, created_at)
+    SELECT ${changeId}::uuid, ${change.cardId}::uuid, MAX(sequence) + 1, 'METADATA_EDITED',
+           ${change.actorUserId}::uuid, ${change.baseVersion}, ${change.resultingVersion},
+           ${change.at}, ${change.at}, 'OPEN', ${change.at}
+      FROM card_changes WHERE card_id = ${change.cardId}::uuid`;
+  // A JSON null becomes SQL NULL here: a cleared or an absent value is stored as no value.
+  await tx.$executeRaw`
+    INSERT INTO card_field_changes (change_id, field, before_value, after_value, created_at)
+    SELECT ${changeId}::uuid, f.field::card_field, to_jsonb(f.before), to_jsonb(f.after),
+           ${change.at}
+      FROM jsonb_to_recordset(${JSON.stringify(change.fields)}::jsonb)
+           AS f (field text, before text, after text)`;
   await enqueueAnchorJob(tx, changeId, change.cardId);
   return changeId;
 }

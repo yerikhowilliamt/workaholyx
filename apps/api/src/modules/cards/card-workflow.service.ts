@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import type {
   AssignmentRole,
+  CardCancelRequest,
   CardCommandResult,
   CardStatus,
   CardTransitionRequest,
@@ -8,20 +9,30 @@ import type {
 import { AppConfig } from '../../common/config/config.module';
 import { ApiException } from '../../common/http/exception.filter';
 import { executeOnce, type Intent, payloadHash } from '../operations/receipts';
-import { clockAfterLocks, requireWorkspaceMember } from '../organizations/access';
+import type { Prisma } from '../../generated/prisma/client';
+import {
+  clockAfterLocks,
+  requireWorkspaceMember,
+  requireWorkspaceOwner,
+  type WorkspaceRef,
+} from '../organizations/access';
 import { anchorChanges, recordTransitionChange, type TransitionChange } from './card-changes';
 import { CardCommandsService, refusalOf } from './card-commands.service';
 import { closeGap, endOfColumn } from './card-placement';
-import { findCardScope, lockCard, requireAssigned } from './card-policy';
+import { findCardScope, type LockedCard, lockCard, requireAssigned } from './card-policy';
 import { COMMAND_WRITE_SETS, refuseStale } from './card-staleness';
 
 // The workflow transitions of FR-16 (System Design §5.1), in the command order of
 // card-commands.service.ts. Inside the receipt the checks run as step 1 then steps 2 and 3 of
 // System Design §4.8.2: step 1, judged on the current state, is the actor's assignment, the
 // workspace, the board and the review policy; then the stale rule; then whether the step applies
-// to the card's status. Not checked yet: the hold of an invalid assignment (FR-20).
+// to the card's status. Cancellation (FR-32) follows the same order with the owner's authority.
+// Not checked yet: the hold of an invalid assignment (FR-20).
 
-export type TransitionCommand = keyof typeof COMMAND_WRITE_SETS;
+export type TransitionCommand = Exclude<keyof typeof COMMAND_WRITE_SETS, 'card.cancel'>;
+
+/** The statuses a Workspace Owner may cancel from (FR-32: an unfinished card). */
+const UNFINISHED: readonly CardStatus[] = ['TO_DO', 'IN_PROGRESS', 'AWAITING_REVIEW', 'IN_REVIEW'];
 
 interface Transition {
   /** The assignment whose holder takes the step (FR-16, FR-17). */
@@ -107,6 +118,64 @@ export class CardWorkflowService {
     input: TransitionInput,
   ): Promise<CardCommandResult> {
     const step = TRANSITIONS[command];
+    return this.move(command, userId, cardId, input, step, async (tx, workspace, card) => {
+      await requireAssigned(tx, workspace.id, card, step.role, userId);
+      if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
+      if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
+      if (step.reviewRequired !== 'either' && step.reviewRequired !== card.reviewRequired) {
+        throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');
+      }
+      await refuseStale(
+        tx,
+        cardId,
+        card.version,
+        input.expectedVersion,
+        COMMAND_WRITE_SETS[command],
+      );
+      if (card.status !== step.from) throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');
+    });
+  }
+
+  /**
+   * Cancels an unfinished card for any effective Workspace Owner, assigned or not (FR-32), under
+   * the locks of a transition. Applied: the card goes to the end of the Cancelled column with the
+   * reason in its CANCELLED change, which becomes the card's outcome; the revision indicator is
+   * cleared; `version` and `boardRevision` advance. The dispute window of the cancellation is the
+   * change's own.
+   */
+  cancel(userId: string, cardId: string, input: CardCancelRequest): Promise<CardCommandResult> {
+    const step = { changeType: 'CANCELLED', to: 'CANCELLED' } as const;
+    return this.move('card.cancel', userId, cardId, input, step, async (tx, workspace, card) => {
+      await requireWorkspaceOwner(tx, workspace, userId);
+      if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
+      if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
+      await refuseStale(
+        tx,
+        cardId,
+        card.version,
+        input.expectedVersion,
+        COMMAND_WRITE_SETS['card.cancel'],
+      );
+      if (!UNFINISHED.includes(card.status)) throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');
+    });
+  }
+
+  /**
+   * The shared run of a status change: the command order of card-commands.service.ts with
+   * `checks` inside the receipt, then the move from the card's current status to `step.to`.
+   */
+  private move(
+    command: TransitionCommand | 'card.cancel',
+    userId: string,
+    cardId: string,
+    input: TransitionInput,
+    step: { readonly changeType: TransitionChange['changeType']; readonly to: CardStatus },
+    checks: (
+      tx: Prisma.TransactionClient,
+      workspace: WorkspaceRef,
+      card: LockedCard,
+    ) => Promise<void>,
+  ): Promise<CardCommandResult> {
     const intent: Intent = {
       operationId: input.operationId,
       actorUserId: userId,
@@ -125,22 +194,7 @@ export class CardWorkflowService {
 
       const changeIds: string[] = [];
       const outcome = await executeOnce(tx, intent, async () => {
-        const refusal = await refusalOf(async () => {
-          await requireAssigned(tx, scope.workspace.id, card, step.role, userId);
-          if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
-          if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
-          if (step.reviewRequired !== 'either' && step.reviewRequired !== card.reviewRequired) {
-            throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');
-          }
-          await refuseStale(
-            tx,
-            cardId,
-            card.version,
-            input.expectedVersion,
-            COMMAND_WRITE_SETS[command],
-          );
-          if (card.status !== step.from) throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');
-        });
+        const refusal = await refusalOf(() => checks(tx, scope.workspace, card));
         if (refusal !== null) return refusal;
 
         const at = await clockAfterLocks(tx);
@@ -149,7 +203,7 @@ export class CardWorkflowService {
           cardId,
           actorUserId: userId,
           changeType: step.changeType,
-          fromStatus: step.from,
+          fromStatus: card.status,
           toStatus: step.to,
           workSummary: input.workSummary ?? null,
           reason: input.reason ?? null,
@@ -159,6 +213,7 @@ export class CardWorkflowService {
         });
         changeIds.push(changeId);
         const done = step.to === 'DONE';
+        const outcomeSet = done || step.to === 'CANCELLED';
         // The completion time is provisional until the anchor: a DONE card must hold one.
         await tx.$executeRaw`
           UPDATE cards
@@ -168,11 +223,11 @@ export class CardWorkflowService {
                  revision_requested = ${step.changeType === 'REVISION_REQUESTED'},
                  effective_completed_at = CASE WHEN ${done} THEN ${at}
                                                ELSE effective_completed_at END,
-                 outcome_change_id = CASE WHEN ${done} THEN ${changeId}::uuid
+                 outcome_change_id = CASE WHEN ${outcomeSet} THEN ${changeId}::uuid
                                           ELSE outcome_change_id END,
                  updated_at = ${at}
            WHERE id = ${cardId}::uuid`;
-        await closeGap(tx, scope.boardId, step.from, card.columnPosition);
+        await closeGap(tx, scope.boardId, card.status, card.columnPosition);
         await tx.$executeRaw`
           UPDATE boards SET board_revision = board_revision + 1 WHERE id = ${scope.boardId}::uuid`;
         return { status: 'APPLIED', resultRef: { cardId, version } };
