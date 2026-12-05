@@ -21,6 +21,7 @@ import { waitUntilBlocked } from '../support/barrier';
 import { CARD_PATHS, type PathLock } from '../support/card-paths';
 import { insertBoard, insertWorkspaceMembership } from '../support/fixtures';
 import {
+  account,
   api,
   as,
   expectError,
@@ -1481,7 +1482,7 @@ describe('the operation ID and the route', () => {
     );
   });
 
-  it('answers an invalid body with 400, an unknown card with 404, no session with 401, and stores nothing', async () => {
+  it('answers an invalid body with 400, an unknown card with 404, no session with 401, an unverified account with 403, and stores nothing', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     const bad = { ...replaceBody(0, 'ASSIGNEE', s.owner.userId), role: 'OWNER' };
@@ -1493,9 +1494,40 @@ describe('the operation ID and the route', () => {
       'UNAUTHENTICATED',
       401,
     );
+    const unverified = await account();
+    expectError(await replace(unverified.token, cardId, body), 'EMAIL_NOT_VERIFIED', 403);
     expect(await receiptOf(body.operationId)).toBeUndefined();
     expect(await receiptOf(bad.operationId)).toBeUndefined();
   });
+
+  // D8: a duplicate meets the current read rule before the stored outcome, so a caller who lost
+  // access never gets it back, a stored refusal included.
+  it.each([
+    ['deactivated', 'FORBIDDEN', 403],
+    ['ended', 'NOT_FOUND', 404],
+  ] as const)(
+    'answers a duplicate from an owner whose episode is %s with %s, not the stored outcome',
+    async (state, code, status) => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      const other = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace owner');
+      const body = replaceBody(0, 'ASSIGNEE', other.userId);
+      expectError(await replace(other.token, cardId, body), 'REPLACEMENT_NOT_ALLOWED', 409);
+      const receipt = await receiptOf(body.operationId);
+      const after = await stateOf(s, cardId);
+      await fixtureClient().query(
+        state === 'deactivated'
+          ? `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+              WHERE id = $1`
+          : `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'REMOVED',
+                    ended_at = now() WHERE id = $1`,
+        [other.workspaceEpisodeId],
+      );
+      expectError(await replace(other.token, cardId, body), code, status);
+      expect(await receiptOf(body.operationId)).toEqual(receipt);
+      expect(await stateOf(s, cardId)).toEqual(after);
+    },
+  );
 
   it('follows its row of the path table', async () => {
     const s = await setup();

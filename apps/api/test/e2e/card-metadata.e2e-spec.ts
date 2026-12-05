@@ -17,6 +17,7 @@ import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { CARD_PATHS, type PathLock } from '../support/card-paths';
 import { insertBoard } from '../support/fixtures';
 import {
+  account,
   api,
   as,
   expectError,
@@ -557,6 +558,24 @@ describe('an edit based on an older version (System Design §4.8.2)', () => {
     expect(await stateOf(s, cardId)).toEqual(before);
   });
 
+  // The submission's change writes the status only, so once a revision request unlocks the fields
+  // the later edit overlaps nothing it writes: it applies, based on its own version (plan D3).
+  it('an edit based before a submission applies after the card came back for revision', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await walk(s, cardId, ['start', 'submit', 'begin-review', 'request-revision']);
+    expect(await cardRow(cardId)).toMatchObject({ status: 'IN_PROGRESS', version: 4 });
+    const body = editBody(1, { title: 'From before the submission' });
+    expect(expectResult(await edit(s.owner.token, cardId, body))).toEqual({ cardId, version: 5 });
+    expect((await changesOf(cardId)).at(-1)).toMatchObject({
+      type: 'METADATA_EDITED',
+      base: 1,
+      result: 5,
+    });
+    expect(await cardRow(cardId)).toMatchObject({ title: 'From before the submission' });
+    expect(await receiptOf(body.operationId)).toMatchObject({ status: 'APPLIED' });
+  });
+
   it('an edit based before a start applies: the fields stay editable in progress', async () => {
     const s = await setup();
     const cardId = await newCard(s);
@@ -737,6 +756,35 @@ describe('the board, the workspace, the operation ID and the route', () => {
     });
   });
 
+  // D8: a duplicate meets the current read rule before the stored outcome, so a caller who lost
+  // access never gets it back.
+  it.each([
+    ['deactivated', 'FORBIDDEN', 403],
+    ['ended', 'NOT_FOUND', 404],
+  ] as const)(
+    'answers a duplicate from an owner whose episode is %s with %s, not the stored outcome',
+    async (state, code, status) => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      const other = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace owner');
+      const body = editBody(0, { title: 'Sent once' });
+      expectResult(await edit(other.token, cardId, body));
+      const receipt = await receiptOf(body.operationId);
+      const after = await stateOf(s, cardId);
+      await fixtureClient().query(
+        state === 'deactivated'
+          ? `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+              WHERE id = $1`
+          : `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'REMOVED',
+                    ended_at = now() WHERE id = $1`,
+        [other.workspaceEpisodeId],
+      );
+      expectError(await edit(other.token, cardId, body), code, status);
+      expect(await receiptOf(body.operationId)).toEqual(receipt);
+      expect(await stateOf(s, cardId)).toEqual(after);
+    },
+  );
+
   it('answers a duplicate with the stored outcome and records nothing more', async () => {
     const s = await setup();
     const cardId = await newCard(s);
@@ -752,12 +800,14 @@ describe('the board, the workspace, the operation ID and the route', () => {
     );
   });
 
-  it('answers an unknown card with 404, no session with 401, and stores nothing', async () => {
+  it('answers an unknown card with 404, no session with 401, an unverified account with 403, and stores nothing', async () => {
     const s = await setup();
     const body = editBody(0, { title: 'Nobody' });
     expectError(await edit(s.owner.token, uuidv7(), body), 'NOT_FOUND', 404);
     const cardId = await newCard(s);
     expectError(await api().patch(`/cards/${cardId}`).send(body), 'UNAUTHENTICATED', 401);
+    const unverified = await account();
+    expectError(await edit(unverified.token, cardId, body), 'EMAIL_NOT_VERIFIED', 403);
     expect(await receiptOf(body.operationId)).toBeUndefined();
   });
 

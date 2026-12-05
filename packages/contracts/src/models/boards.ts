@@ -47,8 +47,10 @@ export const cardPersonSchema = z.strictObject({ id: z.uuid(), name: z.string().
 export type CardPerson = z.output<typeof cardPersonSchema>;
 
 /**
- * A card of the board summary: stored card columns only. `createdAt` is when the card's CREATED
- * change was persisted, the creation time the personal sort uses (System Design §6.2).
+ * A card of the board summary: stored card columns, plus `heldRoles`, which is derived from the
+ * memberships when the summary is read, so a change to it does not move `boardRevision`.
+ * `createdAt` is when the card's CREATED change was persisted, the creation time the personal sort
+ * uses (System Design §6.2).
  */
 export const boardCardSchema = z.strictObject({
   id: z.uuid(),

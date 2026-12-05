@@ -14,6 +14,7 @@ import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { CARD_PATHS, type PathLock } from '../support/card-paths';
 import { insertBoard } from '../support/fixtures';
 import {
+  account,
   api,
   as,
   expectError,
@@ -508,12 +509,14 @@ describe('the operation ID and the route', () => {
     );
   });
 
-  it('answers an unknown card with 404, no session with 401, and stores nothing', async () => {
+  it('answers an unknown card with 404, no session with 401, an unverified account with 403, and stores nothing', async () => {
     const s = await setup();
     const body = cancelBody(0);
     expectError(await cancel(s.owner.token, uuidv7(), body), 'NOT_FOUND', 404);
     const cardId = await newCard(s);
     expectError(await api().post(`/cards/${cardId}/cancel`).send(body), 'UNAUTHENTICATED', 401);
+    const unverified = await account();
+    expectError(await cancel(unverified.token, cardId, body), 'EMAIL_NOT_VERIFIED', 403);
     expect(await receiptOf(body.operationId)).toBeUndefined();
   });
 

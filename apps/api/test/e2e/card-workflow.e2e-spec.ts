@@ -992,6 +992,23 @@ describe('the route', () => {
     expect(await receiptOf(body.operationId)).toBeUndefined();
   });
 
+  it.each(COMMANDS)(
+    '%s answers 401 without a session and 403 EMAIL_NOT_VERIFIED for an unverified account',
+    async (command) => {
+      const s = await setup(command !== 'card.complete');
+      const cardId = await newCard(s);
+      const body = bodyFor(command, 0);
+      expectError(
+        await api().post(`/cards/${cardId}/${ROUTE[command]}`).send(body),
+        'UNAUTHENTICATED',
+        401,
+      );
+      const unverified = await account();
+      expectError(await send(unverified.token, cardId, command, body), 'EMAIL_NOT_VERIFIED', 403);
+      expect(await receiptOf(body.operationId)).toBeUndefined();
+    },
+  );
+
   it('answers a malformed body and a malformed card ID with their field paths', async () => {
     const s = await setup();
     const cardId = await newCard(s);
