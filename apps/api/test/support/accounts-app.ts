@@ -234,6 +234,9 @@ export function useTransactionHooks(hooks: TransactionHooks): void {
   restoreHooks = setTransactionHooks(hooks);
 }
 
+/** The running application's rate limiter, so a test can fill a limit without sending requests. */
+export const rateLimiter = (): RateLimiter => app.get(RateLimiter);
+
 export function api(): ReturnType<typeof request> {
   const { port } = app.getHttpServer().address() as AddressInfo;
   return request(`http://${PEER}:${String(port)}`);

@@ -47,6 +47,7 @@ import {
   useTransactionHooks,
   WARN,
   WORKSPACE_ACTOR_STATES,
+  type WorkspaceActor,
   type WorkspaceActorState,
   workspaceActorIn,
   workspaceIn,
@@ -129,8 +130,53 @@ interface CardSetup {
   assigneeUserId?: string;
 }
 
-/** A fixture card of the board; priority and due time set with an UPDATE (fixtures stay as they are). */
+const creators = new Map<string, WorkspaceActor>();
+
+/**
+ * A To Do card created through `POST /boards/:boardId/cards` by a Workspace Owner of the board's
+ * workspace, an eligible reviewer who is assignee and, where review is required, reviewer.
+ */
+async function createdCardIn(boardId: string, setup: CardSetup): Promise<string> {
+  const [scope] = await testDb().prisma.$queryRaw<
+    { workspaceId: string; organizationId: string; reviewRequired: boolean }[]
+  >`
+    SELECT w.id AS "workspaceId", w.organization_id AS "organizationId",
+           w.review_required AS "reviewRequired"
+      FROM boards b JOIN workspaces w ON w.id = b.workspace_id WHERE b.id = ${boardId}::uuid`;
+  if (scope === undefined) throw new Error('The board has no workspace.');
+  let creator = creators.get(scope.workspaceId);
+  if (creator === undefined) {
+    creator = await workspaceActorIn(scope.workspaceId, scope.organizationId, 'workspace owner');
+    await fixtureClient().query(
+      'UPDATE workspace_memberships SET reviewer_eligible = true WHERE id = $1',
+      [creator.workspaceEpisodeId],
+    );
+    creators.set(scope.workspaceId, creator);
+  }
+  const response = await as(creator.token)
+    .post(`/boards/${boardId}/cards`)
+    .send({
+      operationId: uuidv7(),
+      title: recordSecret(`Card ${uuidv7()}`),
+      assigneeUserId: creator.userId,
+      reviewerUserId: scope.reviewRequired ? creator.userId : undefined,
+      priority: setup.priority,
+      dueAt: setup.dueAt ?? undefined,
+    });
+  expect(response.status).toBe(200);
+  return (response.body as { data: { cardId: string } }).data.cardId;
+}
+
+/**
+ * A card of the board: a plain To Do card through the command; a card in another status, at a
+ * chosen position or with chosen users as a fixture, since no command reaches those yet.
+ * Priority and due time of a fixture are set with an UPDATE (fixtures stay as they are).
+ */
 async function cardIn(boardId: string, setup: CardSetup = {}): Promise<string> {
+  const { status, columnPosition, assigneeUserId, reviewerUserId } = setup;
+  if ([status, columnPosition, assigneeUserId, reviewerUserId].every((v) => v === undefined)) {
+    return createdCardIn(boardId, setup);
+  }
   const { cardId } = await insertCard(fixtureClient(), {
     boardId,
     title: recordSecret(`Card ${uuidv7()}`),
@@ -393,6 +439,8 @@ describe('GET /boards/:boardId', () => {
         createdAt: '2026-01-02T03:04:05.678Z',
         assignee: { id: assignee.userId, name: names[0] },
         reviewer: { id: reviewer.userId, name: names[1] },
+        // Neither user is a member of the workspace (FR-20).
+        heldRoles: ['ASSIGNEE', 'REVIEWER'],
       },
     ]);
     expect(summary.columns[0]?.cards).toEqual([
@@ -406,6 +454,48 @@ describe('GET /boards/:boardId', () => {
         reviewer: null,
       }),
     ]);
+  });
+
+  // The fixed query count with many cards is proven by board-summary.int-spec.ts.
+  it('derives heldRoles of every card from the memberships (FR-20, Q-05)', async () => {
+    const { organizationId, workspaceId, owner } = await ownedWorkspace();
+    const boardId = await boardIn(workspaceId, owner.userId);
+    const member = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
+    await fixtureClient().query(
+      'UPDATE workspace_memberships SET reviewer_eligible = true WHERE id = $1',
+      [member.workspaceEpisodeId],
+    );
+    const gone = await account();
+    const valid = await cardIn(boardId, {
+      status: 'IN_PROGRESS',
+      columnPosition: 0,
+      assigneeUserId: member.userId,
+      reviewerUserId: owner.userId,
+    });
+    await fixtureClient().query(
+      'UPDATE workspace_memberships SET reviewer_eligible = true WHERE id = $1',
+      [owner.workspaceEpisodeId],
+    );
+    for (let position = 1; position <= 40; position += 1) {
+      await cardIn(boardId, {
+        status: 'IN_PROGRESS',
+        columnPosition: position,
+        assigneeUserId: position % 2 === 0 ? gone.userId : member.userId,
+        reviewerUserId: position % 3 === 0 ? gone.userId : owner.userId,
+      });
+    }
+    const summary = expectSummary(await read(owner.token, boardId));
+    const cards = summary.columns.find((column) => column.status === 'IN_PROGRESS')?.cards ?? [];
+    expect(cards).toHaveLength(41);
+    expect(cards[0]).toMatchObject({ id: valid, heldRoles: [] });
+    for (const [position, card] of cards.entries()) {
+      if (position === 0) continue;
+      const held = [
+        ...(position % 2 === 0 ? ['ASSIGNEE'] : []),
+        ...(position % 3 === 0 ? ['REVIEWER'] : []),
+      ];
+      expect(card.heldRoles).toEqual(held);
+    }
   });
 
   it('shows a label change in the next summary', async () => {
@@ -452,6 +542,20 @@ describe('GET /boards/:boardId', () => {
       '2026-12-31T23:30:00.000Z',
       null,
     ]);
+  });
+
+  it('answers a created card with its creation time: the anchored time of its CREATED change', async () => {
+    const { workspaceId, owner } = await ownedWorkspace();
+    const boardId = await boardIn(workspaceId, owner.userId);
+    const cardId = await cardIn(boardId);
+    const [created] = await testDb().prisma.$queryRaw<{ at: Date; later: boolean }[]>`
+      SELECT ch.persisted_at AS at, ch.persisted_at > c.created_at AS later
+        FROM card_changes ch JOIN cards c ON c.id = ch.card_id
+       WHERE ch.card_id = ${cardId}::uuid AND ch.change_type = 'CREATED'`;
+    // The anchor is sampled after the card row is written, so the two times differ.
+    expect(created?.later).toBe(true);
+    const [card] = expectSummary(await read(owner.token, boardId)).columns[0]?.cards ?? [];
+    expect(card).toMatchObject({ id: cardId, createdAt: created?.at.toISOString() });
   });
 
   it('answers an archived board with its status', async () => {
@@ -579,7 +683,6 @@ describe('PUT /boards/:boardId/preference', () => {
   it('keeps the shared order: positions and revision unchanged, the summary in shared order (V-12, AC-34)', async () => {
     const { workspaceId, owner } = await ownedWorkspace();
     const boardId = await boardIn(workspaceId, owner.userId);
-    await fixtureClient().query('UPDATE boards SET board_revision = 4 WHERE id = $1', [boardId]);
     // The personal order is the reverse of the shared one.
     const shared = [
       await cardIn(boardId, { priority: 'LOW' }),
@@ -587,6 +690,8 @@ describe('PUT /boards/:boardId/preference', () => {
       await cardIn(boardId, { priority: 'NORMAL', dueAt: '2026-12-24T00:00:00.000Z' }),
       await cardIn(boardId, { priority: 'HIGH' }),
     ];
+    // Set after the cards, whose creation advanced it.
+    await fixtureClient().query('UPDATE boards SET board_revision = 4 WHERE id = $1', [boardId]);
     const cards = async () =>
       testDb().prisma.$queryRaw<unknown[]>`
         SELECT to_jsonb(c) AS row FROM cards c WHERE c.board_id = ${boardId}::uuid ORDER BY c.id`;

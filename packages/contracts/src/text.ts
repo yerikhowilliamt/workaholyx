@@ -35,9 +35,25 @@ export function codePointLength(text: string): number {
   return Array.from(text).length;
 }
 
+// What `String.prototype.trim` strips (Unicode White_Space without U+0085, and U+FEFF) plus
+// U+0085 (NEXT LINE), which it leaves; without it a text of NEL only would count as nonblank
+// (FR-18).
+const isEdgeWhitespace = (char: string): boolean => char === '\u0085' || char.trim() === '';
+
+// A scan from both ends, linear in the length: a regex such as /[\s]+$/ backtracks over every
+// inner run of whitespace and takes quadratic time on a public request body.
+function trimEdges(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && isEdgeWhitespace(text.charAt(start))) start += 1;
+  while (end > start && isEdgeWhitespace(text.charAt(end - 1))) end -= 1;
+  return text.slice(start, end);
+}
+
 /**
- * A string trimmed of leading and trailing whitespace (`String.prototype.trim`) whose trimmed
- * length is at most `maxCodePoints` Unicode code points. The output is the trimmed text.
+ * A string trimmed of leading and trailing whitespace (`String.prototype.trim`, and U+0085)
+ * whose trimmed length is at most `maxCodePoints` Unicode code points. The output is the trimmed
+ * text.
  * Blank text passes; a field that must be nonblank adds `.min(1)`, which then also checks
  * the trimmed text. A longer text fails with a `too_big` issue, as `z.string().max()` does.
  * Text that contains U+0000 fails with a `custom` issue: PostgreSQL `text` cannot store it.
@@ -48,7 +64,7 @@ export function limitedText(maxCodePoints: number) {
   }
   return z
     .string()
-    .trim()
+    .overwrite(trimEdges)
     .superRefine((text, ctx) => {
       if (text.includes('\u0000')) {
         ctx.addIssue({ code: 'custom', message: 'Text must not contain a null character' });

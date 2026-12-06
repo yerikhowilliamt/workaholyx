@@ -53,6 +53,23 @@ export function createJsonLogger(
  */
 export class StartupError extends Error {}
 
+/**
+ * An operational event from code that has no injected logger, sent through Nest's Logger:
+ *
+ *   new Logger('Transaction').error(new LogEvent('transaction.deadlock', { label }, 'Deadlock'));
+ *
+ * ApiLogger writes it as its own event with its fields, in the API and in the worker alike, where
+ * an error string would become a redacted `nest.error` line. Fields hold fixed codes, labels the
+ * code chose and counts, never a request value or an error's text.
+ */
+export class LogEvent {
+  constructor(
+    readonly event: string,
+    readonly fields: Readonly<Record<string, string | number>>,
+    readonly message: string,
+  ) {}
+}
+
 /** Fixed classifications only; an Error's mutable name/message is not trusted. */
 export function exceptionDetails(exception: unknown): Record<string, unknown> {
   const type =
@@ -83,7 +100,8 @@ const frameworkContexts = new Set([
 /**
  * Nest adapter and injectable API logger. Application messages/events must be fixed
  * operational text. Error strings and optional trace arguments are never copied, except the
- * message of a StartupError (event `startup.failed`, field `problem`).
+ * message of a StartupError (event `startup.failed`, field `problem`) and the fields of a
+ * LogEvent.
  * Use write() for structured diagnostics, rather than interpolating an exception.
  */
 export class ApiLogger implements LoggerService {
@@ -140,6 +158,8 @@ export class ApiLogger implements LoggerService {
     if (message instanceof StartupError) {
       // Under a field name the redaction list does not hold; never the stack or the cause.
       this.write(level, { context, problem: message.message }, 'startup.failed');
+    } else if (message instanceof LogEvent) {
+      this.write(level, { context, event: message.event, ...message.fields }, message.message);
     } else if (isError) {
       this.write(level, { context, error: exceptionDetails(message) }, 'nest.error');
     } else if (typeof message === 'string') {

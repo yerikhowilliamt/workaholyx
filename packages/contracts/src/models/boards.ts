@@ -38,13 +38,19 @@ export type CardPriority = z.output<typeof cardPrioritySchema>;
 export const boardSortModeSchema = z.enum(['MANUAL', 'AUTOMATIC']);
 export type BoardSortMode = z.output<typeof boardSortModeSchema>;
 
+/** ERD AssignmentRole: the role of an assignment, as a card's `heldRoles` names it. */
+export const assignmentRoleSchema = z.enum(['ASSIGNEE', 'REVIEWER']);
+export type AssignmentRole = z.output<typeof assignmentRoleSchema>;
+
 /** A user a card names: the assignee or the reviewer. */
 export const cardPersonSchema = z.strictObject({ id: z.uuid(), name: z.string().min(1) });
 export type CardPerson = z.output<typeof cardPersonSchema>;
 
 /**
- * A card of the board summary: stored card columns only. `createdAt` is when the card's CREATED
- * change was persisted, the creation time the personal sort uses (System Design §6.2).
+ * A card of the board summary: stored card columns, plus `heldRoles`, which is derived from the
+ * memberships when the summary is read, so a change to it does not move `boardRevision`.
+ * `createdAt` is when the card's CREATED change was persisted, the creation time the personal sort
+ * uses (System Design §6.2).
  */
 export const boardCardSchema = z.strictObject({
   id: z.uuid(),
@@ -58,6 +64,8 @@ export const boardCardSchema = z.strictObject({
   createdAt: timestampSchema,
   assignee: cardPersonSchema,
   reviewer: cardPersonSchema.nullable(),
+  /** The assignments on hold (FR-20), derived from the memberships when the summary is read. */
+  heldRoles: z.array(assignmentRoleSchema),
 });
 export type BoardCard = z.output<typeof boardCardSchema>;
 

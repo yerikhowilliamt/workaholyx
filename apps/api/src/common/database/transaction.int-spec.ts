@@ -12,6 +12,7 @@ import {
 } from '../../../test/integration/database';
 import { quoteName } from '../../../test/integration/global-setup';
 import { uuidv7 } from '../ids/uuidv7';
+import { API_SERVICE, ApiLogger, createJsonLogger, WORKER_SERVICE } from '../logging/logger.module';
 import { LockOrderError } from './lock-order';
 import {
   MAX_TRANSACTION_ATTEMPTS,
@@ -24,11 +25,19 @@ jest.setTimeout(30_000);
 
 let db: TestDatabase;
 let prisma: PrismaClient;
-let errorLog: jest.SpiedFunction<Logger['error']>;
+let lines: string[] = [];
+
+/** Gives Nest the logger the API or the worker uses, so a test reads the line it would write. */
+function captureLogs(service: string): void {
+  Logger.overrideLogger(
+    new ApiLogger(createJsonLogger({ write: (line: string) => lines.push(line) }, service)),
+  );
+}
 
 beforeAll(async () => {
   db = await connectTestDatabase();
   prisma = db.prisma;
+  captureLogs(API_SERVICE);
 });
 
 afterAll(async () => {
@@ -37,11 +46,31 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await db.reset();
-  errorLog = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+  lines = [];
 });
 
-afterEach(() => {
-  errorLog.mockRestore();
+/** Every log line written in this test, parsed, without the fields that change per run. */
+function logged(): Record<string, unknown>[] {
+  return lines.map((line) => {
+    const { time, pid, ...fields } = JSON.parse(line) as Record<string, unknown>;
+    expect([typeof time, typeof pid]).toEqual(['string', 'number']);
+    return fields;
+  });
+}
+
+const ERROR_LEVEL = 50;
+
+/** The line of a deadlock: an error with its own event, label, SQLSTATE and attempt (ADR-0002). */
+const deadlockLine = (label: string, attempt: number, next: string) => ({
+  level: ERROR_LEVEL,
+  service: 'workaholyx-api',
+  event: 'transaction.deadlock',
+  msg: 'Deadlock in a transaction: a lock order bug',
+  label,
+  sqlstate: '40P01',
+  attempt,
+  maxAttempts: MAX_TRANSACTION_ATTEMPTS,
+  next,
 });
 
 function evidence(label: string, data: unknown): void {
@@ -345,8 +374,13 @@ describe('runInTransaction: deadlock retry', () => {
     );
     await Promise.all(peers);
 
-    const logged = errorLog.mock.calls.map((call) => String(call[0]));
-    evidence('K3 deadlock once', { waits, attempts, logged, ran, values: await values([a, b]) });
+    evidence('K3 deadlock once', {
+      waits,
+      attempts,
+      logged: logged(),
+      ran,
+      values: await values([a, b]),
+    });
     expect(result).toBe('done in attempt 2');
     expect(attempts).toBe(2);
     expect(waits).toHaveLength(1);
@@ -354,10 +388,7 @@ describe('runInTransaction: deadlock retry', () => {
     expect(waits.map((wait) => wait.peer.blockingPids)).toEqual(
       waits.map((wait) => [wait.victimPid]),
     );
-    expect(logged).toEqual([
-      'Deadlock (SQLSTATE 40P01) in transaction "test.deadlock-once", attempt 1 of 2; ' +
-        'a lock order bug; retrying.',
-    ]);
+    expect(logged()).toEqual([deadlockLine('test.deadlock-once', 1, 'retrying')]);
     // Only the committed attempt's callback ran.
     expect(ran).toEqual([2]);
     // Peer +10 on both; attempt 1's +100 on `a` was rolled back; attempt 2 added +1.
@@ -389,10 +420,9 @@ describe('runInTransaction: deadlock retry', () => {
     );
     await Promise.all(peers);
 
-    const logged = errorLog.mock.calls.map((call) => String(call[0]));
     evidence('K3 deadlock bound', {
       attempts,
-      logged,
+      logged: logged(),
       ran,
       error:
         failure instanceof Error
@@ -406,15 +436,48 @@ describe('runInTransaction: deadlock retry', () => {
     expect(waits.map((wait) => wait.peer.blockingPids)).toEqual(
       waits.map((wait) => [wait.victimPid]),
     );
-    expect(logged).toEqual([
-      'Deadlock (SQLSTATE 40P01) in transaction "test.deadlock-always", attempt 1 of 2; ' +
-        'a lock order bug; retrying.',
-      'Deadlock (SQLSTATE 40P01) in transaction "test.deadlock-always", attempt 2 of 2; ' +
-        'a lock order bug; giving up.',
+    expect(logged()).toEqual([
+      deadlockLine('test.deadlock-always', 1, 'retrying'),
+      deadlockLine('test.deadlock-always', 2, 'giving up'),
     ]);
     expect(ran).toEqual([]);
     // Both peers committed (+10 each); neither victim attempt did.
     expect(await values([a, b])).toEqual([20, 20]);
+  });
+
+  it('writes both events through the worker logger as well', async () => {
+    captureLogs(WORKER_SERVICE);
+    try {
+      const [a = '', b = ''] = await seed(2);
+      const peers: Promise<unknown>[] = [];
+      const waits: { victimPid: number; peer: LockWait }[] = [];
+      let attempts = 0;
+      await runInTransaction(
+        prisma,
+        async (context) => {
+          attempts += 1;
+          if (attempts === 1) await deadlockVictim(context, [a, b], peers, waits);
+          context.afterCommit(() => {
+            throw new TypeError('publish failed');
+          });
+        },
+        { label: 'test.worker-events' },
+      );
+      await Promise.all(peers);
+      expect(logged()).toEqual([
+        { ...deadlockLine('test.worker-events', 1, 'retrying'), service: WORKER_SERVICE },
+        {
+          level: ERROR_LEVEL,
+          service: WORKER_SERVICE,
+          event: 'transaction.after_commit_failed',
+          msg: 'After-commit callback failed',
+          label: 'test.worker-events',
+          errorType: 'TypeError',
+        },
+      ]);
+    } finally {
+      captureLogs(API_SERVICE);
+    }
   });
 });
 
@@ -514,9 +577,18 @@ describe('runInTransaction: post-commit callbacks', () => {
 
     expect(result).toBe('committed');
     expect(ran).toEqual(['second']);
-    expect(errorLog.mock.calls.map((call) => String(call[0]))).toEqual([
-      'After-commit callback of transaction "test.callback-failure" failed: TypeError',
+    // The class of the error, never its text.
+    expect(logged()).toEqual([
+      {
+        level: ERROR_LEVEL,
+        service: 'workaholyx-api',
+        event: 'transaction.after_commit_failed',
+        msg: 'After-commit callback failed',
+        label: 'test.callback-failure',
+        errorType: 'TypeError',
+      },
     ]);
+    expect(lines.join('\n')).not.toContain('publish failed');
   });
 
   it('rejects lockRows and afterCommit once the transaction has ended', async () => {

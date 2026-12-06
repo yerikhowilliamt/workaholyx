@@ -1,0 +1,340 @@
+// The per-path table (System Design §4.8.3): every command and job path that
+// has code, with its lock chain top down, whether it advances `boardRevision`, what it invalidates
+// for realtime clients, and the holds and admission checks it applies. `lock-paths.e2e-spec.ts`
+// runs every row's path with the lock events captured and compares them with the row; a path's
+// own spec may do the same:
+//
+//   const locks: PathLock[] = [];
+//   useTransactionHooks({
+//     beforeLock: ({ label, level, table, mode }) => {
+//       if (label === 'card.create') locks.push({ level, table, mode });
+//     },
+//   });
+//   ... run the path ...
+//   expect(locks).toEqual(PATHS['card.create'].locks);
+//
+// A path that is added or changed gets its row here, and its runner in lock-paths.e2e-spec.ts.
+import type { LockLevel, LockMode } from '../../src/common/database/lock-order';
+
+export interface PathLock {
+  readonly level: LockLevel;
+  readonly table: string;
+  readonly mode: LockMode;
+}
+
+export interface CardPath {
+  /**
+   * The transaction label, when it is not the row's key: one label can name several paths, such
+   * as a command at organization and at workspace scope, or a lock taken only in one case.
+   */
+  readonly label?: string;
+  /** The lock requests in order, as runInTransaction's beforeLock hook reports them. */
+  readonly locks: readonly PathLock[];
+  /** Whether an applied run advances the board's `boardRevision` by one. */
+  readonly advancesBoardRevision: boolean;
+  /**
+   * The scopes whose clients must refetch after COMMIT; `governance` is the revocation event a
+   * membership change publishes (System Design §4.8.3, "Realtime revocation").
+   */
+  readonly invalidates: readonly ('organization' | 'workspace' | 'board' | 'card' | 'governance')[];
+  /**
+   * The holds and admission checks, by the error code each one answers. A path outside the card
+   * module names only the state of the workspace or the board it is admitted in: holds, cases and
+   * deletion requests are card states.
+   */
+  readonly checks: readonly string[];
+}
+
+/** The lock chain of a card write (System Design §4.8.3 "Workflow, metadata, assignment, cancel"). */
+const CARD_WRITE_LOCKS = [
+  { level: 'organization', table: 'organizations', mode: 'SHARE' },
+  { level: 'workspace', table: 'workspaces', mode: 'SHARE' },
+  // FOR UPDATE: the positions of both columns and the revision.
+  { level: 'board', table: 'boards', mode: 'UPDATE' },
+  { level: 'card', table: 'cards', mode: 'UPDATE' },
+] as const satisfies readonly PathLock[];
+
+/** A workflow transition (FR-16), held while an assignment is invalid (FR-20). */
+const TRANSITION: CardPath = {
+  locks: CARD_WRITE_LOCKS,
+  advancesBoardRevision: true,
+  invalidates: ['board', 'card'],
+  checks: [
+    'FORBIDDEN',
+    'WORKSPACE_NOT_ACTIVE',
+    'BOARD_ARCHIVED',
+    'ASSIGNMENT_ON_HOLD',
+    'STALE_REFRESH',
+    'CARD_TRANSITION_NOT_ALLOWED',
+  ],
+};
+
+export const CARD_PATHS = {
+  'card.create': {
+    locks: [
+      { level: 'organization', table: 'organizations', mode: 'SHARE' },
+      // FOR UPDATE: the first-card marker, which a review policy change reads under this lock.
+      { level: 'workspace', table: 'workspaces', mode: 'UPDATE' },
+      // FOR UPDATE: the position at the end of the column and the revision.
+      { level: 'board', table: 'boards', mode: 'UPDATE' },
+    ],
+    advancesBoardRevision: true,
+    invalidates: ['board'],
+    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'ASSIGNMENT_INVALID'],
+  },
+  'card.start': TRANSITION,
+  'card.submit': TRANSITION,
+  'card.complete': TRANSITION,
+  'card.begin-review': TRANSITION,
+  'card.request-revision': TRANSITION,
+  'card.approve': TRANSITION,
+  // FR-32: any Workspace Owner; the hold of an invalid assignment does not stop it (cancellation
+  // of a held card is allowed).
+  'card.cancel': {
+    ...TRANSITION,
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_REFRESH',
+      'CARD_TRANSITION_NOT_ALLOWED',
+    ],
+  },
+  // FR-15. A description-only edit holds the board row FOR UPDATE too and does not advance the
+  // revision: the board summary does not show the description.
+  'card.edit-metadata': {
+    locks: CARD_WRITE_LOCKS,
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'ASSIGNMENT_ON_HOLD',
+      'STALE_REFRESH',
+      'CARD_FIELDS_LOCKED',
+      'CARD_UNCHANGED',
+    ],
+  },
+  // FR-20: an owner replaces an assignment on hold; replacement is how a hold ends, so the hold
+  // does not stop it.
+  'card.replace-assignment': {
+    locks: CARD_WRITE_LOCKS,
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_REFRESH',
+      'REPLACEMENT_NOT_ALLOWED',
+      'ASSIGNMENT_INVALID',
+    ],
+  },
+  // FR-39: an owner moves a card within its column. The card lock covers every card of that
+  // column, in ID order (System Design §4.8.3 "Reorder"). It writes no card change, but the
+  // details of the column's cards show their positions. A move changes no status, so the hold of
+  // an invalid assignment does not stop it.
+  'card.move': {
+    locks: CARD_WRITE_LOCKS,
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card'],
+    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'ORDER_STALE'],
+  },
+} as const satisfies Record<string, CardPath>;
+
+const ORGANIZATION_UPDATE = {
+  level: 'organization',
+  table: 'organizations',
+  mode: 'UPDATE',
+} as const satisfies PathLock;
+const ORGANIZATION_SHARE = { ...ORGANIZATION_UPDATE, mode: 'SHARE' } as const satisfies PathLock;
+const WORKSPACE_UPDATE = {
+  level: 'workspace',
+  table: 'workspaces',
+  mode: 'UPDATE',
+} as const satisfies PathLock;
+const WORKSPACE_SHARE = { ...WORKSPACE_UPDATE, mode: 'SHARE' } as const satisfies PathLock;
+const EPISODE_UPDATE = {
+  level: 'entity',
+  table: 'workspace_memberships',
+  mode: 'UPDATE',
+} as const satisfies PathLock;
+const INVITATION_UPDATE = {
+  level: 'entity',
+  table: 'invitations',
+  mode: 'UPDATE',
+} as const satisfies PathLock;
+const USER_UPDATE = { level: 'entity', table: 'users', mode: 'UPDATE' } as const satisfies PathLock;
+const USER_SHARE = { ...USER_UPDATE, mode: 'SHARE' } as const satisfies PathLock;
+
+/** A path that writes no row of the hierarchy and changes nothing a client shows. */
+const UNLOCKED: CardPath = { locks: [], advancesBoardRevision: false, invalidates: [], checks: [] };
+/** A path that locks one user row and changes nothing a client shows. */
+const userPath = (lock: PathLock): CardPath => ({ ...UNLOCKED, locks: [lock] });
+
+/**
+ * A membership change at organization scope (System Design §4.8.3, "Membership removal, ..."):
+ * the organization row, then the rows of every workspace where the person holds a current
+ * episode, in ID order; the episodes themselves are written by one UPDATE each, unlocked.
+ */
+const ORGANIZATION_MEMBERSHIP: CardPath = {
+  locks: [ORGANIZATION_UPDATE, WORKSPACE_UPDATE],
+  advancesBoardRevision: false,
+  invalidates: ['governance'],
+  checks: [],
+};
+/** The same at workspace scope: one workspace, then the episode the command names. */
+const WORKSPACE_MEMBERSHIP: CardPath = {
+  ...ORGANIZATION_MEMBERSHIP,
+  locks: [ORGANIZATION_UPDATE, WORKSPACE_UPDATE, EPISODE_UPDATE],
+};
+/**
+ * An invitation at organization scope: the organization row, then the invitation row. The
+ * organization's invitation list changes, so its readers refetch.
+ */
+const ORGANIZATION_INVITATION: CardPath = {
+  locks: [ORGANIZATION_UPDATE, INVITATION_UPDATE],
+  advancesBoardRevision: false,
+  invalidates: ['organization'],
+  checks: [],
+};
+/** The same at workspace scope, with its workspace row between the two. */
+const WORKSPACE_INVITATION: CardPath = {
+  ...ORGANIZATION_INVITATION,
+  locks: [ORGANIZATION_UPDATE, WORKSPACE_UPDATE, INVITATION_UPDATE],
+  invalidates: ['workspace'],
+};
+/** Workspace settings and reviewer eligibility: the workspace row exclusively, under a shared organization. */
+const WORKSPACE_SETTINGS: CardPath = {
+  locks: [ORGANIZATION_SHARE, WORKSPACE_UPDATE],
+  advancesBoardRevision: false,
+  invalidates: ['workspace'],
+  checks: [],
+};
+
+/**
+ * The paths of B2 to B5. None advances a board revision: governance changes reach the boards
+ * through the post-commit invalidation (System Design §4.8.3, "Board revision").
+ */
+const GOVERNANCE_AND_ACCOUNT_PATHS = {
+  // B3: organizations.
+  // A new organization: no other client shows it yet.
+  'organization.create': UNLOCKED,
+  'organization.update': {
+    locks: [ORGANIZATION_UPDATE],
+    advancesBoardRevision: false,
+    invalidates: ['organization'],
+    checks: [],
+  },
+  'membership.remove (organization)': { ...ORGANIZATION_MEMBERSHIP, label: 'membership.remove' },
+  'membership.deactivate (organization)': {
+    ...ORGANIZATION_MEMBERSHIP,
+    label: 'membership.deactivate',
+  },
+  'membership.reactivate (organization)': {
+    ...ORGANIZATION_MEMBERSHIP,
+    label: 'membership.reactivate',
+  },
+  'membership.leave (organization)': { ...ORGANIZATION_MEMBERSHIP, label: 'membership.leave' },
+  'membership.remove (workspace)': { ...WORKSPACE_MEMBERSHIP, label: 'membership.remove' },
+  'membership.deactivate (workspace)': { ...WORKSPACE_MEMBERSHIP, label: 'membership.deactivate' },
+  'membership.reactivate (workspace)': { ...WORKSPACE_MEMBERSHIP, label: 'membership.reactivate' },
+  'membership.leave (workspace)': { ...WORKSPACE_MEMBERSHIP, label: 'membership.leave' },
+  // A new invitation locks no invitation row; a pending one for the same address, scope and role
+  // is locked and returned as it is.
+  'invitation.create (organization)': {
+    ...ORGANIZATION_INVITATION,
+    label: 'invitation.create',
+    locks: [ORGANIZATION_UPDATE],
+  },
+  'invitation.create (organization, pending)': {
+    ...ORGANIZATION_INVITATION,
+    label: 'invitation.create',
+  },
+  'invitation.create (workspace)': {
+    ...WORKSPACE_INVITATION,
+    label: 'invitation.create',
+    locks: [ORGANIZATION_UPDATE, WORKSPACE_UPDATE],
+    checks: ['WORKSPACE_NOT_ACTIVE'],
+  },
+  'invitation.create (workspace, pending)': {
+    ...WORKSPACE_INVITATION,
+    label: 'invitation.create',
+    checks: ['WORKSPACE_NOT_ACTIVE'],
+  },
+  'invitation.cancel (organization)': { ...ORGANIZATION_INVITATION, label: 'invitation.cancel' },
+  'invitation.cancel (workspace)': { ...WORKSPACE_INVITATION, label: 'invitation.cancel' },
+  'invitation.resend (organization)': { ...ORGANIZATION_INVITATION, label: 'invitation.resend' },
+  'invitation.resend (workspace)': { ...WORKSPACE_INVITATION, label: 'invitation.resend' },
+  'invitation.accept (organization)': {
+    ...ORGANIZATION_INVITATION,
+    label: 'invitation.accept',
+    invalidates: ['governance'],
+  },
+  'invitation.accept (workspace)': {
+    ...WORKSPACE_INVITATION,
+    label: 'invitation.accept',
+    invalidates: ['governance'],
+  },
+  // B3 and B4: workspaces and boards.
+  'workspace.create': { ...UNLOCKED, locks: [ORGANIZATION_SHARE], invalidates: ['organization'] },
+  'workspace.update': WORKSPACE_SETTINGS,
+  'workspace.labels': WORKSPACE_SETTINGS,
+  'workspace.reviewer_grant': {
+    ...WORKSPACE_SETTINGS,
+    locks: [ORGANIZATION_SHARE, WORKSPACE_UPDATE, EPISODE_UPDATE],
+    invalidates: ['governance'],
+  },
+  'workspace.reviewer_revoke': {
+    ...WORKSPACE_SETTINGS,
+    locks: [ORGANIZATION_SHARE, WORKSPACE_UPDATE, EPISODE_UPDATE],
+    invalidates: ['governance'],
+  },
+  'board.create': {
+    ...UNLOCKED,
+    locks: [ORGANIZATION_SHARE, WORKSPACE_SHARE],
+    invalidates: ['board'],
+  },
+  'board.update': {
+    locks: [
+      ORGANIZATION_SHARE,
+      WORKSPACE_SHARE,
+      { level: 'board', table: 'boards', mode: 'UPDATE' },
+    ],
+    advancesBoardRevision: false,
+    invalidates: ['board'],
+    checks: ['BOARD_ARCHIVED'],
+  },
+  // The caller's own view setting; no other client shows it.
+  'board.preference': { ...UNLOCKED, locks: [ORGANIZATION_SHARE] },
+  // B2: accounts and sessions. A user row is not in the hierarchy; it is the only row locked.
+  'auth.register': UNLOCKED,
+  'auth.login': userPath(USER_SHARE),
+  // Autocommit: revokes the session row, no transaction.
+  'auth.logout': UNLOCKED,
+  'auth.email-verification.confirm': userPath(USER_UPDATE),
+  'auth.email-verification.resend': UNLOCKED,
+  'auth.password-reset.request': UNLOCKED,
+  'auth.password-reset.confirm': userPath(USER_UPDATE),
+  'auth.password.change': userPath(USER_UPDATE),
+  'auth.password.add': userPath(USER_UPDATE),
+  'auth.google.link-start': UNLOCKED,
+  'auth.google.link': userPath(USER_UPDATE),
+  // A sign-up inserts its rows; signing in to an existing account reads its user row shared.
+  'auth.google (new account)': { ...UNLOCKED, label: 'auth.google' },
+  'auth.google (existing account)': { ...userPath(USER_SHARE), label: 'auth.google' },
+  // B2 jobs: the claim locks its job rows with FOR UPDATE SKIP LOCKED in its own SQL, which is
+  // outside the hierarchy; the handler and the result write run in autocommit.
+  'jobs.claim': UNLOCKED,
+  'job.SEND_EMAIL': UNLOCKED,
+  // B5: one autocommit INSERT ... ON CONFLICT of the receipt row.
+  'operation.reconcile': UNLOCKED,
+} as const satisfies Record<string, CardPath>;
+
+/** Every command and job path with code, B2 to B6. */
+export const PATHS = { ...GOVERNANCE_AND_ACCOUNT_PATHS, ...CARD_PATHS } as const satisfies Record<
+  string,
+  CardPath
+>;
+export type PathKey = keyof typeof PATHS;
