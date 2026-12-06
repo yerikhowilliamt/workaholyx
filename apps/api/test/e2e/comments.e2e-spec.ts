@@ -1203,6 +1203,10 @@ it('logs the card of an edit and a delete, and names no comment that was never c
   expectError(await remove(s.owner.token, commentId, deleteBody(2)), 'FORBIDDEN', 403);
   const unknownCard = uuidv7();
   expectError(await create(s.assignee.token, unknownCard, createBody()), 'NOT_FOUND', 404);
+  // Refused after the card is found, before the receipt: the line still names the card.
+  const outsider = await workspaceActorIn(s.workspaceId, s.organizationId, 'organization member');
+  expectError(await create(outsider.token, cardId, createBody()), 'NOT_FOUND', 404);
+  expectError(await edit(outsider.token, commentId, editBody(2)), 'NOT_FOUND', 404);
   const lines = logged('card.command', mark);
   expect(lines).toMatchObject([
     { command: 'comment.create', status: 'APPLIED', cardId, commentId },
@@ -1213,9 +1217,12 @@ it('logs the card of an edit and a delete, and names no comment that was never c
     { command: 'comment.edit', status: 'REJECTED', code: 'FORBIDDEN', cardId, commentId },
     { command: 'comment.delete', status: 'REJECTED', code: 'FORBIDDEN', cardId, commentId },
     { command: 'comment.create', status: null, code: 'NOT_FOUND', cardId: unknownCard },
+    { command: 'comment.create', status: null, code: 'NOT_FOUND', cardId },
+    { command: 'comment.edit', status: null, code: 'NOT_FOUND', cardId, commentId },
   ]);
   expect(lines[2]).not.toHaveProperty('commentId');
   expect(lines[7]).not.toHaveProperty('commentId');
+  expect(lines[8]).not.toHaveProperty('commentId');
   expect(new Set(lines.map((line) => line.commentId).filter(Boolean))).toEqual(
     new Set([commentId]),
   );

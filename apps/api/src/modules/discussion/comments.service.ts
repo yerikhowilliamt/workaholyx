@@ -195,8 +195,8 @@ export class CommentsService {
       at: Prisma.Sql,
     ) => Promise<{ versionNo: number; versionId: string | null }>,
   ): Promise<CommentCommandResult> {
-    // runWith logs after COMMIT, so the comment's card, set inside the transaction, reaches the
-    // log line; a comment never moves to another card.
+    // runWith logs once the transaction has ended, committed or rolled back, so the comment's card,
+    // set inside it, reaches the log line; a comment never moves to another card.
     const target: { operationId: string; commentId: string; cardId?: string } = {
       operationId: input.operationId,
       commentId,
