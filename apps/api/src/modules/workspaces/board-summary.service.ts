@@ -11,6 +11,7 @@ import {
 import { PrismaService } from '../../common/database/prisma.service';
 import { ApiException } from '../../common/http/exception.filter';
 import { Prisma, type PrismaClient } from '../../generated/prisma/client';
+import { effectiveMembers, type EffectiveMember, heldRolesOf } from '../cards/card-policy';
 import { requireWorkspaceMember } from '../organizations/access';
 import { type BoardRow, toBoard } from './boards.service';
 
@@ -61,7 +62,11 @@ interface CardRow {
 
 const REVIEW_STATUSES: readonly CardStatus[] = ['AWAITING_REVIEW', 'IN_REVIEW'];
 
-function toCard(row: CardRow): BoardCard {
+function toCard(
+  row: CardRow,
+  members: ReadonlyMap<string, EffectiveMember>,
+  reviewRequired: boolean,
+): BoardCard {
   return {
     id: row.id,
     title: row.title,
@@ -77,6 +82,11 @@ function toCard(row: CardRow): BoardCard {
       row.reviewerId === null || row.reviewerName === null
         ? null
         : { id: row.reviewerId, name: row.reviewerName },
+    heldRoles: heldRolesOf(members, reviewRequired, {
+      status: row.status,
+      assigneeUserId: row.assigneeId,
+      reviewerUserId: row.reviewerId,
+    }),
   };
 }
 
@@ -88,9 +98,10 @@ export class BoardSummaryService {
    * The board summary snapshot for a reader of the board's workspace (FR-10, FR-13, FR-39): the
    * board with its revision, the workspace, the caller's sort mode (MANUAL without a stored
    * preference) and one column per status of the review policy, in workflow order, each with its
-   * label and its cards in the shared order. The server never applies the personal sort. Runs a
-   * fixed number of queries, whatever the card count; an unknown board answers 404 NOT_FOUND,
-   * and a caller who cannot read the workspace the answers of requireWorkspaceMember.
+   * label and its cards in the shared order, each with its assignments on hold. The server never
+   * applies the personal sort. Runs a fixed number of queries, whatever the card count; an unknown
+   * board answers 404 NOT_FOUND, and a caller who cannot read the workspace the answers of
+   * requireWorkspaceMember.
    */
   read(userId: string, boardId: string): Promise<BoardSummary> {
     return inReadOnlySnapshot(this.prisma, async (tx) => {
@@ -133,13 +144,17 @@ export class BoardSummaryService {
           LEFT JOIN users r ON r.id = c.reviewer_user_id
          WHERE c.board_id = ${boardId}::uuid
          ORDER BY c.column_position, c.id`;
+      // One query for the holds of every card (FR-20, Q-05): the workspace's effective members.
+      const members = await effectiveMembers(tx, head.workspaceId);
       // A card in a review status cannot exist without review: the policy locks at the first
       // card (FR-11). Such a card has no column and is not shown.
       const columns: BoardColumn[] = cardStatusSchema.options
         .filter((status) => head.reviewRequired || !REVIEW_STATUSES.includes(status))
         .map((status) => ({ status, label: head.labels[status], cards: [] }));
       for (const card of cards) {
-        columns.find((column) => column.status === card.status)?.cards.push(toCard(card));
+        columns
+          .find((column) => column.status === card.status)
+          ?.cards.push(toCard(card, members, head.reviewRequired));
       }
       return {
         board: toBoard(head),

@@ -37,16 +37,28 @@ const MESSAGES = {
   OPERATION_EXPIRED: 'Operation ID outside the accepted time range',
   OPERATION_ID_REUSED: 'Operation ID already used for another request',
   OPERATION_NOT_APPLIED: 'Operation not applied; send it again with a new operation ID',
+  ASSIGNMENT_INVALID: 'Assignment not allowed for this card',
+  CARD_TRANSITION_NOT_ALLOWED: "Not allowed from the card's current status",
+  STALE_REFRESH: 'The card changed since it was read; refresh it',
+  CARD_FIELDS_LOCKED: "The card's fields cannot be edited in its current status",
+  CARD_UNCHANGED: 'The edit changes no field of the card',
+  ASSIGNMENT_ON_HOLD: 'An assignment of the card is on hold',
+  REPLACEMENT_NOT_ALLOWED: 'The assignment is not on hold and cannot be replaced',
+  ORDER_STALE: 'The board order has changed; refresh it',
 } as const satisfies Record<ErrorCode, string>;
 
 /**
  * Answers with a contract error code: the envelope's code is this code, its status is the code's
  * contract status and its message is fixed per code. Every non-generic code needs it: a plain
  * HttpException maps only 400, 401, 403 and 404 to the generic codes and every other status,
- * 429 included, to a 500.
+ * 429 included, to a 500. `field` is the path of the input the refusal is about, for
+ * `errors[].field`; it names a field of the request, never a value.
  */
 export class ApiException extends HttpException {
-  constructor(readonly code: ErrorCode) {
+  constructor(
+    readonly code: ErrorCode,
+    readonly field: string | null = null,
+  ) {
     super(code, ERROR_HTTP_STATUS[code]);
   }
 }
@@ -81,7 +93,13 @@ export class HttpExceptionFilter implements ExceptionFilter<unknown> {
       errors:
         exception instanceof RequestValidationException
           ? [...exception.errors]
-          : [{ code, field: null, message: MESSAGES[code] }],
+          : [
+              {
+                code,
+                field: exception instanceof ApiException ? exception.field : null,
+                message: MESSAGES[code],
+              },
+            ],
       code,
       status,
     };

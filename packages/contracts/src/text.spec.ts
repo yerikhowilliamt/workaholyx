@@ -93,6 +93,54 @@ describe('limitedText', () => {
     expect(nonblank.safeParse('  x  ')).toEqual({ success: true, data: 'x' });
   });
 
+  // U+0085 is Unicode White_Space, but String.prototype.trim keeps it.
+  it('trims NEXT LINE (U+0085) at the edges like any other whitespace, and keeps it inside', () => {
+    const nonblank = limitedText(5).min(1);
+    expect(nonblank.safeParse('\u0085').success).toBe(false);
+    expect(nonblank.safeParse(' \u0085\t\u0085 ').success).toBe(false);
+    expect(nonblank.safeParse('\u0085a\u0085b\u0085')).toEqual({
+      success: true,
+      data: 'a\u0085b',
+    });
+  });
+
+  // Unicode White_Space (25 characters, U+0085 included) and U+FEFF, which trim also strips.
+  const EDGE_WHITESPACE = [
+    ...['\t', '\n', '\v', '\f', '\r', ' ', '\u0085', '\u00a0', '\u1680'],
+    ...Array.from({ length: 11 }, (_, index) => String.fromCodePoint(0x2000 + index)),
+    ...['\u2028', '\u2029', '\u202f', '\u205f', '\u3000', '\ufeff'],
+  ];
+
+  it.each(EDGE_WHITESPACE.map((char) => [char.codePointAt(0)?.toString(16), char]))(
+    'trims U+%s at both edges, and a text of it alone is blank',
+    (_, char) => {
+      expect(limitedText(5).safeParse(`${char}a${char}`)).toEqual({ success: true, data: 'a' });
+      expect(limitedText(5).min(1).safeParse(char.repeat(3)).success).toBe(false);
+    },
+  );
+
+  // Not whitespace: U+200B ZERO WIDTH SPACE, and U+180E, which Unicode 6.3 moved out of it.
+  it.each([
+    ['200b', '\u200b'],
+    ['180e', '\u180e'],
+  ])('keeps U+%s at the edges', (_, char) => {
+    expect(limitedText(5).safeParse(`${char}a${char}`)).toEqual({
+      success: true,
+      data: `${char}a${char}`,
+    });
+  });
+
+  // Jest cannot interrupt synchronous code, so the bound is measured: a linear trim takes a few
+  // milliseconds on these inputs, a quadratic one (a backtracking regex) tens of seconds.
+  it('trims in linear time when a long run of whitespace sits inside the text', () => {
+    for (const run of [' '.repeat(100_000), '\u0085'.repeat(100_000)]) {
+      const started = performance.now();
+      const result = limitedText(500_000).safeParse(` a${run}b `);
+      expect(performance.now() - started).toBeLessThan(1_000);
+      expect(result).toEqual({ success: true, data: `a${run}b` });
+    }
+  });
+
   it.each([
     ['inside the text', 'a\u0000b'],
     ['as the whole text', '\u0000'],

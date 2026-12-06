@@ -1,5 +1,6 @@
 // The reconciliation fence and the lost response from another API process (System Design §4.8.4;
-// §9.2 V-17, and the lost-response clause of V-04). The test command runs in this process, where
+// §9.2 V-17, and the lost-response clause of V-04, also with a real card command). The test
+// command runs in this process, where
 // its transaction can be held before COMMIT; the reconciliation goes to the built API started as
 // a separate process on the same database (api-process.ts). Its insert is shown waiting in
 // PostgreSQL on the held transaction, and the committed rows are read afterwards.
@@ -33,7 +34,12 @@ import {
   startApiProcess,
 } from '../support/api-process';
 import { waitUntilBlocked } from '../support/barrier';
-import { insertCard, insertWorkspaceMembership } from '../support/fixtures';
+import {
+  insertBoard,
+  insertCard,
+  insertWorkspace,
+  insertWorkspaceMembership,
+} from '../support/fixtures';
 import {
   OperationsTestModule,
   TEST_COMMAND_TYPE,
@@ -264,6 +270,50 @@ describe('a lost response (V-04)', () => {
 
     expect(await versionOf(cardId)).toBe(1);
     expect(await receiptsOf(operationId)).toEqual(rows);
+  });
+
+  it('of a real card command is reconciled from the other process with its outcome', async () => {
+    // An effective Workspace Owner of an active workspace without review assigns the card to
+    // themselves, creates it and starts it through the card routes of this process.
+    const workspaceId = await insertWorkspace(client, {
+      createdByUserId: user.userId,
+      status: 'ACTIVE',
+      activatedAt: new Date(),
+      reviewRequired: false,
+    });
+    await insertWorkspaceMembership(client, { workspaceId, userId: user.userId, role: 'OWNER' });
+    const boardId = await insertBoard(client, { workspaceId, createdByUserId: user.userId });
+    const created = await api()
+      .post(`/boards/${boardId}/cards`)
+      .set('Cookie', cookie(user.token))
+      .send({ operationId: uuidv7(), title: 'Card', assigneeUserId: user.userId });
+    const cardId = (created.body as { data: { cardId: string } }).data.cardId;
+    expectResult(created, cardId, 0);
+    const operationId = uuidv7();
+    // The response is discarded; only the committed rows say what happened.
+    await api()
+      .post(`/cards/${cardId}/start`)
+      .set('Cookie', cookie(user.token))
+      .send({ operationId, expectedVersion: 0 });
+    const rows = await receiptsOf(operationId);
+    expect(rows).toEqual([
+      expect.objectContaining({ command_type: 'card.start', status: 'APPLIED' }),
+    ]);
+
+    expect(expectReceipt(await reconcileThere(user.token, operationId))).toEqual({
+      operationId,
+      status: 'APPLIED',
+      outcomeCode: 'OK',
+      resultRef: { cardId, version: 1 },
+      registeredAt: (rows[0]?.created_at as Date).toISOString(),
+    });
+    expect(await versionOf(cardId)).toBe(1);
+    expect(await receiptsOf(operationId)).toEqual(rows);
+    const { rows: changes } = await client.query<{ type: string }>(
+      'SELECT change_type AS type FROM card_changes WHERE card_id = $1 ORDER BY sequence',
+      [cardId],
+    );
+    expect(changes).toEqual([{ type: 'CREATED' }, { type: 'STARTED' }]);
   });
 });
 

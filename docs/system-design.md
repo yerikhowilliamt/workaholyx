@@ -1,6 +1,6 @@
 # System Design: Workaholyx
 
-**Version:** 1.4  
+**Version:** 1.5  
 **Date:** 2026-12-04  
 **Status:** Final — approved design baseline. Final means the design decisions are agreed; it does not claim implementation, passed verification, load testing, a recovery drill, or deployment.  
 **Product baseline:** [PRD v1.2](prd.md), dated 2026-09-24.
@@ -12,6 +12,8 @@ Version 1.2 adds the organization metadata path (name and description, FR-41) to
 Version 1.3 adds two paths that had no row in the lock matrix of Section 4.8.3, so that every path follows a documented lock order (Section 4.2). Workspace creation (FR-06) takes the organization row FOR SHARE and reads the creator's authority under it; the new workspace and its status labels are new rows and need no lock. The personal board preference (FR-39) takes the organization row FOR SHARE, then writes the caller's preference row. Both are protected writes, not governance changes, so a governance change in the organization waits for them or runs before them.
 
 Version 1.4 adds the operation reconciliation path (Section 4.8.4) to the lock matrix of Section 4.8.3, so that it too follows a documented lock order (Section 4.2). It takes no row lock: it inserts a `NOT_APPLIED` tombstone on the receipt's primary key, or reads the receipt that is already stored. The insert waits only for an in-flight transaction that holds the same operation ID, and a path that holds no other lock cannot join a lock cycle.
+
+Version 1.5 lets a stored refusal name the request field it is about (Section 4.8.4). A refusal decided under the locks, such as an invalid assignment, is stored as the operation's outcome, and a duplicate answers the stored outcome; without the field's path a duplicate could not say which field to correct. The receipt stores the path (`body.reviewerUserId`), never the field's value, so it still holds no card text.
 
 ## 1. Overview
 
@@ -342,7 +344,7 @@ Only comment creation and retained-file cleanup take the card row in shared mode
 
 **Horizon.** Operation IDs are UUIDv7. The server rejects an operation whose embedded time is more than 24 hours in the past or 10 minutes in the future relative to server time (`OPERATION_EXPIRED`); clients correct their clock offset from the server's `Date` header. Receipts are deleted after seven days, well beyond the 24-hour horizon, so an expired ID can never execute again.
 
-**Redaction.** Receipts store only IDs, versions and outcome codes. Permanent card deletion deletes receipts whose target is the card or one of its children.
+**Redaction.** Receipts store only IDs, versions and outcome codes, and for a refusal about one request field that field's path (`body.<name>`), never its value. Permanent card deletion deletes receipts whose target is the card or one of its children.
 
 ## 5. Data Flow
 
@@ -683,7 +685,7 @@ Every gate is resolved in the v1.0 baseline. Resolution means the design is agre
 | R-04 | Journal gaps, incomplete S3 purge, or late uploads can resurrect deleted data. | Card-prefixed storage, journal intent before any destruction, upload drain, verified empty prefixes, single-transaction database purge (Sections 5.4.1–5.4.3). | Resolved; V-07, V-08 |
 | R-05 | Restores can revive revoked access, consumed tokens, or sent jobs. | Fail-closed recovery: unconditional session/invitation/token/email invalidation, revocation replay, forced password reset, attachment verification (Section 5.4.4). | Resolved; V-09, V-14 |
 | R-06 | EC2 exceeds the budget after credits. | EC2 while credits last, Lightsail migration by trigger (D-14, Section 7.2). A full estimate and capacity measurement are still required before deployment. | Resolved; V-13 |
-| R-07 | Receipt pruning can permit replays; retained receipts can keep deleted content. | Single-transaction execution, reconciliation tombstone, 24-hour operation horizon, seven-day receipt retention, ID-only contents (Section 4.8.4). | Resolved; V-04, V-17 |
+| R-07 | Receipt pruning can permit replays; retained receipts can keep deleted content. | Single-transaction execution, reconciliation tombstone, 24-hour operation horizon, seven-day receipt retention, contents limited to IDs, versions, outcome codes and a refused field's path (Section 4.8.4). | Resolved; V-04, V-17 |
 | R-08 | Configurable boundaries were not confirmed. | Accepted values D-12, D-13, D-16–D-19 and proposed defaults (Section 6.2). | Resolved |
 | R-09 | RPO/RTO and latency lack evidence. | Not a design decision: remains a verification obligation (V-13, V-14) before any operational claim. | Moved to verification |
 | R-10 | The PRD does not reflect accepted clarifications. | PRD v1.1 incorporates the reconciliation list in Section 1.2. | Resolved |
@@ -737,4 +739,4 @@ This mapping identifies coverage and remaining gates; it is not an acceptance si
 | OQ-11: realtime and recovery | 3.1, 4.6, 7.1, 8.2 | V-10–V-11, V-13; R-03, R-09 |
 | OQ-12: delivery, cost and learning evidence | 2, 3.1, 7, 9.2 | V-13–V-15; R-06, R-09–R-10; schedule/user research remain planning work |
 
-The [ERD v1.3](erd.md) refines the durable concepts in Section 4.1 and matches this revision, including D-20–D-24 and the retained-file rule. Significant trade-offs recorded here, such as READ COMMITTED with explicit locks, single-transaction command execution, and fail-closed restore, are candidates for formal ADRs.
+The [ERD v1.4](erd.md) refines the durable concepts in Section 4.1 and matches this revision, including D-20–D-24 and the retained-file rule. Significant trade-offs recorded here, such as READ COMMITTED with explicit locks, single-transaction command execution, and fail-closed restore, are candidates for formal ADRs.

@@ -9,6 +9,7 @@ import { OriginGuard } from './common/http/origin.guard';
 import { RateLimitGuard, RateLimitInterceptor, RateLimitModule } from './common/http/rate-limit';
 import { LoggerModule } from './common/logging/logger.module';
 import { ZodValidationPipe } from './common/validation/zod-validation.pipe';
+import { CardsModule } from './modules/cards/cards.module';
 import { IdentityModule } from './modules/identity/identity.module';
 import { OperationsModule } from './modules/operations/operations.module';
 import { OrganizationsModule } from './modules/organizations/organizations.module';
@@ -28,6 +29,7 @@ import { WorkspacesModule } from './modules/workspaces/workspaces.module';
     OrganizationsModule,
     WorkspacesModule,
     OperationsModule,
+    CardsModule,
   ],
   providers: [
     { provide: APP_PIPE, useClass: ZodValidationPipe },

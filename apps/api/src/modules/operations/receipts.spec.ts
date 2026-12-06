@@ -3,7 +3,14 @@ import { CONFIGURED_VALUES } from '../../common/config/configured-values';
 import { ApiException } from '../../common/http/exception.filter';
 import { createUuidV7Generator } from '../../common/ids/uuidv7';
 import * as receipts from './receipts';
-import { assertWithinHorizon, payloadHash } from './receipts';
+import {
+  answerOutcome,
+  assertWithinHorizon,
+  executeOnce,
+  type Outcome,
+  payloadHash,
+} from './receipts';
+import type { Prisma } from '../../generated/prisma/client';
 
 const NOW = Date.UTC(2026, 11, 4, 3, 10, 0, 0);
 const HOUR_MS = 3_600_000;
@@ -129,6 +136,78 @@ describe('payloadHash', () => {
     expect(() => payloadHash('test.command', { cardId: CARD }, { value })).toThrow(
       'A payload value has no canonical JSON form',
     );
+  });
+});
+
+describe('executeOnce, the stored result reference (System Design §4.8.4)', () => {
+  const CARD = '0190a5f2-7c3b-7d4e-8f00-000000000001';
+  const intent = {
+    operationId: idAt(NOW),
+    actorUserId: CARD,
+    commandType: 'test.command',
+    payloadHash: Buffer.alloc(32),
+    targetType: 'card',
+    targetId: CARD,
+    cardId: CARD,
+  };
+
+  // Only what the check needs, which runs before the completing UPDATE: the provisional insert
+  // answers that the ID is new, and the UPDATE is recorded. No database claim rests on it.
+  function run(outcome: Outcome): { completed: jest.Mock; done: Promise<unknown> } {
+    const completed = jest.fn().mockResolvedValue(1);
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: intent.operationId }]),
+      $executeRaw: completed,
+    } as unknown as Prisma.TransactionClient;
+    return { completed, done: executeOnce(tx, intent, () => Promise.resolve(outcome)) };
+  }
+
+  it('stores IDs and non-negative integer versions', async () => {
+    const { completed, done } = run({ status: 'APPLIED', resultRef: { cardId: CARD, version: 0 } });
+    await expect(done).resolves.toEqual({
+      status: 'APPLIED',
+      resultRef: { cardId: CARD, version: 0 },
+    });
+    expect(completed).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['a text', { cardId: CARD, title: 'Card title' }],
+    ['an uppercase ID', { cardId: CARD.toUpperCase() }],
+    ['a negative number', { version: -1 }],
+    ['a fraction', { version: 1.5 }],
+    ['an unsafe integer', { version: Number.MAX_SAFE_INTEGER + 1 }],
+  ])('refuses %s before anything is written', async (_case, resultRef) => {
+    const { completed, done } = run({ status: 'APPLIED', resultRef });
+    await expect(done).rejects.toThrow('not an ID or a version');
+    expect(completed).not.toHaveBeenCalled();
+  });
+
+  it('stores the field path of a refusal and refuses anything else there', async () => {
+    const stored = run({
+      status: 'REJECTED',
+      code: 'ASSIGNMENT_INVALID',
+      field: 'body.reviewerUserId',
+    });
+    await expect(stored.done).resolves.toMatchObject({ field: 'body.reviewerUserId' });
+    const text = run({ status: 'REJECTED', code: 'ASSIGNMENT_INVALID', field: 'Card title' });
+    await expect(text.done).rejects.toThrow('invalid field path');
+    expect(text.completed).not.toHaveBeenCalled();
+  });
+
+  it('answers a refusal with its code and its field path', () => {
+    let thrown: unknown;
+    try {
+      answerOutcome({
+        status: 'REJECTED',
+        code: 'ASSIGNMENT_INVALID',
+        field: 'body.assigneeUserId',
+      });
+    } catch (error: unknown) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(ApiException);
+    expect(thrown).toMatchObject({ code: 'ASSIGNMENT_INVALID', field: 'body.assigneeUserId' });
   });
 });
 

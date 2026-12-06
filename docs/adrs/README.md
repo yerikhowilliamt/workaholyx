@@ -1,6 +1,6 @@
 # Architecture Decision Records — Workaholyx
 
-This directory holds the architecture decisions that shape Workaholyx: the choices that are expensive to reverse or that the system's correctness depends on. They come from [PRD v1.2](../prd.md) (2026-09-24), [System Design v1.4](../system-design.md) (2026-12-04) and [ERD v1.3](../erd.md) (2026-12-04).
+This directory holds the architecture decisions that shape Workaholyx: the choices that are expensive to reverse or that the system's correctness depends on. They come from [PRD v1.2](../prd.md) (2026-09-24), [System Design v1.5](../system-design.md) (2026-12-04) and [ERD v1.4](../erd.md) (2026-12-04).
 
 "Accepted" means the design is agreed, not implemented or verified. Each ADR names the verification entries (V-xx, System Design §9.2) that must pass first.
 
@@ -18,6 +18,7 @@ Smaller decisions and configured values (sessions, token derivation, membership 
 | [0006](0006-realtime-invalidations-and-http-snapshots.md) | Realtime invalidations; state from HTTP snapshots | D-04 |
 | [0007](0007-deletion-and-restore-never-revive-data-or-access.md) | Deletion journal and fail-closed restore | D-07, D-08, D-12, R-04, R-05 |
 | [0008](0008-single-host-docker-compose-ec2-then-lightsail.md) | Single host with Docker Compose: EC2, then Lightsail | D-05, D-06, D-14 |
+| [0009](0009-stored-refusals-name-their-field.md) | Stored refusals name their field; amends the receipt redaction rule of ADR-0004 | R-07 |
 
 ## Conventions
 

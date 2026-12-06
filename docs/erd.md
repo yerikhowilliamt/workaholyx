@@ -1,9 +1,9 @@
 # ERD: Workaholyx
 
-**Version:** 1.3  
+**Version:** 1.4  
 **Date:** 2026-12-04  
 **Status:** Final — approved data-model baseline. Final means the model is agreed; no migration, schema, or query plan has been implemented or measured.  
-**Baseline:** [PRD v1.2](prd.md) and [System Design v1.4](system-design.md).
+**Baseline:** [PRD v1.2](prd.md) and [System Design v1.5](system-design.md).
 
 Version 1.1 applies the consistency review of 2026-09-24:
 - In-place promotion by invitation (D-20).
@@ -19,6 +19,8 @@ D-23, which covers the 15-minute context rule and the explicit draft rebase, nee
 Version 1.2 moves the baseline to System Design v1.2, which adds the organization metadata path to the lock matrix (System Design §4.8.3). The data model is unchanged.
 
 Version 1.3 moves the baseline to System Design v1.4. System Design v1.3 and v1.4 add rows to the lock matrix (System Design §4.8.3): workspace creation, the personal board preference and operation reconciliation. Section 2.7 now states what a reconciliation tombstone stores. The data model is unchanged.
+
+Version 1.4 moves the baseline to System Design v1.5, which lets a stored refusal name the request field it is about (System Design §4.8.4). Section 2.7 now states what `resultRef` holds for a `REJECTED` receipt. The data model is unchanged.
 
 ## 1. Scope
 
@@ -595,7 +597,7 @@ Table `operation_receipts`. Idempotency and reconciliation (System Design 4.8.4)
 | cardId | uuid | | Card scope, no FK (Section 1.2). |
 | status | OperationStatus | NOT NULL | Written once, in the command's transaction or as a `NOT_APPLIED` tombstone. |
 | outcomeCode | text | | Stable application code. |
-| resultRef | jsonb | | IDs and versions only; never card text. |
+| resultRef | jsonb | | `APPLIED`: IDs and versions only. `REJECTED`: null, or the path of the one request field the refusal is about (`{"field": "body.<name>"}`), never its value. Never card text. |
 
 A reconciliation tombstone (System Design §4.8.4) stores `commandType` `operation.reconcile`, an empty `payloadHash`, no `targetType`, `targetId`, `cardId` or `resultRef`, and `NOT_APPLIED` as both `status` and `outcomeCode`.
 
