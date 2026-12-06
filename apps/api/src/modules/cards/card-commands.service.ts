@@ -56,7 +56,8 @@ export type CardCommand =
   | 'comment.create'
   | 'comment.edit'
   | 'comment.delete'
-  | 'attachment.finalize';
+  | 'attachment.finalize'
+  | 'attachment.remove';
 
 /** The IDs a log line carries; creation learns its card ID from the applied outcome. */
 export interface CommandTarget {

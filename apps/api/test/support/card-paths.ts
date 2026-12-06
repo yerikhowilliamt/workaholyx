@@ -217,6 +217,23 @@ export const CARD_PATHS = {
       'ATTACHMENT_LIMIT_REACHED',
     ],
   },
+  // FR-22: the chain of "Upload finalization" (System Design §4.8.3), because a removal is a card
+  // change of the same kind: the board FOR SHARE, the card FOR UPDATE, which takes the change
+  // sequence. The object is kept (retention), so no storage call runs.
+  'attachment.remove': {
+    locks: COMMENT_LOCKS('UPDATE'),
+    advancesBoardRevision: false,
+    invalidates: ['card'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'ASSIGNMENT_ON_HOLD',
+      'ATTACHMENTS_LOCKED',
+      'STALE_REFRESH',
+      'ATTACHMENT_NOT_ACTIVE',
+    ],
+  },
 } as const satisfies Record<string, CardPath>;
 
 const ORGANIZATION_UPDATE = {

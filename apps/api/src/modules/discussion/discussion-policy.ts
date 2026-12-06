@@ -1,5 +1,6 @@
-// Discussion policy (FR-20, FR-22, FR-23, System Design §4.2, §4.8.3): who may comment on a card
-// or add a file to it, the rules a new file must pass, and the lock chain of a comment command.
+// Discussion policy (FR-20, FR-22, FR-23, System Design §4.2, §4.8.3): who may comment on a card,
+// add a file to it or remove one, the rules a file command must pass, and the lock chain of a
+// comment or file command.
 // The card, its board and its workspace are read from the stored rows, never from the payload.
 // A comment command reads every rule under its locks; an upload attempt reads them without a
 // lock, before its body, and finalization checks them all again under the card lock.
@@ -20,6 +21,22 @@ export async function findCommentScope(db: PolicyDb, commentId: string): Promise
     SELECT card_id AS "cardId" FROM comments WHERE id = ${commentId}::uuid`;
   if (row === undefined) throw new ApiException('NOT_FOUND');
   return { ...(await findCardScope(db, row.cardId)), commentId };
+}
+
+/** The card a file belongs to, its board and its workspace. */
+export interface AttachmentScope extends CardScope {
+  readonly attachmentId: string;
+}
+
+/** The file's card scope, unlocked, only to learn which rows to lock; 404 when unknown. */
+export async function findAttachmentScope(
+  db: PolicyDb,
+  attachmentId: string,
+): Promise<AttachmentScope> {
+  const [row] = await db.$queryRaw<{ cardId: string }[]>`
+    SELECT card_id AS "cardId" FROM attachments WHERE id = ${attachmentId}::uuid`;
+  if (row === undefined) throw new ApiException('NOT_FOUND');
+  return { ...(await findCardScope(db, row.cardId)), attachmentId };
 }
 
 /** The card's assignments under the comment lock chain, with the state of its board and workspace. */
@@ -63,19 +80,37 @@ export async function lockDiscussedCard(
  * assignee or reviewer assignment. Neither the hold of an invalid assignment nor reviewer
  * eligibility matters (FR-20: comments stay available to authorized participants), and
  * organization ownership grants nothing without a workspace episode (AC-05). A replaced or
- * departed person no longer holds the assignment, so they lose the right (FR-21).
+ * departed person no longer holds the assignment, so they lose the right (FR-21). Answers
+ * `OWNER` for a Workspace Owner, whom the removal rule lets remove any file, else `PARTICIPANT`.
  */
 export async function requireCommenter(
   db: PolicyDb,
   workspaceId: string,
   card: DiscussedCard,
   userId: string,
-): Promise<void> {
+): Promise<'OWNER' | 'PARTICIPANT'> {
   const episode = await currentWorkspaceEpisode(db, workspaceId, userId);
   const effective = episode?.status === 'ACTIVE' && episode.organizationStatus === 'ACTIVE';
-  const participant =
-    episode?.role === 'OWNER' || card.assigneeUserId === userId || card.reviewerUserId === userId;
+  const owner = episode?.role === 'OWNER';
+  const participant = owner || card.assigneeUserId === userId || card.reviewerUserId === userId;
   if (!effective || !participant) throw new ApiException('FORBIDDEN');
+  return owner ? 'OWNER' : 'PARTICIPANT';
+}
+
+/**
+ * 403 FORBIDDEN unless the user may remove the file (FR-22): an effective Workspace Owner may
+ * remove any file; the card's assignee or reviewer only a file they uploaded (`uploaderUserId`
+ * is the actor of the change that added it), and only while they still hold that assignment.
+ */
+export async function requireRemover(
+  db: PolicyDb,
+  workspaceId: string,
+  card: DiscussedCard,
+  uploaderUserId: string,
+  userId: string,
+): Promise<void> {
+  const role = await requireCommenter(db, workspaceId, card, userId);
+  if (role !== 'OWNER' && uploaderUserId !== userId) throw new ApiException('FORBIDDEN');
 }
 
 /**
@@ -116,18 +151,21 @@ export async function readAttachableCard(db: PolicyDb, cardId: string): Promise<
   return card;
 }
 
+/** The statuses that take files (FR-22: `TO_DO` and `IN_PROGRESS`). */
+const TAKES_FILES: readonly CardStatus[] = ['TO_DO', 'IN_PROGRESS'];
+
+/** Whether a card in `status` takes new files and removals (FR-22, AC-11). */
+export const takesFiles = (status: CardStatus): boolean => TAKES_FILES.includes(status);
+
 /**
- * The rules a new file meets after the uploader's authority (requireCommenter: FR-22 names the
+ * The rules a file command meets after the person's authority (requireCommenter: FR-22 names the
  * same people as FR-23), in this order: an active workspace and board, no assignment on hold (a
- * file is card data, held as a metadata edit is), a status that takes files (FR-22: `TO_DO` and
- * `IN_PROGRESS`), and a free slot of the configured maximum. The last is never stale: it is the
- * card's state now, whatever the client read.
+ * file is card data, held as a metadata edit is), and a status that takes files.
  */
 export async function requireAttachable(
   db: PolicyDb,
   workspaceId: string,
   card: AttachableCard,
-  maxActiveFiles: number,
 ): Promise<void> {
   if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
   if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
@@ -135,8 +173,13 @@ export async function requireAttachable(
   if (heldRolesOf(members, card.reviewRequired, card).length > 0) {
     throw new ApiException('ASSIGNMENT_ON_HOLD');
   }
-  if (card.status !== 'TO_DO' && card.status !== 'IN_PROGRESS') {
-    throw new ApiException('ATTACHMENTS_LOCKED');
-  }
+  if (!takesFiles(card.status)) throw new ApiException('ATTACHMENTS_LOCKED');
+}
+
+/**
+ * 409 ATTACHMENT_LIMIT_REACHED when the card already holds the configured maximum of active
+ * files. A new file only: it is the card's state now, never stale, and a removal needs no slot.
+ */
+export function requireFreeSlot(card: AttachableCard, maxActiveFiles: number): void {
   if (card.activeAttachments >= maxActiveFiles) throw new ApiException('ATTACHMENT_LIMIT_REACHED');
 }

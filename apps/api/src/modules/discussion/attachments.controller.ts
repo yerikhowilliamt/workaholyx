@@ -1,10 +1,13 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Body, Controller, HttpCode, Param, Post, Query, Req, Res } from '@nestjs/common';
 import {
+  type CardCommandResult,
   type FinalizeAttachmentRequest,
   finalizeAttachmentRequestSchema,
   type FinalizeAttachmentResult,
   idParamSchema,
+  type RemoveAttachmentRequest,
+  removeAttachmentRequestSchema,
   type UploadAttemptQuery,
   uploadAttemptQuerySchema,
   type UploadAttemptResult,
@@ -29,8 +32,8 @@ export const ATTACHMENT_UPLOAD_LIMIT: RateLimitOptions = {
 };
 
 /**
- * Attachments (FR-22). Every route needs a verified session. A finalization answers 200 with its
- * stored outcome and shares `card.write` with the card commands.
+ * Attachments (FR-22). Every route needs a verified session. A finalization and a removal answer
+ * 200 with their stored outcome and share `card.write` with the card commands.
  */
 @Controller()
 export class AttachmentsController {
@@ -63,5 +66,17 @@ export class AttachmentsController {
     @Body({ schema: finalizeAttachmentRequestSchema }) input: FinalizeAttachmentRequest,
   ): Promise<FinalizeAttachmentResult> {
     return this.attachments.finalize(session.userId, cardId, input);
+  }
+
+  /** Removes the file from the card; the object stays in storage. */
+  @Post('attachments/:attachmentId/remove')
+  @HttpCode(200)
+  @RateLimit(CARD_WRITE_LIMIT)
+  remove(
+    @CurrentUser() session: FoundSession,
+    @Param('attachmentId', { schema: idParamSchema }) attachmentId: string,
+    @Body({ schema: removeAttachmentRequestSchema }) input: RemoveAttachmentRequest,
+  ): Promise<CardCommandResult> {
+    return this.attachments.remove(session.userId, attachmentId, input);
   }
 }

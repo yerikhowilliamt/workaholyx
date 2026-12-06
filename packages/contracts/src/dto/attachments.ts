@@ -36,3 +36,13 @@ export const finalizeAttachmentRequestSchema = z.strictObject({
   uploadAttemptId: idParamSchema,
 });
 export type FinalizeAttachmentRequest = z.output<typeof finalizeAttachmentRequestSchema>;
+
+/**
+ * `POST /attachments/:attachmentId/remove` (FR-22): `expectedVersion` is the card version the
+ * client read (System Design §4.8.2). The answer is the card command result `{ cardId, version }`.
+ */
+export const removeAttachmentRequestSchema = z.strictObject({
+  operationId: operationIdSchema,
+  expectedVersion: z.number().int().nonnegative(),
+});
+export type RemoveAttachmentRequest = z.output<typeof removeAttachmentRequestSchema>;

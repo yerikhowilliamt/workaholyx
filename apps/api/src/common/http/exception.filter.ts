@@ -51,6 +51,7 @@ const MESSAGES = {
     'The file format is not supported; supported formats: PDF, DOCX, TXT, XLSX, CSV, PNG, JPG/JPEG, WEBP, PPTX',
   ATTACHMENTS_LOCKED: "Files cannot be added or removed in the card's current status",
   ATTACHMENT_LIMIT_REACHED: 'The card already has five files',
+  ATTACHMENT_NOT_ACTIVE: 'The file is no longer active; refresh the card',
   STORAGE_UNAVAILABLE: 'File storage is unavailable; try again',
   UPLOAD_CAPACITY_REACHED: 'Too many uploads at once; try again shortly',
   UPLOAD_ATTEMPT_UNUSABLE: 'The upload can no longer be added; upload the file again',

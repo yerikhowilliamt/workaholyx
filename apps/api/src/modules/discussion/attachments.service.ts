@@ -2,10 +2,11 @@ import { Injectable } from '@nestjs/common';
 import {
   type AttachmentContentType,
   attachmentContentTypeSchema,
-  type CardStatus,
+  type CardCommandResult,
   type FinalizeAttachmentRequest,
   type FinalizeAttachmentResult,
   finalizeAttachmentResultSchema,
+  type RemoveAttachmentRequest,
 } from '@workaholyx/contracts';
 import { AppConfig } from '../../common/config/config.module';
 import { PrismaService } from '../../common/database/prisma.service';
@@ -20,10 +21,15 @@ import { attachmentElement, refuseStale, statusAtBase } from '../cards/card-stal
 import { executeOnce, type Intent, type Outcome, payloadHash } from '../operations/receipts';
 import { clockAfterLocks, type PolicyDb, requireWorkspaceMember } from '../organizations/access';
 import {
+  type AttachableCard,
+  findAttachmentScope,
   lockDiscussedCard,
   readAttachableCard,
   requireAttachable,
   requireCommenter,
+  requireFreeSlot,
+  requireRemover,
+  takesFiles,
 } from './discussion-policy';
 
 // Upload finalization (FR-22, System Design §5.2, §4.8.3), in the command order of
@@ -45,9 +51,11 @@ import {
 // 4. After COMMIT the temporary object is deleted, best effort. A refusal deletes nothing: another
 //    finalization of the same attempt may own the copied object. What is left is orphan cleanup's
 //    (System Design §5.2).
-
-/** The statuses that take files (FR-22). */
-const OPEN: readonly CardStatus[] = ['TO_DO', 'IN_PROGRESS'];
+//
+// Removal (FR-22) takes steps 2 and 3 with the remover's authority in place of the uploader's, the
+// file's own removal as the write set and "the file is still active" in place of the attempt and
+// the slot. It marks the file REMOVED and names its change; the object is never deleted, because
+// a removed file is kept for disputes (System Design §5.4.3) until the cleanup of a later phase.
 
 interface AttemptRow {
   readonly cardId: string;
@@ -125,41 +133,24 @@ export class AttachmentsService {
             ]);
           const refusal = await refusalOf(async () => {
             await requireCommenter(tx, scope.workspace.id, card, userId);
-            // The free slot is checked last, after the attempt.
-            await requireAttachable(tx, scope.workspace.id, card, Number.POSITIVE_INFINITY).catch(
-              async (error: unknown) => {
-                if (!(error instanceof ApiException) || error.code !== 'ATTACHMENTS_LOCKED') {
-                  throw error;
-                }
-                // The status at the base, before the stale rule: no write set, so only a version
-                // above the card's refuses here.
-                const later = await refuseStale(
-                  tx,
-                  cardId,
-                  card.version,
-                  input.expectedVersion,
-                  [],
-                );
-                const openAtBase = OPEN.includes(statusAtBase(card.status, later));
-                throw new ApiException(openAtBase ? 'STALE_REFRESH' : 'ATTACHMENTS_LOCKED');
-              },
+            await requireAttachable(tx, scope.workspace.id, card).catch(
+              lockedAtBase(tx, cardId, card, input.expectedVersion),
             );
             await stale();
             const now = await attemptOf(tx, attachmentId, userId);
             if (now === undefined || !usable(now, cardId) || copied === null) {
               throw new ApiException('UPLOAD_ATTEMPT_UNUSABLE');
             }
-            const { maxActiveFilesPerCard } = this.config.values.attachments;
-            if (card.activeAttachments >= maxActiveFilesPerCard) {
-              throw new ApiException('ATTACHMENT_LIMIT_REACHED');
-            }
+            // The free slot is checked last, after the attempt.
+            requireFreeSlot(card, this.config.values.attachments.maxActiveFilesPerCard);
           });
           if (refusal !== null) return refusal;
           if (copied === null) throw new Error('A usable attempt was not copied.');
 
           const at = await clockAfterLocks(tx);
           const version = card.version + 1;
-          const changeId = await recordAddedChange(tx, {
+          const changeId = await recordAttachmentChange(tx, {
+            changeType: 'ATTACHMENT_ADDED',
             cardId,
             actorUserId: userId,
             baseVersion: input.expectedVersion,
@@ -196,6 +187,81 @@ export class AttachmentsService {
       await this.storage.delete(attempt.tempObjectKey).catch(() => undefined);
     }
     return result;
+  }
+
+  /**
+   * Removes an active file of the card (FR-22) for an effective Workspace Owner, or for the
+   * assignee or reviewer when they uploaded it (discussion-policy.ts). Answers 404 for a file that
+   * is not found, and the stored outcome for a duplicate. The file's object stays.
+   */
+  remove(
+    userId: string,
+    attachmentId: string,
+    input: RemoveAttachmentRequest,
+  ): Promise<CardCommandResult> {
+    // runWith logs once the transaction has ended, so the card, found inside it, reaches the line.
+    const target: { operationId: string; attachmentId: string; cardId?: string } = {
+      operationId: input.operationId,
+      attachmentId,
+    };
+    return this.commands.run('attachment.remove', userId, target, async (context) => {
+      const { tx } = context;
+      const scope = await findAttachmentScope(tx, attachmentId);
+      const { cardId } = scope;
+      target.cardId = cardId;
+      await lockDiscussedCard(context, scope, 'UPDATE');
+      await requireWorkspaceMember(tx, scope.workspace, userId);
+      const card = await readAttachableCard(tx, cardId);
+      const file = await lockedFile(tx, attachmentId);
+      const intent: Intent = {
+        operationId: input.operationId,
+        actorUserId: userId,
+        commandType: 'attachment.remove',
+        payloadHash: payloadHash('attachment.remove', { attachmentId }, input),
+        targetType: 'attachment',
+        targetId: attachmentId,
+        cardId,
+      };
+      const changeIds: string[] = [];
+      const outcome = await executeOnce(tx, intent, async (): Promise<Outcome> => {
+        const refusal = await refusalOf(async () => {
+          await requireRemover(tx, scope.workspace.id, card, file.uploaderUserId, userId);
+          await requireAttachable(tx, scope.workspace.id, card).catch(
+            lockedAtBase(tx, cardId, card, input.expectedVersion),
+          );
+          await refuseStale(tx, cardId, card.version, input.expectedVersion, [
+            attachmentElement(attachmentId),
+          ]);
+          if (file.state !== 'ACTIVE') throw new ApiException('ATTACHMENT_NOT_ACTIVE');
+        });
+        if (refusal !== null) return refusal;
+
+        const at = await clockAfterLocks(tx);
+        const version = card.version + 1;
+        const changeId = await recordAttachmentChange(tx, {
+          changeType: 'ATTACHMENT_REMOVED',
+          cardId,
+          actorUserId: userId,
+          baseVersion: input.expectedVersion,
+          resultingVersion: version,
+          at,
+        });
+        changeIds.push(changeId);
+        await tx.$executeRaw`
+          UPDATE attachments SET state = 'REMOVED', removed_change_id = ${changeId}::uuid
+           WHERE id = ${attachmentId}::uuid`;
+        await tx.$executeRaw`
+          UPDATE cards SET version = ${version}, updated_at = ${at} WHERE id = ${cardId}::uuid`;
+        return { status: 'APPLIED', resultRef: { cardId, version } };
+      });
+      await anchorChanges(
+        tx,
+        input.operationId,
+        changeIds,
+        this.config.values.windowAnchorGraceSeconds,
+      );
+      return outcome;
+    });
   }
 
   /**
@@ -247,7 +313,46 @@ function usable(attempt: AttemptRow, cardId: string): boolean {
   return attempt.status === 'STORED' && attempt.live && attempt.cardId === cardId;
 }
 
-interface AddedChange {
+/** The file as the card lock leaves it: its state and the person who uploaded it. */
+interface LockedFile {
+  readonly state: string;
+  readonly uploaderUserId: string;
+}
+
+/** The file under the card's row lock, which every command on its files holds; 404 when gone. */
+async function lockedFile(tx: Prisma.TransactionClient, attachmentId: string): Promise<LockedFile> {
+  const [row] = await tx.$queryRaw<LockedFile[]>`
+    SELECT a.state::text AS state, ch.actor_user_id AS "uploaderUserId"
+      FROM attachments a JOIN card_changes ch ON ch.id = a.added_change_id
+     WHERE a.id = ${attachmentId}::uuid`;
+  if (row === undefined) throw new ApiException('NOT_FOUND');
+  return row;
+}
+
+/**
+ * What a command on a card that does not take files answers, for `requireAttachable(...).catch`.
+ * The status at the command's base is read before the stale rule, so a base already locked
+ * answers ATTACHMENTS_LOCKED even when a change of the same file followed it, and STALE_REFRESH
+ * when files were allowed at the base. The read has no write set: only a version above the
+ * card's refuses in it. Another refusal passes through.
+ */
+function lockedAtBase(
+  tx: Prisma.TransactionClient,
+  cardId: string,
+  card: AttachableCard,
+  expectedVersion: number,
+): (error: unknown) => Promise<never> {
+  return async (error) => {
+    if (!(error instanceof ApiException) || error.code !== 'ATTACHMENTS_LOCKED') throw error;
+    const later = await refuseStale(tx, cardId, card.version, expectedVersion, []);
+    throw new ApiException(
+      takesFiles(statusAtBase(card.status, later)) ? 'STALE_REFRESH' : 'ATTACHMENTS_LOCKED',
+    );
+  };
+}
+
+interface AttachmentChange {
+  readonly changeType: 'ATTACHMENT_ADDED' | 'ATTACHMENT_REMOVED';
   readonly cardId: string;
   readonly actorUserId: string;
   /** The command's `expectedVersion` (ERD §2.3). */
@@ -259,20 +364,20 @@ interface AddedChange {
 }
 
 /**
- * Records an ATTACHMENT_ADDED change as the card's next change and enqueues its anchor job; the
- * file row names the change. The caller holds the card row FOR UPDATE. Returns the change ID.
+ * Records an attachment change as the card's next change and enqueues its anchor job; the file
+ * row names the change. The caller holds the card row FOR UPDATE. Returns the change ID.
  */
-async function recordAddedChange(
+async function recordAttachmentChange(
   tx: Prisma.TransactionClient,
-  change: AddedChange,
+  change: AttachmentChange,
 ): Promise<string> {
   const changeId = uuidv7();
   await tx.$executeRaw`
     INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id,
                               base_card_version, resulting_card_version, persisted_at,
                               dispute_closes_at, finality, created_at)
-    SELECT ${changeId}::uuid, ${change.cardId}::uuid, MAX(sequence) + 1, 'ATTACHMENT_ADDED',
-           ${change.actorUserId}::uuid, ${change.baseVersion}, ${change.resultingVersion},
+    SELECT ${changeId}::uuid, ${change.cardId}::uuid, MAX(sequence) + 1,
+           ${change.changeType}::card_change_type, ${change.actorUserId}::uuid, ${change.baseVersion}, ${change.resultingVersion},
            ${change.at}, ${change.at}, 'OPEN', ${change.at}
       FROM card_changes WHERE card_id = ${change.cardId}::uuid`;
   await enqueueAnchorJob(tx, changeId, change.cardId);

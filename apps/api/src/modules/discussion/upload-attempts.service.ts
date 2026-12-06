@@ -11,7 +11,12 @@ import { RequestValidationException } from '../../common/validation/zod-validati
 import { findCardScope } from '../cards/card-policy';
 import { requireWorkspaceMember } from '../organizations/access';
 import { inReadOnlySnapshot } from '../workspaces/board-summary.service';
-import { readAttachableCard, requireAttachable, requireCommenter } from './discussion-policy';
+import {
+  readAttachableCard,
+  requireAttachable,
+  requireCommenter,
+  requireFreeSlot,
+} from './discussion-policy';
 import { detectFormat } from './file-format';
 
 // The upload attempt (FR-22, System Design §5.2): the bytes travel through the API, which checks
@@ -87,12 +92,8 @@ export class UploadAttemptsService {
       await requireWorkspaceMember(tx, scope.workspace, userId);
       const card = await readAttachableCard(tx, cardId);
       await requireCommenter(tx, scope.workspace.id, card, userId);
-      await requireAttachable(
-        tx,
-        scope.workspace.id,
-        card,
-        this.config.values.attachments.maxActiveFilesPerCard,
-      );
+      await requireAttachable(tx, scope.workspace.id, card);
+      requireFreeSlot(card, this.config.values.attachments.maxActiveFilesPerCard);
     });
     if (this.inFlight >= UPLOAD_BODY_SLOTS) throw new ApiException('UPLOAD_CAPACITY_REACHED');
     this.inFlight += 1;
