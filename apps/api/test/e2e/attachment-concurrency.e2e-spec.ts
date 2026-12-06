@@ -193,6 +193,39 @@ describe('two finalizations of one attempt', () => {
   });
 });
 
+describe('an attempt that expires between its copy and the card lock', () => {
+  it('is read again under the lock: UPLOAD_ATTEMPT_UNUSABLE, stored, no file', async () => {
+    const s = await setup();
+    const holder = await upload(s.reviewer, s.cardId);
+    const late = await upload(s.assignee, s.cardId);
+    const barrier = useBarrier();
+    const held = barrier.checkpoint('another finalization before COMMIT', 'beforeCommit', {
+      label: 'attachment.finalize',
+    });
+    const one = finalize(s.reviewer, s.cardId, holder);
+    await held.reached;
+    const operationId = uuidv7();
+    const two = finalize(s.assignee, s.cardId, late, operationId);
+    const waiter = await lockWaiterPid();
+    await waitUntilBlocked(testDb().prisma, waiter);
+    expect(await queryOf(waiter)).toMatch(/FROM "cards"[\s\S]*FOR UPDATE/);
+    // Copied while live; it expires while the finalization waits for the card row.
+    await fixtureClient().query(
+      "UPDATE upload_attempts SET expires_at = now() - interval '1 second' WHERE id = $1",
+      [late],
+    );
+    held.release();
+
+    expect((await one).status).toBe(200);
+    expectError(await two, 'UPLOAD_ATTEMPT_UNUSABLE', 409);
+    expect(await receiptOf(operationId)).toEqual({
+      status: 'REJECTED',
+      code: 'UPLOAD_ATTEMPT_UNUSABLE',
+    });
+    expect(await activeFiles(s.cardId)).toEqual([holder]);
+  });
+});
+
 describe('V-07: access revoked before finalization', () => {
   async function temporaryObjects(cardId: string): Promise<string[]> {
     const listed = await appGet(S3Client).send(

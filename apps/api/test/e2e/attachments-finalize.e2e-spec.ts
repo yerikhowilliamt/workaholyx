@@ -787,7 +787,7 @@ describe('the card', () => {
 
 // Each test fails two checks at once; the answer is the earlier one in the receipt's order: the
 // uploader's authority, the workspace and board, the hold, a version above the card's, the status,
-// the attempt, the free slot.
+// the stale rule, the attempt, the free slot.
 describe('the order of the checks', () => {
   const archive = (s: Setup) =>
     fixtureClient().query(
@@ -872,6 +872,19 @@ describe('the order of the checks', () => {
     await walk(s, cardId, ['start', 'submit']);
     const base = (await cardState(cardId)).version;
     await walk(s, cardId, ['begin-review']);
+    await expectFirst(s, cardId, s.assignee, attemptId, base, 'ATTACHMENTS_LOCKED');
+  });
+
+  it('a base already locked before the stale rule: a change of the same file since, on a card locked again, answers ATTACHMENTS_LOCKED', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await walk(s, cardId, ['start', 'submit', 'begin-review']);
+    const base = (await cardState(cardId)).version;
+    await walk(s, cardId, ['request-revision']);
+    const { attemptId } = await upload(s.assignee, cardId);
+    const { version } = await cardState(cardId);
+    expectApplied(await finalize(s.assignee.token, cardId, finalizeBody(attemptId, version)));
+    await walk(s, cardId, ['submit']);
     await expectFirst(s, cardId, s.assignee, attemptId, base, 'ATTACHMENTS_LOCKED');
   });
 

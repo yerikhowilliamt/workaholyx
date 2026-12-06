@@ -131,7 +131,16 @@ export class AttachmentsService {
                 if (!(error instanceof ApiException) || error.code !== 'ATTACHMENTS_LOCKED') {
                   throw error;
                 }
-                const openAtBase = OPEN.includes(statusAtBase(card.status, await stale()));
+                // The status at the base, before the stale rule: no write set, so only a version
+                // above the card's refuses here.
+                const later = await refuseStale(
+                  tx,
+                  cardId,
+                  card.version,
+                  input.expectedVersion,
+                  [],
+                );
+                const openAtBase = OPEN.includes(statusAtBase(card.status, later));
                 throw new ApiException(openAtBase ? 'STALE_REFRESH' : 'ATTACHMENTS_LOCKED');
               },
             );
