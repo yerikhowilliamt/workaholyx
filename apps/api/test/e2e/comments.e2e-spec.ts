@@ -615,6 +615,60 @@ describe('editing and deleting a comment (FR-23)', () => {
     await commentOn(next, cardId);
   });
 
+  // System Design §4.8.3: the card's assignments are read under the comment's card lock, so a
+  // replacement that commits first wins. The comment command of the replaced reviewer waits on the
+  // board row the replacement holds FOR UPDATE, proven in pg_stat_activity, then reads the new
+  // reviewer and is refused, stored (FR-21).
+  it.each(['create', 'edit', 'delete'] as const)(
+    'a comment %s waiting behind the replacement of its reviewer answers FORBIDDEN, stored',
+    async (command) => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      const commentId = await commentOn(s.reviewer, cardId);
+      const before = await commentRow(commentId);
+      const next = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace member');
+      await makeEligible(next);
+      await makeEligible(s.reviewer, false);
+      const barrier = useBarrier();
+      const held = barrier.checkpoint('replacement before COMMIT', 'beforeCommit', {
+        label: 'card.replace-assignment',
+      });
+      const replacement = as(s.owner.token)
+        .post(`/cards/${cardId}/replace-assignment`)
+        .send({
+          operationId: uuidv7(),
+          expectedVersion: 0,
+          role: 'REVIEWER',
+          newUserId: next.userId,
+        })
+        .then((response) => response);
+      await held.reached;
+      const request =
+        command === 'create' ? createBody() : command === 'edit' ? editBody(1) : deleteBody(1);
+      const pending = (
+        command === 'create'
+          ? create(s.reviewer.token, cardId, request)
+          : command === 'edit'
+            ? edit(s.reviewer.token, commentId, request)
+            : remove(s.reviewer.token, commentId, request)
+      ).then((response) => response);
+      const pid = await lockWaiterPid();
+      await waitUntilBlocked(testDb().prisma, pid);
+      const [waiting] = await testDb().prisma.$queryRaw<{ query: string }[]>`
+        SELECT query FROM pg_stat_activity WHERE pid = ${pid}`;
+      expect(waiting?.query).toMatch(/FROM "boards"[\s\S]*FOR SHARE/);
+      held.release();
+      expect((await replacement).status).toBe(200);
+      expectError(await pending, 'FORBIDDEN', 403);
+      expect(await receiptOf(request.operationId)).toMatchObject({
+        status: 'REJECTED',
+        outcomeCode: 'FORBIDDEN',
+      });
+      expect(await commentCount(cardId)).toBe(1);
+      expect(await commentRow(commentId)).toEqual(before);
+    },
+  );
+
   // System Design §4.8.3: the workspace membership is read under the organization lock, so a
   // removal that commits first wins. The comment command waits on the organization row the removal
   // holds FOR UPDATE, proven in pg_stat_activity, then finds no membership and stores nothing.
@@ -839,6 +893,9 @@ describe('the board and the workspace', () => {
         outcomeCode: 'WORKSPACE_NOT_ACTIVE',
       });
     }
+    // The author rule before the workspace: the owner is not the author.
+    expectError(await edit(s.owner.token, commentId, editBody(1)), 'FORBIDDEN', 403);
+    expectError(await remove(s.owner.token, commentId, deleteBody(1)), 'FORBIDDEN', 403);
   });
 });
 
@@ -1142,6 +1199,10 @@ it('logs the card of an edit and a delete, and names no comment that was never c
   expectError(await create(member.token, cardId, createBody()), 'FORBIDDEN', 403);
   expectResult(await edit(s.assignee.token, commentId, editBody(1)));
   expectResult(await remove(s.assignee.token, commentId, deleteBody(2)));
+  expectError(await edit(s.owner.token, commentId, editBody(2)), 'FORBIDDEN', 403);
+  expectError(await remove(s.owner.token, commentId, deleteBody(2)), 'FORBIDDEN', 403);
+  const unknownCard = uuidv7();
+  expectError(await create(s.assignee.token, unknownCard, createBody()), 'NOT_FOUND', 404);
   const lines = logged('card.command', mark);
   expect(lines).toMatchObject([
     { command: 'comment.create', status: 'APPLIED', cardId, commentId },
@@ -1149,8 +1210,12 @@ it('logs the card of an edit and a delete, and names no comment that was never c
     { command: 'comment.create', status: 'REJECTED', code: 'FORBIDDEN', cardId },
     { command: 'comment.edit', status: 'APPLIED', cardId, commentId },
     { command: 'comment.delete', status: 'APPLIED', cardId, commentId },
+    { command: 'comment.edit', status: 'REJECTED', code: 'FORBIDDEN', cardId, commentId },
+    { command: 'comment.delete', status: 'REJECTED', code: 'FORBIDDEN', cardId, commentId },
+    { command: 'comment.create', status: null, code: 'NOT_FOUND', cardId: unknownCard },
   ]);
   expect(lines[2]).not.toHaveProperty('commentId');
+  expect(lines[7]).not.toHaveProperty('commentId');
   expect(new Set(lines.map((line) => line.commentId).filter(Boolean))).toEqual(
     new Set([commentId]),
   );
