@@ -267,10 +267,11 @@ function rawUpload(
   name: string,
   headers: readonly string[],
   body: Buffer = Buffer.alloc(0),
+  path = `/cards/${cardId}/upload-attempts`,
 ): RawRequest {
   const socket = createConnection({ host: '127.0.0.1', port: appPort() });
   const head = [
-    `POST /cards/${cardId}/upload-attempts?filename=${encodeURIComponent(name)} HTTP/1.1`,
+    `POST ${path}?filename=${encodeURIComponent(name)} HTTP/1.1`,
     'Host: 127.0.0.1',
     ...(token === null ? [] : [`Cookie: ${cookie(token)}`]),
     ...headers,
@@ -598,6 +599,74 @@ describe('the length and the headers, before the card is read', () => {
     ]);
   });
 
+  it('a JSON body declaring more than 10,000,000 bytes is read off by the global parser and answers 400 body, not 413', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const response = await upload(
+      s.assignee.token,
+      cardId,
+      filename('txt'),
+      Buffer.alloc(10_000_001, 0x20),
+      'application/json',
+    );
+    expectFields(response, ['body']);
+    await expectNothingStored(cardId);
+  });
+
+  it('a length Node cannot read (2^64) is answered by Node itself with a plain 400', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const { socket, response } = rawUpload(s.assignee.token, cardId, filename('txt'), [
+      'Content-Length: 18446744073709551616',
+    ]);
+    const answer = await response;
+    expect(answer.status).toBe(400);
+    expect(answer.body).toBeUndefined();
+    await closedByServer(socket);
+    await expectNothingStored(cardId);
+  });
+
+  it.each([
+    ['an unknown content coding', 'application/json', 'x-unknown', 'headers.content-encoding'],
+    [
+      'a charset other than UTF-8',
+      'application/json; charset=latin1',
+      undefined,
+      'headers.content-type',
+    ],
+  ])(
+    'a JSON body with %s, refused by the global parser, answers 400 about its header',
+    async (_case, type, coding, field) => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      const request = upload(
+        s.assignee.token,
+        cardId,
+        filename('txt'),
+        Buffer.from('{"a":1}'),
+        type,
+      );
+      expectFields(
+        await (coding === undefined ? request : request.set('Content-Encoding', coding)),
+        [field],
+      );
+      await expectNothingStored(cardId);
+    },
+  );
+
+  it('any route, without a session, answers a body the global parser cannot decode with 400, not 500', async () => {
+    const mark = logMark();
+    const response = await api()
+      .post('/auth/login')
+      .set('Content-Type', 'application/json')
+      .set('Content-Encoding', 'x-unknown')
+      .send('{"email":"a"}');
+    expectFields(response, ['headers.content-encoding']);
+    expect(logged('http.exception', mark)).toMatchObject([
+      { level: WARN, code: 'VALIDATION_ERROR', status: 400 },
+    ]);
+  });
+
   it.each([
     ['missing', undefined],
     ['blank', '   '],
@@ -701,6 +770,34 @@ describe('the body', () => {
   });
 });
 
+describe('a large surplus sent with the body', () => {
+  // The body reader may finish the declared bytes before Node reads the surplus, so the attempt can
+  // be stored while the client receives Node's 400 for the surplus, or refused when the connection
+  // ends first. Either way nothing past the declared length is stored.
+  it('whatever the timing, stores at most the declared bytes', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const declared = Buffer.alloc(3_000_000, 0x61);
+    const { socket, response } = rawUpload(
+      s.assignee.token,
+      cardId,
+      filename('txt'),
+      [`Content-Length: ${String(declared.length)}`],
+      Buffer.concat([declared, Buffer.from('surplus past the declared length\r\n\r\n')]),
+    );
+    response.catch(() => undefined);
+    await closedByServer(socket);
+    await waitFor(() => bodiesInFlight() === 0, 'the body to be done with');
+    const rows = await attemptsOf(cardId);
+    expect(rows.length).toBeLessThanOrEqual(1);
+    for (const row of rows) {
+      expect(row.status).toBe('STORED');
+      expect((await objectAt(row.key)).bytes.equals(declared)).toBe(true);
+    }
+    if (rows.length === 0) expect(await objectsOf(cardId)).toEqual([]);
+  });
+});
+
 describe('every refusal before the handler closes the connection, so the unread body is not received', () => {
   interface Refusal {
     readonly name: string;
@@ -791,6 +888,29 @@ describe('every refusal before the handler closes the connection, so the unread 
       field: 'headers.content-encoding',
     },
   ];
+
+  it.each([
+    ['a trailing slash', (cardId: string) => `/cards/${cardId}/upload-attempts/`],
+    ['upper case', (cardId: string) => `/Cards/${cardId}/Upload-Attempts`],
+  ])(
+    'the route spelled with %s is the same route: the refusal closes the connection',
+    async (_case, pathOf) => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      const { socket, response } = rawUpload(
+        null,
+        cardId,
+        filename('txt'),
+        ['Content-Length: 100'],
+        Buffer.alloc(0),
+        pathOf(cardId),
+      );
+      const answer = await response;
+      expectRawError(answer, 'UNAUTHENTICATED', 401);
+      expect(answer.headers.connection).toBe('close');
+      await closedByServer(socket);
+    },
+  );
 
   it.each(REFUSALS)('$name: refused with no byte of the body sent', async (refusal) => {
     const s = await setup();

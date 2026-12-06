@@ -42,7 +42,12 @@ const OVERRUN_MS = 500;
 /** An upload through the route ends after the put's limit, and well before this. */
 const ROUTE_SLACK_MS = 2_000;
 
-type Mode = 'fail' | 'silent' | 'slow-body';
+/**
+ * fail: 500 with an S3 error document; odd-code: the same with a code that is no identifier;
+ * silent: never answers; slow-body: the last bytes after the first-byte limit; no-length: a 200
+ * without Content-Length.
+ */
+type Mode = 'fail' | 'odd-code' | 'silent' | 'slow-body' | 'no-length';
 
 interface Stub {
   mode: Mode;
@@ -65,6 +70,15 @@ beforeAll(async () => {
         '<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code>' +
           '<Message>stub provider message</Message></Error>',
       );
+    } else if (stub.mode === 'odd-code') {
+      res.writeHead(500, { 'Content-Type': 'application/xml' });
+      res.end(
+        '<?xml version="1.0" encoding="UTF-8"?><Error><Code>stub provider message code</Code>' +
+          '<Message>stub provider message</Message></Error>',
+      );
+    } else if (stub.mode === 'no-length') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Transfer-Encoding': 'chunked' });
+      res.end('abcd');
     } else if (stub.mode === 'slow-body') {
       // The headers at once, the last bytes only after the first-byte limit has passed.
       res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': '4' });
@@ -91,12 +105,15 @@ afterAll(async () => {
   });
 });
 
+const ACCESS_KEY_ID = 'fake-s3-key-id-storage-faults';
+const SECRET_ACCESS_KEY = 'fake-s3-secret-storage-faults';
+
 setupGovernanceApp({
   env: () => ({
     S3_ENDPOINT: stub.url,
     S3_FORCE_PATH_STYLE: 'true',
-    S3_ACCESS_KEY_ID: 'fake-s3-key-id-storage-faults',
-    S3_SECRET_ACCESS_KEY: 'fake-s3-secret-storage-faults',
+    S3_ACCESS_KEY_ID: ACCESS_KEY_ID,
+    S3_SECRET_ACCESS_KEY: SECRET_ACCESS_KEY,
   }),
   providers: [{ provide: STORAGE_TIME_LIMITS, useValue: LIMITS }],
 });
@@ -142,11 +159,15 @@ const OPERATIONS: [string, string, number, () => Promise<unknown>][] = [
   ['delete', 'delete', LIMITS.deleteMs, () => storage().delete(KEY)],
 ];
 
-/** The storage.failed lines since `mark`, and that none of them holds the key or provider text. */
+/**
+ * The storage.failed lines since `mark`, after checking that no line holds the key, the provider's
+ * text or a credential.
+ */
 function failureLines(mark: number): Record<string, unknown>[] {
   for (const line of linesSince(mark)) {
-    expect(line).not.toContain('stub provider message');
-    expect(line).not.toContain(KEY);
+    for (const value of ['stub provider message', KEY, ACCESS_KEY_ID, SECRET_ACCESS_KEY]) {
+      expect(line).not.toContain(value);
+    }
   }
   return logged('storage.failed', mark);
 }
@@ -194,6 +215,31 @@ describe('the storage adapter', () => {
     },
     10_000,
   );
+
+  it('a provider code that is no short identifier is logged as null', async () => {
+    stub.mode = 'odd-code';
+    const mark = logMark();
+    const { error } = await failureOf(() => storage().delete(KEY));
+    expect(error).toMatchObject({ reason: 'FAILED' });
+    expect(failureLines(mark)).toMatchObject([
+      { operation: 'delete', reason: 'FAILED', providerStatus: 500, providerCode: null },
+    ]);
+  });
+
+  it('a get answered without a length is StorageUnavailable FAILED and logged', async () => {
+    stub.mode = 'no-length';
+    const mark = logMark();
+    const { error } = await failureOf(() => storage().get(KEY));
+    expect(error).toMatchObject({ reason: 'FAILED' });
+    expect(failureLines(mark)).toMatchObject([
+      {
+        operation: 'get',
+        reason: 'FAILED',
+        providerStatus: null,
+        providerCode: 'IncompleteResponse',
+      },
+    ]);
+  });
 
   it('a get is limited until its first byte only: a body slower than the limit is read whole', async () => {
     stub.mode = 'slow-body';

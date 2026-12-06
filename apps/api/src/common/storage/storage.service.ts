@@ -49,12 +49,12 @@ export class StorageUnavailable extends ApiException {
   }
 }
 
-/** An object's bytes, or the one range asked for. */
 type Operation = 'put' | 'copy' | 'get' | 'delete';
 
 /** An S3 error code is a short identifier (`AccessDenied`); anything else is not logged. */
 const PROVIDER_CODE = /^[A-Za-z][A-Za-z0-9.]{0,63}$/;
 
+/** An object's bytes, or the one range asked for. */
 export interface StoredObject {
   readonly body: Readable;
   readonly contentLength: number;
@@ -112,8 +112,8 @@ export class StorageService {
    * reader takes, and the caller owns the stream.
    */
   async get(key: string, range?: { start: number; end: number }): Promise<StoredObject> {
-    const output = await this.call('get', this.limits.getFirstByteMs, (abortSignal) =>
-      this.s3.send(
+    const output = await this.call('get', this.limits.getFirstByteMs, async (abortSignal) => {
+      const answer = await this.s3.send(
         new GetObjectCommand({
           Bucket: this.bucket,
           Key: key,
@@ -121,11 +121,14 @@ export class StorageService {
             range === undefined ? undefined : `bytes=${String(range.start)}-${String(range.end)}`,
         }),
         { abortSignal },
-      ),
-    );
-    if (output.Body === undefined || output.ContentLength === undefined) {
-      throw new StorageUnavailable('FAILED');
-    }
+      );
+      if (answer.Body === undefined || answer.ContentLength === undefined) {
+        // An object without a length cannot be served; its stream is closed, not left open.
+        (answer.Body as Readable | undefined)?.destroy();
+        throw Object.assign(new Error('incomplete response'), { name: 'IncompleteResponse' });
+      }
+      return { ...answer, Body: answer.Body, ContentLength: answer.ContentLength };
+    });
     return {
       body: output.Body as Readable,
       contentLength: output.ContentLength,

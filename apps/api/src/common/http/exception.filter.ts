@@ -72,20 +72,37 @@ export class ApiException extends HttpException {
 }
 
 /**
- * The global JSON and form parsers refuse a body over their limit with a plain 413, after reading
- * it off. That is the client's input, so it answers 400 about the body, not a 500. Every other
- * 413 is an ApiException (FILE_TOO_LARGE).
+ * The refusals of the global JSON and form parsers, by their error type: a body over the limit
+ * (413, after reading it off), an unknown content coding or a charset they do not read (415). Each
+ * is the client's input, so it answers 400 about the part of the request at fault, not a 500.
  */
-const TOO_LARGE_BODY = new RequestValidationException([
-  { code: 'VALIDATION_ERROR', field: 'body', message: 'The request body is too large' },
-]);
+const PARSER_REFUSALS: Readonly<Record<string, RequestValidationException>> = {
+  'entity.too.large': new RequestValidationException([
+    { code: 'VALIDATION_ERROR', field: 'body', message: 'The request body is too large' },
+  ]),
+  'encoding.unsupported': new RequestValidationException([
+    {
+      code: 'VALIDATION_ERROR',
+      field: 'headers.content-encoding',
+      message: 'The content coding of the request body is not supported',
+    },
+  ]),
+  'charset.unsupported': new RequestValidationException([
+    {
+      code: 'VALIDATION_ERROR',
+      field: 'headers.content-type',
+      message: 'The charset of the request body is not supported',
+    },
+  ]),
+};
 
-function tooLargeBody(exception: unknown): boolean {
-  return (
-    exception instanceof HttpException &&
-    !(exception instanceof ApiException) &&
-    exception.getStatus() === 413
-  );
+/** The parser refusal `exception` wraps (the Express adapter keeps the parser's error as cause). */
+function parserRefusal(exception: unknown): RequestValidationException | undefined {
+  if (!(exception instanceof HttpException) || exception instanceof ApiException) return undefined;
+  const { type } = (exception.cause ?? {}) as { type?: unknown };
+  return typeof type === 'string' && Object.hasOwn(PARSER_REFUSALS, type)
+    ? PARSER_REFUSALS[type]
+    : undefined;
 }
 
 /** Produces safe HTTP errors; never forwards an exception's message, body, stack or cause. */
@@ -98,7 +115,7 @@ export class HttpExceptionFilter implements ExceptionFilter<unknown> {
 
   catch(thrown: unknown, host: ArgumentsHost): void {
     if (host.getType() !== 'http') throw thrown;
-    const exception = tooLargeBody(thrown) ? TOO_LARGE_BODY : thrown;
+    const exception = parserRefusal(thrown) ?? thrown;
 
     let code: ErrorCode = 'INTERNAL_ERROR';
     if (exception instanceof ApiException) {
