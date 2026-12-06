@@ -72,9 +72,9 @@ export class ApiException extends HttpException {
 }
 
 /**
- * The refusals of the global JSON and form parsers, by their error type: a body over the limit
- * (413, after reading it off), an unknown content coding or a charset they do not read (415). Each
- * is the client's input, so it answers 400 about the part of the request at fault, not a 500.
+ * The refusals of the global JSON and form parsers whose error type names the part of the request
+ * at fault: a body over the limit (413, after reading it off), an unknown content coding or a
+ * charset they do not read (415). Each is the client's input, so it answers 400, not a 500.
  */
 const PARSER_REFUSALS: Readonly<Record<string, RequestValidationException>> = {
   'entity.too.large': new RequestValidationException([
@@ -96,13 +96,24 @@ const PARSER_REFUSALS: Readonly<Record<string, RequestValidationException>> = {
   ]),
 };
 
-/** The parser refusal `exception` wraps (the Express adapter keeps the parser's error as cause). */
+/** Any other 413 or 415 of the parsers (too many form parameters, say) is about the body. */
+const OTHER_PARSER_REFUSAL = new RequestValidationException([
+  { code: 'VALIDATION_ERROR', field: 'body', message: 'The request body cannot be accepted' },
+]);
+
+/**
+ * The 400 for a parser refusal `exception` wraps, by the type of the parser's error (kept as the
+ * cause by the Express adapter). Every 413 and 415 that is not an ApiException comes from the
+ * parsers, so an unlisted type still answers 400 about the body.
+ */
 function parserRefusal(exception: unknown): RequestValidationException | undefined {
   if (!(exception instanceof HttpException) || exception instanceof ApiException) return undefined;
+  const status = exception.getStatus();
+  if (status !== 413 && status !== 415) return undefined;
   const { type } = (exception.cause ?? {}) as { type?: unknown };
   return typeof type === 'string' && Object.hasOwn(PARSER_REFUSALS, type)
     ? PARSER_REFUSALS[type]
-    : undefined;
+    : OTHER_PARSER_REFUSAL;
 }
 
 /** Produces safe HTTP errors; never forwards an exception's message, body, stack or cause. */

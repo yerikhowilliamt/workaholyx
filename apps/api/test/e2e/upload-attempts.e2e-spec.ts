@@ -13,7 +13,7 @@ import {
   successEnvelopeSchema,
   uploadAttemptResultSchema,
 } from '@workaholyx/contracts';
-import type { Response } from 'supertest';
+import type { Response, Test } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import {
   UPLOAD_BODY_SLOTS,
@@ -571,33 +571,69 @@ describe('the length and the headers, before the card is read', () => {
     },
   );
 
-  // The global parser reads the whole body before it refuses it, so the refusal comes after it.
-  it("a JSON body over the global parser's limit answers 400 body and stores nothing", async () => {
-    const s = await setup();
-    const cardId = await newCard(s);
-    const response = await upload(
-      s.assignee.token,
-      cardId,
-      filename('pdf'),
-      Buffer.concat([pdf(), Buffer.alloc(200_000, 0x20)]),
+  // Every refusal the global JSON and form parsers raise with 413 or 415: a body over the limit,
+  // more form parameters than they take, an unknown content coding, a charset they do not read.
+  // Each is the client's input, so it answers 400 about the part at fault, never 500, with or
+  // without a session. The parser reads a body off before it refuses it.
+  const PARSER_REFUSALS: [string, string, Buffer, string | undefined, string][] = [
+    [
+      'a body over its limit',
       'application/json',
-    );
-    expectFields(response, ['body']);
-    await expectNothingStored(cardId);
-  });
+      Buffer.from(`{"name":"${'a'.repeat(200_000)}"}`),
+      undefined,
+      'body',
+    ],
+    [
+      'more than 1,000 form parameters',
+      'application/x-www-form-urlencoded',
+      Buffer.from(Array.from({ length: 1_001 }, (_, index) => `p${String(index)}=1`).join('&')),
+      undefined,
+      'body',
+    ],
+    [
+      'an unknown content coding',
+      'application/json',
+      Buffer.from('{"a":1}'),
+      'x-unknown',
+      'headers.content-encoding',
+    ],
+    [
+      'a charset it does not read',
+      'application/json; charset=latin1',
+      Buffer.from('{"a":1}'),
+      undefined,
+      'headers.content-type',
+    ],
+  ];
+  const withCoding = (request: Test, coding: string | undefined): Test =>
+    coding === undefined ? request : request.set('Content-Encoding', coding);
 
-  it("any route answers a JSON body over the global parser's limit with 400 body, not 500", async () => {
-    const s = await setup();
-    const mark = logMark();
-    const response = await as(s.owner.token)
-      .post('/organizations')
-      .set('Content-Type', 'application/json')
-      .send(`{"name":"${'a'.repeat(200_000)}"}`);
-    expectFields(response, ['body']);
-    expect(logged('http.exception', mark)).toMatchObject([
-      { level: WARN, code: 'VALIDATION_ERROR', status: 400 },
-    ]);
-  });
+  it.each(PARSER_REFUSALS)(
+    'the global parser refusing %s answers 400 on the upload route and stores nothing',
+    async (_case, type, bytes, coding, field) => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      const mark = logMark();
+      const request = upload(s.assignee.token, cardId, filename('txt'), bytes, type);
+      expectFields(await withCoding(request, coding), [field]);
+      expect(logged('http.exception', mark)).toMatchObject([
+        { level: WARN, code: 'VALIDATION_ERROR', status: 400 },
+      ]);
+      await expectNothingStored(cardId);
+    },
+  );
+
+  it.each(PARSER_REFUSALS)(
+    'the global parser refusing %s answers 400 on a route without a session',
+    async (_case, type, bytes, coding, field) => {
+      const mark = logMark();
+      const request = api().post('/auth/login').set('Content-Type', type);
+      expectFields(await withCoding(request, coding).send(bytes), [field]);
+      expect(logged('http.exception', mark)).toMatchObject([
+        { level: WARN, code: 'VALIDATION_ERROR', status: 400 },
+      ]);
+    },
+  );
 
   it('a JSON body declaring more than 10,000,000 bytes is read off by the global parser and answers 400 body, not 413', async () => {
     const s = await setup();
@@ -624,47 +660,6 @@ describe('the length and the headers, before the card is read', () => {
     expect(answer.body).toBeUndefined();
     await closedByServer(socket);
     await expectNothingStored(cardId);
-  });
-
-  it.each([
-    ['an unknown content coding', 'application/json', 'x-unknown', 'headers.content-encoding'],
-    [
-      'a charset other than UTF-8',
-      'application/json; charset=latin1',
-      undefined,
-      'headers.content-type',
-    ],
-  ])(
-    'a JSON body with %s, refused by the global parser, answers 400 about its header',
-    async (_case, type, coding, field) => {
-      const s = await setup();
-      const cardId = await newCard(s);
-      const request = upload(
-        s.assignee.token,
-        cardId,
-        filename('txt'),
-        Buffer.from('{"a":1}'),
-        type,
-      );
-      expectFields(
-        await (coding === undefined ? request : request.set('Content-Encoding', coding)),
-        [field],
-      );
-      await expectNothingStored(cardId);
-    },
-  );
-
-  it('any route, without a session, answers a body the global parser cannot decode with 400, not 500', async () => {
-    const mark = logMark();
-    const response = await api()
-      .post('/auth/login')
-      .set('Content-Type', 'application/json')
-      .set('Content-Encoding', 'x-unknown')
-      .send('{"email":"a"}');
-    expectFields(response, ['headers.content-encoding']);
-    expect(logged('http.exception', mark)).toMatchObject([
-      { level: WARN, code: 'VALIDATION_ERROR', status: 400 },
-    ]);
   });
 
   it.each([
