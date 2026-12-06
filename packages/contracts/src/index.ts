@@ -16,4 +16,6 @@ export * from './dto/cards.js';
 export * from './models/cards.js';
 export * from './dto/comments.js';
 export * from './models/comments.js';
+export * from './dto/attachments.js';
+export * from './models/attachments.js';
 export * from './sort.js';

@@ -1,9 +1,10 @@
-// Discussion policy (FR-20, FR-23, System Design §4.2, §4.8.3): who may comment on a card, and the
-// lock chain of a comment command. The card, its board and its workspace are read from the stored
+// Discussion policy (FR-20, FR-22, FR-23, System Design §4.2, §4.8.3): who may comment on a card or
+// add a file to it, the rules a new file must pass, and the lock chain of a comment command. The card, its board and its workspace are read from the stored
 // rows, never from the payload, and every rule is read under the command's locks.
+import type { CardStatus } from '@workaholyx/contracts';
 import type { TransactionContext } from '../../common/database/transaction';
 import { ApiException } from '../../common/http/exception.filter';
-import { type CardScope, findCardScope } from '../cards/card-policy';
+import { type CardScope, effectiveMembers, findCardScope, heldRolesOf } from '../cards/card-policy';
 import { currentWorkspaceEpisode, type PolicyDb } from '../organizations/access';
 
 /** The card a comment belongs to, its board and its workspace. */
@@ -89,4 +90,51 @@ export async function requireAuthor(
 ): Promise<void> {
   if (authorUserId !== userId) throw new ApiException('FORBIDDEN');
   await requireCommenter(db, workspaceId, card, userId);
+}
+
+/** A card as a new file meets it: its discussion state, its status and its active files. */
+export interface AttachableCard extends DiscussedCard {
+  readonly status: CardStatus;
+  readonly reviewRequired: boolean;
+  readonly activeAttachments: number;
+}
+
+/** The card read without a lock, for the checks an upload attempt makes before its body. */
+export async function readAttachableCard(db: PolicyDb, cardId: string): Promise<AttachableCard> {
+  const [card] = await db.$queryRaw<AttachableCard[]>`
+    SELECT c.version::integer AS version, c.assignee_user_id AS "assigneeUserId",
+           c.reviewer_user_id AS "reviewerUserId", c.status::text AS status,
+           w.status::text AS "workspaceStatus", w.review_required AS "reviewRequired",
+           b.status::text AS "boardStatus",
+           (SELECT count(*)::integer FROM attachments a
+             WHERE a.card_id = c.id AND a.state = 'ACTIVE') AS "activeAttachments"
+      FROM cards c JOIN boards b ON b.id = c.board_id JOIN workspaces w ON w.id = c.workspace_id
+     WHERE c.id = ${cardId}::uuid`;
+  if (card === undefined) throw new ApiException('NOT_FOUND');
+  return card;
+}
+
+/**
+ * The rules a new file meets after the uploader's authority (requireCommenter: FR-22 names the
+ * same people as FR-23), in this order: an active workspace and board, no assignment on hold (a
+ * file is card data, held as a metadata edit is), a status that takes files (FR-22: `TO_DO` and
+ * `IN_PROGRESS`), and a free slot of the configured maximum. The last is never stale: it is the
+ * card's state now, whatever the client read.
+ */
+export async function requireAttachable(
+  db: PolicyDb,
+  workspaceId: string,
+  card: AttachableCard,
+  maxActiveFiles: number,
+): Promise<void> {
+  if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
+  if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
+  const members = await effectiveMembers(db, workspaceId);
+  if (heldRolesOf(members, card.reviewRequired, card).length > 0) {
+    throw new ApiException('ASSIGNMENT_ON_HOLD');
+  }
+  if (card.status !== 'TO_DO' && card.status !== 'IN_PROGRESS') {
+    throw new ApiException('ATTACHMENTS_LOCKED');
+  }
+  if (card.activeAttachments >= maxActiveFiles) throw new ApiException('ATTACHMENT_LIMIT_REACHED');
 }

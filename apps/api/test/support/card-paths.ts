@@ -180,6 +180,22 @@ export const CARD_PATHS = {
     invalidates: ['card'],
     checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'STALE_REFRESH'],
   },
+  // FR-22, System Design §5.2: the upload attempt reads the card in a READ ONLY snapshot and locks
+  // nothing; it writes only its attempt row, which no client shows. Upload finalization checks
+  // every rule again under the card lock.
+  'attachment.upload': {
+    locks: [],
+    advancesBoardRevision: false,
+    invalidates: [],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'ASSIGNMENT_ON_HOLD',
+      'ATTACHMENTS_LOCKED',
+      'ATTACHMENT_LIMIT_REACHED',
+    ],
+  },
 } as const satisfies Record<string, CardPath>;
 
 const ORGANIZATION_UPDATE = {

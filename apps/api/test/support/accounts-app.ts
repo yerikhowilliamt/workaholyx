@@ -132,7 +132,16 @@ function recordFailures(): () => void {
 export function setupAccountsApp({
   google = false,
   imports = [],
-}: { google?: boolean; imports?: readonly Type[] } = {}): void {
+  env = () => ({}),
+  providers = [],
+}: {
+  google?: boolean;
+  imports?: readonly Type[];
+  /** Environment variables over the test's own, read when the app starts (a stub's address). */
+  env?: () => Record<string, string>;
+  /** Providers replaced by a value, such as shorter storage time limits. */
+  providers?: readonly { provide: unknown; useValue: unknown }[];
+} = {}): void {
   beforeAll(async () => {
     db = await connectTestDatabase(`e2e_${workerKey()}`);
     const logger = new ApiLogger(
@@ -144,10 +153,15 @@ export function setupAccountsApp({
         DATABASE_URL: db.url,
         PUBLIC_ORIGIN,
         GOOGLE_CLIENT_ID: google ? GOOGLE_CLIENT_ID : undefined,
+        ...env(),
       }),
       CONFIGURED_VALUES,
     );
-    const module = await Test.createTestingModule({ imports: [AppModule, ...imports] })
+    let builder = Test.createTestingModule({ imports: [AppModule, ...imports] });
+    for (const { provide, useValue } of providers) {
+      builder = builder.overrideProvider(provide).useValue(useValue);
+    }
+    const module = await builder
       .overrideProvider(AppConfig)
       .useValue(config)
       .overrideProvider(ApiLogger)
@@ -236,6 +250,12 @@ export function useTransactionHooks(hooks: TransactionHooks): void {
 
 /** The running application's rate limiter, so a test can fill a limit without sending requests. */
 export const rateLimiter = (): RateLimiter => app.get(RateLimiter);
+
+/** A provider of the running application, to read its state or call it directly. */
+export const appGet = <T>(type: Type<T>): T => app.get(type);
+
+/** The port the application listens on, for a test that writes a raw request to a socket. */
+export const appPort = (): number => (app.getHttpServer().address() as AddressInfo).port;
 
 export function api(): ReturnType<typeof request> {
   const { port } = app.getHttpServer().address() as AddressInfo;

@@ -46,6 +46,13 @@ const MESSAGES = {
   REPLACEMENT_NOT_ALLOWED: 'The assignment is not on hold and cannot be replaced',
   ORDER_STALE: 'The board order has changed; refresh it',
   COMMENT_UNCHANGED: 'The edit does not change the comment',
+  FILE_TOO_LARGE: 'The file is larger than 10 MB',
+  FILE_TYPE_NOT_SUPPORTED:
+    'The file format is not supported; supported formats: PDF, DOCX, TXT, XLSX, CSV, PNG, JPG/JPEG, WEBP, PPTX',
+  ATTACHMENTS_LOCKED: "Files cannot be added or removed in the card's current status",
+  ATTACHMENT_LIMIT_REACHED: 'The card already has five files',
+  STORAGE_UNAVAILABLE: 'File storage is unavailable; try again',
+  UPLOAD_CAPACITY_REACHED: 'Too many uploads at once; try again shortly',
 } as const satisfies Record<ErrorCode, string>;
 
 /**
