@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { limitedText } from '../text.js';
 import { operationIdSchema } from './operations.js';
+import { idParamSchema } from './organizations.js';
 
 /** A path separator or any Unicode control character (category Cc: C0, DEL and C1). */
 const FORBIDDEN_FILENAME_CHARACTER = /[/\\\p{Cc}]/u;
@@ -31,6 +32,7 @@ export type UploadAttemptQuery = z.output<typeof uploadAttemptQuerySchema>;
 export const finalizeAttachmentRequestSchema = z.strictObject({
   operationId: operationIdSchema,
   expectedVersion: z.number().int().nonnegative(),
-  uploadAttemptId: z.uuid(),
+  // Lowercased: the ID is the file's ID and part of its object key, so one attempt has one key.
+  uploadAttemptId: idParamSchema,
 });
 export type FinalizeAttachmentRequest = z.output<typeof finalizeAttachmentRequestSchema>;

@@ -18,7 +18,12 @@ import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { StorageService } from '../../src/common/storage/storage.service';
 import { CARD_PATHS } from '../support/card-paths';
-import { insertAttachment, insertBoard, insertUploadAttempt } from '../support/fixtures';
+import {
+  insertAttachment,
+  insertBoard,
+  insertCardChange,
+  insertUploadAttempt,
+} from '../support/fixtures';
 import {
   api,
   appGet,
@@ -547,6 +552,28 @@ describe('the attempt', () => {
       cardId,
       after,
     );
+    // From a base before its own finalization, the stale rule answers first: that change wrote
+    // this file.
+    const behind = finalizeBody(attemptId, 0);
+    await expectStoredRefusal(
+      await finalize(s.assignee.token, cardId, behind),
+      behind,
+      'STALE_REFRESH',
+      cardId,
+      after,
+    );
+    expect(await keysUnder(`attachments/cards/${cardId}/`)).toEqual([finalKey(cardId, attemptId)]);
+  });
+
+  it('an attempt ID in capitals names the same attempt, file and key', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const { attemptId } = await upload(s.assignee, cardId);
+    expect(
+      expectApplied(
+        await finalize(s.assignee.token, cardId, finalizeBody(attemptId.toUpperCase())),
+      ),
+    ).toEqual({ cardId, version: 1, attachmentId: attemptId });
     expect(await keysUnder(`attachments/cards/${cardId}/`)).toEqual([finalKey(cardId, attemptId)]);
   });
 
@@ -704,7 +731,7 @@ describe('the card', () => {
     );
   });
 
-  it('a sixth file answers ATTACHMENT_LIMIT_REACHED, stored; a removed file takes no slot', async () => {
+  it('a sixth file answers ATTACHMENT_LIMIT_REACHED, stored', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     const attemptId = await storedAttempt(s.assignee.userId, cardId);
@@ -721,6 +748,139 @@ describe('the card', () => {
     // The copy is left for the cleanup: a refusal never deletes an object.
     expect(await keysUnder(finalKey(cardId, attemptId))).toEqual([finalKey(cardId, attemptId)]);
     expect(await attemptStatus(attemptId)).toBe('STORED');
+  });
+
+  it('a removed file takes no slot: four active and two removed files leave the fifth slot free', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const attemptId = await storedAttempt(s.assignee.userId, cardId);
+    for (let index = 0; index < 4; index += 1) await insertAttachment(fixtureClient(), { cardId });
+    for (let index = 0; index < 2; index += 1) {
+      const removedChangeId = await insertCardChange(fixtureClient(), {
+        cardId,
+        changeType: 'ATTACHMENT_REMOVED',
+      });
+      await insertAttachment(fixtureClient(), { cardId, state: 'REMOVED', removedChangeId });
+    }
+    expectApplied(await finalize(s.assignee.token, cardId, finalizeBody(attemptId)));
+    expect(await cardState(cardId)).toMatchObject({ active: 5 });
+  });
+
+  it('the cap is never stale: from a base before the fifth file, a sixth answers ATTACHMENT_LIMIT_REACHED', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const fifth = await storedAttempt(s.assignee.userId, cardId);
+    const sixth = await storedAttempt(s.reviewer.userId, cardId);
+    for (let index = 0; index < 4; index += 1) await insertAttachment(fixtureClient(), { cardId });
+    expectApplied(await finalize(s.assignee.token, cardId, finalizeBody(fifth, 0)));
+    const before = await cardState(cardId);
+    const body = finalizeBody(sixth, 0);
+    await expectStoredRefusal(
+      await finalize(s.reviewer.token, cardId, body),
+      body,
+      'ATTACHMENT_LIMIT_REACHED',
+      cardId,
+      before,
+    );
+  });
+});
+
+// Each test fails two checks at once; the answer is the earlier one in the receipt's order: the
+// uploader's authority, the workspace and board, the hold, a version above the card's, the status,
+// the attempt, the free slot.
+describe('the order of the checks', () => {
+  const archive = (s: Setup) =>
+    fixtureClient().query(
+      `UPDATE boards SET status = 'ARCHIVED', archived_at = now(), archived_by_user_id = $2
+        WHERE id = $1`,
+      [s.boardId, s.owner.userId],
+    );
+  const cancel = async (s: Setup, cardId: string) => {
+    const response = await as(s.owner.token)
+      .post(`/cards/${cardId}/cancel`)
+      .send({ operationId: uuidv7(), expectedVersion: 0, reason: recordSecret(`R ${uuidv7()}`) });
+    expect(response.status).toBe(200);
+  };
+  const expired = { expiresAt: new Date(Date.now() - 1000) };
+
+  async function expectFirst(
+    s: Setup,
+    cardId: string,
+    caller: WorkspaceActor,
+    attemptId: string,
+    expectedVersion: number,
+    code: ErrorCode,
+  ): Promise<void> {
+    const before = await cardState(cardId);
+    const body = finalizeBody(attemptId, expectedVersion);
+    const response = await finalize(caller.token, cardId, body);
+    if (code === 'FORBIDDEN') {
+      expectError(response, code, 403);
+      expect(await receiptOf(body.operationId)).toEqual({ status: 'REJECTED', code });
+      expect(await cardState(cardId)).toEqual(before);
+    } else {
+      await expectStoredRefusal(response, body, code, cardId, before);
+    }
+  }
+
+  it('the authority before an archived board: FORBIDDEN', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const member = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace member');
+    const attemptId = await storedAttempt(member.userId, cardId);
+    await archive(s);
+    await expectFirst(s, cardId, member, attemptId, 0, 'FORBIDDEN');
+  });
+
+  it('an archived board before the hold: BOARD_ARCHIVED', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const attemptId = await storedAttempt(s.owner.userId, cardId);
+    await makeEligible(s.reviewer, false);
+    await archive(s);
+    await expectFirst(s, cardId, s.owner, attemptId, 0, 'BOARD_ARCHIVED');
+  });
+
+  it('the hold before a version the card never had: ASSIGNMENT_ON_HOLD', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const attemptId = await storedAttempt(s.owner.userId, cardId);
+    await makeEligible(s.reviewer, false);
+    await expectFirst(s, cardId, s.owner, attemptId, 7, 'ASSIGNMENT_ON_HOLD');
+  });
+
+  it('a version the card never had before a locked status: STALE_REFRESH', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const attemptId = await storedAttempt(s.owner.userId, cardId);
+    await cancel(s, cardId);
+    await expectFirst(s, cardId, s.owner, attemptId, 7, 'STALE_REFRESH');
+  });
+
+  it('a status locked at the base too before an expired attempt: ATTACHMENTS_LOCKED', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const attemptId = await storedAttempt(s.owner.userId, cardId, expired);
+    await cancel(s, cardId);
+    await expectFirst(s, cardId, s.owner, attemptId, 1, 'ATTACHMENTS_LOCKED');
+  });
+
+  it('a base already locked, behind a later status change, answers ATTACHMENTS_LOCKED, not STALE_REFRESH', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const attemptId = await storedAttempt(s.assignee.userId, cardId);
+    await walk(s, cardId, ['start', 'submit']);
+    const base = (await cardState(cardId)).version;
+    await walk(s, cardId, ['begin-review']);
+    await expectFirst(s, cardId, s.assignee, attemptId, base, 'ATTACHMENTS_LOCKED');
+  });
+
+  it('an expired attempt before a full card: UPLOAD_ATTEMPT_UNUSABLE', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const attemptId = await storedAttempt(s.assignee.userId, cardId, expired);
+    for (let index = 0; index < 5; index += 1) await insertAttachment(fixtureClient(), { cardId });
+    await expectFirst(s, cardId, s.assignee, attemptId, 0, 'UPLOAD_ATTEMPT_UNUSABLE');
   });
 });
 
@@ -835,6 +995,27 @@ describe('the request', () => {
       cardId,
     });
     expect(line).not.toHaveProperty('attachmentId');
+  });
+
+  it('a refusal before the transaction is logged too: 404 for an attempt that is not the caller’s', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const attemptId = await storedAttempt(s.assignee.userId, cardId);
+    const mark = logMark();
+    const body = finalizeBody(attemptId);
+    expectError(await finalize(s.reviewer.token, cardId, body), 'NOT_FOUND', 404);
+    expect(logged('card.command', mark)).toEqual([
+      expect.objectContaining({
+        level: WARN,
+        command: 'attachment.finalize',
+        status: null,
+        code: 'NOT_FOUND',
+        userId: s.reviewer.userId,
+        operationId: body.operationId,
+        cardId,
+      }),
+    ]);
+    expect(logged('card.command', mark)[0]).not.toHaveProperty('attachmentId');
   });
 
   it('the path table row: no board revision, the board shared and the card FOR UPDATE', () => {

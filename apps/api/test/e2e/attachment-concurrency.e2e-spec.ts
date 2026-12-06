@@ -1,6 +1,6 @@
 // V-07, the upload part (System Design §9.2, §4.8.3, FR-22), on real PostgreSQL and the Compose
-// MinIO. Two finalizations compete for the fifth slot of a card, and an uploader loses access
-// before their finalization; the first transaction is held before COMMIT by the barrier, the
+// MinIO. Two finalizations compete for the fifth slot of a card, two finalize one attempt, and an
+// uploader loses access before their finalization; the first transaction is held before COMMIT by the barrier, the
 // second is shown waiting in pg_stat_activity and pg_locks, never inferred from timing; then the
 // committed state is read.
 import { ListObjectsV2Command, S3Client } from '@aws-sdk/client-s3';
@@ -152,6 +152,41 @@ describe('V-07: two finalizations compete for the fifth slot', () => {
     expect(files).toHaveLength(5);
     expect(files).toContain(first);
     expect(files).not.toContain(second);
+    const [card] = await testDb().prisma.$queryRaw<{ version: number }[]>`
+      SELECT version::integer AS version FROM cards WHERE id = ${s.cardId}::uuid`;
+    expect(card?.version).toBe(1);
+  });
+});
+
+describe('two finalizations of one attempt', () => {
+  it('the second passes the read before its transaction, waits on the card row, then finds the attempt FINALIZED: UPLOAD_ATTEMPT_UNUSABLE, stored', async () => {
+    const s = await setup();
+    const attemptId = await upload(s.assignee, s.cardId);
+    const barrier = useBarrier();
+    const held = barrier.checkpoint('first finalization before COMMIT', 'beforeCommit', {
+      label: 'attachment.finalize',
+    });
+    const one = finalize(s.assignee, s.cardId, attemptId);
+    await held.reached;
+    // Based on the version the first one commits, so neither the version nor the stale rule refuses
+    // it: only the attempt read again under the lock can.
+    const secondOperation = uuidv7();
+    const two = as(s.assignee.token)
+      .post(`/cards/${s.cardId}/attachments`)
+      .send({ operationId: secondOperation, expectedVersion: 1, uploadAttemptId: attemptId })
+      .then((response: Response) => response);
+    const waiter = await lockWaiterPid();
+    await waitUntilBlocked(testDb().prisma, waiter);
+    expect(await queryOf(waiter)).toMatch(/FROM "cards"[\s\S]*FOR UPDATE/);
+    held.release();
+
+    expect((await one).status).toBe(200);
+    expectError(await two, 'UPLOAD_ATTEMPT_UNUSABLE', 409);
+    expect(await receiptOf(secondOperation)).toEqual({
+      status: 'REJECTED',
+      code: 'UPLOAD_ATTEMPT_UNUSABLE',
+    });
+    expect(await activeFiles(s.cardId)).toEqual([attemptId]);
     const [card] = await testDb().prisma.$queryRaw<{ version: number }[]>`
       SELECT version::integer AS version FROM cards WHERE id = ${s.cardId}::uuid`;
     expect(card?.version).toBe(1);

@@ -32,14 +32,15 @@ import {
 //
 // 1. Before the transaction, no lock held while S3 answers: the caller's own attempt is read (404
 //    when there is none), and a stored, live attempt of this card is copied to its final key; a
-//    failed copy answers STORAGE_UNAVAILABLE with nothing stored. Any other attempt is not copied
-//    and goes on, so a duplicate still gets its stored outcome and a new operation a stored
-//    UPLOAD_ATTEMPT_UNUSABLE.
+//    failed copy answers STORAGE_UNAVAILABLE with nothing stored; both are logged as a refusal in
+//    the transaction is. Any other attempt is not copied and goes on, so a duplicate still gets its
+//    stored outcome and a new operation a stored UPLOAD_ATTEMPT_UNUSABLE.
 // 2. The lock chain of "Upload finalization": organization, workspace and board FOR SHARE (files
 //    are not summary-visible), the card FOR UPDATE; the read check.
-// 3. Inside the receipt: the uploader's authority, the workspace, the board, the hold, the status
-//    (STALE_REFRESH when files were allowed at the command's base), the stale rule, the attempt
-//    again, then the free slot, which is never stale. Then the file, the attempt FINALIZED, one
+// 3. Inside the receipt: the uploader's authority, the workspace, the board, the hold, a version
+//    above the card's, the status (STALE_REFRESH when files were allowed at the command's base),
+//    the stale rule (only a change of this same file overlaps), the attempt again, then the free
+//    slot, which is never stale. Then the file, the attempt FINALIZED, one
 //    ATTACHMENT_ADDED change and `version` + 1; `boardRevision` stays.
 // 4. After COMMIT the temporary object is deleted, best effort. A refusal deletes nothing: another
 //    finalization of the same attempt may own the copied object. What is left is orphan cleanup's
@@ -83,9 +84,19 @@ export class AttachmentsService {
   ): Promise<FinalizeAttachmentResult> {
     const attachmentId = input.uploadAttemptId;
     const objectKey = `attachments/cards/${cardId}/${attachmentId}`;
-    const attempt = await attemptOf(this.prisma, attachmentId, userId);
-    if (attempt === undefined) throw new ApiException('NOT_FOUND');
-    const copied = usable(attempt, cardId) ? await this.copy(attempt, objectKey) : null;
+    // The log names the file only once the receipt holds one.
+    const target: { operationId: string; cardId: string; attachmentId?: string } = {
+      operationId: input.operationId,
+      cardId,
+    };
+    const { attempt, copied } = await this.copyOwnAttempt(
+      userId,
+      cardId,
+      attachmentId,
+      objectKey,
+    ).catch((error: unknown) =>
+      this.commands.refuseBefore('attachment.finalize', userId, target, error),
+    );
 
     const intent: Intent = {
       operationId: input.operationId,
@@ -94,11 +105,6 @@ export class AttachmentsService {
       payloadHash: payloadHash('attachment.finalize', { cardId }, input),
       targetType: 'card',
       targetId: cardId,
-      cardId,
-    };
-    // The log names the file only once the receipt holds one.
-    const target: { operationId: string; cardId: string; attachmentId?: string } = {
-      operationId: input.operationId,
       cardId,
     };
     const result = await this.commands.runWith(
@@ -181,6 +187,24 @@ export class AttachmentsService {
       await this.storage.delete(attempt.tempObjectKey).catch(() => undefined);
     }
     return result;
+  }
+
+  /**
+   * Step 1: the caller's own attempt (404 when there is none), copied when it is usable; null when
+   * it is not, so the transaction answers it.
+   */
+  private async copyOwnAttempt(
+    userId: string,
+    cardId: string,
+    attemptId: string,
+    objectKey: string,
+  ): Promise<{ attempt: AttemptRow; copied: CopiedFile | null }> {
+    const attempt = await attemptOf(this.prisma, attemptId, userId);
+    if (attempt === undefined) throw new ApiException('NOT_FOUND');
+    return {
+      attempt,
+      copied: usable(attempt, cardId) ? await this.copy(attempt, objectKey) : null,
+    };
   }
 
   /** Copies the temporary object to the file's key and reads back what the bucket holds there. */

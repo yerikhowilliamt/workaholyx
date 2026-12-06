@@ -223,6 +223,15 @@ export class CardCommandsService {
     return answer.parse(answerOutcome(outcome));
   }
 
+  /**
+   * Logs a refusal a command answers before its transaction, as `runWith` logs one inside it, then
+   * rethrows it. An error that is not an ApiException is rethrown unlogged, as there.
+   */
+  refuseBefore(command: CardCommand, userId: string, target: CommandTarget, error: unknown): never {
+    if (error instanceof ApiException) this.log(command, userId, target, null, error.code);
+    throw error;
+  }
+
   private log(
     command: CardCommand,
     userId: string,

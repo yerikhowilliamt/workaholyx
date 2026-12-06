@@ -3,7 +3,8 @@
 // 500, never answers, or sends a body slowly, and the storage adapter and the upload attempt are
 // run against it. Every failure is one StorageUnavailable within the call's time limit; an upload
 // whose object could not be written leaves no attempt row, a finalization whose copy or head
-// failed registers nothing and stores no receipt, and every failure leaves one
+// failed registers nothing and stores no receipt, one whose delete after COMMIT failed still
+// answers 200 with its file registered, and every failure leaves one
 // storage.failed line that names the operation and the provider's status and code, never its
 // message. The time limits are shortened for the run through their provider, each to its own
 // value, so a call that used another call's limit ends outside its window; their real values are
@@ -46,9 +47,11 @@ const ROUTE_SLACK_MS = 2_000;
 /**
  * fail: 500 with an S3 error document; odd-code: the same with a code that is no identifier;
  * silent: never answers; slow-body: the last bytes after the first-byte limit; no-length: a 200
- * without Content-Length; copy-only: a copy succeeds and every other request fails as `fail`.
+ * without Content-Length; copy-only: a copy succeeds and every other request fails as `fail`;
+ * delete-fails: a copy and a head succeed and a delete fails as `fail`.
  */
-type Mode = 'fail' | 'odd-code' | 'silent' | 'slow-body' | 'no-length' | 'copy-only';
+type Mode =
+  'fail' | 'odd-code' | 'silent' | 'slow-body' | 'no-length' | 'copy-only' | 'delete-fails';
 
 interface Stub {
   mode: Mode;
@@ -65,13 +68,17 @@ beforeAll(async () => {
   server = createServer((req: IncomingMessage, res: ServerResponse) => {
     stub.requests.push(req.method ?? '');
     req.resume();
-    if (stub.mode === 'copy-only' && req.headers['x-amz-copy-source'] !== undefined) {
+    const copying = req.headers['x-amz-copy-source'] !== undefined;
+    if (stub.mode === 'delete-fails' && req.method === 'HEAD') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': '4' });
+      res.end();
+    } else if ((stub.mode === 'copy-only' || stub.mode === 'delete-fails') && copying) {
       res.writeHead(200, { 'Content-Type': 'application/xml' });
       res.end(
         '<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult><ETag>"stub"</ETag>' +
           '<LastModified>2026-12-06T00:00:00.000Z</LastModified></CopyObjectResult>',
       );
-    } else if (stub.mode === 'fail' || stub.mode === 'copy-only') {
+    } else if (stub.mode === 'fail' || stub.mode === 'copy-only' || stub.mode === 'delete-fails') {
       res.writeHead(500, { 'Content-Type': 'application/xml' });
       res.end(
         '<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code>' +
@@ -394,6 +401,42 @@ describe('the finalization', () => {
       });
       expect(failureLines(mark)).toMatchObject([{ operation, reason }]);
       for (const line of linesSince(mark)) expect(line).not.toContain(name);
+      // A refusal before the transaction is logged as one in it is.
+      expect(logged('card.command', mark)).toMatchObject([
+        { command: 'attachment.finalize', status: null, code: 'STORAGE_UNAVAILABLE', cardId },
+      ]);
     },
   );
+
+  it('a delete of the temporary object that fails after COMMIT changes nothing: the file is registered and the answer is 200', async () => {
+    const { token, userId, cardId } = await card();
+    const { uploadAttemptId } = await insertUploadAttempt(fixtureClient(), {
+      cardId,
+      actorUserId: userId,
+      declaredFilename: recordSecret(`notes-${uuidv7()}.txt`),
+      status: 'STORED',
+    });
+    stub.mode = 'delete-fails';
+    const mark = logMark();
+    const response = await as(token)
+      .post(`/cards/${cardId}/attachments`)
+      .send({ operationId: uuidv7(), expectedVersion: 0, uploadAttemptId });
+    expect(response.status).toBe(200);
+    expect(stub.requests).toEqual(['PUT', 'HEAD', 'DELETE']);
+    expect(await stateOf(cardId, uploadAttemptId)).toEqual({
+      version: 1,
+      files: 1,
+      changes: 1,
+      attempt: 'FINALIZED',
+    });
+    expect(failureLines(mark)).toMatchObject([{ operation: 'delete', reason: 'FAILED' }]);
+    expect(logged('card.command', mark)).toMatchObject([
+      {
+        command: 'attachment.finalize',
+        status: 'APPLIED',
+        code: 'OK',
+        attachmentId: uploadAttemptId,
+      },
+    ]);
+  });
 });
