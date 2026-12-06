@@ -1,6 +1,8 @@
-// Discussion policy (FR-20, FR-22, FR-23, System Design §4.2, §4.8.3): who may comment on a card or
-// add a file to it, the rules a new file must pass, and the lock chain of a comment command. The card, its board and its workspace are read from the stored
-// rows, never from the payload, and every rule is read under the command's locks.
+// Discussion policy (FR-20, FR-22, FR-23, System Design §4.2, §4.8.3): who may comment on a card
+// or add a file to it, the rules a new file must pass, and the lock chain of a comment command.
+// The card, its board and its workspace are read from the stored rows, never from the payload.
+// A comment command reads every rule under its locks; an upload attempt reads them without a
+// lock, before its body, and finalization checks them all again under the card lock.
 import type { CardStatus } from '@workaholyx/contracts';
 import type { TransactionContext } from '../../common/database/transaction';
 import { ApiException } from '../../common/http/exception.filter';

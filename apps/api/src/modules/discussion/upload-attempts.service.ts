@@ -23,13 +23,28 @@ import { detectFormat } from './file-format';
 
 /**
  * shortcut: every body is held whole in memory, at most this many per API process (4 x 10 MB of
- * the 384 MiB container); a further one answers 503 UPLOAD_CAPACITY_REACHED. Upgrade to a stream
- * into S3 if the measurement at V-13 shows the cap refuses real uploads.
+ * the 384 MiB container), and one slow client keeps its slot until Node's request timeout
+ * (300 s); a further body answers 503 UPLOAD_CAPACITY_REACHED. Upgrade to a stream into S3 with
+ * its own read deadline if the measurement at V-13 shows the cap refuses real uploads.
  */
 export const UPLOAD_BODY_SLOTS = 4;
 
 /** `Content-Length`: digits only; a sign, a fraction or a list is not a length. */
-const DECIMAL_LENGTH = /^\d{1,15}$/;
+const DECIMAL_LENGTH = /^\d+$/;
+
+/**
+ * Route middleware of the upload attempt: every answer closes the connection until the service
+ * has read the body, so a refusal from a guard, an interceptor or a pipe, which never reaches the
+ * handler, does not make Node receive the unread body only to discard it.
+ */
+export function closeUntilBodyRead(
+  _req: IncomingMessage,
+  res: ServerResponse,
+  next: () => void,
+): void {
+  res.setHeader('Connection', 'close');
+  next();
+}
 
 /** One VALIDATION_ERROR about a request header, which the route's schemas do not cover. */
 function invalidHeader(name: string, message: string): RequestValidationException {
@@ -56,8 +71,8 @@ export class UploadAttemptsService {
 
   /**
    * Stores the request's body as a temporary object of a new attempt by `userId` on the card, and
-   * answers the attempt to finalize. Every refusal before the body is read closes the connection,
-   * so the unread body is not received only to be thrown away.
+   * answers the attempt to finalize. The connection stays marked to close (closeUntilBodyRead)
+   * until the body is read.
    */
   async attempt(
     userId: string,
@@ -66,7 +81,6 @@ export class UploadAttemptsService {
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<UploadAttemptResult> {
-    res.setHeader('Connection', 'close');
     const sizeBytes = this.declaredLength(req);
     await inReadOnlySnapshot(this.prisma, async (tx) => {
       const scope = await findCardScope(tx, cardId);
@@ -118,6 +132,7 @@ export class UploadAttemptsService {
     if (header === undefined || !DECIMAL_LENGTH.test(header)) {
       throw invalidHeader('content-length', 'A Content-Length of the file is required');
     }
+    // Any length above the maximum, however many digits, is too large; below it, Number is exact.
     const length = Number(header);
     if (length > maxSizeBytes) throw new ApiException('FILE_TOO_LARGE');
     if (length < minSizeBytes) {
@@ -158,9 +173,10 @@ export class UploadAttemptsService {
 }
 
 /**
- * The whole body, exactly `length` bytes. Node's parser ends a body at its Content-Length, so a
- * longer one cannot arrive; a shorter one, from a client that went away, is refused and nothing
- * is stored.
+ * The whole body, exactly `length` bytes. Node's parser ends a body at its Content-Length and
+ * reads what follows as the next request, so no byte past it becomes part of the file; a shorter
+ * body, from a client that went away, is refused and nothing is stored. A slow body is bounded
+ * only by Node's request timeout (300 s), which holds its slot that long.
  */
 async function readBody(req: IncomingMessage, length: number): Promise<Buffer> {
   const body = Buffer.alloc(length);

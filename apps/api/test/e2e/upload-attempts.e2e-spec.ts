@@ -19,9 +19,15 @@ import {
   UPLOAD_BODY_SLOTS,
   UploadAttemptsService,
 } from '../../src/modules/discussion/upload-attempts.service';
-import { insertAttachment, insertBoard, insertCardChange } from '../support/fixtures';
+import {
+  insertAttachment,
+  insertBoard,
+  insertCardChange,
+  insertWorkspaceMembership,
+} from '../support/fixtures';
 import {
   account,
+  actorIn,
   api,
   appGet,
   appPort,
@@ -231,11 +237,32 @@ interface RawRequest {
 }
 
 /**
+ * Resolves once the server has closed the connection, which it does after a `Connection: close`
+ * answer; fails after 5 s, destroying the socket so it does not keep the application open.
+ */
+function closedByServer(socket: Socket): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (socket.closed) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(new Error('The server kept the connection open.'));
+    }, 5_000);
+    socket.on('close', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+/**
  * A request written to a socket as given, so a test can send a header Node's clients would
  * correct, or only part of a body and keep the connection open.
  */
 function rawUpload(
-  token: string,
+  token: string | null,
   cardId: string,
   name: string,
   headers: readonly string[],
@@ -245,7 +272,7 @@ function rawUpload(
   const head = [
     `POST /cards/${cardId}/upload-attempts?filename=${encodeURIComponent(name)} HTTP/1.1`,
     'Host: 127.0.0.1',
-    `Cookie: ${cookie(token)}`,
+    ...(token === null ? [] : [`Cookie: ${cookie(token)}`]),
     ...headers,
     '',
     '',
@@ -301,12 +328,13 @@ function expectRawError(
 async function walk(
   s: Setup,
   cardId: string,
-  steps: readonly ('start' | 'submit')[],
+  steps: readonly ('start' | 'submit' | 'begin-review' | 'approve')[],
 ): Promise<void> {
   for (const step of steps) {
     const { version } = await cardState(cardId);
+    const actor = step === 'begin-review' || step === 'approve' ? s.reviewer : s.assignee;
     const extra = step === 'submit' ? { workSummary: recordSecret(`Summary ${uuidv7()}`) } : {};
-    const response = await as(s.assignee.token)
+    const response = await as(actor.token)
       .post(`/cards/${cardId}/${step}`)
       .send({ operationId: uuidv7(), expectedVersion: version, ...extra });
     expect(response.status).toBe(200);
@@ -470,18 +498,21 @@ describe('a refused format', () => {
 });
 
 describe('the length and the headers, before the card is read', () => {
-  it('a declared length above 10,000,000 answers 413 with no byte sent, and closes the connection', async () => {
-    const s = await setup();
-    const cardId = await newCard(s);
-    const { socket, response } = rawUpload(s.assignee.token, cardId, filename('txt'), [
-      'Content-Length: 10000001',
-    ]);
-    const answer = await response;
-    expectRawError(answer, 'FILE_TOO_LARGE', 413);
-    expect(answer.headers.connection).toBe('close');
-    socket.destroy();
-    await expectNothingStored(cardId);
-  });
+  it.each(['10000001', '9999999999999999', '10000000000000000'])(
+    'a declared length of %s answers 413 with no byte sent, and closes the connection',
+    async (length) => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      const { socket, response } = rawUpload(s.assignee.token, cardId, filename('txt'), [
+        `Content-Length: ${length}`,
+      ]);
+      const answer = await response;
+      expectRawError(answer, 'FILE_TOO_LARGE', 413);
+      expect(answer.headers.connection).toBe('close');
+      socket.destroy();
+      await expectNothingStored(cardId);
+    },
+  );
 
   it.each([
     [
@@ -539,6 +570,34 @@ describe('the length and the headers, before the card is read', () => {
     },
   );
 
+  // The global parser reads the whole body before it refuses it, so the refusal comes after it.
+  it("a JSON body over the global parser's limit answers 400 body and stores nothing", async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const response = await upload(
+      s.assignee.token,
+      cardId,
+      filename('pdf'),
+      Buffer.concat([pdf(), Buffer.alloc(200_000, 0x20)]),
+      'application/json',
+    );
+    expectFields(response, ['body']);
+    await expectNothingStored(cardId);
+  });
+
+  it("any route answers a JSON body over the global parser's limit with 400 body, not 500", async () => {
+    const s = await setup();
+    const mark = logMark();
+    const response = await as(s.owner.token)
+      .post('/organizations')
+      .set('Content-Type', 'application/json')
+      .send(`{"name":"${'a'.repeat(200_000)}"}`);
+    expectFields(response, ['body']);
+    expect(logged('http.exception', mark)).toMatchObject([
+      { level: WARN, code: 'VALIDATION_ERROR', status: 400 },
+    ]);
+  });
+
   it.each([
     ['missing', undefined],
     ['blank', '   '],
@@ -592,9 +651,10 @@ describe('the body', () => {
   });
 
   // Node's parser ends a body at its Content-Length and reads the rest as the next request, which
-  // is malformed: Node closes the connection, so the body reader sees the connection end and the
-  // attempt is refused like a short body. The bytes are sent in one write, before the card is read.
-  it('a body longer than its declared length is refused and stores nothing', async () => {
+  // is malformed: Node closes the connection. Bytes past the declared length never become part of
+  // the file. Sent in one write, before the card is read, they end the connection while the body
+  // is read, and the attempt is refused like a short body.
+  it('a surplus sent with the body ends the connection: the attempt is refused and stores nothing', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     const mark = logMark();
@@ -612,6 +672,134 @@ describe('the body', () => {
       { code: 'VALIDATION_ERROR', status: 400 },
     ]);
     expect(logged('attachment.upload', mark)).toEqual([]);
+    await expectNothingStored(cardId);
+  });
+
+  it('a surplus that arrives after the answer is refused as the next request: the declared bytes are the upload', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const bytes = notes();
+    const { socket, response } = rawUpload(
+      s.assignee.token,
+      cardId,
+      filename('txt'),
+      [`Content-Length: ${String(bytes.length)}`],
+      bytes,
+    );
+    const answer = await response;
+    expect(answer.status).toBe(200);
+    const { uploadAttemptId } = resultEnvelope.parse(answer.body).data;
+    let next = '';
+    socket.on('data', (chunk: Buffer) => {
+      next += chunk.toString('latin1');
+    });
+    socket.write(Buffer.from('surplus bytes past the declared length\r\n\r\n'));
+    await closedByServer(socket);
+    expect(next.startsWith('HTTP/1.1 400')).toBe(true);
+    expect((await attemptsOf(cardId)).map((row) => row.status)).toEqual(['STORED']);
+    expect((await objectAt(`uploads/cards/${cardId}/${uploadAttemptId}`)).bytes).toEqual(bytes);
+  });
+});
+
+describe('every refusal before the handler closes the connection, so the unread body is not received', () => {
+  interface Refusal {
+    readonly name: string;
+    readonly send: (s: Setup, cardId: string) => Promise<RawRequest>;
+    readonly code: ErrorCode;
+    readonly status: number;
+    readonly field: string | null;
+  }
+  const length = ['Content-Length: 100'];
+  const REFUSALS: Refusal[] = [
+    {
+      name: 'no session',
+      send: (_s, cardId) => Promise.resolve(rawUpload(null, cardId, filename('txt'), length)),
+      code: 'UNAUTHENTICATED',
+      status: 401,
+      field: null,
+    },
+    {
+      name: 'an unverified account',
+      send: async (_s, cardId) =>
+        rawUpload((await account()).token, cardId, filename('txt'), length),
+      code: 'EMAIL_NOT_VERIFIED',
+      status: 403,
+      field: null,
+    },
+    {
+      name: 'another Origin',
+      send: (s, cardId) =>
+        Promise.resolve(
+          rawUpload(s.assignee.token, cardId, filename('txt'), [
+            ...length,
+            'Origin: https://other.example.test',
+          ]),
+        ),
+      code: 'FORBIDDEN',
+      status: 403,
+      field: null,
+    },
+    {
+      name: 'the hourly limit reached',
+      send: (s, cardId) => {
+        for (let count = 0; count < 60; count += 1) {
+          rateLimiter().consume('attachment.upload', s.assignee.userId, 60, 3600);
+        }
+        return Promise.resolve(rawUpload(s.assignee.token, cardId, filename('txt'), length));
+      },
+      code: 'RATE_LIMITED',
+      status: 429,
+      field: null,
+    },
+    {
+      name: 'an invalid filename',
+      send: (s, cardId) =>
+        Promise.resolve(rawUpload(s.assignee.token, cardId, 'dir/notes.txt', length)),
+      code: 'VALIDATION_ERROR',
+      status: 400,
+      field: 'query.filename',
+    },
+    {
+      name: 'an invalid card ID',
+      send: (s) =>
+        Promise.resolve(rawUpload(s.assignee.token, 'not-an-id', filename('txt'), length)),
+      code: 'VALIDATION_ERROR',
+      status: 400,
+      field: 'params.cardId',
+    },
+    {
+      name: 'a chunked body',
+      send: (s, cardId) =>
+        Promise.resolve(
+          rawUpload(s.assignee.token, cardId, filename('txt'), ['Transfer-Encoding: chunked']),
+        ),
+      code: 'VALIDATION_ERROR',
+      status: 400,
+      field: 'headers.content-length',
+    },
+    {
+      name: 'a content coding',
+      send: (s, cardId) =>
+        Promise.resolve(
+          rawUpload(s.assignee.token, cardId, filename('txt'), [
+            ...length,
+            'Content-Encoding: gzip',
+          ]),
+        ),
+      code: 'VALIDATION_ERROR',
+      status: 400,
+      field: 'headers.content-encoding',
+    },
+  ];
+
+  it.each(REFUSALS)('$name: refused with no byte of the body sent', async (refusal) => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const { socket, response } = await refusal.send(s, cardId);
+    const answer = await response;
+    expectRawError(answer, refusal.code, refusal.status, refusal.field);
+    expect(answer.headers.connection).toBe('close');
+    await closedByServer(socket);
     await expectNothingStored(cardId);
   });
 });
@@ -673,6 +861,54 @@ describe('every caller of the authorization matrix (FR-10, FR-22)', () => {
   });
 });
 
+describe('the authority beneath the matrix (FR-21)', () => {
+  it('a replaced assignee and reviewer lose the right to upload; the people who replaced them have it', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const assignee = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace member');
+    const reviewer = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace member');
+    await makeEligible(reviewer);
+    await fixtureClient().query(
+      'UPDATE cards SET assignee_user_id = $2, reviewer_user_id = $3 WHERE id = $1',
+      [cardId, assignee.userId, reviewer.userId],
+    );
+    for (const replaced of [s.assignee, s.reviewer]) {
+      const { socket, response } = rawUpload(replaced.token, cardId, filename('txt'), [
+        'Content-Length: 100',
+      ]);
+      expectRawError(await response, 'FORBIDDEN', 403);
+      socket.destroy();
+    }
+    await expectNothingStored(cardId);
+    expectStored(await upload(assignee.token, cardId, filename('txt'), notes()));
+    expectStored(await upload(reviewer.token, cardId, filename('txt'), notes()));
+  });
+
+  it('an Organization Owner uploads as their workspace episode: refused as a member, taken as an owner', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const episodeOf = async (role: 'MEMBER' | 'OWNER') => {
+      const owner = await actorIn(s.organizationId, 'owner');
+      await insertWorkspaceMembership(fixtureClient(), {
+        workspaceId: s.workspaceId,
+        organizationId: s.organizationId,
+        userId: owner.userId,
+        organizationMembershipId: owner.episodeId ?? undefined,
+        role,
+      });
+      return owner;
+    };
+    const member = await episodeOf('MEMBER');
+    const { socket, response } = rawUpload(member.token, cardId, filename('txt'), [
+      'Content-Length: 100',
+    ]);
+    expectRawError(await response, 'FORBIDDEN', 403);
+    socket.destroy();
+    await expectNothingStored(cardId);
+    expectStored(await upload((await episodeOf('OWNER')).token, cardId, filename('txt'), notes()));
+  });
+});
+
 describe('the card, before the body is read', () => {
   /** Sends the headers and a tenth of the body; the answer arrives without the rest. */
   async function refusedEarly(token: string, cardId: string): Promise<RawResponse> {
@@ -697,13 +933,37 @@ describe('the card, before the body is read', () => {
       [s.boardId, s.owner.userId],
     );
 
-  it('a status outside TO_DO and IN_PROGRESS answers ATTACHMENTS_LOCKED (FR-22)', async () => {
-    const s = await setup();
-    const cardId = await newCard(s);
-    await walk(s, cardId, ['start', 'submit']);
-    expectRawError(await refusedEarly(s.assignee.token, cardId), 'ATTACHMENTS_LOCKED', 409);
-    await expectNothingStored(cardId);
-  });
+  it.each([
+    ['AWAITING_REVIEW', ['start', 'submit']],
+    ['IN_REVIEW', ['start', 'submit', 'begin-review']],
+    ['DONE', ['start', 'submit', 'begin-review', 'approve']],
+    ['CANCELLED', []],
+  ] as const)(
+    'a card %s answers ATTACHMENTS_LOCKED to everyone who may upload (FR-22)',
+    async (status, steps) => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      if (status === 'CANCELLED') {
+        const cancel = await as(s.owner.token)
+          .post(`/cards/${cardId}/cancel`)
+          .send({
+            operationId: uuidv7(),
+            expectedVersion: 0,
+            reason: recordSecret(`R ${uuidv7()}`),
+          });
+        expect(cancel.status).toBe(200);
+      } else {
+        await walk(s, cardId, steps);
+      }
+      const [row] = await testDb().prisma.$queryRaw<{ status: string }[]>`
+      SELECT status::text AS status FROM cards WHERE id = ${cardId}::uuid`;
+      expect(row?.status).toBe(status);
+      for (const actor of [s.owner, s.assignee, s.reviewer]) {
+        expectRawError(await refusedEarly(actor.token, cardId), 'ATTACHMENTS_LOCKED', 409);
+      }
+      await expectNothingStored(cardId);
+    },
+  );
 
   it('an archived board answers BOARD_ARCHIVED, after the authority', async () => {
     const s = await setup();
@@ -753,11 +1013,18 @@ describe('the limits', () => {
   it('attachment.upload allows 60 attempts an hour per account, refused ones included', async () => {
     const s = await setup();
     const cardId = await newCard(s);
-    for (let count = 0; count < 60; count += 1) {
+    for (let count = 0; count < 59; count += 1) {
       rateLimiter().consume('attachment.upload', s.assignee.userId, 60, 3600);
     }
+    expectError(
+      await upload(s.assignee.token, cardId, filename('pdf'), notes()),
+      'FILE_TYPE_NOT_SUPPORTED',
+      415,
+    );
+    const rejected = await attemptsOf(cardId);
+    expect(rejected.map((row) => row.status)).toEqual(['REJECTED']);
     expectLimited(await upload(s.assignee.token, cardId, filename('txt'), notes()), 3600);
-    await expectNothingStored(cardId);
+    expect(await attemptsOf(cardId)).toEqual(rejected);
     expectStored(await upload(s.reviewer.token, cardId, filename('txt'), notes()));
   });
 

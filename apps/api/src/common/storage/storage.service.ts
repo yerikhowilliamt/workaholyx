@@ -6,7 +6,10 @@
 //   await storage.copy(temporaryKey, `attachments/cards/${cardId}/${attachmentId}`);
 //
 // Every failure, a time limit included, is one StorageUnavailable, which answers 503
-// STORAGE_UNAVAILABLE; a provider's message or response never reaches a client.
+// STORAGE_UNAVAILABLE, and one storage.failed line (System Design §7.4) naming the operation, the
+// reason, the provider's HTTP status and error code, and the time taken, so an operator can tell
+// a refused permission from an unreachable endpoint. A provider's message or response, a key and
+// a credential never reach a client or a log line.
 import type { Readable } from 'node:stream';
 import {
   CopyObjectCommand,
@@ -18,6 +21,7 @@ import {
 import { Inject, Injectable } from '@nestjs/common';
 import { AppConfig } from '../config/config.module';
 import { ApiException } from '../http/exception.filter';
+import { ApiLogger } from '../logging/logger.module';
 
 export const STORAGE_TIME_LIMITS = Symbol('STORAGE_TIME_LIMITS');
 
@@ -46,6 +50,11 @@ export class StorageUnavailable extends ApiException {
 }
 
 /** An object's bytes, or the one range asked for. */
+type Operation = 'put' | 'copy' | 'get' | 'delete';
+
+/** An S3 error code is a short identifier (`AccessDenied`); anything else is not logged. */
+const PROVIDER_CODE = /^[A-Za-z][A-Za-z0-9.]{0,63}$/;
+
 export interface StoredObject {
   readonly body: Readable;
   readonly contentLength: number;
@@ -62,13 +71,14 @@ export class StorageService {
     private readonly s3: S3Client,
     config: AppConfig,
     @Inject(STORAGE_TIME_LIMITS) private readonly limits: StorageTimeLimits,
+    private readonly logger: ApiLogger,
   ) {
     this.bucket = config.env.s3.bucket;
   }
 
   /** Writes `body` at `key` with its exact length and the given content type. */
   async put(key: string, body: Buffer, contentType: string): Promise<void> {
-    await this.call(this.limits.putMs, (abortSignal) =>
+    await this.call('put', this.limits.putMs, (abortSignal) =>
       this.s3.send(
         new PutObjectCommand({
           Bucket: this.bucket,
@@ -84,7 +94,7 @@ export class StorageService {
 
   /** Copies the object at `from` to `to` in the same bucket; a retry writes the same key again. */
   async copy(from: string, to: string): Promise<void> {
-    await this.call(this.limits.copyMs, (abortSignal) =>
+    await this.call('copy', this.limits.copyMs, (abortSignal) =>
       this.s3.send(
         new CopyObjectCommand({
           Bucket: this.bucket,
@@ -102,7 +112,7 @@ export class StorageService {
    * reader takes, and the caller owns the stream.
    */
   async get(key: string, range?: { start: number; end: number }): Promise<StoredObject> {
-    const output = await this.call(this.limits.getFirstByteMs, (abortSignal) =>
+    const output = await this.call('get', this.limits.getFirstByteMs, (abortSignal) =>
       this.s3.send(
         new GetObjectCommand({
           Bucket: this.bucket,
@@ -126,21 +136,44 @@ export class StorageService {
 
   /** Deletes the object at `key`; deleting a key that holds no object succeeds. */
   async delete(key: string): Promise<void> {
-    await this.call(this.limits.deleteMs, (abortSignal) =>
+    await this.call('delete', this.limits.deleteMs, (abortSignal) =>
       this.s3.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }), { abortSignal }),
     );
   }
 
   // The timer is cleared when the call settles, so a get's body is never aborted by it later.
-  private async call<T>(limitMs: number, send: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  private async call<T>(
+    operation: Operation,
+    limitMs: number,
+    send: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
     const controller = new AbortController();
+    const started = Date.now();
     const timer = setTimeout(() => {
       controller.abort();
     }, limitMs);
     try {
       return await send(controller.signal);
-    } catch {
-      throw new StorageUnavailable(controller.signal.aborted ? 'TIMEOUT' : 'FAILED');
+    } catch (error: unknown) {
+      const reason = controller.signal.aborted ? 'TIMEOUT' : 'FAILED';
+      const { name, $metadata } = (error ?? {}) as {
+        name?: unknown;
+        $metadata?: { httpStatusCode?: unknown };
+      };
+      const status = $metadata?.httpStatusCode;
+      this.logger.write(
+        'error',
+        {
+          event: 'storage.failed',
+          operation,
+          reason,
+          providerStatus: typeof status === 'number' ? status : null,
+          providerCode: typeof name === 'string' && PROVIDER_CODE.test(name) ? name : null,
+          durationMs: Date.now() - started,
+        },
+        'Storage call failed',
+      );
+      throw new StorageUnavailable(reason);
     } finally {
       clearTimeout(timer);
     }

@@ -2,8 +2,11 @@
 // application's S3 client is pointed at a local stub server that answers every request with a
 // 500, never answers, or sends a body slowly, and the storage adapter and the upload attempt are
 // run against it. Every failure is one StorageUnavailable within the call's time limit; an upload
-// whose object could not be written leaves no attempt row. The time limits are shortened for the
-// run through their provider; their real values are checked on their own.
+// whose object could not be written leaves no attempt row, and every failure leaves one
+// storage.failed line that names the operation and the provider's status and code, never its
+// message. The time limits are shortened for the run through their provider, each to its own
+// value, so a call that used another call's limit ends outside its window; their real values are
+// checked on their own.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { errorEnvelopeSchema } from '@workaholyx/contracts';
@@ -21,17 +24,23 @@ import {
   as,
   expectError,
   fixtureClient,
+  linesSince,
+  logged,
+  logMark,
   ownedWorkspace,
   recordSecret,
   setupGovernanceApp,
   testDb,
   uniqueBoardName,
+  WARN,
   workspaceActorIn,
 } from '../support/governance-app';
 
-const LIMIT_MS = 300;
-/** A call that ends after its limit must still end well before this. */
-const SLACK_MS = 2_000;
+/** Each limit is 600 ms from the next, more than a call may overrun its own (OVERRUN_MS). */
+const LIMITS = { putMs: 300, copyMs: 900, getFirstByteMs: 1_500, deleteMs: 2_100 } as const;
+const OVERRUN_MS = 500;
+/** An upload through the route ends after the put's limit, and well before this. */
+const ROUTE_SLACK_MS = 2_000;
 
 type Mode = 'fail' | 'silent' | 'slow-body';
 
@@ -60,7 +69,7 @@ beforeAll(async () => {
       // The headers at once, the last bytes only after the first-byte limit has passed.
       res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': '4' });
       res.write('ab');
-      setTimeout(() => res.end('cd'), LIMIT_MS * 2);
+      setTimeout(() => res.end('cd'), LIMITS.getFirstByteMs + 300);
     }
     // silent: the request is never answered.
   });
@@ -89,12 +98,7 @@ setupGovernanceApp({
     S3_ACCESS_KEY_ID: 'fake-s3-key-id-storage-faults',
     S3_SECRET_ACCESS_KEY: 'fake-s3-secret-storage-faults',
   }),
-  providers: [
-    {
-      provide: STORAGE_TIME_LIMITS,
-      useValue: { putMs: LIMIT_MS, copyMs: LIMIT_MS, getFirstByteMs: LIMIT_MS, deleteMs: LIMIT_MS },
-    },
-  ],
+  providers: [{ provide: STORAGE_TIME_LIMITS, useValue: LIMITS }],
 });
 
 beforeEach(() => {
@@ -119,13 +123,33 @@ async function failureOf(call: () => Promise<unknown>): Promise<{ error: unknown
 
 const storage = (): StorageService => appGet(StorageService);
 const KEY = `uploads/cards/${uuidv7()}/${uuidv7()}`;
-const OPERATIONS: [string, () => Promise<unknown>][] = [
-  ['put', () => storage().put(KEY, Buffer.from('abc'), 'text/plain')],
-  ['copy', () => storage().copy(KEY, `attachments/cards/${uuidv7()}/${uuidv7()}`)],
-  ['get', () => storage().get(KEY)],
-  ['get with a range', () => storage().get(KEY, { start: 0, end: 1 })],
-  ['delete', () => storage().delete(KEY)],
+/** The operation as its log line names it, its own limit, and the call. */
+const OPERATIONS: [string, string, number, () => Promise<unknown>][] = [
+  ['put', 'put', LIMITS.putMs, () => storage().put(KEY, Buffer.from('abc'), 'text/plain')],
+  [
+    'copy',
+    'copy',
+    LIMITS.copyMs,
+    () => storage().copy(KEY, `attachments/cards/${uuidv7()}/${uuidv7()}`),
+  ],
+  ['get', 'get', LIMITS.getFirstByteMs, () => storage().get(KEY)],
+  [
+    'get with a range',
+    'get',
+    LIMITS.getFirstByteMs,
+    () => storage().get(KEY, { start: 0, end: 1 }),
+  ],
+  ['delete', 'delete', LIMITS.deleteMs, () => storage().delete(KEY)],
 ];
+
+/** The storage.failed lines since `mark`, and that none of them holds the key or provider text. */
+function failureLines(mark: number): Record<string, unknown>[] {
+  for (const line of linesSince(mark)) {
+    expect(line).not.toContain('stub provider message');
+    expect(line).not.toContain(KEY);
+  }
+  return logged('storage.failed', mark);
+}
 
 it('the real time limits are 10 s for a put and a copy, 5 s for the first byte of a get and a delete', () => {
   expect(DEFAULT_STORAGE_TIME_LIMITS).toEqual({
@@ -138,27 +162,37 @@ it('the real time limits are 10 s for a put and a copy, 5 s for the first byte o
 
 describe('the storage adapter', () => {
   it.each(OPERATIONS)(
-    '%s: a 500 is StorageUnavailable FAILED, without a retry',
-    async (_name, call) => {
+    '%s: a 500 is StorageUnavailable FAILED, without a retry, logged with the provider status and code',
+    async (_name, operation, _limit, call) => {
       stub.mode = 'fail';
+      const mark = logMark();
       const { error } = await failureOf(call);
       expect(error).toBeInstanceOf(StorageUnavailable);
       expect(error).toMatchObject({ code: 'STORAGE_UNAVAILABLE', reason: 'FAILED' });
       expect(stub.requests).toHaveLength(1);
+      expect(failureLines(mark)).toMatchObject([
+        { operation, reason: 'FAILED', providerStatus: 500, providerCode: 'InternalError' },
+      ]);
     },
   );
 
   it.each(OPERATIONS)(
-    '%s: a provider that never answers is StorageUnavailable TIMEOUT at the time limit',
-    async (_name, call) => {
+    '%s: a provider that never answers is StorageUnavailable TIMEOUT at its own time limit',
+    async (_name, operation, limit, call) => {
       stub.mode = 'silent';
+      const mark = logMark();
       const { error, ms } = await failureOf(call);
       expect(error).toBeInstanceOf(StorageUnavailable);
       expect(error).toMatchObject({ reason: 'TIMEOUT' });
-      expect(ms).toBeGreaterThanOrEqual(LIMIT_MS - 10);
-      expect(ms).toBeLessThan(LIMIT_MS + SLACK_MS);
+      expect(ms).toBeGreaterThanOrEqual(limit - 10);
+      expect(ms).toBeLessThan(limit + OVERRUN_MS);
       expect(stub.requests).toHaveLength(1);
+      const [line, ...more] = failureLines(mark);
+      expect(more).toEqual([]);
+      expect(line).toMatchObject({ operation, reason: 'TIMEOUT', providerStatus: null });
+      expect(line?.durationMs).toBeGreaterThanOrEqual(limit - 10);
     },
+    10_000,
   );
 
   it('a get is limited until its first byte only: a body slower than the limit is read whole', async () => {
@@ -211,13 +245,16 @@ describe('the upload attempt', () => {
     async (mode) => {
       const { token, cardId } = await card();
       stub.mode = mode;
+      const name = recordSecret(`notes-${uuidv7()}.txt`);
+      const content = recordSecret(`Notes ${uuidv7()}`);
+      const mark = logMark();
       const started = Date.now();
       const response = await as(token)
         .post(`/cards/${cardId}/upload-attempts`)
-        .query({ filename: recordSecret(`notes-${uuidv7()}.txt`) })
+        .query({ filename: name })
         .set('Content-Type', 'application/octet-stream')
-        .send(Buffer.from(`${recordSecret(`Notes ${uuidv7()}`)}\n`));
-      expect(Date.now() - started).toBeLessThan(LIMIT_MS + SLACK_MS);
+        .send(Buffer.from(`${content}\n`));
+      expect(Date.now() - started).toBeLessThan(LIMITS.putMs + ROUTE_SLACK_MS);
       expectError(response, 'STORAGE_UNAVAILABLE', 503);
       expect(errorEnvelopeSchema.parse(response.body).errors).toEqual([
         {
@@ -230,6 +267,16 @@ describe('the upload attempt', () => {
       expect(stub.requests).toEqual(['PUT']);
       expect(await attempts(cardId)).toBe(0);
       expect(appGet(UploadAttemptsService).bodiesInFlight).toBe(0);
+      expect(failureLines(mark)).toMatchObject([
+        { operation: 'put', reason: mode === 'fail' ? 'FAILED' : 'TIMEOUT' },
+      ]);
+      expect(logged('http.exception', mark)).toMatchObject([
+        { level: WARN, code: 'STORAGE_UNAVAILABLE', status: 503 },
+      ]);
+      for (const line of linesSince(mark)) {
+        expect(line).not.toContain(name);
+        expect(line).not.toContain(content);
+      }
     },
   );
 });

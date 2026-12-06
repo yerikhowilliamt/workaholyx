@@ -71,6 +71,23 @@ export class ApiException extends HttpException {
   }
 }
 
+/**
+ * The global JSON and form parsers refuse a body over their limit with a plain 413, after reading
+ * it off. That is the client's input, so it answers 400 about the body, not a 500. Every other
+ * 413 is an ApiException (FILE_TOO_LARGE).
+ */
+const TOO_LARGE_BODY = new RequestValidationException([
+  { code: 'VALIDATION_ERROR', field: 'body', message: 'The request body is too large' },
+]);
+
+function tooLargeBody(exception: unknown): boolean {
+  return (
+    exception instanceof HttpException &&
+    !(exception instanceof ApiException) &&
+    exception.getStatus() === 413
+  );
+}
+
 /** Produces safe HTTP errors; never forwards an exception's message, body, stack or cause. */
 @Catch()
 export class HttpExceptionFilter implements ExceptionFilter<unknown> {
@@ -79,8 +96,9 @@ export class HttpExceptionFilter implements ExceptionFilter<unknown> {
     private readonly logger: ApiLogger,
   ) {}
 
-  catch(exception: unknown, host: ArgumentsHost): void {
-    if (host.getType() !== 'http') throw exception;
+  catch(thrown: unknown, host: ArgumentsHost): void {
+    if (host.getType() !== 'http') throw thrown;
+    const exception = tooLargeBody(thrown) ? TOO_LARGE_BODY : thrown;
 
     let code: ErrorCode = 'INTERNAL_ERROR';
     if (exception instanceof ApiException) {
