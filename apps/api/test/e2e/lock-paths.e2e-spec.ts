@@ -357,6 +357,25 @@ function jobRunner(): JobRunner {
   );
 }
 
+/** A comment of the assignee at version 1; `send` edits or deletes it as its author. */
+function commentCommand(send: (token: string, commentId: string) => PromiseLike<Response>) {
+  return async (): Promise<Prepared> => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    const created = await expectStatus(
+      as(scene.assignee.token)
+        .post(`/cards/${cardId}/comments`)
+        .send({ operationId: uuidv7(), body: recordSecret(`Comment ${uuidv7()}`) }),
+      200,
+    );
+    const commentId = String(dataOf(created).commentId);
+    return {
+      boardId: scene.boardId,
+      act: () => expectStatus(send(scene.assignee.token, commentId), 200),
+    };
+  };
+}
+
 // ---------------------------------------------------------------------------------------------
 // One runner per row.
 
@@ -685,6 +704,34 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
         ),
     };
   },
+  'comment.create': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        expectStatus(
+          as(scene.assignee.token)
+            .post(`/cards/${cardId}/comments`)
+            .send({ operationId: uuidv7(), body: recordSecret(`Comment ${uuidv7()}`) }),
+          200,
+        ),
+    };
+  },
+  'comment.edit': commentCommand((token, commentId) =>
+    as(token)
+      .patch(`/comments/${commentId}`)
+      .send({
+        operationId: uuidv7(),
+        expectedVersionNo: 1,
+        body: recordSecret(`Comment ${uuidv7()}`),
+      }),
+  ),
+  'comment.delete': commentCommand((token, commentId) =>
+    as(token)
+      .post(`/comments/${commentId}/delete`)
+      .send({ operationId: uuidv7(), expectedVersionNo: 1 }),
+  ),
 };
 
 /** The route each row's runner sends, or the job type its run handles; `jobs.claim` is the claim. */
@@ -752,6 +799,9 @@ const ROUTES: Record<PathKey, string> = {
   'card.edit-metadata': 'PATCH /cards/:cardId',
   'card.replace-assignment': 'POST /cards/:cardId/replace-assignment',
   'card.move': 'POST /cards/:cardId/move',
+  'comment.create': 'POST /cards/:cardId/comments',
+  'comment.edit': 'PATCH /comments/:commentId',
+  'comment.delete': 'POST /comments/:commentId/delete',
 };
 
 type ModuleEntry = { readonly module?: unknown; readonly imports?: unknown[] } | undefined;

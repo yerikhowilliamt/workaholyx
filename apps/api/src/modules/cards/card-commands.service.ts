@@ -39,7 +39,7 @@ import { findBoardScope, requireValidAssignments } from './card-policy';
 // 5. The anchor of every change, as the last statement (System Design §4.8.1).
 //
 // One `card.command` line per command, after COMMIT: IDs, the stored status and the code only,
-// never a title, a description, a summary or a reason.
+// never a title, a description, a summary, a reason or a comment body.
 
 export type CardCommand =
   | 'card.create'
@@ -52,13 +52,17 @@ export type CardCommand =
   | 'card.cancel'
   | 'card.edit-metadata'
   | 'card.replace-assignment'
-  | 'card.move';
+  | 'card.move'
+  | 'comment.create'
+  | 'comment.edit'
+  | 'comment.delete';
 
 /** The IDs a log line carries; creation learns its card ID from the applied outcome. */
 export interface CommandTarget {
   readonly operationId: string;
   readonly boardId?: string;
   readonly cardId?: string;
+  readonly commentId?: string;
 }
 
 /**

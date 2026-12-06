@@ -22,7 +22,7 @@ export class CardHistoryService {
    * workspace (FR-10): an unknown card answers 404, a caller who cannot read the workspace the
    * answers of requireWorkspaceMember, a cursor that is not a change of this card 400. One
    * snapshot and the same number of queries whatever the page holds: the field and assignment
-   * rows come with their change.
+   * rows, and the comment a comment change names, come with their change.
    */
   page(userId: string, cardId: string, query: PageQuery): Promise<Page<CardHistoryItem>> {
     return inReadOnlySnapshot(this.prisma, async (tx) => {
@@ -67,9 +67,13 @@ export class CardHistoryService {
                            LEFT JOIN users p ON p.id = a.previous_user_id
                           WHERE a.change_id = ch.id),
                         '[]'::jsonb) AS assignments,
+               CASE WHEN ch.comment_id IS NULL THEN NULL
+                    ELSE jsonb_build_object('id', ch.comment_id, 'versionNo', cv.version_no)
+                    END AS comment,
                ch.persisted_at AS "persistedAt", ch.dispute_closes_at AS "disputeClosesAt"
           FROM card_changes ch
           JOIN users actor ON actor.id = ch.actor_user_id
+          LEFT JOIN comment_versions cv ON cv.id = ch.comment_version_id
          WHERE ch.card_id = ${cardId}::uuid AND ch.sequence > ${after}
          ORDER BY ch.sequence
          LIMIT ${query.limit + 1}`;

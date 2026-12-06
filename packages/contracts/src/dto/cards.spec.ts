@@ -364,6 +364,7 @@ describe('card history (FR-24)', () => {
     reason: null,
     fields: [{ field: 'DUE_AT', before: null, after: '2026-12-05T10:00:00+07:00' }],
     assignments: [{ role: 'REVIEWER', previous: person, next: person, reason: 'MEMBER_LEFT' }],
+    comment: null,
     persistedAt: '2026-12-05T03:00:00.000Z',
     disputeClosesAt: '2026-12-12T03:01:00.000Z',
   };
@@ -382,12 +383,23 @@ describe('card history (FR-24)', () => {
     expect(cardHistoryItemSchema.safeParse(partial).success).toBe(false);
   });
 
-  it('refuses an unknown change type, field, role or reason', () => {
+  it('names the comment of a comment change, with a version for an edit and none for a delete', () => {
+    for (const comment of [
+      { id: USER, versionNo: 2 },
+      { id: USER, versionNo: null },
+    ]) {
+      expect(cardHistoryItemSchema.safeParse({ ...item, comment }).success).toBe(true);
+    }
+  });
+
+  it('refuses an unknown change type, field, role or reason, and a malformed comment', () => {
     for (const changed of [
       { changeType: 'MOVED' },
       { fields: [{ field: 'STATUS', before: null, after: null }] },
       { assignments: [{ ...item.assignments[0], role: 'OWNER' }] },
       { assignments: [{ ...item.assignments[0], reason: 'VACATION' }] },
+      { comment: { id: USER, versionNo: 0 } },
+      { comment: { id: USER, versionNo: 1, body: 'Text' } },
     ]) {
       expect(cardHistoryItemSchema.safeParse({ ...item, ...changed }).success).toBe(false);
     }

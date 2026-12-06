@@ -20,5 +20,7 @@ import { CardsController } from './cards.controller';
     CardReorderService,
     CardWorkflowService,
   ],
+  // The discussion commands run through the same command runner and its `card.command` line.
+  exports: [CardCommandsService],
 })
 export class CardsModule {}

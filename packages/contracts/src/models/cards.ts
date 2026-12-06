@@ -84,7 +84,10 @@ export type ReplacementReason = z.output<typeof replacementReasonSchema>;
 /**
  * One change of `GET /cards/:cardId/changes` (FR-24), in `sequence` order. `fields` holds the
  * before and after values of a metadata edit (a `DUE_AT` value as an ISO-8601 UTC instant),
- * `assignments` the initial assignments and the replacements. Finality is not shown yet.
+ * `assignments` the initial assignments and the replacements. `comment` names the comment of a
+ * COMMENT_EDITED or COMMENT_DELETED change and the version an edit created (null for a delete); its
+ * text is read through the version page, so a page of history stays small. Finality is not shown
+ * yet.
  */
 export const cardHistoryItemSchema = z.strictObject({
   id: z.uuid(),
@@ -110,6 +113,9 @@ export const cardHistoryItemSchema = z.strictObject({
       reason: replacementReasonSchema,
     }),
   ),
+  comment: z
+    .strictObject({ id: z.uuid(), versionNo: z.number().int().positive().nullable() })
+    .nullable(),
   persistedAt: timestampSchema,
   disputeClosesAt: timestampSchema.nullable(),
 });
