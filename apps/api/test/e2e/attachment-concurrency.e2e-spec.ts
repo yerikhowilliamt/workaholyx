@@ -302,3 +302,93 @@ describe('V-07: access revoked before finalization', () => {
     expect(kept.status).toBe(200);
   });
 });
+
+// A removal holds the card row like a finalization (System Design §4.8.3: both take the board
+// FOR SHARE and the card FOR UPDATE). Whatever waits behind it reads the card and the file only
+// after the lock, so it sees the version and the free slot the removal committed.
+describe('a removal holds the card', () => {
+  const remove = (actor: WorkspaceActor, attachmentId: string, operationId = uuidv7()) =>
+    as(actor.token)
+      .post(`/attachments/${attachmentId}/remove`)
+      .send({ operationId, expectedVersion: 1 })
+      .then((response: Response) => response);
+
+  async function removalChanges(cardId: string): Promise<number> {
+    const [row] = await testDb().prisma.$queryRaw<{ count: number }[]>`
+      SELECT count(*)::integer AS count FROM card_changes
+       WHERE card_id = ${cardId}::uuid AND change_type = 'ATTACHMENT_REMOVED'`;
+    return row?.count ?? 0;
+  }
+
+  it('a second removal of the same file from the same base waits on the card row, then answers STALE_REFRESH, stored', async () => {
+    const s = await setup();
+    const attemptId = await upload(s.assignee, s.cardId);
+    expect((await finalize(s.assignee, s.cardId, attemptId)).status).toBe(200);
+    const barrier = useBarrier();
+    const held = barrier.checkpoint('first removal before COMMIT', 'beforeCommit', {
+      label: 'attachment.remove',
+    });
+    const one = remove(s.owner, attemptId);
+    await held.reached;
+    const secondOperation = uuidv7();
+    const two = remove(s.owner, attemptId, secondOperation);
+    const waiter = await lockWaiterPid();
+    const wait = await waitUntilBlocked(testDb().prisma, waiter);
+    expect(wait.waitEventType).toBe('Lock');
+    expect(await queryOf(waiter)).toMatch(/FROM "cards"[\s\S]*FOR UPDATE/);
+    held.release();
+
+    expect((await one).status).toBe(200);
+    expectError(await two, 'STALE_REFRESH', 409);
+    expect(await receiptOf(secondOperation)).toEqual({
+      status: 'REJECTED',
+      code: 'STALE_REFRESH',
+    });
+    expect(await removalChanges(s.cardId)).toBe(1);
+    expect(await activeFiles(s.cardId)).toEqual([]);
+    const [card] = await testDb().prisma.$queryRaw<{ version: number }[]>`
+      SELECT version::integer AS version FROM cards WHERE id = ${s.cardId}::uuid`;
+    expect(card?.version).toBe(2);
+  });
+
+  it('a finalization of a sixth file waits on the card row, then finds the slot the removal freed', async () => {
+    const s = await setup();
+    // Both attempts are stored while the card still has room: the upload route refuses a full card.
+    for (let index = 0; index < 3; index += 1) {
+      await insertAttachment(fixtureClient(), { cardId: s.cardId });
+    }
+    const removed = await upload(s.assignee, s.cardId);
+    const sixth = await upload(s.reviewer, s.cardId);
+    expect((await finalize(s.assignee, s.cardId, removed)).status).toBe(200);
+    await insertAttachment(fixtureClient(), { cardId: s.cardId });
+    expect(await activeFiles(s.cardId)).toHaveLength(5);
+
+    const barrier = useBarrier();
+    const held = barrier.checkpoint('removal before COMMIT', 'beforeCommit', {
+      label: 'attachment.remove',
+    });
+    const one = remove(s.owner, removed);
+    await held.reached;
+    const operationId = uuidv7();
+    const two = as(s.reviewer.token)
+      .post(`/cards/${s.cardId}/attachments`)
+      .send({ operationId, expectedVersion: 1, uploadAttemptId: sixth })
+      .then((response: Response) => response);
+    const waiter = await lockWaiterPid();
+    await waitUntilBlocked(testDb().prisma, waiter);
+    expect(await queryOf(waiter)).toMatch(/FROM "cards"[\s\S]*FOR UPDATE/);
+    held.release();
+
+    expect((await one).status).toBe(200);
+    expect(resultEnvelope.parse((await two).body).data).toEqual({
+      cardId: s.cardId,
+      version: 3,
+      attachmentId: sixth,
+    });
+    expect(await receiptOf(operationId)).toEqual({ status: 'APPLIED', code: 'OK' });
+    const files = await activeFiles(s.cardId);
+    expect(files).toHaveLength(5);
+    expect(files).toContain(sixth);
+    expect(files).not.toContain(removed);
+  });
+});

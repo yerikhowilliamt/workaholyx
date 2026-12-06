@@ -318,15 +318,22 @@ describe('a removed file (FR-22, System Design §5.4.3)', () => {
     expect(await cardState(cardId)).toMatchObject({ version: version + 1, active: 0 });
   });
 
-  it("the assignee removing the reviewer's or the owner's upload answers 403, stored (FR-22)", async () => {
-    const s = await setup();
-    const cardId = await newCard(s);
-    const files = [await addFile(s.reviewer, cardId), await addFile(s.owner, cardId)];
-    for (const file of files) {
+  // Both people the rule binds, each against the others' uploads.
+  it.each([
+    ['assignee', 'reviewer'],
+    ['assignee', 'owner'],
+    ['reviewer', 'assignee'],
+    ['reviewer', 'owner'],
+  ] as const)(
+    "the %s removing the %s's upload answers 403, stored (FR-22)",
+    async (remover, uploader) => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      const file = await addFile(s[uploader], cardId);
       const before = await cardState(cardId);
       const body = removeBody(before.version);
       await expectStoredRefusal(
-        await remove(s.assignee.token, file.attachmentId, body),
+        await remove(s[remover].token, file.attachmentId, body),
         body,
         'FORBIDDEN',
         403,
@@ -334,8 +341,8 @@ describe('a removed file (FR-22, System Design §5.4.3)', () => {
         before,
       );
       expect(await stateOf(file.attachmentId)).toMatchObject({ state: 'ACTIVE' });
-    }
-  });
+    },
+  );
 
   it("a replaced uploader loses the right to remove their own file (FR-21), and the new assignee cannot remove the old one's", async () => {
     const s = await setup();
@@ -690,6 +697,20 @@ describe('the order of the checks', () => {
     const base = (await cardState(cardId)).version;
     await walk(s, cardId, ['begin-review']);
     await expectFirst(cardId, s.owner, file.attachmentId, base, 'ATTACHMENTS_LOCKED', 409);
+  });
+
+  it('a base already locked, on a card open again, with the file unchanged since, applies on the current state (step 3)', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const file = await addFile(s.assignee, cardId);
+    await walk(s, cardId, ['start', 'submit']);
+    const base = (await cardState(cardId)).version;
+    await walk(s, cardId, ['begin-review', 'request-revision']);
+    const { version } = await cardState(cardId);
+    expect(expectApplied(await remove(s.owner.token, file.attachmentId, removeBody(base)))).toEqual(
+      { cardId, version: version + 1 },
+    );
+    expect(await stateOf(file.attachmentId)).toMatchObject({ state: 'REMOVED' });
   });
 
   it('a base already locked before the stale rule: a change of the same file since, on a card locked again, answers ATTACHMENTS_LOCKED', async () => {
