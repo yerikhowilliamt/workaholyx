@@ -123,6 +123,13 @@ const editBody = (expectedVersionNo: number, body = text()) => ({
 });
 const deleteBody = (expectedVersionNo: number) => ({ operationId: uuidv7(), expectedVersionNo });
 
+/** The author edits the comment from version 1 to 2, then deletes it at version 2. */
+async function editThenDelete(author: WorkspaceActor, commentId: string): Promise<void> {
+  expect(expectResult(await edit(author.token, commentId, editBody(1))).versionNo).toBe(2);
+  expect(expectResult(await remove(author.token, commentId, deleteBody(2))).versionNo).toBe(2);
+  expect(await commentRow(commentId)).toMatchObject({ currentVersionNo: 2, deleted: true });
+}
+
 /** A comment the actor adds through the route; returns its ID. */
 async function commentOn(actor: WorkspaceActor, cardId: string, body = text()): Promise<string> {
   return expectResult(await create(actor.token, cardId, createBody(body))).commentId;
@@ -276,30 +283,32 @@ describe('adding a comment (FR-23)', () => {
     },
   );
 
-  it('a held card: its assignee and a reviewer who lost eligibility still comment (FR-20)', async () => {
+  it('a held card: its assignee and a reviewer who lost eligibility still comment, edit and delete (FR-20)', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     await makeEligible(s.reviewer, false);
     const detail = await as(s.owner.token).get(`/cards/${cardId}`);
     expect((detail.body as { data: { heldRoles: string[] } }).data.heldRoles).toEqual(['REVIEWER']);
-    await commentOn(s.assignee, cardId);
-    await commentOn(s.reviewer, cardId);
+    const byAssignee = await commentOn(s.assignee, cardId);
+    const byReviewer = await commentOn(s.reviewer, cardId);
     expect(await commentCount(cardId)).toBe(2);
+    await editThenDelete(s.assignee, byAssignee);
+    await editThenDelete(s.reviewer, byReviewer);
   });
 
-  it('a card in any status takes comments: done and cancelled included (AC-28)', async () => {
+  it('a card in any status takes comments, edits and deletes: done and cancelled included (AC-28)', async () => {
     const s = await setup();
     const done = await newCard(s);
     await walk(s, done, ['start', 'submit', 'begin-review', 'approve']);
     expect((await cardRow(done)).status).toBe('DONE');
-    await commentOn(s.assignee, done);
+    await editThenDelete(s.assignee, await commentOn(s.assignee, done));
     const cancelled = await newCard(s);
     const cancel = await as(s.owner.token)
       .post(`/cards/${cancelled}/cancel`)
       .send({ operationId: uuidv7(), expectedVersion: 0, reason: recordSecret(`R ${uuidv7()}`) });
     expect(cancel.status).toBe(200);
-    await commentOn(s.reviewer, cancelled);
-    await commentOn(s.owner, cancelled);
+    await editThenDelete(s.reviewer, await commentOn(s.reviewer, cancelled));
+    await editThenDelete(s.owner, await commentOn(s.owner, cancelled));
   });
 
   it('two comments of one card are independent: both stay, in creation order', async () => {
@@ -469,6 +478,17 @@ describe('editing and deleting a comment (FR-23)', () => {
       expect(await stateOf(s, cardId)).toEqual(before);
     });
 
+    it('checks the version before the text: a stale edit with the current text answers STALE_REFRESH', async () => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      const commentId = await commentOn(s.assignee, cardId);
+      const current = editBody(1);
+      expectResult(await edit(s.assignee.token, commentId, current));
+      const stale = editBody(1, current.body);
+      expectError(await edit(s.assignee.token, commentId, stale), 'STALE_REFRESH', 409);
+      expect(await receiptOf(stale.operationId)).toMatchObject({ outcomeCode: 'STALE_REFRESH' });
+    });
+
     it('checks the author before the version: another person editing a deleted comment gets 403', async () => {
       const s = await setup();
       const cardId = await newCard(s);
@@ -507,6 +527,46 @@ describe('editing and deleting a comment (FR-23)', () => {
       expect((await changesOf(cardId)).filter((c) => c.type === 'COMMENT_EDITED')).toHaveLength(1);
     });
   });
+
+  // System Design §4.8.1: the anchor is the last statement before COMMIT. PostgreSQL records, in
+  // each row version, the transaction (xmin) and the statement (cmin) that wrote it.
+  it.each(['edit', 'delete'] as const)(
+    'a comment %s anchors its change in the last statement of the transaction',
+    async (command) => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      const commentId = await commentOn(s.assignee, cardId);
+      const request = command === 'edit' ? editBody(1) : deleteBody(1);
+      const send = command === 'edit' ? edit : remove;
+      expectResult(await send(s.assignee.token, commentId, request));
+      const changeType = command === 'edit' ? 'COMMENT_EDITED' : 'COMMENT_DELETED';
+      const rows = await testDb().prisma.$queryRaw<
+        { name: string; tx: string; statement: number }[]
+      >`
+        SELECT 'change' AS name, xmin::text AS tx, cmin::text::int AS statement
+          FROM card_changes WHERE comment_id = ${commentId}::uuid
+        UNION ALL SELECT 'receipt', xmin::text, cmin::text::int
+          FROM operation_receipts WHERE id = ${request.operationId}::uuid
+        UNION ALL SELECT 'comment', xmin::text, cmin::text::int
+          FROM comments WHERE id = ${commentId}::uuid
+        UNION ALL SELECT 'version', xmin::text, cmin::text::int
+          FROM comment_versions WHERE comment_id = ${commentId}::uuid AND version_no = 2
+        UNION ALL SELECT 'job', j.xmin::text, j.cmin::text::int
+          FROM jobs j JOIN card_changes ch ON ch.id::text = j.payload ->> 'changeId'
+         WHERE ch.comment_id = ${commentId}::uuid AND ch.change_type = ${changeType}::card_change_type`;
+      const expected = ['change', 'comment', 'job', 'receipt'];
+      if (command === 'edit') expected.push('version');
+      expect(rows.map((row) => row.name).sort()).toEqual(expected.sort());
+      expect(new Set(rows.map((row) => row.tx)).size).toBe(1);
+      const anchor = rows.find((row) => row.name === 'change')?.statement ?? -1;
+      for (const row of rows.filter((other) => other.name !== 'change')) {
+        expect({ name: row.name, before: row.statement < anchor }).toEqual({
+          name: row.name,
+          before: true,
+        });
+      }
+    },
+  );
 
   it('an owner may not edit or delete another author’s comment (AC-27), stored as FORBIDDEN', async () => {
     const s = await setup();
@@ -554,6 +614,47 @@ describe('editing and deleting a comment (FR-23)', () => {
     // The new assignee may comment.
     await commentOn(next, cardId);
   });
+
+  // System Design §4.8.3: the workspace membership is read under the organization lock, so a
+  // removal that commits first wins. The comment command waits on the organization row the removal
+  // holds FOR UPDATE, proven in pg_stat_activity, then finds no membership and stores nothing.
+  it.each(['create', 'edit', 'delete'] as const)(
+    'a comment %s waiting behind the author’s removal answers 404 and stores no receipt',
+    async (command) => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      const commentId = await commentOn(s.assignee, cardId);
+      const before = await commentRow(commentId);
+      const barrier = useBarrier();
+      const held = barrier.checkpoint('removal before COMMIT', 'beforeCommit', {
+        label: 'membership.remove',
+      });
+      const removal = as(s.owner.token)
+        .post(`/workspaces/${s.workspaceId}/members/${s.assignee.workspaceEpisodeId ?? ''}/remove`)
+        .then((response) => response);
+      await held.reached;
+      const request =
+        command === 'create' ? createBody() : command === 'edit' ? editBody(1) : deleteBody(1);
+      const pending = (
+        command === 'create'
+          ? create(s.assignee.token, cardId, request)
+          : command === 'edit'
+            ? edit(s.assignee.token, commentId, request)
+            : remove(s.assignee.token, commentId, request)
+      ).then((response) => response);
+      const pid = await lockWaiterPid();
+      await waitUntilBlocked(testDb().prisma, pid);
+      const [waiting] = await testDb().prisma.$queryRaw<{ query: string }[]>`
+        SELECT query FROM pg_stat_activity WHERE pid = ${pid}`;
+      expect(waiting?.query).toMatch(/FROM "organizations"[\s\S]*FOR SHARE/);
+      held.release();
+      expect((await removal).status).toBe(200);
+      expectError(await pending, 'NOT_FOUND', 404);
+      expect(await receiptOf(request.operationId)).toBeUndefined();
+      expect(await commentCount(cardId)).toBe(1);
+      expect(await commentRow(commentId)).toEqual(before);
+    },
+  );
 
   it('refuses a malformed edit or delete with 400 on its field, storing nothing', async () => {
     const s = await setup();
@@ -714,6 +815,8 @@ describe('the board and the workspace', () => {
     // The authority before the board, the board before the version.
     const member = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace member');
     expectError(await create(member.token, cardId, createBody()), 'FORBIDDEN', 403);
+    expectError(await edit(s.owner.token, commentId, editBody(1)), 'FORBIDDEN', 403);
+    expectError(await remove(s.owner.token, commentId, deleteBody(1)), 'FORBIDDEN', 403);
     expectError(await edit(s.assignee.token, commentId, editBody(7)), 'BOARD_ARCHIVED', 409);
     expect((await as(s.owner.token).get(`/cards/${cardId}/comments`)).status).toBe(200);
   });
@@ -1026,4 +1129,29 @@ it('logs IDs and codes only, and stores no comment text in a receipt or a job', 
         OR j.payload::text LIKE ${`%${edited}%`} OR r.result_ref::text LIKE ${`%${edited}%`}`;
   expect(texts?.found).toBe(0);
   expectNoSecretLogged();
+});
+
+it('logs the card of an edit and a delete, and names no comment that was never created', async () => {
+  const s = await setup();
+  const cardId = await newCard(s);
+  const mark = logMark();
+  const created = createBody();
+  const { commentId } = expectResult(await create(s.assignee.token, cardId, created));
+  expectResult(await create(s.assignee.token, cardId, created));
+  const member = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace member');
+  expectError(await create(member.token, cardId, createBody()), 'FORBIDDEN', 403);
+  expectResult(await edit(s.assignee.token, commentId, editBody(1)));
+  expectResult(await remove(s.assignee.token, commentId, deleteBody(2)));
+  const lines = logged('card.command', mark);
+  expect(lines).toMatchObject([
+    { command: 'comment.create', status: 'APPLIED', cardId, commentId },
+    { command: 'comment.create', status: 'APPLIED', cardId, commentId },
+    { command: 'comment.create', status: 'REJECTED', code: 'FORBIDDEN', cardId },
+    { command: 'comment.edit', status: 'APPLIED', cardId, commentId },
+    { command: 'comment.delete', status: 'APPLIED', cardId, commentId },
+  ]);
+  expect(lines[2]).not.toHaveProperty('commentId');
+  expect(new Set(lines.map((line) => line.commentId).filter(Boolean))).toEqual(
+    new Set([commentId]),
+  );
 });

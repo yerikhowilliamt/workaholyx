@@ -16,10 +16,9 @@ import { ApiException } from '../../common/http/exception.filter';
 import { uuidv7 } from '../../common/ids/uuidv7';
 import { RequestValidationException } from '../../common/validation/zod-validation.pipe';
 import type { Prisma } from '../../generated/prisma/client';
-import { anchorChanges, VERIFY_CHANGE_ANCHOR_MAX_ATTEMPTS } from '../cards/card-changes';
+import { anchorChanges, enqueueAnchorJob } from '../cards/card-changes';
 import { CardCommandsService, refusalOf } from '../cards/card-commands.service';
 import { findCardScope } from '../cards/card-policy';
-import { enqueueJob } from '../jobs/job-queue';
 import { executeOnce, type Intent, type Outcome, payloadHash } from '../operations/receipts';
 import { clockAfterLocks, type PolicyDb, requireWorkspaceMember } from '../organizations/access';
 import { type Page, toPage } from '../organizations/organizations.service';
@@ -93,7 +92,12 @@ export class CommentsService {
       targetId: cardId,
       cardId,
     };
-    const target = { operationId: input.operationId, cardId, commentId };
+    // The log names the comment only once the receipt holds one: a refusal created none, and a
+    // duplicate answers the comment of its first attempt.
+    const target: { operationId: string; cardId: string; commentId?: string } = {
+      operationId: input.operationId,
+      cardId,
+    };
     return this.commands.runWith(
       'comment.create',
       userId,
@@ -103,7 +107,7 @@ export class CommentsService {
         const scope = await findCardScope(tx, cardId);
         const card = await lockDiscussedCard(context, scope, 'SHARE');
         await requireWorkspaceMember(tx, scope.workspace, userId);
-        return executeOnce(tx, intent, async () => {
+        const outcome = await executeOnce(tx, intent, async (): Promise<Outcome> => {
           const refusal = await refusalOf(async () => {
             await requireCommenter(tx, scope.workspace.id, card, userId);
             requireWritable(card);
@@ -119,6 +123,8 @@ export class CommentsService {
                     ${at})`;
           return { status: 'APPLIED', resultRef: { commentId, versionNo: 1 } };
         });
+        if (outcome.status === 'APPLIED') target.commentId = String(outcome.resultRef.commentId);
+        return outcome;
       },
       commentCommandResultSchema,
     );
@@ -189,7 +195,11 @@ export class CommentsService {
       at: Prisma.Sql,
     ) => Promise<{ versionNo: number; versionId: string | null }>,
   ): Promise<CommentCommandResult> {
-    const target = { operationId: input.operationId, commentId };
+    // runWith logs after COMMIT, so the card read under the locks reaches the log line.
+    const target: { operationId: string; commentId: string; cardId?: string } = {
+      operationId: input.operationId,
+      commentId,
+    };
     return this.commands.runWith(
       command,
       userId,
@@ -197,6 +207,7 @@ export class CommentsService {
       async (context: TransactionContext) => {
         const { tx, lockRows } = context;
         const scope = await findCommentScope(tx, commentId);
+        target.cardId = scope.cardId;
         const card = await lockDiscussedCard(context, scope, 'UPDATE');
         await lockRows('entity', 'comments', [commentId], 'UPDATE');
         const comment = await lockedComment(tx, commentId);
@@ -378,8 +389,7 @@ interface CommentChange {
 }
 
 /**
- * Records a comment change as the card's next change and enqueues its anchor job, as the card
- * changes of card-changes.ts do. The caller holds the card row FOR UPDATE, which makes the next
+ * Records a comment change as the card's next change and enqueues its anchor job. The caller holds the card row FOR UPDATE, which makes the next
  * sequence its own. Returns the change ID.
  */
 async function recordCommentChange(
@@ -396,11 +406,6 @@ async function recordCommentChange(
            ${change.commentId}::uuid, ${change.commentVersionId}::uuid, ${change.cardVersion},
            ${change.cardVersion}, ${change.at}, ${change.at}, 'OPEN', ${change.at}
       FROM card_changes WHERE card_id = ${change.cardId}::uuid`;
-  await enqueueJob(tx, {
-    type: 'VERIFY_CHANGE_ANCHOR',
-    payload: { changeId, cardId: change.cardId },
-    idempotencyKey: `VERIFY_CHANGE_ANCHOR:${changeId}`,
-    maxAttempts: VERIFY_CHANGE_ANCHOR_MAX_ATTEMPTS,
-  });
+  await enqueueAnchorJob(tx, changeId, change.cardId);
   return changeId;
 }
