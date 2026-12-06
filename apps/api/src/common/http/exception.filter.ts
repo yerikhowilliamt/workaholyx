@@ -102,18 +102,17 @@ const OTHER_PARSER_REFUSAL = new RequestValidationException([
 ]);
 
 /**
- * The 400 for a parser refusal `exception` wraps, by the type of the parser's error (kept as the
- * cause by the Express adapter). Every 413 and 415 that is not an ApiException comes from the
- * parsers, so an unlisted type still answers 400 about the body.
+ * The 400 for a parser refusal `exception` wraps: a 413 or 415 whose cause, the parser's error
+ * kept by the Express adapter, carries the parser's error type. An unlisted type still answers 400
+ * about the body; a 413 or 415 thrown by application code has no such cause and stays a 500.
  */
 function parserRefusal(exception: unknown): RequestValidationException | undefined {
   if (!(exception instanceof HttpException) || exception instanceof ApiException) return undefined;
   const status = exception.getStatus();
   if (status !== 413 && status !== 415) return undefined;
   const { type } = (exception.cause ?? {}) as { type?: unknown };
-  return typeof type === 'string' && Object.hasOwn(PARSER_REFUSALS, type)
-    ? PARSER_REFUSALS[type]
-    : OTHER_PARSER_REFUSAL;
+  if (typeof type !== 'string') return undefined;
+  return Object.hasOwn(PARSER_REFUSALS, type) ? PARSER_REFUSALS[type] : OTHER_PARSER_REFUSAL;
 }
 
 /** Produces safe HTTP errors; never forwards an exception's message, body, stack or cause. */

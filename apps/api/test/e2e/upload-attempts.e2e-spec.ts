@@ -623,6 +623,18 @@ describe('the length and the headers, before the card is read', () => {
     },
   );
 
+  // The parsers run before the session guard, so a session route called without one answers 400.
+  it.each(PARSER_REFUSALS)(
+    'the global parser refusing %s answers 400, not 401, on the upload route without a session',
+    async (_case, type, bytes, coding, field) => {
+      const request = api()
+        .post(`/cards/${uuidv7()}/upload-attempts`)
+        .query({ filename: filename('txt') })
+        .set('Content-Type', type);
+      expectFields(await withCoding(request, coding).send(bytes), [field]);
+    },
+  );
+
   it.each(PARSER_REFUSALS)(
     'the global parser refusing %s answers 400 on a route without a session',
     async (_case, type, bytes, coding, field) => {
