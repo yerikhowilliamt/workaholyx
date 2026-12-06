@@ -30,3 +30,14 @@ export const uploadAttemptResultSchema = z.strictObject({
   contentType: attachmentContentTypeSchema,
 });
 export type UploadAttemptResult = z.output<typeof uploadAttemptResultSchema>;
+
+/**
+ * What a finalization answers, the first time and for a duplicate alike: the card's version after
+ * it and the new file, whose ID is the upload attempt's.
+ */
+export const finalizeAttachmentResultSchema = z.strictObject({
+  cardId: z.uuid(),
+  version: z.number().int().nonnegative(),
+  attachmentId: z.uuid(),
+});
+export type FinalizeAttachmentResult = z.output<typeof finalizeAttachmentResultSchema>;

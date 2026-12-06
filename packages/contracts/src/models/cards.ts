@@ -5,6 +5,7 @@ import {
   cardPersonSchema,
   cardPrioritySchema,
 } from './boards.js';
+import { attachmentContentTypeSchema } from './attachments.js';
 import { cardStatusSchema } from './workspaces.js';
 
 const timestampSchema = z.iso.datetime({ precision: 3 });
@@ -22,6 +23,24 @@ export const cardMoveResultSchema = z.strictObject({
   boardRevision: z.number().int().nonnegative(),
 });
 export type CardMoveResult = z.output<typeof cardMoveResultSchema>;
+
+/** ERD §2.8 AttachmentState: a removed file is retained, a purged one has no bytes left. */
+export const attachmentStateSchema = z.enum(['ACTIVE', 'REMOVED', 'PURGED']);
+export type AttachmentState = z.output<typeof attachmentStateSchema>;
+
+/**
+ * An active file of `GET /cards/:cardId` (FR-22): its name as uploaded, its size and the format
+ * the server detected, who uploaded it and when the change that added it was persisted.
+ */
+export const cardAttachmentSchema = z.strictObject({
+  id: z.uuid(),
+  filename: z.string().min(1),
+  sizeBytes: z.number().int().positive(),
+  contentType: attachmentContentTypeSchema,
+  uploader: cardPersonSchema,
+  uploadedAt: timestampSchema,
+});
+export type CardAttachment = z.output<typeof cardAttachmentSchema>;
 
 /**
  * `GET /cards/:cardId`: one consistent view of the card. `createdAt` is when its CREATED change
@@ -47,6 +66,8 @@ export const cardDetailSchema = z.strictObject({
   createdAt: timestampSchema,
   heldRoles: z.array(assignmentRoleSchema),
   boardStatus: boardStatusSchema,
+  /** The active files, oldest first; retained files are reached through the history. */
+  attachments: z.array(cardAttachmentSchema),
 });
 export type CardDetail = z.output<typeof cardDetailSchema>;
 
@@ -86,8 +107,9 @@ export type ReplacementReason = z.output<typeof replacementReasonSchema>;
  * before and after values of a metadata edit (a `DUE_AT` value as an ISO-8601 UTC instant),
  * `assignments` the initial assignments and the replacements. `comment` names the comment of a
  * COMMENT_EDITED or COMMENT_DELETED change and the version an edit created (null for a delete); its
- * text is read through the version page, so a page of history stays small. Finality is not shown
- * yet.
+ * text is read through the version page, so a page of history stays small. `attachment` names the
+ * file of an ATTACHMENT_ADDED or ATTACHMENT_REMOVED change, with its state now. Finality is not
+ * shown yet.
  */
 export const cardHistoryItemSchema = z.strictObject({
   id: z.uuid(),
@@ -115,6 +137,15 @@ export const cardHistoryItemSchema = z.strictObject({
   ),
   comment: z
     .strictObject({ id: z.uuid(), versionNo: z.number().int().positive().nullable() })
+    .nullable(),
+  attachment: z
+    .strictObject({
+      id: z.uuid(),
+      filename: z.string().min(1),
+      sizeBytes: z.number().int().positive(),
+      contentType: attachmentContentTypeSchema,
+      state: attachmentStateSchema,
+    })
     .nullable(),
   persistedAt: timestampSchema,
   disputeClosesAt: timestampSchema.nullable(),

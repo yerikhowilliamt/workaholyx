@@ -15,6 +15,7 @@ import {
   CopyObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
@@ -25,7 +26,10 @@ import { ApiLogger } from '../logging/logger.module';
 
 export const STORAGE_TIME_LIMITS = Symbol('STORAGE_TIME_LIMITS');
 
-/** Milliseconds each call may take; for a get, until the first byte (the response headers). */
+/**
+ * Milliseconds each call may take; for a get, until the first byte (the response headers). A head
+ * is a get without a body, so it takes the get's limit.
+ */
 export interface StorageTimeLimits {
   readonly putMs: number;
   readonly copyMs: number;
@@ -49,7 +53,7 @@ export class StorageUnavailable extends ApiException {
   }
 }
 
-type Operation = 'put' | 'copy' | 'get' | 'delete';
+type Operation = 'put' | 'copy' | 'get' | 'head' | 'delete';
 
 /** An S3 error code is a short identifier (`AccessDenied`); anything else is not logged. */
 const PROVIDER_CODE = /^[A-Za-z][A-Za-z0-9.]{0,63}$/;
@@ -135,6 +139,20 @@ export class StorageService {
       contentType: output.ContentType,
       contentRange: output.ContentRange,
     };
+  }
+
+  /** The length and the content type of the object at `key`; a missing object is a failure. */
+  async head(key: string): Promise<{ contentLength: number; contentType: string | undefined }> {
+    const output = await this.call('head', this.limits.getFirstByteMs, async (abortSignal) => {
+      const answer = await this.s3.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }), {
+        abortSignal,
+      });
+      if (answer.ContentLength === undefined) {
+        throw Object.assign(new Error('incomplete response'), { name: 'IncompleteResponse' });
+      }
+      return { ...answer, ContentLength: answer.ContentLength };
+    });
+    return { contentLength: output.ContentLength, contentType: output.ContentType };
   }
 
   /** Deletes the object at `key`; deleting a key that holds no object succeeds. */

@@ -54,7 +54,10 @@ const CARD_WRITE_LOCKS = [
   { level: 'card', table: 'cards', mode: 'UPDATE' },
 ] as const satisfies readonly PathLock[];
 
-/** The lock chain of a comment command: the board stays shared, comments are not summary-visible. */
+/**
+ * The lock chain of a comment command and of a finalization: the board stays shared, comments and
+ * files are not summary-visible.
+ */
 const COMMENT_LOCKS = (card: LockMode) =>
   [
     { level: 'organization', table: 'organizations', mode: 'SHARE' },
@@ -193,6 +196,24 @@ export const CARD_PATHS = {
       'BOARD_ARCHIVED',
       'ASSIGNMENT_ON_HOLD',
       'ATTACHMENTS_LOCKED',
+      'ATTACHMENT_LIMIT_REACHED',
+    ],
+  },
+  // FR-22 (System Design §4.8.3 "Upload finalization"): the board FOR SHARE, as files are not
+  // summary-visible; the card FOR UPDATE, which takes the change sequence and makes the count of
+  // active files exact. The copy to the final key runs before the transaction, with no lock held.
+  'attachment.finalize': {
+    locks: COMMENT_LOCKS('UPDATE'),
+    advancesBoardRevision: false,
+    invalidates: ['card'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'ASSIGNMENT_ON_HOLD',
+      'ATTACHMENTS_LOCKED',
+      'STALE_REFRESH',
+      'UPLOAD_ATTEMPT_UNUSABLE',
       'ATTACHMENT_LIMIT_REACHED',
     ],
   },

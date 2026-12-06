@@ -22,7 +22,8 @@ export class CardHistoryService {
    * workspace (FR-10): an unknown card answers 404, a caller who cannot read the workspace the
    * answers of requireWorkspaceMember, a cursor that is not a change of this card 400. One
    * snapshot and the same number of queries whatever the page holds: the field and assignment
-   * rows, and the comment a comment change names, come with their change.
+   * rows, the comment a comment change names and the file an attachment change names come with
+   * their change.
    */
   page(userId: string, cardId: string, query: PageQuery): Promise<Page<CardHistoryItem>> {
     return inReadOnlySnapshot(this.prisma, async (tx) => {
@@ -70,10 +71,19 @@ export class CardHistoryService {
                CASE WHEN ch.comment_id IS NULL THEN NULL
                     ELSE jsonb_build_object('id', ch.comment_id, 'versionNo', cv.version_no)
                     END AS comment,
+               CASE WHEN file.id IS NULL THEN NULL
+                    ELSE jsonb_build_object('id', file.id, 'filename', file.original_filename,
+                                            'sizeBytes', file.size_bytes,
+                                            'contentType', file.content_type,
+                                            'state', file.state)
+                    END AS attachment,
                ch.persisted_at AS "persistedAt", ch.dispute_closes_at AS "disputeClosesAt"
           FROM card_changes ch
           JOIN users actor ON actor.id = ch.actor_user_id
           LEFT JOIN comment_versions cv ON cv.id = ch.comment_version_id
+          LEFT JOIN attachments file
+                 ON ch.change_type IN ('ATTACHMENT_ADDED', 'ATTACHMENT_REMOVED')
+                AND (file.added_change_id = ch.id OR file.removed_change_id = ch.id)
          WHERE ch.card_id = ${cardId}::uuid AND ch.sequence > ${after}
          ORDER BY ch.sequence
          LIMIT ${query.limit + 1}`;

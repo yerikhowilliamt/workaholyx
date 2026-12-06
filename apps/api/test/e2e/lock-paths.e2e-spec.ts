@@ -748,6 +748,29 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
         ),
     };
   },
+  'attachment.finalize': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    const upload = await expectStatus(
+      as(scene.assignee.token)
+        .post(`/cards/${cardId}/upload-attempts`)
+        .query({ filename: recordSecret(`notes-${uuidv7()}.txt`) })
+        .set('Content-Type', 'application/octet-stream')
+        .send(Buffer.from('Lock path notes\n')),
+      200,
+    );
+    const { uploadAttemptId } = (upload.body as { data: { uploadAttemptId: string } }).data;
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        expectStatus(
+          as(scene.assignee.token)
+            .post(`/cards/${cardId}/attachments`)
+            .send({ operationId: uuidv7(), expectedVersion: 0, uploadAttemptId }),
+          200,
+        ),
+    };
+  },
 };
 
 /** The route each row's runner sends, or the job type its run handles; `jobs.claim` is the claim. */
@@ -819,6 +842,7 @@ const ROUTES: Record<PathKey, string> = {
   'comment.edit': 'PATCH /comments/:commentId',
   'comment.delete': 'POST /comments/:commentId/delete',
   'attachment.upload': 'POST /cards/:cardId/upload-attempts',
+  'attachment.finalize': 'POST /cards/:cardId/attachments',
 };
 
 type ModuleEntry = { readonly module?: unknown; readonly imports?: unknown[] } | undefined;

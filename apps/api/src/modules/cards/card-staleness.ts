@@ -13,8 +13,17 @@ import type { PolicyDb } from '../organizations/access';
 
 export const METADATA = ['TITLE', 'DESCRIPTION', 'DUE_AT', 'PRIORITY'] as const;
 
-/** An element of the card write set: status, a metadata field, an assignment, the attachments. */
-export type WriteElement = 'STATUS' | (typeof METADATA)[number] | AssignmentRole | 'ATTACHMENT';
+/**
+ * An element of the card write set: status, a metadata field, an assignment, or one attachment
+ * by its ID (System Design §4.8.2 "each attachment ID"). `ATTACHMENT` alone stands for every
+ * attachment: what a change of unknown type wrote.
+ */
+export type WriteElement =
+  'STATUS' | (typeof METADATA)[number] | AssignmentRole | 'ATTACHMENT' | `ATTACHMENT:${string}`;
+
+/** The write-set element of one attachment. */
+export const attachmentElement = (attachmentId: string): WriteElement =>
+  `ATTACHMENT:${attachmentId}`;
 
 const EVERY_ELEMENT: readonly WriteElement[] = [
   'STATUS',
@@ -33,13 +42,14 @@ export interface LaterChange {
   readonly roles: readonly string[];
   /** The holder each assignment row replaced, for a replacement; else empty. */
   readonly replaced: readonly { readonly role: AssignmentRole; readonly previousUserId: string }[];
+  /** The file an attachment change added or removed; else null. */
+  readonly attachmentId: string | null;
 }
 
 /**
  * The elements a recorded change wrote. Every workflow transition, cancellation and deletion
  * request writes the status; a metadata edit writes the fields of its rows; a replacement the
- * roles of its rows; an attachment change the attachments (one element until commands carry
- * attachment IDs); a comment change none. A resolution, and any type not listed, counts as
+ * roles of its rows; an attachment change the file it added or removed; a comment change none. A resolution, and any type not listed, counts as
  * writing every element, so an unknown change can only refuse, never let a command through.
  */
 export function writeSetOf(change: LaterChange): readonly WriteElement[] {
@@ -59,7 +69,7 @@ export function writeSetOf(change: LaterChange): readonly WriteElement[] {
       return (['ASSIGNEE', 'REVIEWER'] as const).filter((role) => change.roles.includes(role));
     case 'ATTACHMENT_ADDED':
     case 'ATTACHMENT_REMOVED':
-      return ['ATTACHMENT'];
+      return [change.attachmentId === null ? 'ATTACHMENT' : attachmentElement(change.attachmentId)];
     case 'COMMENT_EDITED':
     case 'COMMENT_DELETED':
       return [];
@@ -95,7 +105,16 @@ export function isStale(
   writes: readonly WriteElement[],
 ): boolean {
   if (expectedVersion > currentVersion) return true;
-  return later.some((change) => writeSetOf(change).some((element) => writes.includes(element)));
+  return later.some((change) =>
+    writeSetOf(change).some((element) => writes.some((written) => overlaps(element, written))),
+  );
+}
+
+/** Two elements overlap when equal, or when one is every attachment and the other one of them. */
+function overlaps(a: WriteElement, b: WriteElement): boolean {
+  const anyFile = (all: WriteElement, one: WriteElement) =>
+    all === 'ATTACHMENT' && one.startsWith('ATTACHMENT:');
+  return a === b || anyFile(a, b) || anyFile(b, a);
 }
 
 /**
@@ -152,7 +171,9 @@ export async function refuseStale(
                                     'role', a.role, 'previousUserId', a.previous_user_id))
                              FROM card_assignment_changes a
                             WHERE a.change_id = ch.id AND a.previous_user_id IS NOT NULL),
-                          '[]'::jsonb) AS replaced
+                          '[]'::jsonb) AS replaced,
+                 (SELECT a.id FROM attachments a
+                   WHERE a.added_change_id = ch.id OR a.removed_change_id = ch.id) AS "attachmentId"
             FROM card_changes ch
            WHERE ch.card_id = ${cardId}::uuid
              AND ch.resulting_card_version > ${expectedVersion}

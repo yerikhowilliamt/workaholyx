@@ -55,7 +55,8 @@ export type CardCommand =
   | 'card.move'
   | 'comment.create'
   | 'comment.edit'
-  | 'comment.delete';
+  | 'comment.delete'
+  | 'attachment.finalize';
 
 /** The IDs a log line carries; creation learns its card ID from the applied outcome. */
 export interface CommandTarget {
@@ -63,6 +64,7 @@ export interface CommandTarget {
   readonly boardId?: string;
   readonly cardId?: string;
   readonly commentId?: string;
+  readonly attachmentId?: string;
 }
 
 /**
@@ -179,8 +181,10 @@ export class CardCommandsService {
   }
 
   /**
-   * Checks the operation ID's horizon, runs the command's transaction, logs its outcome and
-   * answers it after COMMIT, so a stored refusal stays stored. Every card command runs here.
+   * Checks the operation ID's horizon, runs the command's transaction and answers its outcome
+   * after COMMIT, so a stored refusal stays stored. The log line reads `target` once the
+   * transaction has ended: after COMMIT, or after the rollback of a refusal that is not stored.
+   * Every card command runs here.
    */
   run(
     command: CardCommand,

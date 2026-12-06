@@ -53,6 +53,7 @@ const MESSAGES = {
   ATTACHMENT_LIMIT_REACHED: 'The card already has five files',
   STORAGE_UNAVAILABLE: 'File storage is unavailable; try again',
   UPLOAD_CAPACITY_REACHED: 'Too many uploads at once; try again shortly',
+  UPLOAD_ATTEMPT_UNUSABLE: 'The upload can no longer be added; upload the file again',
 } as const satisfies Record<ErrorCode, string>;
 
 /**

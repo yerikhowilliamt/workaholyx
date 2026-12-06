@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { limitedText } from '../text.js';
+import { operationIdSchema } from './operations.js';
 
 /** A path separator or any Unicode control character (category Cc: C0, DEL and C1). */
 const FORBIDDEN_FILENAME_CHARACTER = /[/\\\p{Cc}]/u;
@@ -22,3 +23,14 @@ export const attachmentFilenameSchema = limitedText(255)
  */
 export const uploadAttemptQuerySchema = z.strictObject({ filename: attachmentFilenameSchema });
 export type UploadAttemptQuery = z.output<typeof uploadAttemptQuerySchema>;
+
+/**
+ * `POST /cards/:cardId/attachments` (FR-22): registers a stored upload attempt of the caller as
+ * the card's file. `expectedVersion` is the card version the client read (System Design §4.8.2).
+ */
+export const finalizeAttachmentRequestSchema = z.strictObject({
+  operationId: operationIdSchema,
+  expectedVersion: z.number().int().nonnegative(),
+  uploadAttemptId: z.uuid(),
+});
+export type FinalizeAttachmentRequest = z.output<typeof finalizeAttachmentRequestSchema>;

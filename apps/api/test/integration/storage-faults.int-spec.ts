@@ -2,7 +2,8 @@
 // application's S3 client is pointed at a local stub server that answers every request with a
 // 500, never answers, or sends a body slowly, and the storage adapter and the upload attempt are
 // run against it. Every failure is one StorageUnavailable within the call's time limit; an upload
-// whose object could not be written leaves no attempt row, and every failure leaves one
+// whose object could not be written leaves no attempt row, a finalization whose copy or head
+// failed registers nothing and stores no receipt, and every failure leaves one
 // storage.failed line that names the operation and the provider's status and code, never its
 // message. The time limits are shortened for the run through their provider, each to its own
 // value, so a call that used another call's limit ends outside its window; their real values are
@@ -18,7 +19,7 @@ import {
   StorageUnavailable,
 } from '../../src/common/storage/storage.service';
 import { UploadAttemptsService } from '../../src/modules/discussion/upload-attempts.service';
-import { insertBoard } from '../support/fixtures';
+import { insertBoard, insertUploadAttempt } from '../support/fixtures';
 import {
   appGet,
   as,
@@ -45,9 +46,9 @@ const ROUTE_SLACK_MS = 2_000;
 /**
  * fail: 500 with an S3 error document; odd-code: the same with a code that is no identifier;
  * silent: never answers; slow-body: the last bytes after the first-byte limit; no-length: a 200
- * without Content-Length.
+ * without Content-Length; copy-only: a copy succeeds and every other request fails as `fail`.
  */
-type Mode = 'fail' | 'odd-code' | 'silent' | 'slow-body' | 'no-length';
+type Mode = 'fail' | 'odd-code' | 'silent' | 'slow-body' | 'no-length' | 'copy-only';
 
 interface Stub {
   mode: Mode;
@@ -64,7 +65,13 @@ beforeAll(async () => {
   server = createServer((req: IncomingMessage, res: ServerResponse) => {
     stub.requests.push(req.method ?? '');
     req.resume();
-    if (stub.mode === 'fail') {
+    if (stub.mode === 'copy-only' && req.headers['x-amz-copy-source'] !== undefined) {
+      res.writeHead(200, { 'Content-Type': 'application/xml' });
+      res.end(
+        '<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult><ETag>"stub"</ETag>' +
+          '<LastModified>2026-12-06T00:00:00.000Z</LastModified></CopyObjectResult>',
+      );
+    } else if (stub.mode === 'fail' || stub.mode === 'copy-only') {
       res.writeHead(500, { 'Content-Type': 'application/xml' });
       res.end(
         '<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code>' +
@@ -156,6 +163,7 @@ const OPERATIONS: [string, string, number, () => Promise<unknown>][] = [
     LIMITS.getFirstByteMs,
     () => storage().get(KEY, { start: 0, end: 1 }),
   ],
+  ['head', 'head', LIMITS.getFirstByteMs, () => storage().head(KEY)],
   ['delete', 'delete', LIMITS.deleteMs, () => storage().delete(KEY)],
 ];
 
@@ -191,8 +199,10 @@ describe('the storage adapter', () => {
       expect(error).toBeInstanceOf(StorageUnavailable);
       expect(error).toMatchObject({ code: 'STORAGE_UNAVAILABLE', reason: 'FAILED' });
       expect(stub.requests).toHaveLength(1);
+      // A HEAD response carries no error document, so the client names no provider code.
+      const providerCode = operation === 'head' ? 'Unknown' : 'InternalError';
       expect(failureLines(mark)).toMatchObject([
-        { operation, reason: 'FAILED', providerStatus: 500, providerCode: 'InternalError' },
+        { operation, reason: 'FAILED', providerStatus: 500, providerCode },
       ]);
     },
   );
@@ -226,20 +236,26 @@ describe('the storage adapter', () => {
     ]);
   });
 
-  it('a get answered without a length is StorageUnavailable FAILED and logged', async () => {
-    stub.mode = 'no-length';
-    const mark = logMark();
-    const { error } = await failureOf(() => storage().get(KEY));
-    expect(error).toMatchObject({ reason: 'FAILED' });
-    expect(failureLines(mark)).toMatchObject([
-      {
-        operation: 'get',
-        reason: 'FAILED',
-        providerStatus: null,
-        providerCode: 'IncompleteResponse',
-      },
-    ]);
-  });
+  it.each([
+    ['get', () => storage().get(KEY)],
+    ['head', () => storage().head(KEY)],
+  ] as const)(
+    'a %s answered without a length is StorageUnavailable FAILED and logged',
+    async (operation, call) => {
+      stub.mode = 'no-length';
+      const mark = logMark();
+      const { error } = await failureOf(call);
+      expect(error).toMatchObject({ reason: 'FAILED' });
+      expect(failureLines(mark)).toMatchObject([
+        {
+          operation,
+          reason: 'FAILED',
+          providerStatus: null,
+          providerCode: 'IncompleteResponse',
+        },
+      ]);
+    },
+  );
 
   it('a get is limited until its first byte only: a body slower than the limit is read whole', async () => {
     stub.mode = 'slow-body';
@@ -251,35 +267,37 @@ describe('the storage adapter', () => {
   });
 });
 
-describe('the upload attempt', () => {
-  async function card(): Promise<{ token: string; cardId: string }> {
-    const { organizationId, workspaceId, owner } = await ownedWorkspace();
-    const assignee = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
-    const reviewer = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
-    await fixtureClient().query(
-      'UPDATE workspace_memberships SET reviewer_eligible = true WHERE id = $1',
-      [reviewer.workspaceEpisodeId],
-    );
-    const boardId = await insertBoard(fixtureClient(), {
-      workspaceId,
-      createdByUserId: owner.userId,
-      name: uniqueBoardName(),
+/** A card of a new workspace, with its assignee's token and ID. */
+async function card(): Promise<{ token: string; userId: string; cardId: string }> {
+  const { organizationId, workspaceId, owner } = await ownedWorkspace();
+  const assignee = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
+  const reviewer = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
+  await fixtureClient().query(
+    'UPDATE workspace_memberships SET reviewer_eligible = true WHERE id = $1',
+    [reviewer.workspaceEpisodeId],
+  );
+  const boardId = await insertBoard(fixtureClient(), {
+    workspaceId,
+    createdByUserId: owner.userId,
+    name: uniqueBoardName(),
+  });
+  const response = await as(owner.token)
+    .post(`/boards/${boardId}/cards`)
+    .send({
+      operationId: uuidv7(),
+      title: recordSecret(`Card ${uuidv7()}`),
+      assigneeUserId: assignee.userId,
+      reviewerUserId: reviewer.userId,
     });
-    const response = await as(owner.token)
-      .post(`/boards/${boardId}/cards`)
-      .send({
-        operationId: uuidv7(),
-        title: recordSecret(`Card ${uuidv7()}`),
-        assigneeUserId: assignee.userId,
-        reviewerUserId: reviewer.userId,
-      });
-    expect(response.status).toBe(200);
-    return {
-      token: assignee.token,
-      cardId: (response.body as { data: { cardId: string } }).data.cardId,
-    };
-  }
+  expect(response.status).toBe(200);
+  return {
+    token: assignee.token,
+    userId: assignee.userId,
+    cardId: (response.body as { data: { cardId: string } }).data.cardId,
+  };
+}
 
+describe('the upload attempt', () => {
   async function attempts(cardId: string): Promise<number> {
     const [row] = await testDb().prisma.$queryRaw<{ count: number }[]>`
       SELECT count(*)::integer AS count FROM upload_attempts WHERE card_id = ${cardId}::uuid`;
@@ -323,6 +341,59 @@ describe('the upload attempt', () => {
         expect(line).not.toContain(name);
         expect(line).not.toContain(content);
       }
+    },
+  );
+});
+
+describe('the finalization', () => {
+  async function stateOf(cardId: string, attemptId: string): Promise<Record<string, unknown>> {
+    const [row] = await testDb().prisma.$queryRaw<Record<string, unknown>[]>`
+      SELECT c.version::integer AS version,
+             (SELECT count(*)::integer FROM attachments WHERE card_id = c.id) AS files,
+             (SELECT count(*)::integer FROM card_changes
+               WHERE card_id = c.id AND change_type = 'ATTACHMENT_ADDED') AS changes,
+             (SELECT status::text FROM upload_attempts WHERE id = ${attemptId}::uuid) AS attempt
+        FROM cards c WHERE c.id = ${cardId}::uuid`;
+    return row ?? {};
+  }
+
+  it.each([
+    ['a copy that fails', 'fail', 'copy', 'FAILED', ['PUT'], LIMITS.copyMs],
+    ['a copy that never answers', 'silent', 'copy', 'TIMEOUT', ['PUT'], LIMITS.copyMs],
+    ['a head that fails after the copy', 'copy-only', 'head', 'FAILED', ['PUT', 'HEAD'], 0],
+  ] as const)(
+    '%s answers 503 STORAGE_UNAVAILABLE within the time limit: no receipt, no file, the attempt still STORED',
+    async (_name, mode, operation, reason, requests, limit) => {
+      const { token, userId, cardId } = await card();
+      const name = recordSecret(`notes-${uuidv7()}.txt`);
+      const { uploadAttemptId } = await insertUploadAttempt(fixtureClient(), {
+        cardId,
+        actorUserId: userId,
+        declaredFilename: name,
+        status: 'STORED',
+      });
+      stub.mode = mode;
+      const operationId = uuidv7();
+      const mark = logMark();
+      const started = Date.now();
+      const response = await as(token)
+        .post(`/cards/${cardId}/attachments`)
+        .send({ operationId, expectedVersion: 0, uploadAttemptId });
+      expect(Date.now() - started).toBeLessThan(limit + ROUTE_SLACK_MS);
+      expectError(response, 'STORAGE_UNAVAILABLE', 503);
+      expect(JSON.stringify(response.body)).not.toContain('stub provider message');
+      expect(stub.requests).toEqual(requests);
+      const [receipt] = await testDb().prisma.$queryRaw<unknown[]>`
+        SELECT id FROM operation_receipts WHERE id = ${operationId}::uuid`;
+      expect(receipt).toBeUndefined();
+      expect(await stateOf(cardId, uploadAttemptId)).toEqual({
+        version: 0,
+        files: 0,
+        changes: 0,
+        attempt: 'STORED',
+      });
+      expect(failureLines(mark)).toMatchObject([{ operation, reason }]);
+      for (const line of linesSince(mark)) expect(line).not.toContain(name);
     },
   );
 });

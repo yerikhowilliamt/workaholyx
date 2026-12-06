@@ -178,7 +178,14 @@ describe('GET /cards/:cardId/changes', () => {
     const next = { id: second.userId, name: await nameOf(second.userId) };
     const page = expectPage(await history(card.owner.token, card.cardId));
     expect(page.nextCursor).toBeNull();
-    const none = { workSummary: null, reason: null, fields: [], assignments: [], comment: null };
+    const none = {
+      workSummary: null,
+      reason: null,
+      fields: [],
+      assignments: [],
+      comment: null,
+      attachment: null,
+    };
     const moved = (from: string, to: string) => ({ fromStatus: from, toStatus: to });
     // toEqual ignores the keys set to undefined: the times and IDs are compared with the rows below.
     const untimed = page.items.map((item) => ({

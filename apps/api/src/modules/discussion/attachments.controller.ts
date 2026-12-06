@@ -1,14 +1,19 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { Controller, HttpCode, Param, Post, Query, Req, Res } from '@nestjs/common';
+import { Body, Controller, HttpCode, Param, Post, Query, Req, Res } from '@nestjs/common';
 import {
+  type FinalizeAttachmentRequest,
+  finalizeAttachmentRequestSchema,
+  type FinalizeAttachmentResult,
   idParamSchema,
   type UploadAttemptQuery,
   uploadAttemptQuerySchema,
   type UploadAttemptResult,
 } from '@workaholyx/contracts';
 import { RateLimit, type RateLimitOptions } from '../../common/http/rate-limit';
+import { CARD_WRITE_LIMIT } from '../cards/cards.controller';
 import { CurrentUser } from '../identity/session.guard';
 import type { FoundSession } from '../identity/sessions';
+import { AttachmentsService } from './attachments.service';
 import { UploadAttemptsService } from './upload-attempts.service';
 
 /**
@@ -23,10 +28,16 @@ export const ATTACHMENT_UPLOAD_LIMIT: RateLimitOptions = {
   windowSeconds: 3600,
 };
 
-/** Attachments (FR-22). Every route needs a verified session. */
+/**
+ * Attachments (FR-22). Every route needs a verified session. A finalization answers 200 with its
+ * stored outcome and shares `card.write` with the card commands.
+ */
 @Controller()
 export class AttachmentsController {
-  constructor(private readonly uploads: UploadAttemptsService) {}
+  constructor(
+    private readonly uploads: UploadAttemptsService,
+    private readonly attachments: AttachmentsService,
+  ) {}
 
   /** The file's raw bytes as the body, its name in the query; answers the stored attempt. */
   @Post('cards/:cardId/upload-attempts')
@@ -40,5 +51,17 @@ export class AttachmentsController {
     @Res({ passthrough: true }) res: ServerResponse,
   ): Promise<UploadAttemptResult> {
     return this.uploads.attempt(session.userId, cardId, query.filename, req, res);
+  }
+
+  /** Registers the caller's stored upload attempt as a file of the card. */
+  @Post('cards/:cardId/attachments')
+  @HttpCode(200)
+  @RateLimit(CARD_WRITE_LIMIT)
+  finalize(
+    @CurrentUser() session: FoundSession,
+    @Param('cardId', { schema: idParamSchema }) cardId: string,
+    @Body({ schema: finalizeAttachmentRequestSchema }) input: FinalizeAttachmentRequest,
+  ): Promise<FinalizeAttachmentResult> {
+    return this.attachments.finalize(session.userId, cardId, input);
   }
 }

@@ -1,7 +1,7 @@
 // The storage adapter against the Compose MinIO (System Design §5.2, §5.4.1): the success path of
 // every operation the attachment routes and the cleanup jobs build on. A put stores the exact
 // bytes and type, a copy repeats them at another key, a ranged get answers the bytes asked for
-// with S3's Content-Range, and a delete removes the object and succeeds for a key with none.
+// with S3's Content-Range, a head answers the length and type, and a delete removes the object and succeeds for a key with none.
 // Failures and time limits are proven against a stub provider in storage-faults.int-spec.ts.
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import {
@@ -55,6 +55,16 @@ it('a copy puts the same bytes and type at the new key and keeps the source', as
   expect(await bytesOf(copied)).toEqual(BYTES);
   expect(copied.contentType).toBe('application/pdf');
   expect(await bytesOf(await storage().get(from))).toEqual(BYTES);
+});
+
+it('a head answers the length and the type, and fails for a key with no object', async () => {
+  const key = temporaryKey();
+  await put(key);
+  expect(await storage().head(key)).toEqual({
+    contentLength: BYTES.length,
+    contentType: 'application/pdf',
+  });
+  await expect(storage().head(temporaryKey())).rejects.toBeInstanceOf(StorageUnavailable);
 });
 
 it('a ranged get answers the inclusive range with its length and Content-Range', async () => {

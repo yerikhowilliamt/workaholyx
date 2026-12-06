@@ -139,6 +139,16 @@ const detail = {
   createdAt: '2026-12-04T10:00:00.000Z',
   heldRoles: [],
   boardStatus: 'ACTIVE',
+  attachments: [
+    {
+      id: OPERATION,
+      filename: 'notes.txt',
+      sizeBytes: 12,
+      contentType: 'text/plain',
+      uploader: { id: USER, name: 'Person' },
+      uploadedAt: '2026-12-05T03:00:00.000Z',
+    },
+  ],
 };
 
 describe('transition request bodies (FR-16 to FR-19, System Design §4.8.2)', () => {
@@ -345,6 +355,14 @@ describe('card response models', () => {
     expect(cardDetailSchema.safeParse({ ...detail, contextRef: 'x' }).success).toBe(false);
   });
 
+  it('a file of the detail is refused with an unknown format or field', () => {
+    const [file] = detail.attachments;
+    for (const changed of [{ contentType: 'image/gif' }, { objectKey: 'x' }, { sizeBytes: 0 }]) {
+      const malformed = { ...detail, attachments: [{ ...file, ...changed }] };
+      expect(cardDetailSchema.safeParse(malformed).success).toBe(false);
+    }
+  });
+
   it.each(Object.keys(detail))('the card detail refuses a detail without %s', (field) => {
     const partial = Object.fromEntries(Object.entries(detail).filter(([key]) => key !== field));
     expect(cardDetailSchema.safeParse(partial).success).toBe(false);
@@ -365,6 +383,7 @@ describe('card history (FR-24)', () => {
     fields: [{ field: 'DUE_AT', before: null, after: '2026-12-05T10:00:00+07:00' }],
     assignments: [{ role: 'REVIEWER', previous: person, next: person, reason: 'MEMBER_LEFT' }],
     comment: null,
+    attachment: null,
     persistedAt: '2026-12-05T03:00:00.000Z',
     disputeClosesAt: '2026-12-12T03:01:00.000Z',
   };
@@ -389,6 +408,26 @@ describe('card history (FR-24)', () => {
       { id: USER, versionNo: null },
     ]) {
       expect(cardHistoryItemSchema.safeParse({ ...item, comment }).success).toBe(true);
+    }
+  });
+
+  it('names the file of an attachment change with its state now', () => {
+    const attachment = {
+      id: USER,
+      filename: 'notes.txt',
+      sizeBytes: 12,
+      contentType: 'text/plain',
+      state: 'REMOVED',
+    };
+    expect(cardHistoryItemSchema.safeParse({ ...item, attachment }).success).toBe(true);
+    for (const changed of [
+      { state: 'DELETED' },
+      { contentType: 'application/zip' },
+      { sizeBytes: 0 },
+      { key: 'attachments/x' },
+    ]) {
+      const malformed = { ...item, attachment: { ...attachment, ...changed } };
+      expect(cardHistoryItemSchema.safeParse(malformed).success).toBe(false);
     }
   });
 
