@@ -21,9 +21,10 @@ import type { Page } from '../organizations/organizations.service';
 import { CommentsService } from './comments.service';
 
 /**
- * Comments. Every route needs a verified session. A command answers 200 with its stored outcome,
- * so a first request and its duplicate get the same status; the commands share `card.write` with
- * the card commands, and the two pages have no limit, as every read.
+ * Comments. Every route needs a verified session. A command answers its stored outcome, so a
+ * first request and its duplicate get the same status (200 for an applied outcome, the refusal's
+ * own status for a stored refusal); the commands share `card.write` with the card commands, and
+ * the two pages have no limit, as every read.
  */
 @Controller()
 export class CommentsController {

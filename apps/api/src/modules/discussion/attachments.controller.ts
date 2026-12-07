@@ -56,7 +56,8 @@ export const ATTACHMENT_DOWNLOAD_LIMIT: RateLimitOptions = {
 
 /**
  * Attachments (FR-22). Every route needs a verified session. A finalization and a removal answer
- * 200 with their stored outcome and share `card.write` with the card commands.
+ * their stored outcome (200 for an applied one, the refusal's own status for a stored refusal)
+ * and share `card.write` with the card commands.
  */
 @Controller()
 export class AttachmentsController {
