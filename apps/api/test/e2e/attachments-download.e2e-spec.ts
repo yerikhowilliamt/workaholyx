@@ -230,6 +230,34 @@ describe('a reader downloads a file (FR-10)', () => {
         `filename*=UTF-8''r%C3%A9sum%C3%A9%20%22final%22%20100%25%20${id}.txt`,
     );
   });
+
+  it("filename* percent-encodes ' ( ) and *, which RFC 8187 does not allow unencoded", async () => {
+    const s = await setup();
+    const id = uuidv7();
+    const file = await addFile(s, `John's (draft)* ${id}.txt`);
+    const response = await download(s.owner.token, file.attachmentId);
+    expect(response.status).toBe(200);
+    expect(response.headers['content-disposition']).toBe(
+      `attachment; filename="John's (draft)* ${id}.txt"; ` +
+        `filename*=UTF-8''John%27s%20%28draft%29%2A%20${id}.txt`,
+    );
+  });
+
+  it('an archived board still serves its active and removed files to its readers (reads stay allowed)', async () => {
+    const s = await setup();
+    const active = await addFile(s);
+    const removed = await addFile(s);
+    await removeFile(s, removed);
+    await fixtureClient().query(
+      `UPDATE boards SET status = 'ARCHIVED', archived_at = now(), archived_by_user_id = $2
+        WHERE id = $1`,
+      [s.boardId, s.owner.userId],
+    );
+    for (const reader of [s.reviewer, s.owner]) {
+      expectServed(await download(reader.token, active.attachmentId), active);
+      expectServed(await download(reader.token, removed.attachmentId), removed);
+    }
+  });
 });
 
 describe('every request checks read access now (D-13, AC-45)', () => {
