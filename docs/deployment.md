@@ -19,7 +19,7 @@ The first deployed environment is a single AWS EC2 host. It runs the backend as 
 | Containers | Docker Compose: Caddy (reverse proxy, HTTPS), API, worker, a one-shot `migrate` service, PostgreSQL. No container except Caddy publishes a port to the internet |
 | Images | Built and validated by CI, published to GitHub Container Registry (`ghcr.io/yerikhowilliamt/workaholyx-api`, `.../workaholyx-migrate`) for `linux/arm64`, tagged with the full commit SHA, never `latest` |
 | Migrations | Run only by the `migrate` service before the API and worker are replaced: one migration executor (System Design §6.1) |
-| Attachments | Private S3 bucket in the same region: Block Public Access on, bucket-owner-enforced ownership, SSE-S3, no versioning. The instance role gets only `s3:ListBucket` on it until attachments are built |
+| Attachments | Private S3 bucket in the same region: Block Public Access on, bucket-owner-enforced ownership, SSE-S3, no versioning. The instance role gets `s3:ListBucket` on the bucket, and `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the prefixes `uploads/cards/*` and `attachments/cards/*` only |
 | Secrets | SSM Parameter Store `SecureString` under `/workaholyx/ec2/` (database password, registry read token, emailed-token keys), rendered on the host into a root-only (`0600`) env file. No secret in the repository |
 | Instance metadata | IMDSv2 required, hop limit 2, so containers use the instance role instead of static keys |
 
@@ -239,6 +239,15 @@ Do the steps in this order. Record each resource ID and setting as it is created
          "Effect": "Allow",
          "Action": "s3:ListBucket",
          "Resource": "arn:aws:s3:::<bucket>"
+       },
+       {
+         "Sid": "ReadWriteAttachmentObjects",
+         "Effect": "Allow",
+         "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"],
+         "Resource": [
+           "arn:aws:s3:::<bucket>/uploads/cards/*",
+           "arn:aws:s3:::<bucket>/attachments/cards/*"
+         ]
        }
      ]
    }
@@ -246,7 +255,8 @@ Do the steps in this order. Record each resource ID and setting as it is created
 
    - `AmazonSSMManagedInstanceCore` already allows `ssm:GetParameter` and `ssm:GetParameters` on every parameter in the account. The scoped statement records the intent; the real limit is that the account holds no parameter outside `/workaholyx/ec2/`, so check the Parameter Store list before adding one.
    - The key policy of the AWS managed key `aws/ssm` already lets the account's principals decrypt through Parameter Store. The statement keeps that grant explicit and limited to Parameter Store.
-   - `s3:ListBucket` is what the readiness check's `HeadBucket` needs. Attachments extend the policy when they are built.
+   - `s3:ListBucket` is what the readiness check's `HeadBucket` needs. It also makes S3 answer 404, not 403, for a key that does not exist.
+   - The second statement is what the attachment routes need: `s3:PutObject` for the upload attempt and the copy to the final key, `s3:GetObject` for the download and as the source of that copy (and for `HeadObject`), `s3:DeleteObject` for the temporary object after a finalization. It names the two key prefixes of the application and nothing else in the bucket. Readiness does not prove it: without it every upload and download answers `STORAGE_UNAVAILABLE` while `/health/ready` stays `ready`. A role created before the attachments release gets the statement added (§3.8 step 3).
    - Every container on the host can use this role (hop limit 2, step 12). That is accepted only while the role holds these permissions.
 10. **[state-changing] Registry token.** GitHub, Settings, Developer settings, Personal access tokens, Tokens (classic), Generate new token (classic): note `workaholyx-ec2 image pull`, expiration Custom `2027-03-31`, scope `read:packages` only. GitHub Packages accepts only classic tokens. It is shown once: paste it straight into the parameter of step 11 and keep no other copy.
 11. **[state-changing] Parameters.** Systems Manager, Parameter Store, Create parameter, one per row. Tier Standard. For a SecureString: KMS key source "My current account", key `alias/aws/ssm`.
@@ -416,6 +426,7 @@ Show each item with the console field or the command output, redacted.
 | Instance: IMDSv2 required, hop limit 2, credit specification `standard`, root volume gp3 and encrypted, no key pair | EC2, the instance: Details and Storage; hop limit and credit specification from CloudTrail Event history, the instance's `RunInstances` event |
 | Security group: inbound 80 and 443 only | The security group's inbound rules |
 | Role: `AmazonSSMManagedInstanceCore` and the inline policy, nothing else | IAM, the role's Permissions |
+| The inline policy names `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` only on `uploads/cards/*` and `attachments/cards/*` of the bucket, and `s3:ListBucket` on the bucket | IAM, the role's Permissions, the inline policy, the JSON tab |
 | Bucket: Block Public Access on, all four settings | S3, the bucket's Permissions |
 | The five parameters exist (names only) | Parameter Store list |
 | Budget and alarm exist; the SNS subscription is Confirmed; the budget excludes credits: its details show Excluded filters `Charge type: Credit, Refund`, and one day after usage starts its actual cost is above USD 0.00 while the Credits page shows credit used | Budgets, the budget's details and the list; Billing and Cost Management, Credits; CloudWatch alarms; SNS subscriptions |
@@ -455,6 +466,10 @@ curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/
                                                                                     # 400: the API's own routes answer (validation error)
 curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/json' --data '{}' http://127.0.0.1:3000/auth/google
                                                                                     # 404: no Google client in this environment
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/octet-stream' --data-binary 'x' 'http://127.0.0.1:3000/cards/00000000-0000-7000-8000-000000000000/upload-attempts?filename=a.txt'
+                                                                                    # 401 UNAUTHENTICATED: the upload route is wired and needs a session
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/attachments/00000000-0000-7000-8000-000000000000/content
+                                                                                    # 401 UNAUTHENTICATED: the download route likewise
 docker compose --env-file app.env logs worker | grep -c '"event":"email.disabled"'    # 1 or more (one per worker start): no email provider
 stat -c '%a %U' app.env                                                             # 600 root
 tail -n 1 releases.log
@@ -479,10 +494,11 @@ docker compose --env-file app.env up -d --wait api worker
 
 1. **[read-only]** The phase is closed and its commits are on `main` (merging is the project owner's decision). The release commit's CI run is green and `publish` passed. Note the SHA, both digests and their sizes.
 2. **[read-only]** List the migrations the release applies: `git diff --name-only <running-sha> <sha> -- apps/api/prisma/migrations`. Once applied, §3.5 cannot go back past them. Also compare the parameters `deploy.sh` reads (its step 2 in `deploy.sh --dry-run <sha>`) with the Parameter Store list.
-   - **[state-changing]** Create a parameter the release reads for the first time before step 3 (§3.1 step 11). The B2 release is the first to read `/workaholyx/ec2/emailed-token-keys`; without it `deploy.sh` stops before it changes anything.
-3. **[state-changing]** §3.3, then §3.4 with the release SHA.
-4. **[read-only]** §3.7 "After every release". Record the SHA, the digests, the results and the remaining credit with the phase's release notes.
-5. **[read-only]** Every month, check the remaining credit. Below USD 20, or on 2027-02-10 if that comes first, the environment moves to Lightsail (§3.9).
+   - **[state-changing]** Create a parameter the release reads for the first time before step 4 (§3.1 step 11). The B2 release is the first to read `/workaholyx/ec2/emailed-token-keys`; without it `deploy.sh` stops before it changes anything.
+3. **[state-changing]** For the release that first serves attachments: before §3.4, extend the inline policy `workaholyx-ec2-host` of the instance role with the statement `ReadWriteAttachmentObjects` of §3.1 step 9 (IAM, Roles, `workaholyx-ec2-host`, the inline policy, Edit, JSON; paste the whole policy of step 9 with `<account-id>` and `<bucket>` filled in), and save. The release applies no migration and reads no new parameter. Then check, read-only, in the IAM policy simulator (IAM, Roles, the role, Simulate, or the IAM policy simulator page): `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on `arn:aws:s3:::<bucket>/uploads/cards/x` and on `arn:aws:s3:::<bucket>/attachments/cards/x` are allowed, and `s3:GetObject` on `arn:aws:s3:::<bucket>/other/x` is denied. Without a verified test account on this host, no request through the API can prove the policy, so the simulator is the check.
+4. **[state-changing]** §3.3, then §3.4 with the release SHA.
+5. **[read-only]** §3.7 "After every release". Record the SHA, the digests, the results and the remaining credit with the phase's release notes.
+6. **[read-only]** Every month, check the remaining credit. Below USD 20, or on 2027-02-10 if that comes first, the environment moves to Lightsail (§3.9).
 
 ### 3.9 Removal
 
