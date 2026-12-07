@@ -128,6 +128,11 @@ export class AttachmentDownloadService {
     res.once('close', () => {
       if (!res.writableFinished) cause ??= 'client';
     });
+    // shortcut: nothing bounds the downloads running at once, per account or per process, and the
+    // response has no idle timeout, so a client that reads slowly holds one of the process's S3
+    // sockets (50 by the SDK default), shared with upload, finalization and readiness. Upgrade
+    // before the API routes are reachable from outside: a limit on simultaneous downloads, an idle
+    // timeout, or a separate client for downloads.
     pipeline(object.body, res, (error) => {
       if (error && cause === 'storage') this.storage.bodyFailed(startedAt);
     });

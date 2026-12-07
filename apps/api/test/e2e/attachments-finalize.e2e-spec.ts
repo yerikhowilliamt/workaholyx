@@ -1048,3 +1048,23 @@ it('no filename and no file content reaches a log line or a receipt', async () =
   expect(refs.length).toBeGreaterThan(10);
   for (const { ref } of refs) expect(ref).not.toMatch(/file-|Notes /);
 });
+
+describe('a duplicate finalization from an uploader who lost read access (System Design §4.3, D-13)', () => {
+  it('meets the read rule, not the stored outcome', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const attemptId = await storedAttempt(s.assignee.userId, cardId);
+    const body = finalizeBody(attemptId);
+    expectApplied(await finalize(s.assignee.token, cardId, body));
+    const receipt = await receiptOf(body.operationId);
+    const after = await cardState(cardId);
+    await fixtureClient().query(
+      `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+        WHERE id = $1`,
+      [s.assignee.workspaceEpisodeId],
+    );
+    expectError(await finalize(s.assignee.token, cardId, body), 'FORBIDDEN', 403);
+    expect(await receiptOf(body.operationId)).toEqual(receipt);
+    expect(await cardState(cardId)).toEqual(after);
+  });
+});

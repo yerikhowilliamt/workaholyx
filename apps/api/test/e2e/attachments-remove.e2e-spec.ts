@@ -860,3 +860,23 @@ it('no filename and no file content reaches a log line or a receipt', async () =
   expect(refs.length).toBeGreaterThan(5);
   for (const { ref } of refs) expect(ref).not.toMatch(/file-|Notes /);
 });
+
+describe('a duplicate removal from a remover who lost read access (System Design §4.3, D-13)', () => {
+  it('meets the read rule, not the stored outcome', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const file = await addFile(s.assignee, cardId);
+    const body = removeBody((await cardState(cardId)).version);
+    expectApplied(await remove(s.assignee.token, file.attachmentId, body));
+    const receipt = await receiptOf(body.operationId);
+    const after = await cardState(cardId);
+    await fixtureClient().query(
+      `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+        WHERE id = $1`,
+      [s.assignee.workspaceEpisodeId],
+    );
+    expectError(await remove(s.assignee.token, file.attachmentId, body), 'FORBIDDEN', 403);
+    expect(await receiptOf(body.operationId)).toEqual(receipt);
+    expect(await cardState(cardId)).toEqual(after);
+  });
+});

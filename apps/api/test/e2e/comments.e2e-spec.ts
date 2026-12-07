@@ -1227,3 +1227,29 @@ it('logs the card of an edit and a delete, and names no comment that was never c
     new Set([commentId]),
   );
 });
+
+describe('a duplicate command from an author who lost read access (System Design §4.3, D-13)', () => {
+  it('an edit meets the read rule, not the stored outcome', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const commentId = await commentOn(s.assignee, cardId);
+    const request = editBody(1);
+    expectResult(await edit(s.assignee.token, commentId, request));
+    const receipt = await receiptOf(request.operationId);
+    await setEpisode(s.assignee, 'DEACTIVATED');
+    expectError(await edit(s.assignee.token, commentId, request), 'FORBIDDEN', 403);
+    expect(await receiptOf(request.operationId)).toEqual(receipt);
+  });
+
+  it('a delete meets the read rule, not the stored outcome', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const commentId = await commentOn(s.assignee, cardId);
+    const request = deleteBody(1);
+    expectResult(await remove(s.assignee.token, commentId, request));
+    const receipt = await receiptOf(request.operationId);
+    await setEpisode(s.assignee, 'DEACTIVATED');
+    expectError(await remove(s.assignee.token, commentId, request), 'FORBIDDEN', 403);
+    expect(await receiptOf(request.operationId)).toEqual(receipt);
+  });
+});

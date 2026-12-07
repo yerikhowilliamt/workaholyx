@@ -49,6 +49,9 @@ export type CardPerson = z.output<typeof cardPersonSchema>;
 /**
  * A card of the board summary: stored card columns, plus `heldRoles`, which is derived from the
  * memberships when the summary is read, so a change to it does not move `boardRevision`.
+ * `version` can also rise without `boardRevision`: an edit of the description alone and a file
+ * added or removed change the card but not what the summary shows, so a client that holds this
+ * summary reads the card again to learn such a version.
  * `createdAt` is when the card's CREATED change was persisted, the creation time the personal sort
  * uses (System Design §6.2).
  */
@@ -79,7 +82,8 @@ export type BoardColumn = z.output<typeof boardColumnSchema>;
 
 /**
  * `GET /boards/:boardId`: one consistent view of the board (System Design §4.6), so
- * `board.boardRevision` matches the cards. The columns follow the workflow order; the review
+ * `board.boardRevision` matches the cards it lists (a card's `version` can be newer than the
+ * revision shows, see `boardCardSchema`). The columns follow the workflow order; the review
  * statuses appear only when the workspace requires review. Cards are in the shared order.
  */
 export const boardSummarySchema = z.strictObject({
