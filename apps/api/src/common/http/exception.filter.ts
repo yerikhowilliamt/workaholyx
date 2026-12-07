@@ -55,6 +55,7 @@ const MESSAGES = {
   STORAGE_UNAVAILABLE: 'File storage is unavailable; try again',
   UPLOAD_CAPACITY_REACHED: 'Too many uploads at once; try again shortly',
   UPLOAD_ATTEMPT_UNUSABLE: 'The upload can no longer be added; upload the file again',
+  RANGE_NOT_SATISFIABLE: 'The requested range cannot be served',
 } as const satisfies Record<ErrorCode, string>;
 
 /**

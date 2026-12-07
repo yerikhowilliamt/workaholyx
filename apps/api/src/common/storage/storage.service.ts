@@ -127,9 +127,13 @@ export class StorageService {
         { abortSignal },
       );
       if (answer.Body === undefined || answer.ContentLength === undefined) {
-        // An object without a length cannot be served; its stream is closed, not left open.
+        // An object without a length cannot be served; its stream is closed, not left open. The
+        // provider did answer, so its status is logged.
         (answer.Body as Readable | undefined)?.destroy();
-        throw Object.assign(new Error('incomplete response'), { name: 'IncompleteResponse' });
+        throw Object.assign(new Error('incomplete response'), {
+          name: 'IncompleteResponse',
+          $metadata: answer.$metadata,
+        });
       }
       return { ...answer, Body: answer.Body, ContentLength: answer.ContentLength };
     });
@@ -148,7 +152,10 @@ export class StorageService {
         abortSignal,
       });
       if (answer.ContentLength === undefined) {
-        throw Object.assign(new Error('incomplete response'), { name: 'IncompleteResponse' });
+        throw Object.assign(new Error('incomplete response'), {
+          name: 'IncompleteResponse',
+          $metadata: answer.$metadata,
+        });
       }
       return { ...answer, ContentLength: answer.ContentLength };
     });
@@ -160,6 +167,14 @@ export class StorageService {
     await this.call('delete', this.limits.deleteMs, (abortSignal) =>
       this.s3.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }), { abortSignal }),
     );
+  }
+
+  /**
+   * Logs a get whose body failed after its headers arrived (`startedAt` is the get's start, from
+   * Date.now()). The caller has already answered, so it can only abort the response.
+   */
+  bodyFailed(startedAt: number): void {
+    this.logFailure('get', 'BODY_FAILED', null, null, startedAt);
   }
 
   // The timer is cleared when the call settles, so a get's body is never aborted by it later.
@@ -182,21 +197,37 @@ export class StorageService {
         $metadata?: { httpStatusCode?: unknown };
       };
       const status = $metadata?.httpStatusCode;
-      this.logger.write(
-        'error',
-        {
-          event: 'storage.failed',
-          operation,
-          reason,
-          providerStatus: typeof status === 'number' ? status : null,
-          providerCode: typeof name === 'string' && PROVIDER_CODE.test(name) ? name : null,
-          durationMs: Date.now() - started,
-        },
-        'Storage call failed',
+      this.logFailure(
+        operation,
+        reason,
+        typeof status === 'number' ? status : null,
+        typeof name === 'string' && PROVIDER_CODE.test(name) ? name : null,
+        started,
       );
       throw new StorageUnavailable(reason);
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  private logFailure(
+    operation: Operation,
+    reason: 'TIMEOUT' | 'FAILED' | 'BODY_FAILED',
+    providerStatus: number | null,
+    providerCode: string | null,
+    startedAt: number,
+  ): void {
+    this.logger.write(
+      'error',
+      {
+        event: 'storage.failed',
+        operation,
+        reason,
+        providerStatus,
+        providerCode,
+        durationMs: Date.now() - startedAt,
+      },
+      'Storage call failed',
+    );
   }
 }

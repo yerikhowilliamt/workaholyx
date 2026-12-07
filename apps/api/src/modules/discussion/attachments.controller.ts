@@ -1,5 +1,16 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { Body, Controller, HttpCode, Param, Post, Query, Req, Res } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  Param,
+  Post,
+  Query,
+  Req,
+  Res,
+} from '@nestjs/common';
 import {
   type CardCommandResult,
   type FinalizeAttachmentRequest,
@@ -16,6 +27,7 @@ import { RateLimit, type RateLimitOptions } from '../../common/http/rate-limit';
 import { CARD_WRITE_LIMIT } from '../cards/cards.controller';
 import { CurrentUser } from '../identity/session.guard';
 import type { FoundSession } from '../identity/sessions';
+import { AttachmentDownloadService } from './attachment-download.service';
 import { AttachmentsService } from './attachments.service';
 import { UploadAttemptsService } from './upload-attempts.service';
 
@@ -32,6 +44,17 @@ export const ATTACHMENT_UPLOAD_LIMIT: RateLimitOptions = {
 };
 
 /**
+ * Downloads per account (a security setting, not a System Design §6.2 value): a download is a
+ * transfer the instance pays for, so it is limited where other reads are not.
+ */
+export const ATTACHMENT_DOWNLOAD_LIMIT: RateLimitOptions = {
+  name: 'attachment.download',
+  by: 'account',
+  limit: 600,
+  windowSeconds: 3600,
+};
+
+/**
  * Attachments (FR-22). Every route needs a verified session. A finalization and a removal answer
  * 200 with their stored outcome and share `card.write` with the card commands.
  */
@@ -40,6 +63,7 @@ export class AttachmentsController {
   constructor(
     private readonly uploads: UploadAttemptsService,
     private readonly attachments: AttachmentsService,
+    private readonly downloads: AttachmentDownloadService,
   ) {}
 
   /** The file's raw bytes as the body, its name in the query; answers the stored attempt. */
@@ -78,5 +102,17 @@ export class AttachmentsController {
     @Body({ schema: removeAttachmentRequestSchema }) input: RemoveAttachmentRequest,
   ): Promise<CardCommandResult> {
     return this.attachments.remove(session.userId, attachmentId, input);
+  }
+
+  /** The file's bytes, or one range of them, outside the envelope; refusals answer in it. */
+  @Get('attachments/:attachmentId/content')
+  @RateLimit(ATTACHMENT_DOWNLOAD_LIMIT)
+  download(
+    @CurrentUser() session: FoundSession,
+    @Param('attachmentId', { schema: idParamSchema }) attachmentId: string,
+    @Headers('range') range: string | undefined,
+    @Res() res: ServerResponse,
+  ): Promise<void> {
+    return this.downloads.send(session.userId, attachmentId, range, res);
   }
 }

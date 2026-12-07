@@ -1,26 +1,29 @@
 // Storage fault injection (System Design §9.2 "storage/provider fault injection", §5.2): the
 // application's S3 client is pointed at a local stub server that answers every request with a
 // 500, never answers, or sends a body slowly, and the storage adapter and the upload attempt are
-// run against it. Every failure is one StorageUnavailable within the call's time limit; an upload
+// run against it, and the download route through it. Every failure is one StorageUnavailable within the call's time limit; an upload
 // whose object could not be written leaves no attempt row, a finalization whose copy or head
 // failed registers nothing and stores no receipt, one whose delete after COMMIT failed still
 // answers 200 with its file registered, and every failure leaves one
 // storage.failed line that names the operation and the provider's status and code, never its
-// message. The time limits are shortened for the run through their provider, each to its own
+// message. A download whose get fails answers the envelope, one whose body breaks after the first
+// byte is aborted and logged, and one whose client leaves closes the storage stream. The time limits are shortened for the run through their provider, each to its own
 // value, so a call that used another call's limit ends outside its window; their real values are
 // checked on their own.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
+import { finished } from 'node:stream/promises';
 import { errorEnvelopeSchema } from '@workaholyx/contracts';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import {
   DEFAULT_STORAGE_TIME_LIMITS,
   STORAGE_TIME_LIMITS,
   StorageService,
+  type StoredObject,
   StorageUnavailable,
 } from '../../src/common/storage/storage.service';
 import { UploadAttemptsService } from '../../src/modules/discussion/upload-attempts.service';
-import { insertBoard, insertUploadAttempt } from '../support/fixtures';
+import { insertAttachment, insertBoard, insertUploadAttempt } from '../support/fixtures';
 import {
   appGet,
   as,
@@ -47,19 +50,32 @@ const ROUTE_SLACK_MS = 2_000;
 /**
  * fail: 500 with an S3 error document; odd-code: the same with a code that is no identifier;
  * silent: never answers; slow-body: the last bytes after the first-byte limit; no-length: a 200
- * without Content-Length; copy-only: a copy succeeds and every other request fails as `fail`;
- * delete-fails: a copy and a head succeed and a delete fails as `fail`.
+ * without Content-Length; open-no-length: the same, its body never ending; broken-body: two of
+ * four bytes, then the connection closed; open-body: two bytes of a long body that never ends;
+ * copy-only: a copy succeeds and every other request fails as `fail`; delete-fails: a copy and a
+ * head succeed and a delete fails as `fail`.
  */
 type Mode =
-  'fail' | 'odd-code' | 'silent' | 'slow-body' | 'no-length' | 'copy-only' | 'delete-fails';
+  | 'fail'
+  | 'odd-code'
+  | 'silent'
+  | 'slow-body'
+  | 'no-length'
+  | 'open-no-length'
+  | 'broken-body'
+  | 'open-body'
+  | 'copy-only'
+  | 'delete-fails';
 
 interface Stub {
   mode: Mode;
   readonly requests: string[];
   url: string;
+  /** Settles when the connection of the last request closes. */
+  closed: Promise<void>;
 }
 
-const stub: Stub = { mode: 'fail', requests: [], url: '' };
+const stub: Stub = { mode: 'fail', requests: [], url: '', closed: Promise.resolve() };
 let server: Server | undefined;
 const sockets = new Set<Socket>();
 
@@ -67,6 +83,11 @@ const sockets = new Set<Socket>();
 beforeAll(async () => {
   server = createServer((req: IncomingMessage, res: ServerResponse) => {
     stub.requests.push(req.method ?? '');
+    stub.closed = new Promise((resolve) => {
+      req.socket.once('close', () => {
+        resolve();
+      });
+    });
     req.resume();
     const copying = req.headers['x-amz-copy-source'] !== undefined;
     if (stub.mode === 'delete-fails' && req.method === 'HEAD') {
@@ -93,6 +114,15 @@ beforeAll(async () => {
     } else if (stub.mode === 'no-length') {
       res.writeHead(200, { 'Content-Type': 'text/plain', 'Transfer-Encoding': 'chunked' });
       res.end('abcd');
+    } else if (stub.mode === 'open-no-length') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Transfer-Encoding': 'chunked' });
+      res.write('ab');
+    } else if (stub.mode === 'broken-body') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': '4' });
+      res.write('ab', () => res.socket?.destroy());
+    } else if (stub.mode === 'open-body') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': '1000000' });
+      res.write('ab');
     } else if (stub.mode === 'slow-body') {
       // The headers at once, the last bytes only after the first-byte limit has passed.
       res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': '4' });
@@ -137,6 +167,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  jest.restoreAllMocks();
   // Ends the requests a silent stub left open, so they do not outlive the test.
   for (const socket of sockets) socket.destroy();
 });
@@ -253,16 +284,25 @@ describe('the storage adapter', () => {
       const mark = logMark();
       const { error } = await failureOf(call);
       expect(error).toMatchObject({ reason: 'FAILED' });
+      // The provider answered, so its status is known.
       expect(failureLines(mark)).toMatchObject([
         {
           operation,
           reason: 'FAILED',
-          providerStatus: null,
+          providerStatus: 200,
           providerCode: 'IncompleteResponse',
         },
       ]);
     },
   );
+
+  it('a get answered without a length closes the stream of its body', async () => {
+    stub.mode = 'open-no-length';
+    const { error } = await failureOf(() => storage().get(KEY));
+    expect(error).toMatchObject({ reason: 'FAILED' });
+    // Settles only when the adapter closed the connection; the body would otherwise stay open.
+    await stub.closed;
+  });
 
   it('a get is limited until its first byte only: a body slower than the limit is read whole', async () => {
     stub.mode = 'slow-body';
@@ -438,5 +478,98 @@ describe('the finalization', () => {
         attachmentId: uploadAttemptId,
       },
     ]);
+  });
+});
+
+describe('the download', () => {
+  /** A file of the card whose object the stub serves; its name is a recorded secret. */
+  async function file(): Promise<{ token: string; path: string; name: string }> {
+    const { token, cardId } = await card();
+    const name = recordSecret(`notes-${uuidv7()}.txt`);
+    const { attachmentId } = await insertAttachment(fixtureClient(), {
+      cardId,
+      originalFilename: name,
+      sizeBytes: 4,
+    });
+    return { token, path: `/attachments/${attachmentId}/content`, name };
+  }
+
+  function expectNoNameLogged(mark: number, name: string): void {
+    for (const line of linesSince(mark)) expect(line).not.toContain(name);
+  }
+
+  it.each([
+    ['fails', 'fail'],
+    ['never answers', 'silent'],
+  ] as const)(
+    'a get that %s before the first byte answers 503 STORAGE_UNAVAILABLE in the envelope',
+    async (_name, mode) => {
+      const { token, path, name } = await file();
+      stub.mode = mode;
+      const mark = logMark();
+      const response = await as(token).get(path);
+      expectError(response, 'STORAGE_UNAVAILABLE', 503);
+      expect(response.headers['content-disposition']).toBeUndefined();
+      expect(JSON.stringify(response.body)).not.toContain('stub provider message');
+      expect(stub.requests).toEqual(['GET']);
+      expect(failureLines(mark)).toMatchObject([
+        { operation: 'get', reason: mode === 'fail' ? 'FAILED' : 'TIMEOUT' },
+      ]);
+      expectNoNameLogged(mark, name);
+    },
+    10_000,
+  );
+
+  it('a body that breaks after the first byte aborts the response and is logged', async () => {
+    const { token, path, name } = await file();
+    stub.mode = 'broken-body';
+    const service = storage();
+    const original = service.bodyFailed.bind(service);
+    const reported = new Promise<void>((resolve) => {
+      jest.spyOn(service, 'bodyFailed').mockImplementationOnce((startedAt) => {
+        original(startedAt);
+        resolve();
+      });
+    });
+    const mark = logMark();
+    const outcome = await as(token)
+      .get(path)
+      .then(
+        () => 'complete',
+        () => 'aborted',
+      );
+    await reported;
+    expect(outcome).toBe('aborted');
+    expect(failureLines(mark)).toMatchObject([
+      { operation: 'get', reason: 'BODY_FAILED', providerStatus: null, providerCode: null },
+    ]);
+    expectNoNameLogged(mark, name);
+  });
+
+  it('a client that leaves during the body closes the storage stream, and logs no failure', async () => {
+    const { token, path } = await file();
+    stub.mode = 'open-body';
+    const bodyFailed = jest.spyOn(storage(), 'bodyFailed');
+    const get = jest.spyOn(storage(), 'get');
+    const mark = logMark();
+    await as(token)
+      .get(path)
+      .buffer(true)
+      .parse((res, done) => {
+        res.once('data', () => {
+          (res as unknown as IncomingMessage).destroy();
+          done(null, null);
+        });
+      })
+      .catch(() => undefined);
+    // Settles only when the API closed its storage connection after the client left.
+    await stub.closed;
+    // The API's end of that stream closed too, so the pipeline's callback has been scheduled; it
+    // runs before the next turn of the event loop.
+    const served = (await get.mock.results[0]?.value) as StoredObject;
+    await finished(served.body).catch(() => undefined);
+    await new Promise(setImmediate);
+    expect(bodyFailed).not.toHaveBeenCalled();
+    expect(logged('storage.failed', mark)).toEqual([]);
   });
 });
