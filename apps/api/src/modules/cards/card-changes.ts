@@ -202,7 +202,8 @@ export async function recordReplacementChange(
   return changeId;
 }
 
-async function enqueueAnchorJob(
+/** The change's VERIFY_CHANGE_ANCHOR job, in the caller's transaction; one per change. */
+export async function enqueueAnchorJob(
   tx: Prisma.TransactionClient,
   changeId: string,
   cardId: string,

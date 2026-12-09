@@ -341,12 +341,16 @@ describe('HTTP response envelope (real AppModule)', () => {
     },
   );
 
-  it.each([409, 429, 503])('normalizes unsupported HTTP %i to a generic 500', async (status) => {
-    const response = await request(server)
-      .get(`/envelope-test/http/${String(status)}`)
-      .expect(500);
-    expect(parseResponse(response, errorEnvelopeSchema)).toEqual(generic500);
-  });
+  // 413 and 415 included: only the global parsers' own refusals of those statuses answer 400.
+  it.each([409, 413, 415, 429, 503])(
+    'normalizes unsupported HTTP %i to a generic 500',
+    async (status) => {
+      const response = await request(server)
+        .get(`/envelope-test/http/${String(status)}`)
+        .expect(500);
+      expect(parseResponse(response, errorEnvelopeSchema)).toEqual(generic500);
+    },
+  );
 
   it.each(['unknown', 'missing'])(
     'answers a generic 500 for an ApiException without a contract code (%s)',

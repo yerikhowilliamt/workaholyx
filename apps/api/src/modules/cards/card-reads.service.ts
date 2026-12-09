@@ -1,5 +1,11 @@
 import { Injectable } from '@nestjs/common';
-import type { BoardStatus, CardDetail, CardPriority, CardStatus } from '@workaholyx/contracts';
+import type {
+  BoardStatus,
+  CardAttachment,
+  CardDetail,
+  CardPriority,
+  CardStatus,
+} from '@workaholyx/contracts';
 import { PrismaService } from '../../common/database/prisma.service';
 import { ApiException } from '../../common/http/exception.filter';
 import { requireWorkspaceMember, type WorkspaceRef } from '../organizations/access';
@@ -37,7 +43,8 @@ export class CardReadsService {
    * The card for a reader of its workspace (FR-10), in one snapshot with no lock, as the board
    * summary is read. An unknown card answers 404 NOT_FOUND, and a caller who cannot read the
    * workspace the answers of requireWorkspaceMember. `heldRoles` is derived from the memberships
-   * in the same snapshot (FR-20).
+   * in the same snapshot (FR-20). `attachments` lists the active files, at most the configured
+   * maximum, oldest first.
    */
   read(userId: string, cardId: string): Promise<CardDetail> {
     return inReadOnlySnapshot(this.prisma, async (tx) => {
@@ -63,6 +70,18 @@ export class CardReadsService {
       if (row === undefined) throw new ApiException('NOT_FOUND');
       await requireWorkspaceMember(tx, row.workspace, userId);
       const members = await effectiveMembers(tx, row.workspace.id);
+      const files = await tx.$queryRaw<
+        (Omit<CardAttachment, 'uploadedAt'> & { uploadedAt: Date })[]
+      >`
+        SELECT a.id, a.original_filename AS filename, a.size_bytes::integer AS "sizeBytes",
+               a.content_type AS "contentType",
+               jsonb_build_object('id', u.id, 'name', u.name) AS uploader,
+               added.persisted_at AS "uploadedAt"
+          FROM attachments a
+          JOIN card_changes added ON added.id = a.added_change_id
+          JOIN users u ON u.id = added.actor_user_id
+         WHERE a.card_id = ${cardId}::uuid AND a.state = 'ACTIVE'
+         ORDER BY added.sequence`;
       return {
         id: row.id,
         boardId: row.boardId,
@@ -89,6 +108,7 @@ export class CardReadsService {
           reviewerUserId: row.reviewerId,
         }),
         boardStatus: row.boardStatus,
+        attachments: files.map((file) => ({ ...file, uploadedAt: file.uploadedAt.toISOString() })),
       };
     });
   }

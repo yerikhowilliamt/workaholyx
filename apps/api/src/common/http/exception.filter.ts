@@ -45,6 +45,17 @@ const MESSAGES = {
   ASSIGNMENT_ON_HOLD: 'An assignment of the card is on hold',
   REPLACEMENT_NOT_ALLOWED: 'The assignment is not on hold and cannot be replaced',
   ORDER_STALE: 'The board order has changed; refresh it',
+  COMMENT_UNCHANGED: 'The edit does not change the comment',
+  FILE_TOO_LARGE: 'The file is larger than 10 MB',
+  FILE_TYPE_NOT_SUPPORTED:
+    'The file format is not supported; supported formats: PDF, DOCX, TXT, XLSX, CSV, PNG, JPG/JPEG, WEBP, PPTX',
+  ATTACHMENTS_LOCKED: "Files cannot be added or removed in the card's current status",
+  ATTACHMENT_LIMIT_REACHED: 'The card already has five files',
+  ATTACHMENT_NOT_ACTIVE: 'The file is no longer active; refresh the card',
+  STORAGE_UNAVAILABLE: 'File storage is unavailable; try again',
+  UPLOAD_CAPACITY_REACHED: 'Too many uploads at once; try again shortly',
+  UPLOAD_ATTEMPT_UNUSABLE: 'The upload can no longer be added; upload the file again',
+  RANGE_NOT_SATISFIABLE: 'The requested range cannot be served',
 } as const satisfies Record<ErrorCode, string>;
 
 /**
@@ -63,6 +74,50 @@ export class ApiException extends HttpException {
   }
 }
 
+/**
+ * The refusals of the global JSON and form parsers whose error type names the part of the request
+ * at fault: a body over the limit (413, after reading it off), an unknown content coding or a
+ * charset they do not read (415). Each is the client's input, so it answers 400, not a 500.
+ */
+const PARSER_REFUSALS: Readonly<Record<string, RequestValidationException>> = {
+  'entity.too.large': new RequestValidationException([
+    { code: 'VALIDATION_ERROR', field: 'body', message: 'The request body is too large' },
+  ]),
+  'encoding.unsupported': new RequestValidationException([
+    {
+      code: 'VALIDATION_ERROR',
+      field: 'headers.content-encoding',
+      message: 'The content coding of the request body is not supported',
+    },
+  ]),
+  'charset.unsupported': new RequestValidationException([
+    {
+      code: 'VALIDATION_ERROR',
+      field: 'headers.content-type',
+      message: 'The charset of the request body is not supported',
+    },
+  ]),
+};
+
+/** Any other 413 or 415 of the parsers (too many form parameters, say) is about the body. */
+const OTHER_PARSER_REFUSAL = new RequestValidationException([
+  { code: 'VALIDATION_ERROR', field: 'body', message: 'The request body cannot be accepted' },
+]);
+
+/**
+ * The 400 for a parser refusal `exception` wraps: a 413 or 415 whose cause, the parser's error
+ * kept by the Express adapter, carries the parser's error type. An unlisted type still answers 400
+ * about the body; a 413 or 415 thrown by application code has no such cause and stays a 500.
+ */
+function parserRefusal(exception: unknown): RequestValidationException | undefined {
+  if (!(exception instanceof HttpException) || exception instanceof ApiException) return undefined;
+  const status = exception.getStatus();
+  if (status !== 413 && status !== 415) return undefined;
+  const { type } = (exception.cause ?? {}) as { type?: unknown };
+  if (typeof type !== 'string') return undefined;
+  return Object.hasOwn(PARSER_REFUSALS, type) ? PARSER_REFUSALS[type] : OTHER_PARSER_REFUSAL;
+}
+
 /** Produces safe HTTP errors; never forwards an exception's message, body, stack or cause. */
 @Catch()
 export class HttpExceptionFilter implements ExceptionFilter<unknown> {
@@ -71,8 +126,9 @@ export class HttpExceptionFilter implements ExceptionFilter<unknown> {
     private readonly logger: ApiLogger,
   ) {}
 
-  catch(exception: unknown, host: ArgumentsHost): void {
-    if (host.getType() !== 'http') throw exception;
+  catch(thrown: unknown, host: ArgumentsHost): void {
+    if (host.getType() !== 'http') throw thrown;
+    const exception = parserRefusal(thrown) ?? thrown;
 
     let code: ErrorCode = 'INTERNAL_ERROR';
     if (exception instanceof ApiException) {

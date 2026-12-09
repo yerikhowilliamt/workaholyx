@@ -54,6 +54,19 @@ const CARD_WRITE_LOCKS = [
   { level: 'card', table: 'cards', mode: 'UPDATE' },
 ] as const satisfies readonly PathLock[];
 
+/**
+ * The lock chain of a comment command and of a finalization: the board stays shared, comments and
+ * files are not summary-visible.
+ */
+const COMMENT_LOCKS = (card: LockMode) =>
+  [
+    { level: 'organization', table: 'organizations', mode: 'SHARE' },
+    { level: 'workspace', table: 'workspaces', mode: 'SHARE' },
+    { level: 'board', table: 'boards', mode: 'SHARE' },
+    { level: 'card', table: 'cards', mode: card },
+  ] as const satisfies readonly PathLock[];
+const COMMENT_ROW = { level: 'entity', table: 'comments', mode: 'UPDATE' } as const;
+
 /** A workflow transition (FR-16), held while an assignment is invalid (FR-20). */
 const TRANSITION: CardPath = {
   locks: CARD_WRITE_LOCKS,
@@ -140,6 +153,86 @@ export const CARD_PATHS = {
     advancesBoardRevision: true,
     invalidates: ['board', 'card'],
     checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'ORDER_STALE'],
+  },
+  // FR-23 (System Design §4.8.3 "Comment create"): every level FOR SHARE, the card included, so
+  // new comments on one card do not wait for each other. It records no change and is not
+  // summary-visible. The hold of an invalid assignment does not stop a comment (FR-20).
+  'comment.create': {
+    locks: COMMENT_LOCKS('SHARE'),
+    advancesBoardRevision: false,
+    invalidates: ['card'],
+    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED'],
+  },
+  // "Comment edit, delete": the card FOR UPDATE, which assigns the change sequence, then the
+  // comment row FOR UPDATE. The comment's own version decides STALE_REFRESH (D-22).
+  'comment.edit': {
+    locks: [...COMMENT_LOCKS('UPDATE'), COMMENT_ROW],
+    advancesBoardRevision: false,
+    invalidates: ['card'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_REFRESH',
+      'COMMENT_UNCHANGED',
+    ],
+  },
+  'comment.delete': {
+    locks: [...COMMENT_LOCKS('UPDATE'), COMMENT_ROW],
+    advancesBoardRevision: false,
+    invalidates: ['card'],
+    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'STALE_REFRESH'],
+  },
+  // FR-22, System Design §5.2: the upload attempt reads the card in a READ ONLY snapshot and locks
+  // nothing; it writes only its attempt row, which no client shows. Upload finalization checks
+  // every rule again under the card lock.
+  'attachment.upload': {
+    locks: [],
+    advancesBoardRevision: false,
+    invalidates: [],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'ASSIGNMENT_ON_HOLD',
+      'ATTACHMENTS_LOCKED',
+      'ATTACHMENT_LIMIT_REACHED',
+    ],
+  },
+  // FR-22 (System Design §4.8.3 "Upload finalization"): the board FOR SHARE, as files are not
+  // summary-visible; the card FOR UPDATE, which takes the change sequence and makes the count of
+  // active files exact. The copy to the final key runs before the transaction, with no lock held.
+  'attachment.finalize': {
+    locks: COMMENT_LOCKS('UPDATE'),
+    advancesBoardRevision: false,
+    invalidates: ['card'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'ASSIGNMENT_ON_HOLD',
+      'ATTACHMENTS_LOCKED',
+      'STALE_REFRESH',
+      'UPLOAD_ATTEMPT_UNUSABLE',
+      'ATTACHMENT_LIMIT_REACHED',
+    ],
+  },
+  // FR-22: the chain of "Upload finalization" (System Design §4.8.3), because a removal is a card
+  // change of the same kind: the board FOR SHARE, the card FOR UPDATE, which takes the change
+  // sequence. The object is kept (retention), so no storage call runs.
+  'attachment.remove': {
+    locks: COMMENT_LOCKS('UPDATE'),
+    advancesBoardRevision: false,
+    invalidates: ['card'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'ASSIGNMENT_ON_HOLD',
+      'ATTACHMENTS_LOCKED',
+      'STALE_REFRESH',
+      'ATTACHMENT_NOT_ACTIVE',
+    ],
   },
 } as const satisfies Record<string, CardPath>;
 

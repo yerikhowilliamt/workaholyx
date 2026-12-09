@@ -112,9 +112,10 @@ export const cardReplaceAssignmentRequestSchema = z.strictObject({
 export type CardReplaceAssignmentRequest = z.output<typeof cardReplaceAssignmentRequestSchema>;
 
 /**
- * `POST /cards/:cardId/move` (FR-39, System Design §6.2): the card's neighbors in its full column
- * after the move, `null` at an end, and the board revision the order was read at. A move never
- * changes the card's status.
+ * `POST /cards/:cardId/move` (FR-39, System Design §6.2): the neighbors the client shows the card
+ * between after the move, `null` at an end, and the board revision the order was read at. The
+ * neighbors may be those of a filtered view, so they need not be adjacent in the full column. A
+ * move never changes the card's status.
  */
 export const cardMoveRequestSchema = z.strictObject({
   operationId: operationIdSchema,
