@@ -357,6 +357,25 @@ function jobRunner(): JobRunner {
   );
 }
 
+/** A comment of the assignee at version 1; `send` edits or deletes it as its author. */
+function commentCommand(send: (token: string, commentId: string) => PromiseLike<Response>) {
+  return async (): Promise<Prepared> => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    const created = await expectStatus(
+      as(scene.assignee.token)
+        .post(`/cards/${cardId}/comments`)
+        .send({ operationId: uuidv7(), body: recordSecret(`Comment ${uuidv7()}`) }),
+      200,
+    );
+    const commentId = String(dataOf(created).commentId);
+    return {
+      boardId: scene.boardId,
+      act: () => expectStatus(send(scene.assignee.token, commentId), 200),
+    };
+  };
+}
+
 // ---------------------------------------------------------------------------------------------
 // One runner per row.
 
@@ -685,6 +704,102 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
         ),
     };
   },
+  'comment.create': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        expectStatus(
+          as(scene.assignee.token)
+            .post(`/cards/${cardId}/comments`)
+            .send({ operationId: uuidv7(), body: recordSecret(`Comment ${uuidv7()}`) }),
+          200,
+        ),
+    };
+  },
+  'comment.edit': commentCommand((token, commentId) =>
+    as(token)
+      .patch(`/comments/${commentId}`)
+      .send({
+        operationId: uuidv7(),
+        expectedVersionNo: 1,
+        body: recordSecret(`Comment ${uuidv7()}`),
+      }),
+  ),
+  'comment.delete': commentCommand((token, commentId) =>
+    as(token)
+      .post(`/comments/${commentId}/delete`)
+      .send({ operationId: uuidv7(), expectedVersionNo: 1 }),
+  ),
+  'attachment.upload': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        expectStatus(
+          as(scene.assignee.token)
+            .post(`/cards/${cardId}/upload-attempts`)
+            .query({ filename: recordSecret(`notes-${uuidv7()}.txt`) })
+            .set('Content-Type', 'application/octet-stream')
+            .send(Buffer.from('Lock path notes\n')),
+          200,
+        ),
+    };
+  },
+  'attachment.finalize': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    const upload = await expectStatus(
+      as(scene.assignee.token)
+        .post(`/cards/${cardId}/upload-attempts`)
+        .query({ filename: recordSecret(`notes-${uuidv7()}.txt`) })
+        .set('Content-Type', 'application/octet-stream')
+        .send(Buffer.from('Lock path notes\n')),
+      200,
+    );
+    const { uploadAttemptId } = (upload.body as { data: { uploadAttemptId: string } }).data;
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        expectStatus(
+          as(scene.assignee.token)
+            .post(`/cards/${cardId}/attachments`)
+            .send({ operationId: uuidv7(), expectedVersion: 0, uploadAttemptId }),
+          200,
+        ),
+    };
+  },
+  'attachment.remove': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    const upload = await expectStatus(
+      as(scene.assignee.token)
+        .post(`/cards/${cardId}/upload-attempts`)
+        .query({ filename: recordSecret(`notes-${uuidv7()}.txt`) })
+        .set('Content-Type', 'application/octet-stream')
+        .send(Buffer.from('Lock path notes\n')),
+      200,
+    );
+    const { uploadAttemptId } = (upload.body as { data: { uploadAttemptId: string } }).data;
+    await expectStatus(
+      as(scene.assignee.token)
+        .post(`/cards/${cardId}/attachments`)
+        .send({ operationId: uuidv7(), expectedVersion: 0, uploadAttemptId }),
+      200,
+    );
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        expectStatus(
+          as(scene.assignee.token)
+            .post(`/attachments/${uploadAttemptId}/remove`)
+            .send({ operationId: uuidv7(), expectedVersion: 1 }),
+          200,
+        ),
+    };
+  },
 };
 
 /** The route each row's runner sends, or the job type its run handles; `jobs.claim` is the claim. */
@@ -752,6 +867,12 @@ const ROUTES: Record<PathKey, string> = {
   'card.edit-metadata': 'PATCH /cards/:cardId',
   'card.replace-assignment': 'POST /cards/:cardId/replace-assignment',
   'card.move': 'POST /cards/:cardId/move',
+  'comment.create': 'POST /cards/:cardId/comments',
+  'comment.edit': 'PATCH /comments/:commentId',
+  'comment.delete': 'POST /comments/:commentId/delete',
+  'attachment.upload': 'POST /cards/:cardId/upload-attempts',
+  'attachment.finalize': 'POST /cards/:cardId/attachments',
+  'attachment.remove': 'POST /attachments/:attachmentId/remove',
 };
 
 type ModuleEntry = { readonly module?: unknown; readonly imports?: unknown[] } | undefined;

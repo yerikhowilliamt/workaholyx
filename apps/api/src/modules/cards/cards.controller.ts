@@ -48,8 +48,9 @@ export const CARD_WRITE_LIMIT: RateLimitOptions = {
 };
 
 /**
- * Cards. Every route needs a verified session. A command answers 200 with its stored outcome,
- * so a first request and its duplicate get the same status.
+ * Cards. Every route needs a verified session. A command answers its stored outcome, so a first
+ * request and its duplicate get the same status: 200 for an applied outcome, the refusal's own
+ * status for a stored refusal.
  */
 @Controller()
 export class CardsController {

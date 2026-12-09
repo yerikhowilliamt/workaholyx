@@ -2,6 +2,7 @@
 import type { CardStatus } from '@workaholyx/contracts';
 import {
   assignmentsAtBase,
+  attachmentElement,
   COMMAND_WRITE_SETS,
   isStale,
   type LaterChange,
@@ -14,7 +15,12 @@ const change = (
   fields: string[] = [],
   roles: string[] = [],
   fromStatus: CardStatus | null = null,
-): LaterChange => ({ changeType, fromStatus, fields, roles, replaced: [] });
+  attachmentId: string | null = null,
+): LaterChange => ({ changeType, fromStatus, fields, roles, replaced: [], attachmentId });
+const FILE_A = '01936f0e-6a4b-7c3d-8e9f-0a1b2c3d4e5f';
+const FILE_B = '01936f0e-6a4b-7c3d-8e9f-0a1b2c3d4e60';
+const fileChange = (changeType: string, attachmentId: string) =>
+  change(changeType, [], [], null, attachmentId);
 
 const EVERY = [
   'STATUS',
@@ -51,6 +57,11 @@ describe('writeSetOf: the elements a recorded change wrote', () => {
   it('a metadata edit writes the fields of its rows only', () => {
     expect(writeSetOf(change('METADATA_EDITED', ['PRIORITY']))).toEqual(['PRIORITY']);
     expect(writeSetOf(change('METADATA_EDITED', ['DUE_AT', 'TITLE']))).toEqual(['TITLE', 'DUE_AT']);
+  });
+
+  it('an attachment change writes the file it names only', () => {
+    expect(writeSetOf(fileChange('ATTACHMENT_ADDED', FILE_A))).toEqual([`ATTACHMENT:${FILE_A}`]);
+    expect(writeSetOf(fileChange('ATTACHMENT_REMOVED', FILE_B))).toEqual([`ATTACHMENT:${FILE_B}`]);
   });
 
   it('a replacement writes the roles of its rows only', () => {
@@ -102,6 +113,21 @@ describe('isStale (steps 2 and 3)', () => {
     expect(isStale(1, 3, [change('METADATA_EDITED', ['TITLE']), change('STARTED')], status)).toBe(
       true,
     );
+  });
+
+  it('a file command overlaps a later change of the same file only (System Design §4.8.2)', () => {
+    const fileA = [attachmentElement(FILE_A)];
+    expect(isStale(1, 2, [fileChange('ATTACHMENT_ADDED', FILE_B)], fileA)).toBe(false);
+    expect(isStale(1, 2, [fileChange('ATTACHMENT_REMOVED', FILE_A)], fileA)).toBe(true);
+    expect(isStale(1, 2, [change('METADATA_EDITED', ['TITLE']), change('STARTED')], fileA)).toBe(
+      false,
+    );
+  });
+
+  it('a change of unknown type, or an attachment change without its file, overlaps every file', () => {
+    const fileA = [attachmentElement(FILE_A)];
+    expect(isStale(1, 2, [change('RESOLUTION_APPLIED')], fileA)).toBe(true);
+    expect(isStale(1, 2, [change('ATTACHMENT_ADDED')], fileA)).toBe(true);
   });
 
   it('a submission after a title edit overlaps; after an attachment it does not (System Design §4.8.2)', () => {

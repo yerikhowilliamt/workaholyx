@@ -39,7 +39,7 @@ import { findBoardScope, requireValidAssignments } from './card-policy';
 // 5. The anchor of every change, as the last statement (System Design §4.8.1).
 //
 // One `card.command` line per command, after COMMIT: IDs, the stored status and the code only,
-// never a title, a description, a summary or a reason.
+// never a title, a description, a summary, a reason or a comment body.
 
 export type CardCommand =
   | 'card.create'
@@ -52,13 +52,20 @@ export type CardCommand =
   | 'card.cancel'
   | 'card.edit-metadata'
   | 'card.replace-assignment'
-  | 'card.move';
+  | 'card.move'
+  | 'comment.create'
+  | 'comment.edit'
+  | 'comment.delete'
+  | 'attachment.finalize'
+  | 'attachment.remove';
 
 /** The IDs a log line carries; creation learns its card ID from the applied outcome. */
 export interface CommandTarget {
   readonly operationId: string;
   readonly boardId?: string;
   readonly cardId?: string;
+  readonly commentId?: string;
+  readonly attachmentId?: string;
 }
 
 /**
@@ -175,8 +182,10 @@ export class CardCommandsService {
   }
 
   /**
-   * Checks the operation ID's horizon, runs the command's transaction, logs its outcome and
-   * answers it after COMMIT, so a stored refusal stays stored. Every card command runs here.
+   * Checks the operation ID's horizon, runs the command's transaction and answers its outcome
+   * after COMMIT, so a stored refusal stays stored. The log line reads `target` once the
+   * transaction has ended: after COMMIT, or after the rollback of a refusal that is not stored.
+   * Every card command runs here.
    */
   run(
     command: CardCommand,
@@ -213,6 +222,15 @@ export class CardCommandsService {
     const cardId = typeof applied === 'string' ? applied : target.cardId;
     this.log(command, userId, { ...target, cardId }, outcome.status, code);
     return answer.parse(answerOutcome(outcome));
+  }
+
+  /**
+   * Logs a refusal a command answers before its transaction, as `runWith` logs one inside it, then
+   * rethrows it. An error that is not an ApiException is rethrown unlogged, as there.
+   */
+  refuseBefore(command: CardCommand, userId: string, target: CommandTarget, error: unknown): never {
+    if (error instanceof ApiException) this.log(command, userId, target, null, error.code);
+    throw error;
   }
 
   private log(
