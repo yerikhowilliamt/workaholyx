@@ -70,7 +70,7 @@ The first deployed environment is a single AWS EC2 host. It runs the backend as 
 | 3 | EBS gp3 root volume | 20 GiB (30 GiB adds USD 0.960, §2.4); baseline 3,000 IOPS and 125 MiB/s are included in the GB price, nothing extra provisioned | USD 0.096 / GB-month | 1.920 |
 | 4 | EBS snapshots | None in DT1 (backups start with the backup phase) | USD 0.05 / GB-month | 0 |
 | 5 | Surplus burstable CPU | Credits set to `standard`: the instance is throttled to baseline instead of buying surplus credits | (USD 0.04 / vCPU-h in `unlimited`) | 0 |
-| 6 | S3 attachment and retained-file storage | No object is stored before attachments are built | USD 0.025 / GB-month | 0 |
+| 6 | S3 attachment and retained-file storage | Test files only, and none while no account on this environment can verify its email (no SMTP, no Google sign-in); 1 GB of files would cost USD 0.025. Removed files and abandoned upload objects stay until the retention phase deletes them | USD 0.025 / GB-month | 0 |
 | 7 | S3 backup storage | No backups in DT1 | USD 0.025 / GB-month | 0 |
 | 8 | S3 requests | Readiness healthcheck every 30 s calls `HeadBucket` (assumed interval; set by the Compose healthcheck): 87,600 per month, priced as "GET and all other requests" | USD 0.004 / 10,000 | 0.035 |
 | 9 | S3 transfer to EC2 | Same region | Not charged | 0 |
@@ -126,7 +126,7 @@ The four combinations of external check and DNS hosting, with the 20 GiB root vo
 
 ### 2.6 Costs that start in later phases
 
-These are zero in DT1 and are re-estimated when their phase deploys: attachment storage and requests (attachments phase), backup storage, snapshots and the deletion journal (retention and backup phase), the email provider (identity phase), and Redis (realtime phase, on the same host). With test data only, attachment and backup storage stay at cents per month.
+These are zero in DT1 and are re-estimated when their phase deploys: attachment storage and requests (attachments phase; deployed with test files only, so storage stays at a fraction of a cent, §2.2 row 6, and each upload, finalization and download adds a few S3 requests, priced as row 8), backup storage, snapshots and the deletion journal (retention and backup phase), the email provider (identity phase), and Redis (realtime phase, on the same host). With test data only, attachment and backup storage stay at cents per month.
 
 The Lightsail target after the EC2 period is USD 12 per month for the Small-2GB Linux bundle with public IPv4 (2 vCPU, 2 GB, 60 GB disk, 3 TB transfer); S3, backups, email and DNS remain separate (System Design §7.2). Lightsail's documentation does not state the processor architecture of its bundles. Third-party measurements report only Intel Xeon models (x86_64), most recently in February 2026, so the images for Lightsail are assumed to need `linux/amd64`. This is to be confirmed with `uname -m` on the first Lightsail instance; CI already builds and tests both architectures.
 
