@@ -375,6 +375,16 @@ describe('a lost response (V-04)', () => {
     });
     expect(await versionOf(cardId)).toBe(2);
     expect(await submitted()).toEqual([{ recipient: reviewerUserId, actor: user.userId }]);
+
+    // The client that lost its answer may send the same operation again, to the other process:
+    // that is what could write a second notification, not the reconciliation, which only reads.
+    const again = await request(apiProcess().url)
+      .post(`/cards/${cardId}/submit`)
+      .set('Cookie', cookie(user.token))
+      .send({ operationId, expectedVersion: 1, workSummary: 'Done' });
+    expectResult(again, cardId, 2);
+    expect(await versionOf(cardId)).toBe(2);
+    expect(await submitted()).toEqual([{ recipient: reviewerUserId, actor: user.userId }]);
   });
 });
 

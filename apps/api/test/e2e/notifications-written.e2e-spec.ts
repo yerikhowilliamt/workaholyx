@@ -125,20 +125,42 @@ interface Row {
   readonly sameTime: boolean;
 }
 
-/** The card's notifications in write order, each with the type of the change it points to. */
+/**
+ * The card's notifications in write order, each with the type of the change it points to. A row
+ * with no change counts too: a notification that points to no change would be an extra one.
+ */
 async function notificationsOf(cardId: string): Promise<Row[]> {
   return testDb().prisma.$queryRaw<Row[]>`
     SELECT n.event_type::text AS "eventType", n.recipient_user_id AS recipient,
            n.actor_user_id AS actor, ch.change_type::text AS "changeType",
            n.dedupe_key AS "dedupeKey", n.read_at AS "readAt",
-           n.created_at = ch.created_at AS "sameTime"
-      FROM notifications n JOIN card_changes ch ON ch.id = n.card_change_id
+           COALESCE(n.created_at = ch.created_at, false) AS "sameTime"
+      FROM notifications n LEFT JOIN card_changes ch ON ch.id = n.card_change_id
      WHERE n.card_id = ${cardId}::uuid
      ORDER BY n.created_at, n.id`;
 }
 
 const summary = (rows: readonly Row[]) =>
   rows.map(({ eventType, recipient }) => `${eventType}:${recipient}`).sort();
+
+/** Every row was written at its change's own time, after the command's last lock (FR-25). */
+const expectAtTheChange = (rows: readonly Row[]) => {
+  expect(rows.length).toBeGreaterThan(0);
+  expect(rows.map((row) => row.sameTime)).toEqual(rows.map(() => true));
+};
+
+/** The assignment of `role` is held when its holder loses the access it needs (FR-20). */
+const leave = (episodeId: string | null) =>
+  fixtureClient().query(
+    `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'LEFT', ended_at = now()
+      WHERE id = $1`,
+    [episodeId],
+  );
+
+const replace = (s: Setup, cardId: string, newUserId: string, role = 'ASSIGNEE') =>
+  as(s.owner.token)
+    .post(`/cards/${cardId}/replace-assignment`)
+    .send({ operationId: uuidv7(), expectedVersion: 0, role, newUserId });
 
 /** The notifications a command added: those past the count before it. */
 async function added(cardId: string, before: number): Promise<Row[]> {
@@ -181,18 +203,9 @@ describe('replacement (FR-20)', () => {
   /** The assignee leaves, which holds the assignment until an owner replaces it. */
   async function held(s: Setup): Promise<string> {
     const cardId = await newCard(s);
-    await fixtureClient().query(
-      `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'LEFT', ended_at = now()
-        WHERE id = $1`,
-      [s.assignee.workspaceEpisodeId],
-    );
+    await leave(s.assignee.workspaceEpisodeId);
     return cardId;
   }
-
-  const replace = (s: Setup, cardId: string, newUserId: string) =>
-    as(s.owner.token)
-      .post(`/cards/${cardId}/replace-assignment`)
-      .send({ operationId: uuidv7(), expectedVersion: 0, role: 'ASSIGNEE', newUserId });
 
   it('replacement notifies only the new holder', async () => {
     const s = await setup();
@@ -202,6 +215,24 @@ describe('replacement (FR-20)', () => {
     const rows = await added(cardId, 2);
     expect(summary(rows)).toEqual([`ASSIGNED:${next.userId}`]);
     expect(rows[0]).toMatchObject({ actor: s.owner.userId, changeType: 'ASSIGNMENT_REPLACED' });
+    expectAtTheChange(rows);
+  });
+
+  it('replacement of the reviewer notifies only the new reviewer', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    // A reviewer who loses eligibility holds the reviewer assignment (FR-20).
+    await fixtureClient().query(
+      'UPDATE workspace_memberships SET reviewer_eligible = false WHERE id = $1',
+      [s.reviewer.workspaceEpisodeId],
+    );
+    const next = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace member');
+    await makeEligible(next);
+    expectResult(await replace(s, cardId, next.userId, 'REVIEWER'));
+    const rows = await added(cardId, 2);
+    expect(summary(rows)).toEqual([`ASSIGNED:${next.userId}`]);
+    expect(rows[0]).toMatchObject({ actor: s.owner.userId, changeType: 'ASSIGNMENT_REPLACED' });
+    expectAtTheChange(rows);
   });
 
   it('an owner who replaces with themselves tells no one', async () => {
@@ -225,6 +256,7 @@ describe('transitions (FR-16, FR-17, FR-19)', () => {
     for (const row of rows) {
       expect(row).toMatchObject({ actor: s.assignee.userId, changeType: 'SUBMITTED' });
     }
+    expectAtTheChange(rows);
   });
 
   it('revision and approval notify the assignee', async () => {
@@ -236,6 +268,7 @@ describe('transitions (FR-16, FR-17, FR-19)', () => {
     let rows = await added(cardId, before);
     expect(summary(rows)).toEqual([`REVISION_REQUESTED:${s.assignee.userId}`]);
     expect(rows[0]).toMatchObject({ actor: s.reviewer.userId, changeType: 'REVISION_REQUESTED' });
+    expectAtTheChange(rows);
 
     await walk(s, cardId, ['submit', 'begin-review']);
     before = (await notificationsOf(cardId)).length;
@@ -243,6 +276,7 @@ describe('transitions (FR-16, FR-17, FR-19)', () => {
     rows = await added(cardId, before);
     expect(summary(rows)).toEqual([`APPROVED:${s.assignee.userId}`]);
     expect(rows[0]).toMatchObject({ actor: s.reviewer.userId, changeType: 'APPROVED' });
+    expectAtTheChange(rows);
   });
 
   it('non-notifying paths write none', async () => {
@@ -265,6 +299,7 @@ describe('transitions (FR-16, FR-17, FR-19)', () => {
     const [board] = await testDb().prisma.$queryRaw<{ revision: number }[]>`
       SELECT board_revision::integer AS revision FROM boards WHERE id = ${s.boardId}::uuid`;
     const third = await newCard(s);
+    const thirdBefore = (await notificationsOf(third)).length;
     const moved = await as(s.owner.token)
       .post(`/cards/${third}/move`)
       .send({
@@ -274,6 +309,8 @@ describe('transitions (FR-16, FR-17, FR-19)', () => {
         nextCardId: other,
       });
     expect(moved.status).toBe(200);
+    // The card that moved, and the one it moved before, are told nothing (FR-25).
+    expect(await notificationsOf(third)).toHaveLength(thirdBefore);
     expect(await notificationsOf(other)).toHaveLength(2);
 
     // A completion without review: the workspace's other policy.
@@ -300,6 +337,23 @@ describe('metadata edit (FR-15)', () => {
       [`CARD_INFO_CHANGED:${s.assignee.userId}`, `CARD_INFO_CHANGED:${s.reviewer.userId}`].sort(),
     );
     expect(rows[0]).toMatchObject({ actor: s.owner.userId, changeType: 'METADATA_EDITED' });
+    expectAtTheChange(rows);
+  });
+
+  it('a metadata edit behind a replacement tells the new assignee, not the replaced one', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await leave(s.assignee.workspaceEpisodeId);
+    const next = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace member');
+    expectResult(await replace(s, cardId, next.userId));
+    // Sent from version 0, before the replacement was seen; it wrote no title, so it still applies
+    // and tells the assignments the card has now (FR-25), not those at its base.
+    expectResult(await edit(s, cardId, { title: recordSecret(`Edited ${uuidv7()}`) }));
+    const rows = await added(cardId, 3);
+    expect(summary(rows)).toEqual(
+      [`CARD_INFO_CHANGED:${next.userId}`, `CARD_INFO_CHANGED:${s.reviewer.userId}`].sort(),
+    );
+    expectAtTheChange(rows);
   });
 
   it('metadata edit tells no owner who holds a role, and no one for a role nobody holds', async () => {
@@ -333,18 +387,35 @@ describe('cancellation (FR-32)', () => {
       [`CARD_CANCELLED:${s.assignee.userId}`, `CARD_CANCELLED:${s.reviewer.userId}`].sort(),
     );
     expect(rows[0]).toMatchObject({ actor: s.owner.userId, changeType: 'CANCELLED' });
+    expectAtTheChange(rows);
   });
+
+  const both = (s: Setup) =>
+    [`CARD_CANCELLED:${s.assignee.userId}`, `CARD_CANCELLED:${s.reviewer.userId}`].sort();
 
   it('a held recipient still gets the row (FR-25: access that returns shows it again)', async () => {
     const s = await setup();
     const cardId = await newCard(s);
+    await leave(s.assignee.workspaceEpisodeId);
+    expectResult(await cancel(s, cardId));
+    expect(summary(await added(cardId, 2))).toEqual(both(s));
+  });
+
+  it('a deactivated recipient and a removed one still get the row', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
     await fixtureClient().query(
-      `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'LEFT', ended_at = now()
-        WHERE id = $1`,
+      `UPDATE workspace_memberships SET status = 'DEACTIVATED', role = 'OWNER',
+              deactivated_at = now() WHERE id = $1`,
       [s.assignee.workspaceEpisodeId],
     );
+    await fixtureClient().query(
+      `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'REMOVED', ended_at = now()
+        WHERE id = $1`,
+      [s.reviewer.workspaceEpisodeId],
+    );
     expectResult(await cancel(s, cardId));
-    expect(summary(await added(cardId, 2))).toContain(`CARD_CANCELLED:${s.assignee.userId}`);
+    expect(summary(await added(cardId, 2))).toEqual(both(s));
   });
 });
 

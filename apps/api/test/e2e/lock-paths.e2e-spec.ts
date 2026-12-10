@@ -260,11 +260,18 @@ async function cardScene(reviewRequired = true) {
     name: uniqueBoardName(),
   });
   const assignee = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
+  // The reviewer is not the owner who creates, edits and cancels: a path that notifies the
+  // reviewer then has a recipient other than its actor, and its row is compared in full.
+  const reviewer = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
+  await fixtureClient().query(
+    'UPDATE workspace_memberships SET reviewer_eligible = true WHERE id = $1',
+    [reviewer.workspaceEpisodeId],
+  );
   const createBody = () => ({
     operationId: uuidv7(),
     title: recordSecret(`Card ${uuidv7()}`),
     assigneeUserId: assignee.userId,
-    ...(reviewRequired ? { reviewerUserId: owner.userId } : {}),
+    ...(reviewRequired ? { reviewerUserId: reviewer.userId } : {}),
   });
   const create = async (): Promise<string> =>
     String(
@@ -275,7 +282,7 @@ async function cardScene(reviewRequired = true) {
         ),
       ).cardId,
     );
-  return { organizationId, workspaceId, boardId, owner, assignee, createBody, create };
+  return { organizationId, workspaceId, boardId, owner, assignee, reviewer, createBody, create };
 }
 
 type CardScene = Awaited<ReturnType<typeof cardScene>>;
@@ -304,7 +311,7 @@ async function cardAt(
   const cardId = await scene.create();
   let version = 0;
   for (const step of steps) {
-    const token = step === 'begin-review' ? scene.owner.token : scene.assignee.token;
+    const token = step === 'begin-review' ? scene.reviewer.token : scene.assignee.token;
     const body = step === 'submit' ? SUMMARY() : {};
     version = Number(dataOf(await command(token, cardId, step, version, body)).version);
   }
@@ -314,14 +321,14 @@ async function cardAt(
 function cardCommand(
   name: string,
   steps: readonly ('start' | 'submit' | 'begin-review')[],
-  actor: 'owner' | 'assignee',
+  actor: 'owner' | 'assignee' | 'reviewer',
   body: () => Record<string, unknown> = () => ({}),
   reviewRequired = true,
 ) {
   return async (): Promise<Prepared> => {
     const scene = await cardScene(reviewRequired);
     const cardId = await cardAt(scene, steps);
-    const token = actor === 'owner' ? scene.owner.token : scene.assignee.token;
+    const token = scene[actor].token;
     return {
       boardId: scene.boardId,
       act: () => command(token, cardId, name, steps.length, body()),
@@ -636,14 +643,14 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
   'card.start': cardCommand('start', [], 'assignee'),
   'card.submit': cardCommand('submit', ['start'], 'assignee', SUMMARY),
   'card.complete': cardCommand('complete', ['start'], 'assignee', SUMMARY, false),
-  'card.begin-review': cardCommand('begin-review', ['start', 'submit'], 'owner'),
+  'card.begin-review': cardCommand('begin-review', ['start', 'submit'], 'reviewer'),
   'card.request-revision': cardCommand(
     'request-revision',
     ['start', 'submit', 'begin-review'],
-    'owner',
+    'reviewer',
     () => ({ reason: recordSecret(`Reason ${uuidv7()}`) }),
   ),
-  'card.approve': cardCommand('approve', ['start', 'submit', 'begin-review'], 'owner'),
+  'card.approve': cardCommand('approve', ['start', 'submit', 'begin-review'], 'reviewer'),
   'card.cancel': cardCommand('cancel', [], 'owner', () => ({
     reason: recordSecret(`Reason ${uuidv7()}`),
   })),
