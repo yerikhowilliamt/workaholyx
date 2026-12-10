@@ -480,9 +480,11 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
   'job.SEND_EMAIL': UNLOCKED,
   // B5: one autocommit INSERT ... ON CONFLICT of the receipt row.
   'operation.reconcile': UNLOCKED,
+  // B8: one autocommit UPDATE of the caller's own notification; it takes no lock of the hierarchy.
+  'notification.read': UNLOCKED,
 } as const satisfies Record<string, CardPath>;
 
-/** Every command and job path with code, B2 to B6. */
+/** Every command and job path with code, B2 to B8. */
 export const PATHS = { ...GOVERNANCE_AND_ACCOUNT_PATHS, ...CARD_PATHS } as const satisfies Record<
   string,
   CardPath

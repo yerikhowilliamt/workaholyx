@@ -12,6 +12,7 @@ import { ZodValidationPipe } from './common/validation/zod-validation.pipe';
 import { CardsModule } from './modules/cards/cards.module';
 import { DiscussionModule } from './modules/discussion/discussion.module';
 import { IdentityModule } from './modules/identity/identity.module';
+import { NotificationsModule } from './modules/notifications/notifications.module';
 import { OperationsModule } from './modules/operations/operations.module';
 import { OrganizationsModule } from './modules/organizations/organizations.module';
 import { SessionGuard } from './modules/identity/session.guard';
@@ -32,6 +33,7 @@ import { WorkspacesModule } from './modules/workspaces/workspaces.module';
     OperationsModule,
     CardsModule,
     DiscussionModule,
+    NotificationsModule,
   ],
   providers: [
     { provide: APP_PIPE, useClass: ZodValidationPipe },

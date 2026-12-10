@@ -22,7 +22,7 @@ import { JOB_HANDLERS, JOB_RUNNER_DEFAULTS, JobRunner } from '../../src/modules/
 import { createSendEmailHandler } from '../../src/modules/jobs/send-email.handler';
 import { WorkerModule } from '../../src/worker.module';
 import { type CardPath, type PathKey, PATHS } from '../support/card-paths';
-import { insertBoard, insertCard } from '../support/fixtures';
+import { insertBoard, insertCard, insertNotification } from '../support/fixtures';
 import { fakeSubject } from '../support/google-id-tokens';
 import {
   accept,
@@ -629,6 +629,18 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
     const { token } = await verifiedAccount();
     return { act: () => expectStatus(as(token).post(`/operations/${uuidv7()}/reconcile`), 200) };
   },
+  'notification.read': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    const { notificationId } = await insertNotification(fixtureClient(), {
+      recipientUserId: scene.assignee.userId,
+      cardId,
+    });
+    return {
+      act: () =>
+        expectStatus(as(scene.assignee.token).post(`/notifications/${notificationId}/read`), 200),
+    };
+  },
   'card.create': async () => {
     const scene = await cardScene();
     return {
@@ -863,6 +875,7 @@ const ROUTES: Record<PathKey, string> = {
   'jobs.claim': 'job claim',
   'job.SEND_EMAIL': 'job SEND_EMAIL',
   'operation.reconcile': 'POST /operations/:operationId/reconcile',
+  'notification.read': 'POST /notifications/:notificationId/read',
   'card.create': 'POST /boards/:boardId/cards',
   'card.start': 'POST /cards/:cardId/start',
   'card.submit': 'POST /cards/:cardId/submit',
