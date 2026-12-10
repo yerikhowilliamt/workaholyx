@@ -21,7 +21,7 @@ import {
 import { JOB_HANDLERS, JOB_RUNNER_DEFAULTS, JobRunner } from '../../src/modules/jobs/job-runner';
 import { createSendEmailHandler } from '../../src/modules/jobs/send-email.handler';
 import { WorkerModule } from '../../src/worker.module';
-import { type PathKey, PATHS } from '../support/card-paths';
+import { type CardPath, type PathKey, PATHS } from '../support/card-paths';
 import { insertBoard, insertCard } from '../support/fixtures';
 import { fakeSubject } from '../support/google-id-tokens';
 import {
@@ -965,7 +965,7 @@ describe('the path table', () => {
   });
 
   it.each(KEYS)(
-    '%s: the path locks as its row, under its own label, and moves the board revision as its row says',
+    '%s: the path locks as its row, under its own label, moves the board revision and notifies as its row says',
     async (key) => {
       const row = PATHS[key];
       sceneBoards.length = 0;
@@ -980,6 +980,9 @@ describe('the path table', () => {
       const keptBefore = await Promise.all(kept.map(boardRevision));
       const events: LockEvent[] = [];
       useTransactionHooks({ beforeLock: (event) => void events.push(event) });
+      const [clock] = await testDb().prisma.$queryRaw<{ now: Date }[]>`
+        SELECT clock_timestamp() AS now`;
+      const started = clock?.now ?? new Date(0);
 
       await prepared.act();
 
@@ -1003,6 +1006,35 @@ describe('the path table', () => {
         const cardLock = events.find((event) => event.level === 'card');
         expect(cardLock?.ids).toHaveLength(prepared.columnCards);
       }
+      await expectNotified(row.notifies, started);
     },
   );
 });
+
+/**
+ * The notifications written since `started` are those of the row, by event and by the role the
+ * recipient holds on the card; the actor is never told, so a role the actor holds is not expected.
+ * A path that notifies someone must write at least one, so the comparison is never vacuous.
+ */
+async function expectNotified(notifies: CardPath['notifies'], started: Date): Promise<void> {
+  const written = await testDb().prisma.$queryRaw<
+    { event: string; to: string | null; actor: string; assignee: string; reviewer: string | null }[]
+  >`
+    SELECT n.event_type::text AS event,
+           CASE WHEN n.recipient_user_id = c.assignee_user_id THEN 'assignee'
+                WHEN n.recipient_user_id = c.reviewer_user_id THEN 'reviewer' END AS "to",
+           n.actor_user_id AS actor, c.assignee_user_id AS assignee, c.reviewer_user_id AS reviewer
+      FROM notifications n JOIN cards c ON c.id = n.card_id
+     WHERE n.created_at > ${started}`;
+  const first = written[0];
+  if (first === undefined) {
+    expect(notifies).toEqual([]);
+    return;
+  }
+  const holder = { assignee: first.assignee, reviewer: first.reviewer };
+  const expected = notifies.filter(({ to }) => holder[to] !== first.actor);
+  const label = (event: string, to: string | null) => `${event}:${to ?? 'nobody'}`;
+  expect(written.map(({ event, to }) => label(event, to)).sort()).toEqual(
+    expected.map(({ event, to }) => label(event, to)).sort(),
+  );
+}

@@ -315,6 +315,67 @@ describe('a lost response (V-04)', () => {
     );
     expect(changes).toEqual([{ type: 'CREATED' }, { type: 'STARTED' }]);
   });
+
+  it('a committed card.submit reconciled from the other process keeps one notification', async () => {
+    // Review is required: the assignee submits, and the reviewer is the one to be told (FR-25).
+    const workspaceId = await insertWorkspace(client, {
+      createdByUserId: user.userId,
+      status: 'ACTIVE',
+      activatedAt: new Date(),
+      reviewRequired: true,
+    });
+    await insertWorkspaceMembership(client, { workspaceId, userId: user.userId, role: 'OWNER' });
+    const reviewerEpisode = await insertWorkspaceMembership(client, {
+      workspaceId,
+      reviewerEligible: true,
+    });
+    const { rows: reviewers } = await client.query<{ user_id: string }>(
+      'SELECT user_id FROM workspace_memberships WHERE id = $1',
+      [reviewerEpisode],
+    );
+    const reviewerUserId = reviewers[0]?.user_id;
+    const boardId = await insertBoard(client, { workspaceId, createdByUserId: user.userId });
+    const created = await api()
+      .post(`/boards/${boardId}/cards`)
+      .set('Cookie', cookie(user.token))
+      .send({
+        operationId: uuidv7(),
+        title: 'Card',
+        assigneeUserId: user.userId,
+        reviewerUserId,
+      });
+    const cardId = (created.body as { data: { cardId: string } }).data.cardId;
+    expectResult(created, cardId, 0);
+    const send = (name: string, body: object) =>
+      api()
+        .post(`/cards/${cardId}/${name}`)
+        .set('Cookie', cookie(user.token))
+        .send({ operationId: uuidv7(), ...body });
+    expectResult(await send('start', { expectedVersion: 0 }), cardId, 1);
+    const operationId = uuidv7();
+    // The response is discarded; only the committed rows say what happened.
+    await api()
+      .post(`/cards/${cardId}/submit`)
+      .set('Cookie', cookie(user.token))
+      .send({ operationId, expectedVersion: 1, workSummary: 'Done' });
+    const submitted = async () => {
+      const { rows } = await client.query<{ recipient: string; actor: string }>(
+        `SELECT recipient_user_id AS recipient, actor_user_id AS actor FROM notifications
+          WHERE card_id = $1 AND event_type = 'SUBMITTED_FOR_REVIEW'`,
+        [cardId],
+      );
+      return rows;
+    };
+    expect(await submitted()).toEqual([{ recipient: reviewerUserId, actor: user.userId }]);
+
+    expect(expectReceipt(await reconcileThere(user.token, operationId))).toMatchObject({
+      operationId,
+      status: 'APPLIED',
+      resultRef: { cardId, version: 2 },
+    });
+    expect(await versionOf(cardId)).toBe(2);
+    expect(await submitted()).toEqual([{ recipient: reviewerUserId, actor: user.userId }]);
+  });
 });
 
 describe('the API process helper', () => {

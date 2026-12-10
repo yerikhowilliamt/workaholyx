@@ -112,6 +112,69 @@ describe('V-04: a duplicate of a real command meets the first one before its COM
   });
 });
 
+describe('V-04: a duplicate card.submit meets the first one before its COMMIT', () => {
+  it('V-04: a concurrent duplicate of card.submit writes one notification', async () => {
+    // Review is on: the owner is the reviewer, the assignee submits (FR-25).
+    const { organizationId, workspaceId, owner } = await ownedWorkspace();
+    await fixtureClient().query(
+      'UPDATE workspace_memberships SET reviewer_eligible = true WHERE id = $1',
+      [owner.workspaceEpisodeId],
+    );
+    await fixtureClient().query('UPDATE workspaces SET review_required = true WHERE id = $1', [
+      workspaceId,
+    ]);
+    const assignee = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
+    const boardId = await insertBoard(fixtureClient(), {
+      workspaceId,
+      createdByUserId: owner.userId,
+      name: uniqueBoardName(),
+    });
+    const created = await as(owner.token).post(`/boards/${boardId}/cards`).send({
+      operationId: uuidv7(),
+      title: 'Card',
+      assigneeUserId: assignee.userId,
+      reviewerUserId: owner.userId,
+    });
+    const cardId = expectResult(created).cardId;
+    expectResult(
+      await as(assignee.token)
+        .post(`/cards/${cardId}/start`)
+        .send({ operationId: uuidv7(), expectedVersion: 0 }),
+    );
+    const submit = (operationId: string) =>
+      as(assignee.token)
+        .post(`/cards/${cardId}/submit`)
+        .send({ operationId, expectedVersion: 1, workSummary: 'Done' })
+        .then((response) => response);
+
+    const barrier = useBarrier();
+    const held = barrier.checkpoint('submit before COMMIT', 'beforeCommit', {
+      label: 'card.submit',
+    });
+    const operationId = uuidv7();
+    const first = submit(operationId);
+    await held.reached;
+    const second = submit(operationId);
+    const waiter = await lockWaiterPid();
+    const wait = await waitUntilBlocked(testDb().prisma, waiter);
+    expect(wait.waitEventType).toBe('Lock');
+    expect(await queryOf(waiter)).toMatch(/FROM "boards"[\s\S]*FOR UPDATE/);
+    held.release();
+
+    expect([expectResult(await first), expectResult(await second)]).toEqual([
+      { cardId, version: 2 },
+      { cardId, version: 2 },
+    ]);
+    const [counts] = await testDb().prisma.$queryRaw<{ changes: number; notifications: number }[]>`
+      SELECT (SELECT count(*)::integer FROM card_changes
+               WHERE card_id = ${cardId}::uuid AND change_type = 'SUBMITTED') AS changes,
+             (SELECT count(*)::integer FROM notifications
+               WHERE card_id = ${cardId}::uuid AND event_type = 'SUBMITTED_FOR_REVIEW'
+                 AND recipient_user_id = ${owner.userId}::uuid) AS notifications`;
+    expect(counts).toEqual({ changes: 1, notifications: 1 });
+  });
+});
+
 describe('V-01: card commands on two cards of one board', () => {
   it('serialize on the board row and both commit, with no deadlock', async () => {
     const s = await setup();
