@@ -18,11 +18,14 @@ import {
   insertBoard,
   insertCard,
   insertNotification,
+  insertOrganizationMembership,
+  insertWorkspaceMembership,
 } from '../support/fixtures';
 import {
   NAME,
   WORKSPACE_ACTOR_STATES,
   account,
+  actorIn,
   api,
   as,
   expectError,
@@ -30,6 +33,7 @@ import {
   expectNoSecretLogged,
   fixtureClient,
   newSession,
+  ownedOrganization,
   ownedWorkspace,
   rateLimiter,
   recordSecret,
@@ -251,6 +255,37 @@ describe('the inbox page (FR-25)', () => {
     expect(await idsOf(s.member.token, `?cursor=${unseen}`)).toEqual([oldest]);
   });
 
+  it('orders notifications of the same time by ID and pages across the tie', async () => {
+    const s = await scene();
+    const card = await cardIn(s);
+    const oldest = await notify(s.member.userId, card.cardId);
+    const first = await notify(s.member.userId, card.cardId, { eventType: 'APPROVED' });
+    const second = await notify(s.member.userId, card.cardId, { eventType: 'CARD_CANCELLED' });
+    // Two rows written at one instant: only the ID tells them apart.
+    await fixtureClient().query(
+      `UPDATE notifications SET created_at = clock_timestamp() + interval '1 minute'
+        WHERE id = ANY($1::uuid[])`,
+      [[first, second]],
+    );
+    await fixtureClient().query(
+      `UPDATE notifications SET created_at = (SELECT created_at FROM notifications WHERE id = $1)
+        WHERE id = $2`,
+      [first, second],
+    );
+    const expected = [first, second].sort().reverse();
+
+    expect(await idsOf(s.member.token)).toEqual([...expected, oldest]);
+    const pages: string[][] = [];
+    let cursor = '';
+    for (let round = 0; round < 3; round += 1) {
+      const page = expectPage(await list(s.member.token, `?limit=1${cursor}`));
+      pages.push(page.items.map(({ id }) => id));
+      cursor = page.meta.nextCursor === null ? '' : `&cursor=${page.meta.nextCursor}`;
+    }
+    expect(pages).toEqual([[expected[0]], [expected[1]], [oldest]]);
+    expect(cursor).toBe('');
+  });
+
   it('answers a cursor that is not one of the caller notifications with 400 on query.cursor', async () => {
     const s = await scene();
     const card = await cardIn(s);
@@ -361,30 +396,96 @@ describe('who sees a notification: the matrix of the workspace callers', () => {
     'organization owner',
   ]);
 
+  /** One caller state: the page, the count and the mark-read answer as the card read does. */
+  async function expectFollowsCardRead(
+    s: Scene,
+    recipient: { readonly userId: string; readonly token: string },
+    visible: boolean,
+  ): Promise<void> {
+    const card = await cardIn(s);
+    const id = await notify(recipient.userId, card.cardId);
+
+    const listed = (await idsOf(recipient.token)).includes(id);
+    const cardRead = await as(recipient.token).get(`/cards/${card.cardId}`);
+    const unreadBefore = await unread(recipient.token);
+    const read = await markRead(recipient.token, id);
+
+    // Parity: the notification is in the inbox exactly when its recipient may read the card.
+    expect(listed).toBe(cardRead.status === 200);
+    expect(listed).toBe(visible);
+    expect(unreadBefore).toBe(listed ? 1 : 0);
+    if (listed) {
+      expect(read.status).toBe(200);
+      expect((await rowOf(id)).readAt).not.toBeNull();
+    } else {
+      expectError(read, 'NOT_FOUND', 404);
+      expect((await rowOf(id)).readAt).toBeNull();
+    }
+  }
+
   it.each(WORKSPACE_ACTOR_STATES)(
     '%s: the page, the count and the mark-read follow the card read',
     async (state) => {
       const s = await scene();
       const recipient = await workspaceActorIn(s.workspaceId, s.organizationId, state);
-      const card = await cardIn(s);
-      const id = await notify(recipient.userId, card.cardId);
+      await expectFollowsCardRead(s, recipient, VISIBLE.has(state));
+    },
+  );
 
-      const listed = (await idsOf(recipient.token)).includes(id);
-      const cardRead = await as(recipient.token).get(`/cards/${card.cardId}`);
-      const unreadBefore = await unread(recipient.token);
-      const read = await markRead(recipient.token, id);
+  // Recipients the ten states above cannot be: owners of other organizations, and people whose
+  // owner episode ended, whose notifications must not follow them to an organization they left.
+  const OTHER_STATES: Record<
+    string,
+    { visible: boolean; recipient: (s: Scene) => Promise<{ userId: string; token: string }> }
+  > = {
+    'owner of another organization': {
+      visible: false,
+      recipient: async () => (await ownedOrganization()).owner,
+    },
+    'removed from the organization': {
+      visible: false,
+      recipient: (s) => actorIn(s.organizationId, 'ended'),
+    },
+    'removed owner, now an organization member without a workspace episode': {
+      visible: false,
+      recipient: async (s) => {
+        const removed = await actorIn(s.organizationId, 'ended');
+        await insertOrganizationMembership(fixtureClient(), {
+          organizationId: s.organizationId,
+          userId: removed.userId,
+          role: 'MEMBER',
+        });
+        return removed;
+      },
+    },
+    // An Organization Owner reads every workspace of the organization whatever episode they
+    // hold in it (FR-10).
+    'organization owner whose workspace episode is deactivated': {
+      visible: true,
+      recipient: async (s) => {
+        const owner = await actorIn(s.organizationId, 'owner');
+        if (owner.episodeId === null) throw new Error('The owner has no organization episode.');
+        await insertWorkspaceMembership(fixtureClient(), {
+          workspaceId: s.workspaceId,
+          organizationId: s.organizationId,
+          userId: owner.userId,
+          organizationMembershipId: owner.episodeId,
+          role: 'MEMBER',
+          status: 'DEACTIVATED',
+          deactivatedAt: new Date(),
+        });
+        return owner;
+      },
+    },
+  };
 
-      // Parity: the notification is in the inbox exactly when its recipient may read the card.
-      expect(listed).toBe(cardRead.status === 200);
-      expect(listed).toBe(VISIBLE.has(state));
-      expect(unreadBefore).toBe(listed ? 1 : 0);
-      if (listed) {
-        expect(read.status).toBe(200);
-        expect((await rowOf(id)).readAt).not.toBeNull();
-      } else {
-        expectError(read, 'NOT_FOUND', 404);
-        expect((await rowOf(id)).readAt).toBeNull();
-      }
+  it.each(Object.keys(OTHER_STATES))(
+    '%s: the page, the count and the mark-read follow the card read',
+    async (name) => {
+      const s = await scene();
+      const { visible, recipient } = OTHER_STATES[name] ?? { visible: false, recipient: null };
+      if (recipient === null) throw new Error(`No such state: ${name}.`);
+      await expectFollowsCardRead(s, await recipient(s), visible);
     },
   );
 

@@ -89,9 +89,9 @@ export class NotificationsService {
 
   /**
    * Marks the caller's own visible notification read. One statement: `read_at` keeps the value it
-   * has, so the first time wins and a repeat answers it again, also when two requests meet (the
-   * second re-reads the row after waiting for the first). Another person's notification, a hidden
-   * one and an unknown ID all answer 404, which tells nothing about a card the caller may not read.
+   * has, so the first time wins and a repeat answers it again. Another person's notification, a
+   * hidden one and an unknown ID all answer 404, which tells nothing about a card the caller may
+   * not read.
    */
   async markRead(userId: string, notificationId: string): Promise<MarkReadResult> {
     const rows = await this.prisma.$queryRaw<{ notificationId: string; readAt: Date }[]>`
