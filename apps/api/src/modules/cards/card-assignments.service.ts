@@ -8,6 +8,7 @@ import {
   requireWorkspaceMember,
   requireWorkspaceOwner,
 } from '../organizations/access';
+import { recordNotifications } from '../notifications/notification-writer';
 import { anchorChanges, recordReplacementChange } from './card-changes';
 import { CardCommandsService, refusalOf } from './card-commands.service';
 import {
@@ -112,19 +113,27 @@ export class CardAssignmentsService {
         );
         const at = await clockAfterLocks(tx);
         const version = card.version + 1;
-        changeIds.push(
-          await recordReplacementChange(tx, {
-            cardId,
-            actorUserId: userId,
-            role,
-            previousUserId,
-            newUserId,
-            reason,
-            baseVersion: input.expectedVersion,
-            resultingVersion: version,
-            at,
-          }),
-        );
+        const changeId = await recordReplacementChange(tx, {
+          cardId,
+          actorUserId: userId,
+          role,
+          previousUserId,
+          newUserId,
+          reason,
+          baseVersion: input.expectedVersion,
+          resultingVersion: version,
+          at,
+        });
+        changeIds.push(changeId);
+        // Only the new holder is told, not the replaced one (FR-25).
+        await recordNotifications(tx, {
+          eventType: 'ASSIGNED',
+          cardId,
+          cardChangeId: changeId,
+          actorUserId: userId,
+          recipientUserIds: [newUserId],
+          at,
+        });
         const assignee = role === 'ASSIGNEE';
         await tx.$executeRaw`
           UPDATE cards

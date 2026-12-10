@@ -16,6 +16,8 @@ import {
   requireWorkspaceOwner,
   type WorkspaceRef,
 } from '../organizations/access';
+import type { NotificationEvent } from '../../generated/prisma/client';
+import { recordNotifications } from '../notifications/notification-writer';
 import { anchorChanges, recordTransitionChange, type TransitionChange } from './card-changes';
 import { CardCommandsService, refusalOf } from './card-commands.service';
 import { closeGap, endOfColumn } from './card-placement';
@@ -95,6 +97,22 @@ export const TRANSITIONS = {
     reviewRequired: true,
   },
 } as const satisfies Record<TransitionCommand, Transition>;
+
+/**
+ * FR-25: who is told of a status change. A step missing here tells no one (start, completion
+ * without review, the start of a review). The actor is left out by the writer.
+ */
+const NOTIFIED: Partial<
+  Record<
+    TransitionChange['changeType'],
+    { readonly eventType: NotificationEvent; readonly to: readonly AssignmentRole[] }
+  >
+> = {
+  SUBMITTED: { eventType: 'SUBMITTED_FOR_REVIEW', to: ['REVIEWER'] },
+  REVISION_REQUESTED: { eventType: 'REVISION_REQUESTED', to: ['ASSIGNEE'] },
+  APPROVED: { eventType: 'APPROVED', to: ['ASSIGNEE'] },
+  CANCELLED: { eventType: 'CARD_CANCELLED', to: ['ASSIGNEE', 'REVIEWER'] },
+};
 
 /** A transition body: the work summary of a submission or a completion, the revision's reason. */
 export type TransitionInput = CardTransitionRequest & {
@@ -220,6 +238,19 @@ export class CardWorkflowService {
           at,
         });
         changeIds.push(changeId);
+        const told = NOTIFIED[step.changeType];
+        if (told !== undefined) {
+          await recordNotifications(tx, {
+            eventType: told.eventType,
+            cardId,
+            cardChangeId: changeId,
+            actorUserId: userId,
+            recipientUserIds: told.to.map((role) =>
+              role === 'ASSIGNEE' ? card.assigneeUserId : card.reviewerUserId,
+            ),
+            at,
+          });
+        }
         const done = step.to === 'DONE';
         const outcomeSet = done || step.to === 'CANCELLED';
         // The completion time is provisional until the anchor: a DONE card must hold one.

@@ -21,8 +21,8 @@ import {
 import { JOB_HANDLERS, JOB_RUNNER_DEFAULTS, JobRunner } from '../../src/modules/jobs/job-runner';
 import { createSendEmailHandler } from '../../src/modules/jobs/send-email.handler';
 import { WorkerModule } from '../../src/worker.module';
-import { type PathKey, PATHS } from '../support/card-paths';
-import { insertBoard, insertCard } from '../support/fixtures';
+import { type CardPath, type PathKey, PATHS } from '../support/card-paths';
+import { insertBoard, insertCard, insertNotification } from '../support/fixtures';
 import { fakeSubject } from '../support/google-id-tokens';
 import {
   accept,
@@ -260,11 +260,18 @@ async function cardScene(reviewRequired = true) {
     name: uniqueBoardName(),
   });
   const assignee = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
+  // The reviewer is not the owner who creates, edits and cancels: a path that notifies the
+  // reviewer then has a recipient other than its actor, and its row is compared in full.
+  const reviewer = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
+  await fixtureClient().query(
+    'UPDATE workspace_memberships SET reviewer_eligible = true WHERE id = $1',
+    [reviewer.workspaceEpisodeId],
+  );
   const createBody = () => ({
     operationId: uuidv7(),
     title: recordSecret(`Card ${uuidv7()}`),
     assigneeUserId: assignee.userId,
-    ...(reviewRequired ? { reviewerUserId: owner.userId } : {}),
+    ...(reviewRequired ? { reviewerUserId: reviewer.userId } : {}),
   });
   const create = async (): Promise<string> =>
     String(
@@ -275,7 +282,7 @@ async function cardScene(reviewRequired = true) {
         ),
       ).cardId,
     );
-  return { organizationId, workspaceId, boardId, owner, assignee, createBody, create };
+  return { organizationId, workspaceId, boardId, owner, assignee, reviewer, createBody, create };
 }
 
 type CardScene = Awaited<ReturnType<typeof cardScene>>;
@@ -304,7 +311,7 @@ async function cardAt(
   const cardId = await scene.create();
   let version = 0;
   for (const step of steps) {
-    const token = step === 'begin-review' ? scene.owner.token : scene.assignee.token;
+    const token = step === 'begin-review' ? scene.reviewer.token : scene.assignee.token;
     const body = step === 'submit' ? SUMMARY() : {};
     version = Number(dataOf(await command(token, cardId, step, version, body)).version);
   }
@@ -314,14 +321,14 @@ async function cardAt(
 function cardCommand(
   name: string,
   steps: readonly ('start' | 'submit' | 'begin-review')[],
-  actor: 'owner' | 'assignee',
+  actor: 'owner' | 'assignee' | 'reviewer',
   body: () => Record<string, unknown> = () => ({}),
   reviewRequired = true,
 ) {
   return async (): Promise<Prepared> => {
     const scene = await cardScene(reviewRequired);
     const cardId = await cardAt(scene, steps);
-    const token = actor === 'owner' ? scene.owner.token : scene.assignee.token;
+    const token = scene[actor].token;
     return {
       boardId: scene.boardId,
       act: () => command(token, cardId, name, steps.length, body()),
@@ -622,6 +629,18 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
     const { token } = await verifiedAccount();
     return { act: () => expectStatus(as(token).post(`/operations/${uuidv7()}/reconcile`), 200) };
   },
+  'notification.read': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    const { notificationId } = await insertNotification(fixtureClient(), {
+      recipientUserId: scene.assignee.userId,
+      cardId,
+    });
+    return {
+      act: () =>
+        expectStatus(as(scene.assignee.token).post(`/notifications/${notificationId}/read`), 200),
+    };
+  },
   'card.create': async () => {
     const scene = await cardScene();
     return {
@@ -636,14 +655,14 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
   'card.start': cardCommand('start', [], 'assignee'),
   'card.submit': cardCommand('submit', ['start'], 'assignee', SUMMARY),
   'card.complete': cardCommand('complete', ['start'], 'assignee', SUMMARY, false),
-  'card.begin-review': cardCommand('begin-review', ['start', 'submit'], 'owner'),
+  'card.begin-review': cardCommand('begin-review', ['start', 'submit'], 'reviewer'),
   'card.request-revision': cardCommand(
     'request-revision',
     ['start', 'submit', 'begin-review'],
-    'owner',
+    'reviewer',
     () => ({ reason: recordSecret(`Reason ${uuidv7()}`) }),
   ),
-  'card.approve': cardCommand('approve', ['start', 'submit', 'begin-review'], 'owner'),
+  'card.approve': cardCommand('approve', ['start', 'submit', 'begin-review'], 'reviewer'),
   'card.cancel': cardCommand('cancel', [], 'owner', () => ({
     reason: recordSecret(`Reason ${uuidv7()}`),
   })),
@@ -856,6 +875,7 @@ const ROUTES: Record<PathKey, string> = {
   'jobs.claim': 'job claim',
   'job.SEND_EMAIL': 'job SEND_EMAIL',
   'operation.reconcile': 'POST /operations/:operationId/reconcile',
+  'notification.read': 'POST /notifications/:notificationId/read',
   'card.create': 'POST /boards/:boardId/cards',
   'card.start': 'POST /cards/:cardId/start',
   'card.submit': 'POST /cards/:cardId/submit',
@@ -965,7 +985,7 @@ describe('the path table', () => {
   });
 
   it.each(KEYS)(
-    '%s: the path locks as its row, under its own label, and moves the board revision as its row says',
+    '%s: the path locks as its row, under its own label, moves the board revision and notifies as its row says',
     async (key) => {
       const row = PATHS[key];
       sceneBoards.length = 0;
@@ -980,6 +1000,9 @@ describe('the path table', () => {
       const keptBefore = await Promise.all(kept.map(boardRevision));
       const events: LockEvent[] = [];
       useTransactionHooks({ beforeLock: (event) => void events.push(event) });
+      const [clock] = await testDb().prisma.$queryRaw<{ now: Date }[]>`
+        SELECT clock_timestamp() AS now`;
+      const started = clock?.now ?? new Date(0);
 
       await prepared.act();
 
@@ -1003,6 +1026,35 @@ describe('the path table', () => {
         const cardLock = events.find((event) => event.level === 'card');
         expect(cardLock?.ids).toHaveLength(prepared.columnCards);
       }
+      await expectNotified(row.notifies, started);
     },
   );
 });
+
+/**
+ * The notifications written since `started` are those of the row, by event and by the role the
+ * recipient holds on the card; the actor is never told, so a role the actor holds is not expected.
+ * A path that notifies someone must write at least one, so the comparison is never vacuous.
+ */
+async function expectNotified(notifies: CardPath['notifies'], started: Date): Promise<void> {
+  const written = await testDb().prisma.$queryRaw<
+    { event: string; to: string | null; actor: string; assignee: string; reviewer: string | null }[]
+  >`
+    SELECT n.event_type::text AS event,
+           CASE WHEN n.recipient_user_id = c.assignee_user_id THEN 'assignee'
+                WHEN n.recipient_user_id = c.reviewer_user_id THEN 'reviewer' END AS "to",
+           n.actor_user_id AS actor, c.assignee_user_id AS assignee, c.reviewer_user_id AS reviewer
+      FROM notifications n JOIN cards c ON c.id = n.card_id
+     WHERE n.created_at > ${started}`;
+  const first = written[0];
+  if (first === undefined) {
+    expect(notifies).toEqual([]);
+    return;
+  }
+  const holder = { assignee: first.assignee, reviewer: first.reviewer };
+  const expected = notifies.filter(({ to }) => holder[to] !== first.actor);
+  const label = (event: string, to: string | null) => `${event}:${to ?? 'nobody'}`;
+  expect(written.map(({ event, to }) => label(event, to)).sort()).toEqual(
+    expected.map(({ event, to }) => label(event, to)).sort(),
+  );
+}

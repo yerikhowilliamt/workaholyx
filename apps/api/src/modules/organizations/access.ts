@@ -293,6 +293,31 @@ async function requireWorkspaceRole(
 }
 
 /**
+ * The workspace read rule of requireWorkspaceMember as one SQL condition, for a query that must
+ * filter rows by it instead of refusing the caller: true when the user is an active Organization
+ * Owner of the workspace's organization, or holds an ACTIVE workspace episode whose organization
+ * episode is ACTIVE too. The two columns are the workspace's ID and its organization's ID in the
+ * caller's query. Two codings of one rule: a change to requireWorkspaceRole must change this too;
+ * the inbox's matrix test compares them for every caller state (FR-10, FR-25).
+ *
+ *   WHERE ${workspaceReadableBy(Prisma.sql`w.id`, Prisma.sql`w.organization_id`, userId)}
+ */
+export function workspaceReadableBy(
+  workspaceId: Prisma.Sql,
+  organizationId: Prisma.Sql,
+  userId: string,
+): Prisma.Sql {
+  return Prisma.sql`(
+    EXISTS (SELECT 1 FROM organization_memberships ao
+             WHERE ao.organization_id = ${organizationId} AND ao.user_id = ${userId}::uuid
+               AND ao.status = 'ACTIVE' AND ao.role = 'OWNER')
+    OR EXISTS (SELECT 1 FROM workspace_memberships wm
+                 JOIN organization_memberships om ON om.id = wm.organization_membership_id
+                WHERE wm.workspace_id = ${workspaceId} AND wm.user_id = ${userId}::uuid
+                  AND wm.status = 'ACTIVE' AND om.status = 'ACTIVE'))`;
+}
+
+/**
  * 403 READMISSION_NOT_ALLOWED when the recipient has no current organization episode, their
  * latest ended one (ERD Q-18) ended as REMOVED, and the inviter is not an active Organization
  * Owner (D-24, ERD §5.3). Checked at workspace invitation issue, resend and acceptance under the

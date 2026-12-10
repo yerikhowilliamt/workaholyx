@@ -80,7 +80,7 @@ apps/api/                 NestJS 12: one codebase, two entrypoints
   src/app.module.ts       root module of the API
   src/worker.module.ts    root module of the worker
   src/common/             what every module uses (see below)
-  src/modules/            business modules: identity, jobs, organizations, workspaces, operations, cards, discussion
+  src/modules/            business modules: identity, jobs, organizations, workspaces, operations, cards, discussion, notifications
   src/generated/          Prisma client, generated, ignored by git
   prisma/                 schema.prisma and migrations
   test/                   integration and e2e tests, and test support code
@@ -120,6 +120,7 @@ Business modules go in `apps/api/src/modules/<module>/` (service, controller, ga
 | `operations` | Operation receipts (`receipts.ts`: `assertWithinHorizon`, `payloadHash`, `executeOnce`, `answerOutcome`, `reconcileReceipt`) and the one route `OperationsController` (`POST /operations/:operationId/reconcile`), wired by `OperationsModule` (section 8; how a command uses `executeOnce` is in section 12) |
 | `cards` | Cards: `CardsController` and seven services: `CardCommandsService` (creation, and the `run` every card command goes through: horizon, transaction, `card.command` log line), `CardWorkflowService` (the six transitions and the cancel), `CardMetadataService`, `CardAssignmentsService` (replacement), `CardReorderService`, `CardReadsService` (detail) and `CardHistoryService`. `card-policy.ts` has the lock chain shared by the transitions, the cancel, the edit and the replacement (`lockCard`; a creation locks in `card-commands.service.ts` and a move in `card-reorder.service.ts`), the assignment rules and the hold, `card-changes.ts` the change rows of the card commands, the anchor job and the anchor (the comment and file changes are written by `recordCommentChange` and `recordAttachmentChange` in `modules/discussion`, which call the same `anchorChanges` and `enqueueAnchorJob`), `card-staleness.ts` the stale rule and `card-placement.ts` the column positions. `CARD_WRITE_LIMIT` is the one rate limit of every card command (section 8, "Card routes") |
 | `discussion` | Comments and files of a card: `CommentsController` and `CommentsService` (create, edit, delete, the comment page and the version page), `AttachmentsController` with `UploadAttemptsService` (the upload attempt), `AttachmentsService` (finalization and removal) and `AttachmentDownloadService` (the download). `discussion-policy.ts` has who may comment, add or remove a file, the rules a file command meets and the lock chain of a comment or file command; `file-format.ts` detects the format of a file from its bytes (`detectFormat`). The card commands' machinery (`CardCommandsService.run`, the stale rule in `modules/cards/card-staleness.ts`) is reused, not copied (section 8, "Comment and attachment routes") |
+| `notifications` | The in-app notifications of a card command (FR-25): `recordNotifications` (`notification-writer.ts`), the function a card command calls inside its transaction to write them, and the caller's inbox: `NotificationsController` and `NotificationsService` (the page, the unread count and the mark-read; section 8, "Notification routes"). The visibility rule of the inbox is `workspaceReadableBy` in `modules/organizations/access.ts` |
 | `workspaces` | Workspaces and boards: `WorkspacesService` (create, list, read, settings, status labels, reviewer eligibility), `BoardsService` (create, list, metadata, the sort preference), `BoardSummaryService` (the board snapshot, `board-summary.service.ts`) and the controllers `OrganizationWorkspacesController`, `WorkspacesController`, `WorkspaceBoardsController` and `BoardsController` (section 8). `WORKSPACE_WRITE_LIMIT` is the shared rate limit of every write except the creation of a workspace, which has its own counter, `workspaces.create` (section 8) |
 
 ### `packages/contracts`
@@ -134,6 +135,8 @@ The card schemas are in `src/dto/cards.ts` (`createCardRequestSchema`, `cardTran
 
 The comment and file schemas are in `src/dto/comments.ts` (`createCommentRequestSchema`, `editCommentRequestSchema`, `deleteCommentRequestSchema`), `src/dto/attachments.ts` (`uploadAttemptQuerySchema`, `finalizeAttachmentRequestSchema`, `removeAttachmentRequestSchema`), `src/models/comments.ts` (`commentCommandResultSchema`, `commentItemSchema`, `commentVersionItemSchema`) and `src/models/attachments.ts` (`ATTACHMENT_CONTENT_TYPES`, `uploadAttemptResultSchema`, `finalizeAttachmentResultSchema`); the card detail and history models carry the active files and the comment and file references (`cardAttachmentSchema`, `cardHistoryItemSchema`).
 
+The notification schemas are in `src/models/notifications.ts` (`notificationEventSchema`, `notificationItemSchema`, `unreadCountSchema`, `markReadResultSchema`); the inbox routes reuse `pageQuerySchema` and `idParamSchema` and have no DTO file of their own.
+
 The operation schemas are `operationIdSchema` in `src/dto/operations.ts` (a UUIDv7 in lowercase canonical form, deliberately not lower-cased, so the stored receipt's ID is exactly what the client sends again) and the strict receipt model in `src/models/operations.ts` (`operationReceiptSchema`, `operationStatusSchema`).
 
 The identity request schemas are in `src/dto/identity.ts` (`registerRequestSchema`, `loginRequestSchema`, `googleCredentialRequestSchema`, `emailVerificationConfirmRequestSchema`, `passwordResetRequestSchema`, `passwordResetConfirmRequestSchema`, `addPasswordRequestSchema`, `changePasswordRequestSchema`; strict objects, so an unknown field is a 400) and the models in `src/models/identity.ts` (`currentUserSchema`, `googleLinkStartSchema`). Their rules:
@@ -143,7 +146,7 @@ The identity request schemas are in `src/dto/identity.ts` (`registerRequestSchem
 - **Tokens**: an emailed token is 43 base64url characters; a Google ID token is 1 to 4096 characters.
 - `limitedText(max)` also refuses U+0000, which PostgreSQL `text` cannot store. Zod counts a string's `min`, `max` and `length` in code points.
 
-**Source:** the folder tree itself, `apps/api/src/app.module.ts`, `apps/api/src/worker.module.ts`, `packages/contracts/package.json`, `system-design.md` §3 and §4.1.
+**Source:** the folder tree itself, `apps/api/src/app.module.ts`, `apps/api/src/worker.module.ts`, `apps/api/src/modules/notifications/`, `packages/contracts/package.json`, `packages/contracts/src/models/notifications.ts`, `system-design.md` §3 and §4.1.
 
 ## 3. Commands
 
@@ -256,7 +259,7 @@ The runtime image carries no Prisma schema engine and cannot run `migrate`. A de
 | --- | --- | --- | --- |
 | `unit` | `apps/api/src/**/*.spec.ts` | No | Pure logic: validation pipe, lock-order rules, redaction, UUIDv7, config |
 | `integration` | `apps/api/test/integration/**/*.int-spec.ts`, `apps/api/src/**/*.int-spec.ts` | PostgreSQL, MinIO, Mailpit | Database guarantees, transactions, health, worker readiness, tokens and sessions, the job runner, email delivery |
-| `e2e` | `apps/api/test/e2e/**/*.e2e-spec.ts` | PostgreSQL, MinIO | The real `AppModule` over HTTP: envelope, request ID, HTTP setup, origin check and rate limits, the account and Google routes, the organization, invitation and membership routes, the workspace and board routes, operation receipts and reconciliation, the card routes and the path table. `operations-cross-process.e2e-spec.ts` also builds the API and starts it as a second process (below) |
+| `e2e` | `apps/api/test/e2e/**/*.e2e-spec.ts` | PostgreSQL, MinIO | The real `AppModule` over HTTP: envelope, request ID, HTTP setup, origin check and rate limits, the account and Google routes, the organization, invitation and membership routes, the workspace and board routes, operation receipts and reconciliation, the card routes, the notifications and the path table. `operations-cross-process.e2e-spec.ts` also builds the API and starts it as a second process (below) |
 | `contracts` | `packages/contracts/src/**/*.spec.ts` | No | Zod schemas and rules |
 
 The integration and e2e projects read the root `.env` (the database, S3, `PUBLIC_ORIGIN`, `EMAILED_TOKEN_KEYS` and `SMTP_URL`), so `cp .env.example .env` and `docker compose up -d` (wait until the services are healthy) come first.
@@ -290,6 +293,13 @@ The integration and e2e projects read the root `.env` (the database, S3, `PUBLIC
 - **Storage fault injection.** `storage-faults.int-spec.ts` starts a local stub HTTP server and points the application's S3 client at it; its modes answer every request with a 500, never answer, send a body that breaks after the first byte, or send no length. The storage time limits are shortened for the run by overriding the `STORAGE_TIME_LIMITS` provider, each to its own value, so a call that used another call's limit ends outside its window. The stub's `closed` promise settles when the last request's connection closes, which is how a test proves that a stream was closed.
 - **The path table** has the rows `comment.create`, `comment.edit`, `comment.delete`, `attachment.upload`, `attachment.finalize` and `attachment.remove`, each with a runner and a route in `lock-paths.e2e-spec.ts` (the upload attempt locks nothing: it reads in a read-only snapshot).
 
+### Test helpers for notifications
+
+- **Setup.** As the card specs: `setupGovernanceApp()`, people from `ownedWorkspace()` and `workspaceActorIn`, cards through `POST /boards/:boardId/cards` and moved through the card commands: `notifications-written` does this, because its subject is what a command writes. `notifications` (the inbox) writes its cards and notification rows with `insertCard` and `insertNotification` (`test/support/fixtures.ts`), because its subject is how a row is read, and a fixture can make a shape no command writes yet (no actor, no change); one test there uses real commands. A notification row is read with raw SQL; the inbox is read through its routes.
+- **Specs.** `notifications-written` (every event and recipient, the refusals and the commands that notify no one, the dedupe key, the reference-only row) and `notifications` (the three inbox routes, the matrix of workspace callers with the parity check against `GET /cards/:cardId`, access lost and restored) in `test/e2e`. The one notification of a duplicate `card.submit` is proven in `card-concurrency` (the barrier) and in `operations-cross-process` (the second API process).
+- **The matrix test is the guard of the visibility predicate.** For every state of `WORKSPACE_ACTOR_STATES`, and for an owner of another organization, a removed owner and an owner whose workspace episode is deactivated, it asserts that a notification is listed exactly when `GET /cards/:cardId` answers 200 to its recipient. It fails when a change to the card read rule alters the answer for one of those callers and `workspaceReadableBy` does not follow. It cannot see a caller state it does not build: a change that adds a caller state, or a read condition on the card itself, adds its case to this matrix in the same change. The same spec proves, against PostgreSQL, that the three routes answer while the organization, workspace, board, card and card change rows, the recipient's organization and workspace episodes and the user row are held `FOR UPDATE` by another transaction (PostgreSQL, through `pg_blocking_pids`, says whether a route waited): the lock helper's hook cannot see a lock taken by raw SQL.
+- **The path table** has a `notifies` column in every row of `test/support/card-paths.ts`: the events an applied run writes with the role of each recipient (`[]` for a path that tells no one). `lock-paths.e2e-spec.ts` compares each row with the notifications that run wrote (`expectNotified`; the actor is never told, so a role the actor holds writes none) and fails when a path that notifies writes none. The row `notification.read` locks nothing and notifies no one. To make a command notify: call `recordNotifications` in its `executeOnce` (section 12) and fill the row's `notifies`, in the same change.
+
 ### How the test databases work
 
 - **Global setup** creates a template database named `workaholyx_test_<8 hex>_template`, applies every migration to it once, and forbids connections to it.
@@ -320,7 +330,7 @@ What a test may claim depends on what it ran against:
 
 Test files that exercise a failing dependency do it without stopping a Compose service: PostgreSQL loss is simulated with `ALTER DATABASE ... ALLOW_CONNECTIONS false` plus `pg_terminate_backend`, then restored.
 
-**Source:** `apps/api/jest.config.ts`, `apps/api/test/integration/global-setup.ts`, `global-teardown.ts`, `database.ts`, `apps/api/test/support/` (`schema.ts`, `fixtures.ts`, `accounts-app.ts`, `governance-app.ts`, `operations-app.ts`, `card-paths.ts`, `api-process.ts`, `google-id-tokens.ts`, `mailpit.ts`), `apps/api/test/integration/schema/`, `apps/api/test/e2e/lock-paths.e2e-spec.ts`, `system-design.md` §4.8.3 and §9.2.
+**Source:** `apps/api/jest.config.ts`, `apps/api/test/integration/global-setup.ts`, `global-teardown.ts`, `database.ts`, `apps/api/test/support/` (`schema.ts`, `fixtures.ts`, `accounts-app.ts`, `governance-app.ts`, `operations-app.ts`, `card-paths.ts`, `api-process.ts`, `google-id-tokens.ts`, `mailpit.ts`), `apps/api/test/integration/schema/`, `apps/api/test/e2e/lock-paths.e2e-spec.ts`, `apps/api/test/e2e/notifications.e2e-spec.ts`, `apps/api/test/e2e/notifications-written.e2e-spec.ts`, `system-design.md` §4.8.3 and §9.2.
 
 ## 7. The barrier helper
 
@@ -610,6 +620,44 @@ A receipt, a job payload, a log line and a test name hold IDs, versions and code
 
 **Source:** `apps/api/src/modules/discussion/`, `apps/api/src/common/storage/`, `apps/api/src/modules/cards/card-staleness.ts`, `packages/contracts/src/dto/comments.ts`, `packages/contracts/src/dto/attachments.ts`, `system-design.md` §4.8.2 to §4.8.4, §5.2, §5.4 and §8.2, PRD FR-10, FR-22 and FR-23.
 
+### Notification routes
+
+`modules/notifications`. Every route needs a verified session and reaches only the caller's own notifications. A notification holds references only (the event, the card, the change, the actor, the times); its card's title is read when the inbox is read, so it is the current one.
+
+| Route | Who | Success |
+| --- | --- | --- |
+| `GET /notifications` | the recipient | 200, a page of the caller's visible notifications, newest first (`createdAt`, then `id`, both descending). Query `limit` (1 to 100, default 50) and `cursor`. Each item: `id`, `eventType`, `createdAt`, `readAt` (null while unread), `actor` (`id` and `name`; null for a system event), `card` (`id`, `title`, `boardId`, `workspaceId`) `cardChangeId` (null for a case event) and `disputeClosesAt` (the end of the dispute window of that change as the server stamped it, for the "final on" wording of the client; null without a change) |
+| `GET /notifications/unread-count` | the recipient | 200, `{ unreadCount }`: the exact number of the caller's visible unread notifications, with no cap |
+| `POST /notifications/:notificationId/read` | the recipient | 200, `{ notificationId, readAt }`. No body and no operation ID |
+
+**Who sees a notification.** Exactly the recipient, and only while they may read the card's workspace now (FR-10, FR-25): an active Organization Owner of the card's organization, or a member whose workspace episode and organization episode are both `ACTIVE`. Without a current organization episode, as an organization member with no workspace episode, with a deactivated workspace or organization episode (an active Organization Owner excepted: an owner needs no workspace episode), or as the owner of another organization only, the notification is hidden. It is hidden, not deleted: when access returns, by a reactivation or by a readmission through a new invitation after a removal from the workspace or from the organization (a new workspace episode), the notification is back with its old `readAt` (AC-13). An archived board keeps its notifications visible. The page, the count and the mark-read all apply the condition in SQL, so a page is full whatever is hidden and the count is exact.
+
+**Two codings of one rule.** `workspaceReadableBy` in `modules/organizations/access.ts` is the SQL form of the read rule of `requireWorkspaceRole`. A change to that rule must change both; the matrix test in `notifications.e2e-spec.ts` compares them for the caller states it builds and is the guard; section 6 says what a change must add to it.
+
+**The page.** A `cursor` is the `id` of the last item. It must be one of the caller's own notifications, one that is hidden now included, so paging goes on when access changes between pages; any other value is 400 `VALIDATION_ERROR` on `query.cursor` and does not tell whose notification it is. A malformed `limit` or an unknown query field is 400 too.
+
+**Mark read.** `readAt` is set once, by the first request; a repeat answers the first value and changes nothing. Another person's notification, a hidden one and an unknown ID all answer 404 `NOT_FOUND`, which tells nothing about a card the caller may not read; a malformed ID is 400 `VALIDATION_ERROR` on `params.notificationId`. It takes no lock of the hierarchy (its `UPDATE` locks only the notification row it changes), stores no receipt and writes no card change.
+
+**Limits** (security setting; none is a System Design §6.2 value). No route has a rate limit: the page and the count are reads and the mark-read is idempotent, touches one row of the caller and fans out nothing. Without a session every route answers 401 `UNAUTHENTICATED`, and 403 `EMAIL_NOT_VERIFIED` for an unverified email.
+
+**What writes a notification** (FR-25, System Design §4.7). A card command calls `recordNotifications` (`notification-writer.ts`) inside its `executeOnce`, after its change row is written and with the change's own `at`, so the rows commit or roll back with the change and a refused or duplicate command writes none. The recipients are the card's assignments after the change, and the actor is never told. A recipient who cannot read the card now (a held assignment, a deactivated or removed membership) still gets the row, and the inbox hides it until access returns.
+
+| Command | Event | Recipients |
+| --- | --- | --- |
+| `card.create` | `ASSIGNED` | the assignee and the reviewer, if any |
+| `card.replace-assignment` | `ASSIGNED` | the new holder only, not the replaced one |
+| `card.submit` | `SUBMITTED_FOR_REVIEW` | the reviewer |
+| `card.request-revision` | `REVISION_REQUESTED` | the assignee |
+| `card.approve` | `APPROVED` | the assignee |
+| `card.edit-metadata` | `CARD_INFO_CHANGED` | the assignee and the reviewer, if any |
+| `card.cancel` | `CARD_CANCELLED` | the assignee and the reviewer, if any |
+
+`card.start`, `card.complete`, `card.begin-review` and `card.move` notify no one, and neither do the comment and file commands. The four case events of the enum (`CONFLICT_WARNING`, `CONFLICT_DETECTED`, `MANUAL_DISPUTE_SUBMITTED`, `DISPUTE_RESOLVED`) are not written yet: no command causes one.
+
+**The dedupe key** is `<eventType>:<cardChangeId>`: one change tells a person once. The receipt of `executeOnce` is what prevents a second write; the unique key on `(recipientUserId, dedupeKey)` is a backstop. The insert is a plain `INSERT` without `ON CONFLICT`, so a change written twice fails the transaction loudly instead of being skipped. The writer takes no lock through the lock helper. Its foreign keys take `FOR KEY SHARE`: on the card row, which the command already holds `FOR UPDATE`; on the change row, which the same transaction has just inserted; and on the user rows, which only the `auth.*` paths lock `FOR UPDATE` and those hold no card or board lock. So a card command can wait but not deadlock. It follows that only a path that already holds the card may call the writer. `createdAt` is the command's write time after its last lock, so the order of a page follows the commit order of writers on one card. No notification row, receipt or log line holds a title, a reason or a name.
+
+**Source:** `apps/api/src/modules/notifications/`, `apps/api/src/modules/organizations/access.ts`, `apps/api/src/modules/cards/` (the call sites of `recordNotifications`), `packages/contracts/src/models/notifications.ts`, `system-design.md` §4.6 and §4.7, `erd.md` §2.7, PRD FR-10 and FR-25.
+
 ## 9. Logging rules
 
 The API and the worker write newline-delimited JSON to stdout through one logger (`common/logging`). Level is `info`; the service label is `workaholyx-api` or `workaholyx-worker`. Under `NODE_ENV=test` the default logger discards output, so tests that check logs construct their own logger with a capture destination.
@@ -641,6 +689,7 @@ Redaction works on **field names**. It cannot remove a protected value that is c
 - **Reconciliation** writes one line per answered call, after `reconcileReceipt` returns (it runs no transaction): `operation.reconcile` with `operationId`, `userId` and, on an answer, `status` (`info`); a refusal (404) writes `warn` with `outcome` set to the code instead of `status`. A 400, 401, 403 or 429 happens before the handler and writes no such line (a 429 writes `rate_limit.refused`). Never a card, a `resultRef` or a payload.
 - **Card commands** write one line each, after the transaction: `card.command` with `command` (`card.create`, `card.start`, `card.submit`, `card.complete`, `card.begin-review`, `card.request-revision`, `card.approve`, `card.cancel`, `card.edit-metadata`, `card.replace-assignment`, `card.move`), `status` (`APPLIED`, `REJECTED` or `NOT_APPLIED`; null for a refusal that is not stored: the horizon, the 404 or 403 of the read check under the locks, and `OPERATION_ID_REUSED`), `code` (`OK` or the error code), `userId`, `operationId` and the IDs of the target (`boardId`, `cardId`). Applied is `info`, anything else `warn`. Never a title, a description, a summary or a reason.
 - **Comments and files.** The comment and file commands write `card.command` as the card commands do, with `command` `comment.create`, `comment.edit`, `comment.delete`, `attachment.finalize` or `attachment.remove`. The upload attempt writes `attachment.upload` after its row, with `cardId`, `uploadAttemptId`, `userId`, `status` (`STORED` is `info`, `REJECTED` is `warn`), `contentType` (null when refused) and `sizeBytes`. The download writes nothing beyond the HTTP line. A failed storage call writes `storage.failed` (`error`) with `operation` (`put`, `copy`, `get`, `head` or `delete`), `reason` (`TIMEOUT`, `FAILED`, or `BODY_FAILED` for a body that broke after the first byte), `providerStatus`, `providerCode` and `durationMs`, never the provider's message, a key or a filename.
+- **Notifications** have no event of their own: the writer runs inside a card command, so its rows are part of `card.command`, and the three inbox routes write no line of their own: the HTTP completion line, and `http.exception` for a refusal. Never a title, a name or a reason.
 - **Transactions** (`runInTransaction`, which writes them as `LogEvent`s, `common/logging`): `transaction.deadlock` (`error`) with `label`, `sqlstate`, `attempt`, `maxAttempts` and `next` (`retrying` or `giving up`): a deadlock means a path broke the lock order, so it is a bug to fix, not noise. `transaction.after_commit_failed` (`error`) with `label` and `errorType`, the class of the error only: the transaction is committed and its answer is unchanged.
 - **Jobs** (section 10): `job.succeeded`, `job.retry` and `job.dead` (`error`) with `jobId`, `type`, `attempts` and a fixed `code`, never the payload; a caught error adds only `errorName` and `errorCode` when they are fixed text, and for a database error `dbKind` (the driver adapter's error kind) and `dbCode` (the SQLSTATE). `email.skipped` (with `reason`) for a consumed or expired token or an invitation that is no longer pending or has expired, `email.disabled` once at worker start without `SMTP_URL`.
 
@@ -650,7 +699,7 @@ Every request gets an ID (UUIDv7), returned in `X-Request-Id` and added as `requ
 
 The completion line is written at `info`, except for a health probe that answered below 500. A probe is `GET` or `HEAD` whose route template is `/health/live` or `/health/ready`: a query string does not change the template, and another method is not a probe. Its line is written at `debug`, so polling healthchecks do not fill the log at the `info` level. A probe answering 5xx, or one the client aborted before it was answered (`outcome: ABORTED`), stays at `info`. Probes still get an ID and the `X-Request-Id` header.
 
-**Source:** `apps/api/src/common/logging/redaction.ts`, `logger.module.ts`, `apps/api/src/common/middleware/request-id.middleware.ts`, `apps/api/src/common/database/transaction.ts`, `apps/api/src/modules/identity/`, `apps/api/src/modules/jobs/`, `apps/api/src/modules/organizations/`, `apps/api/src/modules/cards/card-commands.service.ts`, `system-design.md` §7.1 and §7.4.
+**Source:** `apps/api/src/common/logging/redaction.ts`, `logger.module.ts`, `apps/api/src/common/middleware/request-id.middleware.ts`, `apps/api/src/common/database/transaction.ts`, `apps/api/src/modules/identity/`, `apps/api/src/modules/jobs/`, `apps/api/src/modules/organizations/`, `apps/api/src/modules/cards/card-commands.service.ts`, `apps/api/src/modules/notifications/notification-writer.ts`, `system-design.md` §7.1 and §7.4.
 
 ## 10. Health, readiness and jobs
 
@@ -809,7 +858,7 @@ Only the operator runs `bootstrap-host.sh` and `deploy.sh`, on the host, and eac
 
 ## 12. Adding a module
 
-The shape below is the convention for every business module; `modules/identity`, `modules/jobs`, `modules/organizations`, `modules/workspaces`, `modules/cards` and `modules/discussion` follow it (`modules/operations` has no schema of its own; it owns every read and write of `operation_receipts` and holds the receipt mechanism every command uses).
+The shape below is the convention for every business module; `modules/identity`, `modules/jobs`, `modules/organizations`, `modules/workspaces`, `modules/cards`, `modules/discussion` and `modules/notifications` follow it (`modules/operations` has no schema of its own; it owns every read and write of `operation_receipts` and holds the receipt mechanism every command uses).
 
 1. **Contracts first.** Add the request schemas (DTOs) and the response models in `packages/contracts`, using the shared envelope, pagination meta, error codes and `limitedText` with a limit from `TEXT_LIMITS`. Add their unit tests there.
 2. **Schema.** If the module needs tables, the ERD defines them and a migration adds them (see [section 5](#5-migrations)). A table or column the ERD does not specify needs approval.
@@ -833,6 +882,7 @@ A module whose rows belong to an organization or a workspace (boards, cards and 
 | `requireWorkspaceMember(db, workspace, userId)` | an effective workspace member, or an active Organization Owner | 404 or 403 (section 8) |
 | `requireWorkspaceAdministrator(db, workspace, userId)` | an effective Workspace Owner, or an active Organization Owner | 404 or 403 |
 | `requireWorkspaceOwner(db, workspace, userId)` | an effective Workspace Owner only, for a write on the workspace itself, its boards or its cards (FR-11, FR-13, FR-14, FR-15, FR-20, FR-32, FR-39, FR-41): an active Organization Owner without a workspace `OWNER` episode is 403, and a pending workspace answers 403 to its Organization Owner and 404 to anyone else | 404 or 403 |
+| `workspaceReadableBy(workspaceId, organizationId, userId)` | the read rule of `requireWorkspaceMember` as one SQL condition, for a query that filters rows instead of refusing the caller (the inbox) | not a policy call: it returns a `Prisma.Sql` fragment. It is a second coding of the rule, so a change to `requireWorkspaceRole` must change it too (section 8, "Notification routes") |
 | `refuseLastOwner(tx, organizationId, userId, workspaceId?)` | another effective active owner remains in every scope the change affects; with `workspaceId`, only that workspace is checked | 409 `LAST_OWNER` |
 
 `isActiveOrganizationOwner` and `canAdministerWorkspace` answer the same questions as booleans, `currentOrganizationEpisode` and `currentWorkspaceEpisode` return the current episode or null, and `findWorkspace` returns a workspace with its organization ID (unlocked: only to learn which rows to lock).
@@ -859,12 +909,13 @@ A module whose rows belong to an organization or a workspace (boards, cards and 
 3. `work` decides a refusal **before its first write** and returns `{ status: 'REJECTED', code }`; the transaction then commits the receipt and no change. Any throw rolls back the receipt with the work.
 4. After COMMIT, return `answerOutcome(outcome)`: the `resultRef` of an applied outcome, the error envelope of a rejected one, and `OPERATION_NOT_APPLIED` for an ID that reconciliation fenced. Throwing inside the transaction instead would roll back the stored refusal.
 5. A duplicate gets its stored outcome without any authority check in `executeOnce`: System Design §4.3 answers it subject to the actor's current read authorization and deletion redaction, so each command applies that itself.
+6. A command that tells someone (FR-25) calls `recordNotifications` inside `work`, after its change row is written and with the change's `at`, then fills the `notifies` of its row in the path table (section 6). It never writes a notification after COMMIT or outside `executeOnce`: the receipt is what keeps a duplicate from writing a second one.
 
 Prove it with the barrier: the first request held before COMMIT, the second shown waiting with `waitUntilBlocked`, then the same outcome and one run of the work (section 7).
 
 Examples of governance writes: `openScope` in `invitations.service.ts` and `lockWorkspace` in `memberships.service.ts`. Tests prove the order with the barrier (section 7): hold a governance change before COMMIT, show with `waitUntilBlocked` that the command waits on the organization row, then check the answer it gives after the change committed.
 
-**Source:** `system-design.md` §4.1, §4.2, §4.6 and §4.8.3, `apps/api/src/common/`, `apps/api/src/modules/organizations/access.ts`, `apps/api/src/modules/workspaces/`, `apps/api/src/modules/operations/`, `packages/contracts/src/`.
+**Source:** `system-design.md` §4.1, §4.2, §4.6 and §4.8.3, `apps/api/src/common/`, `apps/api/src/modules/organizations/access.ts`, `apps/api/src/modules/workspaces/`, `apps/api/src/modules/operations/`, `apps/api/src/modules/notifications/`, `packages/contracts/src/`.
 
 ## 13. Changes that need the project owner's approval
 
