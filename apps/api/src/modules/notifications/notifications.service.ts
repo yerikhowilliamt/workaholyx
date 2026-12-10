@@ -13,9 +13,13 @@ import { workspaceReadableBy } from '../organizations/access';
 import { type Page, toPage } from '../organizations/organizations.service';
 import { inReadOnlySnapshot } from '../workspaces/board-summary.service';
 
-interface NotificationRow extends Omit<NotificationItem, 'createdAt' | 'readAt'> {
+interface NotificationRow extends Omit<
+  NotificationItem,
+  'createdAt' | 'readAt' | 'disputeClosesAt'
+> {
   readonly createdAt: Date;
   readonly readAt: Date | null;
+  readonly disputeClosesAt: Date | null;
 }
 
 /**
@@ -29,8 +33,9 @@ const readable = (userId: string): Prisma.Sql =>
 
 /**
  * The caller's inbox (FR-25). Every query filters by the recipient and by `readable`, in SQL, so
- * a page is full whatever is hidden and the count is exact. No query takes a lock and none writes
- * a card change: a notification is read state of its recipient only.
+ * a page is full whatever is hidden and the count is exact. No query takes a lock of the
+ * hierarchy (the mark-read `UPDATE` locks only the notification row it changes) and none writes a
+ * card change: a notification is read state of its recipient only.
  */
 @Injectable()
 export class NotificationsService {
@@ -64,11 +69,13 @@ export class NotificationsService {
                     ELSE jsonb_build_object('id', a.id, 'name', a.name) END AS actor,
                jsonb_build_object('id', c.id, 'title', c.title, 'boardId', c.board_id,
                                   'workspaceId', c.workspace_id) AS card,
-               n.card_change_id AS "cardChangeId"
+               n.card_change_id AS "cardChangeId",
+               ch.dispute_closes_at AS "disputeClosesAt"
           FROM notifications n
           JOIN cards c ON c.id = n.card_id
           JOIN workspaces w ON w.id = c.workspace_id
           LEFT JOIN users a ON a.id = n.actor_user_id
+          LEFT JOIN card_changes ch ON ch.id = n.card_change_id
          WHERE n.recipient_user_id = ${userId}::uuid AND ${readable(userId)} AND ${after}
          ORDER BY n.created_at DESC, n.id DESC
          LIMIT ${query.limit + 1}`;
@@ -111,5 +118,6 @@ function toItem(row: NotificationRow): NotificationItem {
     ...row,
     createdAt: row.createdAt.toISOString(),
     readAt: row.readAt?.toISOString() ?? null,
+    disputeClosesAt: row.disputeClosesAt?.toISOString() ?? null,
   };
 }

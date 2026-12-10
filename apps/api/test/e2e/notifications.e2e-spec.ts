@@ -24,21 +24,26 @@ import {
 import {
   NAME,
   WORKSPACE_ACTOR_STATES,
+  accept,
   account,
   actorIn,
   api,
   as,
+  expectAcceptance,
   expectError,
   expectFields,
+  expectInvitation,
   expectNoSecretLogged,
   fixtureClient,
   newSession,
+  openClient,
   ownedOrganization,
   ownedWorkspace,
   rateLimiter,
   recordSecret,
   setupGovernanceApp,
   testDb,
+  tokenOfInvitation,
   uniqueBoardName,
   workspaceIn,
   type WorkspaceActor,
@@ -186,6 +191,8 @@ describe('the inbox page (FR-25)', () => {
     expect(items.map(({ id }) => id)).toEqual([newest, middle, oldest]);
     expect(meta).toEqual({ nextCursor: null, hasMore: false, limit: 50 });
     const written = async (id: string) => (await rowOf(id)).createdAt.toISOString();
+    const [window] = await testDb().prisma.$queryRaw<{ closes: Date }[]>`
+      SELECT dispute_closes_at AS closes FROM card_changes WHERE id = ${second.changeId}::uuid`;
     expect(items[1]).toEqual({
       id: middle,
       eventType: 'SUBMITTED_FOR_REVIEW',
@@ -199,14 +206,20 @@ describe('the inbox page (FR-25)', () => {
         workspaceId: s.workspaceId,
       },
       cardChangeId: second.changeId,
+      disputeClosesAt: window?.closes.toISOString(),
     });
     // A system event has no actor and a notification of a case no change.
     expect(items[0]).toMatchObject({
       eventType: 'CARD_CANCELLED',
       actor: null,
       cardChangeId: null,
+      disputeClosesAt: null,
     });
-    expect(items[2]).toMatchObject({ eventType: 'ASSIGNED', cardChangeId: null });
+    expect(items[2]).toMatchObject({
+      eventType: 'ASSIGNED',
+      cardChangeId: null,
+      disputeClosesAt: null,
+    });
   });
 
   it('shows the title the card has now, not the one it had when the notification was written', async () => {
@@ -526,6 +539,35 @@ describe('access that is lost and comes back (AC-13)', () => {
     expect(await unread(s.member.token)).toBe(1);
   });
 
+  it('shows the notification again, with its old readAt, when the member is removed and readmitted through a new invitation', async () => {
+    const s = await scene();
+    const card = await cardIn(s);
+    const id = await notify(s.member.userId, card.cardId);
+    const first = readEnvelope.parse((await markRead(s.member.token, id)).body).data;
+
+    if (s.member.workspaceEpisodeId === null) throw new Error('The member has no episode.');
+    const removed = await as(s.owner.token).post(
+      `/workspaces/${s.workspaceId}/members/${s.member.workspaceEpisodeId}/remove`,
+    );
+    expect(removed.status).toBe(200);
+    expect(await idsOf(s.member.token)).toEqual([]);
+    expectError(await markRead(s.member.token, id), 'NOT_FOUND', 404);
+
+    // Returning needs a new invitation (FR-09), which creates a new workspace episode: the
+    // notification written before the old one ended must be visible again.
+    const invitation = expectInvitation(
+      await as(s.owner.token)
+        .post(`/workspaces/${s.workspaceId}/invitations`)
+        .send({ email: s.member.email, role: 'MEMBER' }),
+      201,
+    );
+    expectAcceptance(await accept(s.member.token, await tokenOfInvitation(invitation.id)));
+
+    const items = expectPage(await list(s.member.token)).items;
+    expect(items.map((item) => [item.id, item.readAt])).toEqual([[id, first.readAt]]);
+    expect(await unread(s.member.token)).toBe(0);
+  });
+
   it('keeps notifications across a logout and a new login', async () => {
     const s = await scene();
     const card = await cardIn(s);
@@ -563,6 +605,31 @@ describe('what the card commands write shows in the inbox', () => {
     });
     expect(item?.cardChangeId).not.toBeNull();
   });
+
+  it('carries the end of the dispute window the server stamped on the change, as the history does', async () => {
+    const s = await scene();
+    await fixtureClient().query('UPDATE workspaces SET review_required = false WHERE id = $1', [
+      s.workspaceId,
+    ]);
+    const created = await as(s.owner.token)
+      .post(`/boards/${s.boardId}/cards`)
+      .send({
+        operationId: uuidv7(),
+        title: recordSecret(`Card ${uuidv7()}`),
+        assigneeUserId: s.member.userId,
+      });
+    expect(created.status).toBe(200);
+    const cardId = (created.body as { data: { cardId: string } }).data.cardId;
+
+    const [item] = expectPage(await list(s.member.token)).items;
+    const history = await as(s.owner.token).get(`/cards/${cardId}/changes`);
+    const [change] = (history.body as { data: { id: string; disputeClosesAt: string | null }[] })
+      .data;
+
+    expect(change?.id).toBe(item?.cardChangeId);
+    expect(item?.disputeClosesAt).not.toBeNull();
+    expect(item?.disputeClosesAt).toBe(change?.disputeClosesAt);
+  });
 });
 
 describe('every inbox route', () => {
@@ -582,6 +649,49 @@ describe('every inbox route', () => {
       expectError(await send(as(unverified.token)), 'EMAIL_NOT_VERIFIED', 403);
     }
     expect((await rowOf(id)).readAt).toBeNull();
+  });
+
+  it('takes no lock of the hierarchy: the three routes answer while its rows are held FOR UPDATE', async () => {
+    const s = await scene();
+    const card = await cardIn(s);
+    const id = await notify(s.member.userId, card.cardId);
+    const holder = await openClient();
+    try {
+      await holder.query('BEGIN');
+      for (const [table, rowId] of [
+        ['organizations', s.organizationId],
+        ['workspaces', s.workspaceId],
+        ['boards', s.boardId],
+        ['cards', card.cardId],
+        ['workspace_memberships', s.member.workspaceEpisodeId],
+        ['users', s.member.userId],
+      ] as const) {
+        await holder.query(`SELECT 1 FROM ${table} WHERE id = $1 FOR UPDATE`, [rowId]);
+      }
+      // A route that waited for one of these rows would not answer before the timer does.
+      const answered = async <T>(work: Promise<T>) => {
+        let timer: NodeJS.Timeout | undefined;
+        const blocked = new Promise<'blocked'>((resolve) => {
+          timer = setTimeout(() => {
+            resolve('blocked');
+          }, 5_000);
+        });
+        try {
+          return await Promise.race([work, blocked]);
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+      const statuses = [
+        await answered(list(s.member.token).then((response) => response.status)),
+        await answered(count(s.member.token).then((response) => response.status)),
+        await answered(markRead(s.member.token, id).then((response) => response.status)),
+      ];
+      expect(statuses).toEqual([200, 200, 200]);
+    } finally {
+      await holder.query('ROLLBACK');
+      await holder.end();
+    }
   });
 
   it('has no rate limit: the three routes record no limiter window', async () => {

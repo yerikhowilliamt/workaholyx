@@ -26,8 +26,15 @@ export interface NotificationInput {
  * only (ERD §2.7: no title, no text). The dedupe key is `<eventType>:<cardChangeId>`: one change
  * tells a person once. A plain INSERT on purpose: the unique key on `(recipientUserId, dedupeKey)`
  * is a backstop that fails the transaction when a change is written twice, never a silent skip.
- * Takes no lock of its own: the foreign keys take only FOR KEY SHARE on rows no card path locks
- * FOR UPDATE, so a card command can wait but not deadlock.
+ * Takes no lock through the lock helper. The foreign keys take FOR KEY SHARE: on the card row,
+ * which the command already holds FOR UPDATE; on the change row, which the same transaction has
+ * just inserted; and on the user rows, which only the `auth.*` paths lock FOR UPDATE and those hold
+ * no card or board lock. So a card command can wait but not deadlock, and only a path that
+ * already holds the card may call this.
+ *
+ * Limit: it writes the events of a card change only, so an actor and a change are required and the
+ * dedupe key is built from the change. A case event (no actor or no change, a `disputeCaseId`,
+ * other recipients) needs this contract extended, with its path-table roles, before it is written.
  */
 export async function recordNotifications(
   tx: Prisma.TransactionClient,

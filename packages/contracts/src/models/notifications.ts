@@ -21,7 +21,9 @@ export type NotificationEvent = z.output<typeof notificationEventSchema>;
 /**
  * One item of `GET /notifications`, newest first. A notification holds references only (ERD
  * §2.7): the card's title is read at request time, so it is the current one. `actor` is null for
- * a system event and `cardChangeId` for a case event.
+ * a system event and `cardChangeId` for a case event. `disputeClosesAt` is the end of the dispute
+ * window of the change `cardChangeId` names, as the server stamped it (design.md §6.8: "final on"),
+ * so a client never computes it or pages the card's history for it; null without a change.
  */
 export const notificationItemSchema = z.strictObject({
   id: z.uuid(),
@@ -36,6 +38,7 @@ export const notificationItemSchema = z.strictObject({
     workspaceId: z.uuid(),
   }),
   cardChangeId: z.uuid().nullable(),
+  disputeClosesAt: timestampSchema.nullable(),
 });
 export type NotificationItem = z.output<typeof notificationItemSchema>;
 
