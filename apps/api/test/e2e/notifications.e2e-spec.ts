@@ -81,6 +81,7 @@ interface Scene {
   readonly workspaceId: string;
   readonly boardId: string;
   readonly organizationOwnerId: string;
+  readonly organizationOwnerToken: string;
   readonly owner: WorkspaceActor;
   readonly member: WorkspaceActor;
 }
@@ -99,6 +100,7 @@ async function scene(): Promise<Scene> {
     workspaceId,
     boardId,
     organizationOwnerId: organizationOwner.userId,
+    organizationOwnerToken: organizationOwner.token,
     owner,
     member,
   };
@@ -568,6 +570,37 @@ describe('access that is lost and comes back (AC-13)', () => {
     expect(await unread(s.member.token)).toBe(0);
   });
 
+  it('shows the notification again, with its old readAt, when the member is removed from the organization and readmitted by an Organization Owner', async () => {
+    const s = await scene();
+    const card = await cardIn(s);
+    const id = await notify(s.member.userId, card.cardId);
+    const first = readEnvelope.parse((await markRead(s.member.token, id)).body).data;
+
+    if (s.member.episodeId === null) throw new Error('The member has no organization episode.');
+    // Removal from the organization (not only from the workspace): the organization episode ends.
+    const removed = await as(s.organizationOwnerToken).post(
+      `/organizations/${s.organizationId}/members/${s.member.episodeId}/remove`,
+    );
+    expect(removed.status).toBe(200);
+    expect(await idsOf(s.member.token)).toEqual([]);
+    expect(await unread(s.member.token)).toBe(0);
+    expectError(await markRead(s.member.token, id), 'NOT_FOUND', 404);
+
+    // The way back (FR-02, D-24): an active Organization Owner invites them to the workspace.
+    const invitation = expectInvitation(
+      await as(s.organizationOwnerToken)
+        .post(`/workspaces/${s.workspaceId}/invitations`)
+        .send({ email: s.member.email, role: 'MEMBER' }),
+      201,
+    );
+    expectAcceptance(await accept(s.member.token, await tokenOfInvitation(invitation.id)));
+
+    const items = expectPage(await list(s.member.token)).items;
+    expect(items.map((item) => [item.id, item.readAt])).toEqual([[id, first.readAt]]);
+    expect(await unread(s.member.token)).toBe(0);
+    expect((await as(s.member.token).get(`/cards/${card.cardId}`)).status).toBe(200);
+  });
+
   it('keeps notifications across a logout and a new login', async () => {
     const s = await scene();
     const card = await cardIn(s);
@@ -651,10 +684,71 @@ describe('every inbox route', () => {
     expect((await rowOf(id)).readAt).toBeNull();
   });
 
+  it('carries the window of the change it names, not of another change of the card, and exactly as stamped', async () => {
+    const s = await scene();
+    await fixtureClient().query('UPDATE workspaces SET review_required = false WHERE id = $1', [
+      s.workspaceId,
+    ]);
+    const created = await as(s.owner.token)
+      .post(`/boards/${s.boardId}/cards`)
+      .send({
+        operationId: uuidv7(),
+        title: recordSecret(`Card ${uuidv7()}`),
+        assigneeUserId: s.member.userId,
+      });
+    expect(created.status).toBe(200);
+    const cardId = (created.body as { data: { cardId: string } }).data.cardId;
+    const started = await as(s.member.token)
+      .post(`/cards/${cardId}/start`)
+      .send({ operationId: uuidv7(), expectedVersion: 0 });
+    expect(started.status).toBe(200);
+    const edited = await as(s.owner.token)
+      .patch(`/cards/${cardId}`)
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 1,
+        title: recordSecret(`Renamed ${uuidv7()}`),
+      });
+    expect(edited.status).toBe(200);
+
+    // Three changes (CREATED, STARTED, edit) and a notification each for the first and the last.
+    // Their windows are set to values no clock or sum of the row produces, so only a read of the
+    // named change's own column can give them back (the anchor verification will extend windows).
+    const stamped = [
+      '2031-03-04T05:06:07.123Z',
+      '2031-03-05T00:00:00.000Z',
+      '2031-03-06T07:08:09.456Z',
+    ];
+    for (const [index, value] of stamped.entries()) {
+      await fixtureClient().query(
+        'UPDATE card_changes SET dispute_closes_at = $1 WHERE card_id = $2 AND sequence = $3',
+        [value, cardId, index + 1],
+      );
+    }
+
+    const items = expectPage(await list(s.member.token)).items;
+    const history = await as(s.owner.token).get(`/cards/${cardId}/changes`);
+    const windowOf = new Map(
+      (history.body as { data: { id: string; disputeClosesAt: string }[] }).data.map((change) => [
+        change.id,
+        change.disputeClosesAt,
+      ]),
+    );
+
+    expect(items.map(({ eventType, disputeClosesAt }) => [eventType, disputeClosesAt])).toEqual([
+      ['CARD_INFO_CHANGED', stamped[2]],
+      ['ASSIGNED', stamped[0]],
+    ]);
+    for (const item of items) {
+      expect(item.disputeClosesAt).toBe(windowOf.get(item.cardChangeId ?? ''));
+    }
+  });
+
   it('takes no lock of the hierarchy: the three routes answer while its rows are held FOR UPDATE', async () => {
     const s = await scene();
     const card = await cardIn(s);
-    const id = await notify(s.member.userId, card.cardId);
+    // A notification that names a change, so the page reads that row as well.
+    const id = await notify(s.member.userId, card.cardId, { cardChangeId: card.changeId });
     const holder = await openClient();
     try {
       await holder.query('BEGIN');
@@ -663,29 +757,38 @@ describe('every inbox route', () => {
         ['workspaces', s.workspaceId],
         ['boards', s.boardId],
         ['cards', card.cardId],
+        ['card_changes', card.changeId],
+        ['organization_memberships', s.member.episodeId],
         ['workspace_memberships', s.member.workspaceEpisodeId],
         ['users', s.member.userId],
       ] as const) {
-        await holder.query(`SELECT 1 FROM ${table} WHERE id = $1 FOR UPDATE`, [rowId]);
+        const held = await holder.query(`SELECT 1 FROM ${table} WHERE id = $1 FOR UPDATE`, [rowId]);
+        expect(held.rowCount).toBe(1);
       }
-      // A route that waited for one of these rows would not answer before the timer does.
-      const answered = async <T>(work: Promise<T>) => {
-        let timer: NodeJS.Timeout | undefined;
-        const blocked = new Promise<'blocked'>((resolve) => {
-          timer = setTimeout(() => {
-            resolve('blocked');
-          }, 5_000);
-        });
-        try {
-          return await Promise.race([work, blocked]);
-        } finally {
-          clearTimeout(timer);
+      const holderPid = (await holder.query<{ pid: number }>('SELECT pg_backend_pid() AS pid'))
+        .rows[0]?.pid;
+
+      // PostgreSQL decides "blocked", not a timer: a backend waiting behind the holder.
+      const answered = async (request: Promise<Response>): Promise<number | 'blocked'> => {
+        const state = { settled: false };
+        const done = request
+          .then((response) => response.status)
+          .finally(() => {
+            state.settled = true;
+          });
+        while (!state.settled) {
+          const [waiting] = await testDb().prisma.$queryRaw<{ n: number }[]>`
+            SELECT count(*)::int AS n FROM pg_stat_activity
+             WHERE ${holderPid}::int = ANY(pg_blocking_pids(pid))`;
+          if ((waiting?.n ?? 0) > 0) return 'blocked';
+          await Promise.race([done.catch(() => undefined), new Promise((r) => setTimeout(r, 20))]);
         }
+        return done;
       };
       const statuses = [
-        await answered(list(s.member.token).then((response) => response.status)),
-        await answered(count(s.member.token).then((response) => response.status)),
-        await answered(markRead(s.member.token, id).then((response) => response.status)),
+        await answered(list(s.member.token)),
+        await answered(count(s.member.token)),
+        await answered(markRead(s.member.token, id)),
       ];
       expect(statuses).toEqual([200, 200, 200]);
     } finally {
