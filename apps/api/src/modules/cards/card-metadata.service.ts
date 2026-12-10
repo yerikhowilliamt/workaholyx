@@ -9,6 +9,7 @@ import {
   requireWorkspaceMember,
   requireWorkspaceOwner,
 } from '../organizations/access';
+import { recordNotifications } from '../notifications/notification-writer';
 import { anchorChanges, type FieldValue, recordMetadataChange } from './card-changes';
 import { CardCommandsService, refusalOf } from './card-commands.service';
 import { findCardScope, lockCard, requireNotHeld } from './card-policy';
@@ -89,16 +90,23 @@ export class CardMetadataService {
 
         const at = await clockAfterLocks(tx);
         const version = card.version + 1;
-        changeIds.push(
-          await recordMetadataChange(tx, {
-            cardId,
-            actorUserId: userId,
-            fields,
-            baseVersion: input.expectedVersion,
-            resultingVersion: version,
-            at,
-          }),
-        );
+        const changeId = await recordMetadataChange(tx, {
+          cardId,
+          actorUserId: userId,
+          fields,
+          baseVersion: input.expectedVersion,
+          resultingVersion: version,
+          at,
+        });
+        changeIds.push(changeId);
+        await recordNotifications(tx, {
+          eventType: 'CARD_INFO_CHANGED',
+          cardId,
+          cardChangeId: changeId,
+          actorUserId: userId,
+          recipientUserIds: [card.assigneeUserId, card.reviewerUserId],
+          at,
+        });
         const changed = (field: FieldValue['field']) => fields.some((f) => f.field === field);
         const after = (field: FieldValue['field']) => fields.find((f) => f.field === field)?.after;
         // dueAt is written as sent; PostgreSQL stores the instant (System Design §6.2).

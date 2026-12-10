@@ -25,6 +25,7 @@ import {
   requireWorkspaceMember,
   requireWorkspaceOwner,
 } from '../organizations/access';
+import { recordNotifications } from '../notifications/notification-writer';
 import { anchorChanges, recordCreatedChange } from './card-changes';
 import { findBoardScope, requireValidAssignments } from './card-policy';
 
@@ -160,15 +161,23 @@ export class CardCommandsService {
            WHERE id = ${workspace.id}::uuid AND first_card_created_at IS NULL`;
         await tx.$executeRaw`
           UPDATE boards SET board_revision = board_revision + 1 WHERE id = ${boardId}::uuid`;
-        changeIds.push(
-          await recordCreatedChange(tx, {
-            cardId,
-            actorUserId: userId,
-            assigneeUserId: input.assigneeUserId,
-            reviewerUserId,
-            at,
-          }),
-        );
+        const changeId = await recordCreatedChange(tx, {
+          cardId,
+          actorUserId: userId,
+          assigneeUserId: input.assigneeUserId,
+          reviewerUserId,
+          at,
+        });
+        changeIds.push(changeId);
+        // A person named at creation is newly assigned (FR-25); the creator is never told.
+        await recordNotifications(tx, {
+          eventType: 'ASSIGNED',
+          cardId,
+          cardChangeId: changeId,
+          actorUserId: userId,
+          recipientUserIds: [input.assigneeUserId, reviewerUserId],
+          at,
+        });
         return { status: 'APPLIED', resultRef: { cardId, version: 0 } };
       });
       await anchorChanges(

@@ -22,6 +22,18 @@ export interface PathLock {
   readonly mode: LockMode;
 }
 
+/** Who an event is for, by the role they hold on the card after the command. */
+export interface PathNotification {
+  readonly event:
+    | 'ASSIGNED'
+    | 'SUBMITTED_FOR_REVIEW'
+    | 'REVISION_REQUESTED'
+    | 'APPROVED'
+    | 'CARD_INFO_CHANGED'
+    | 'CARD_CANCELLED';
+  readonly to: 'assignee' | 'reviewer';
+}
+
 export interface CardPath {
   /**
    * The transaction label, when it is not the row's key: one label can name several paths, such
@@ -43,6 +55,11 @@ export interface CardPath {
    * deletion requests are card states.
    */
   readonly checks: readonly string[];
+  /**
+   * The notifications an applied run writes (FR-25), by event and recipient role; the actor is
+   * left out of a run, so a role the actor holds writes none. `[]` for a path that tells no one.
+   */
+  readonly notifies: readonly PathNotification[];
 }
 
 /** The lock chain of a card write (System Design §4.8.3 "Workflow, metadata, assignment, cancel"). */
@@ -80,6 +97,7 @@ const TRANSITION: CardPath = {
     'STALE_REFRESH',
     'CARD_TRANSITION_NOT_ALLOWED',
   ],
+  notifies: [],
 };
 
 export const CARD_PATHS = {
@@ -94,13 +112,24 @@ export const CARD_PATHS = {
     advancesBoardRevision: true,
     invalidates: ['board'],
     checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'ASSIGNMENT_INVALID'],
+    // FR-25: a person named at creation is newly assigned.
+    notifies: [
+      { event: 'ASSIGNED', to: 'assignee' },
+      { event: 'ASSIGNED', to: 'reviewer' },
+    ],
   },
   'card.start': TRANSITION,
-  'card.submit': TRANSITION,
+  'card.submit': {
+    ...TRANSITION,
+    notifies: [{ event: 'SUBMITTED_FOR_REVIEW', to: 'reviewer' }],
+  },
   'card.complete': TRANSITION,
   'card.begin-review': TRANSITION,
-  'card.request-revision': TRANSITION,
-  'card.approve': TRANSITION,
+  'card.request-revision': {
+    ...TRANSITION,
+    notifies: [{ event: 'REVISION_REQUESTED', to: 'assignee' }],
+  },
+  'card.approve': { ...TRANSITION, notifies: [{ event: 'APPROVED', to: 'assignee' }] },
   // FR-32: any Workspace Owner; the hold of an invalid assignment does not stop it (cancellation
   // of a held card is allowed).
   'card.cancel': {
@@ -111,6 +140,10 @@ export const CARD_PATHS = {
       'BOARD_ARCHIVED',
       'STALE_REFRESH',
       'CARD_TRANSITION_NOT_ALLOWED',
+    ],
+    notifies: [
+      { event: 'CARD_CANCELLED', to: 'assignee' },
+      { event: 'CARD_CANCELLED', to: 'reviewer' },
     ],
   },
   // FR-15. A description-only edit holds the board row FOR UPDATE too and does not advance the
@@ -128,6 +161,10 @@ export const CARD_PATHS = {
       'CARD_FIELDS_LOCKED',
       'CARD_UNCHANGED',
     ],
+    notifies: [
+      { event: 'CARD_INFO_CHANGED', to: 'assignee' },
+      { event: 'CARD_INFO_CHANGED', to: 'reviewer' },
+    ],
   },
   // FR-20: an owner replaces an assignment on hold; replacement is how a hold ends, so the hold
   // does not stop it.
@@ -143,6 +180,8 @@ export const CARD_PATHS = {
       'REPLACEMENT_NOT_ALLOWED',
       'ASSIGNMENT_INVALID',
     ],
+    // The new holder only (FR-25); the scene replaces the assignee.
+    notifies: [{ event: 'ASSIGNED', to: 'assignee' }],
   },
   // FR-39: an owner moves a card within its column. The card lock covers every card of that
   // column, in ID order (System Design §4.8.3 "Reorder"). It writes no card change, but the
@@ -153,6 +192,7 @@ export const CARD_PATHS = {
     advancesBoardRevision: true,
     invalidates: ['board', 'card'],
     checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'ORDER_STALE'],
+    notifies: [],
   },
   // FR-23 (System Design §4.8.3 "Comment create"): every level FOR SHARE, the card included, so
   // new comments on one card do not wait for each other. It records no change and is not
@@ -162,6 +202,7 @@ export const CARD_PATHS = {
     advancesBoardRevision: false,
     invalidates: ['card'],
     checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED'],
+    notifies: [],
   },
   // "Comment edit, delete": the card FOR UPDATE, which assigns the change sequence, then the
   // comment row FOR UPDATE. The comment's own version decides STALE_REFRESH (D-22).
@@ -176,12 +217,14 @@ export const CARD_PATHS = {
       'STALE_REFRESH',
       'COMMENT_UNCHANGED',
     ],
+    notifies: [],
   },
   'comment.delete': {
     locks: [...COMMENT_LOCKS('UPDATE'), COMMENT_ROW],
     advancesBoardRevision: false,
     invalidates: ['card'],
     checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'STALE_REFRESH'],
+    notifies: [],
   },
   // FR-22, System Design §5.2: the upload attempt reads the card in a READ ONLY snapshot and locks
   // nothing; it writes only its attempt row, which no client shows. Upload finalization checks
@@ -198,6 +241,7 @@ export const CARD_PATHS = {
       'ATTACHMENTS_LOCKED',
       'ATTACHMENT_LIMIT_REACHED',
     ],
+    notifies: [],
   },
   // FR-22 (System Design §4.8.3 "Upload finalization"): the board FOR SHARE, as files are not
   // summary-visible; the card FOR UPDATE, which takes the change sequence and makes the count of
@@ -216,6 +260,7 @@ export const CARD_PATHS = {
       'UPLOAD_ATTEMPT_UNUSABLE',
       'ATTACHMENT_LIMIT_REACHED',
     ],
+    notifies: [],
   },
   // FR-22: the chain of "Upload finalization" (System Design §4.8.3), because a removal is a card
   // change of the same kind: the board FOR SHARE, the card FOR UPDATE, which takes the change
@@ -233,6 +278,7 @@ export const CARD_PATHS = {
       'STALE_REFRESH',
       'ATTACHMENT_NOT_ACTIVE',
     ],
+    notifies: [],
   },
 } as const satisfies Record<string, CardPath>;
 
@@ -262,7 +308,13 @@ const USER_UPDATE = { level: 'entity', table: 'users', mode: 'UPDATE' } as const
 const USER_SHARE = { ...USER_UPDATE, mode: 'SHARE' } as const satisfies PathLock;
 
 /** A path that writes no row of the hierarchy and changes nothing a client shows. */
-const UNLOCKED: CardPath = { locks: [], advancesBoardRevision: false, invalidates: [], checks: [] };
+const UNLOCKED: CardPath = {
+  locks: [],
+  advancesBoardRevision: false,
+  invalidates: [],
+  checks: [],
+  notifies: [],
+};
 /** A path that locks one user row and changes nothing a client shows. */
 const userPath = (lock: PathLock): CardPath => ({ ...UNLOCKED, locks: [lock] });
 
@@ -276,6 +328,7 @@ const ORGANIZATION_MEMBERSHIP: CardPath = {
   advancesBoardRevision: false,
   invalidates: ['governance'],
   checks: [],
+  notifies: [],
 };
 /** The same at workspace scope: one workspace, then the episode the command names. */
 const WORKSPACE_MEMBERSHIP: CardPath = {
@@ -291,6 +344,7 @@ const ORGANIZATION_INVITATION: CardPath = {
   advancesBoardRevision: false,
   invalidates: ['organization'],
   checks: [],
+  notifies: [],
 };
 /** The same at workspace scope, with its workspace row between the two. */
 const WORKSPACE_INVITATION: CardPath = {
@@ -304,6 +358,7 @@ const WORKSPACE_SETTINGS: CardPath = {
   advancesBoardRevision: false,
   invalidates: ['workspace'],
   checks: [],
+  notifies: [],
 };
 
 /**
@@ -319,6 +374,7 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
     advancesBoardRevision: false,
     invalidates: ['organization'],
     checks: [],
+    notifies: [],
   },
   'membership.remove (organization)': { ...ORGANIZATION_MEMBERSHIP, label: 'membership.remove' },
   'membership.deactivate (organization)': {
@@ -398,6 +454,7 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
     advancesBoardRevision: false,
     invalidates: ['board'],
     checks: ['BOARD_ARCHIVED'],
+    notifies: [],
   },
   // The caller's own view setting; no other client shows it.
   'board.preference': { ...UNLOCKED, locks: [ORGANIZATION_SHARE] },
@@ -423,9 +480,11 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
   'job.SEND_EMAIL': UNLOCKED,
   // B5: one autocommit INSERT ... ON CONFLICT of the receipt row.
   'operation.reconcile': UNLOCKED,
+  // B8: one autocommit UPDATE of the caller's own notification; it takes no lock of the hierarchy.
+  'notification.read': UNLOCKED,
 } as const satisfies Record<string, CardPath>;
 
-/** Every command and job path with code, B2 to B6. */
+/** Every command and job path with code, B2 to B8. */
 export const PATHS = { ...GOVERNANCE_AND_ACCOUNT_PATHS, ...CARD_PATHS } as const satisfies Record<
   string,
   CardPath
