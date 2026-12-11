@@ -223,6 +223,9 @@ export function setupAccountsApp({
 
 export const testDb = (): TestDatabase => db;
 
+/** Closes the application now, for a test about shutdown; the spec's afterAll closes it again. */
+export const closeApp = (): Promise<void> => app.close();
+
 /** A barrier restored after the test. */
 export function useBarrier(): Barrier {
   barrier = installBarrier();

@@ -30,7 +30,7 @@ interface RoutedRequest extends IncomingMessage {
 }
 
 /** `::ffff:10.0.0.1` and `10.0.0.1` name the same peer. */
-function normalizeAddress(address: string): string {
+export function normalizeAddress(address: string): string {
   return address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address;
 }
 

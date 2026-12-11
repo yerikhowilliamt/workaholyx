@@ -1,0 +1,155 @@
+import { type Server as HttpServer } from 'node:http';
+import { Injectable, type OnApplicationBootstrap, type OnModuleDestroy } from '@nestjs/common';
+import { HttpAdapterHost } from '@nestjs/core';
+import {
+  type RealtimeScope,
+  type SubscriptionAck,
+  subscriptionRequestSchema,
+} from '@workaholyx/contracts';
+import { Server, type Socket } from 'socket.io';
+import { AppConfig } from '../../common/config/config.module';
+import { PrismaService } from '../../common/database/prisma.service';
+import { ApiException } from '../../common/http/exception.filter';
+import { declareRateLimit, RateLimitedException, RateLimiter } from '../../common/http/rate-limit';
+import { ApiLogger, exceptionDetails } from '../../common/logging/logger.module';
+import { requireSubscribable } from './subscription-access';
+import { createHandshake, ownRoom, userIdOf } from './socket-handshake';
+
+/** Subscriptions one socket may hold (System Design §7.1); a repeated subscribe is not a new one. */
+export const MAX_SUBSCRIPTIONS_PER_SOCKET = 20;
+/** `subscribe` and `unsubscribe` messages one socket may send. */
+export const MESSAGE_LIMIT = declareRateLimit({
+  name: 'realtime.message',
+  limit: 60,
+  windowSeconds: 60,
+});
+/** Bytes of one message: a scope and an ID are far smaller. */
+export const MAX_MESSAGE_BYTES = 4_096;
+
+const roomOf = (scope: RealtimeScope, id: string): string => `${scope}:${id}`;
+
+/**
+ * Socket.IO on the API's HTTP server (ADR-0006). Plain Socket.IO and not a Nest
+ * gateway: a message then never passes the global guards, pipes and filters, which stay HTTP only,
+ * and the server closes in onModuleDestroy, which Nest runs before the hooks of the global
+ * DatabaseModule, so every socket is gone before the pool closes (System Design §6.1).
+ *
+ * Transports are WebSocket and long polling, the default namespace only, no client served and no
+ * CORS header: the handshake checks the origin itself. `server` is for the signals of later slices.
+ */
+@Injectable()
+export class RealtimeGateway implements OnApplicationBootstrap, OnModuleDestroy {
+  private io: Server | undefined;
+  private readonly sockets = new Map<string, number>();
+
+  constructor(
+    private readonly httpAdapter: HttpAdapterHost,
+    private readonly prisma: PrismaService,
+    private readonly config: AppConfig,
+    private readonly limiter: RateLimiter,
+    private readonly logger: ApiLogger,
+  ) {}
+
+  /** The Socket.IO server; throws before the application has started. */
+  get server(): Server {
+    if (this.io === undefined) throw new Error('The realtime server has not started.');
+    return this.io;
+  }
+
+  onApplicationBootstrap(): void {
+    const io = new Server(this.httpAdapter.httpAdapter.getHttpServer() as HttpServer, {
+      path: '/socket.io/',
+      serveClient: false,
+      maxHttpBufferSize: MAX_MESSAGE_BYTES,
+      transports: ['polling', 'websocket'],
+    });
+    io.use(
+      createHandshake({
+        prisma: this.prisma,
+        config: this.config,
+        limiter: this.limiter,
+        logger: this.logger,
+        sockets: this.sockets,
+      }),
+    );
+    io.on('connection', (socket) => {
+      // Synchronous with the connection, so no signal sent after it can miss the room.
+      void socket.join(ownRoom(userIdOf(socket)));
+      socket.on('subscribe', (...args: unknown[]) => {
+        this.onMessage(socket, 'subscribe', args);
+      });
+      socket.on('unsubscribe', (...args: unknown[]) => {
+        this.onMessage(socket, 'unsubscribe', args);
+      });
+    });
+    this.io = io;
+  }
+
+  /** Disconnects every socket and closes the engine. The HTTP server is closed after this by Nest. */
+  async onModuleDestroy(): Promise<void> {
+    await this.io?.close();
+  }
+
+  private onMessage(socket: Socket, event: 'subscribe' | 'unsubscribe', args: unknown[]): void {
+    const ack = args.at(-1);
+    // Without an acknowledgement the client cannot learn the outcome: not a message.
+    if (typeof ack !== 'function') return;
+    const reply = (answer: SubscriptionAck): void => {
+      (ack as (answer: SubscriptionAck) => void)(answer);
+    };
+    void this.handle(socket, event, args.length > 1 ? args[0] : undefined).then(reply, () => {
+      reply({ ok: false, code: 'INTERNAL_ERROR' });
+    });
+  }
+
+  private async handle(
+    socket: Socket,
+    event: 'subscribe' | 'unsubscribe',
+    payload: unknown,
+  ): Promise<SubscriptionAck> {
+    try {
+      this.limiter.consume(
+        MESSAGE_LIMIT.name,
+        socket.id,
+        MESSAGE_LIMIT.limit,
+        MESSAGE_LIMIT.windowSeconds,
+      );
+    } catch (error) {
+      if (error instanceof RateLimitedException) return { ok: false, code: 'RATE_LIMITED' };
+      throw error;
+    }
+    const parsed = subscriptionRequestSchema.safeParse(payload);
+    if (!parsed.success) return { ok: false, code: 'VALIDATION_ERROR' };
+    const { scope, id } = parsed.data;
+    const room = roomOf(scope, id);
+    if (event === 'unsubscribe') {
+      await socket.leave(room);
+      return { ok: true };
+    }
+    try {
+      await requireSubscribable(this.prisma, scope, id, userIdOf(socket));
+    } catch (error) {
+      if (error instanceof ApiException) return { ok: false, code: error.code };
+      this.logger.write(
+        'error',
+        { event: 'realtime.subscribe_failed', scope, error: exceptionDetails(error) },
+        'Subscribe failed',
+      );
+      return { ok: false, code: 'INTERNAL_ERROR' };
+    }
+    // Counted and joined in one step, after the await: concurrent subscribes cannot pass together.
+    if (!socket.rooms.has(room) && this.subscriptionsOf(socket) >= MAX_SUBSCRIPTIONS_PER_SOCKET) {
+      return { ok: false, code: 'RATE_LIMITED' };
+    }
+    await socket.join(room);
+    return { ok: true };
+  }
+
+  private subscriptionsOf(socket: Socket): number {
+    let count = 0;
+    for (const room of socket.rooms) {
+      if (room !== socket.id && room !== ownRoom(userIdOf(socket))) count += 1;
+    }
+    return count;
+  }
+}
