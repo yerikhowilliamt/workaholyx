@@ -23,6 +23,8 @@ export interface ClientOptions {
   readonly headers?: Record<string, string>;
   /** The namespace to join; default the default namespace `/`. */
   readonly namespace?: string;
+  /** The base URL of another API process; default the application of this test. */
+  readonly url?: string;
 }
 
 const opened = new Set<Socket>();
@@ -34,14 +36,17 @@ export function openSocket(options: ClientOptions): Socket {
   if (options.token !== undefined) headers.Cookie = cookie(options.token);
   const origin = options.origin === undefined ? PUBLIC_ORIGIN : options.origin;
   if (origin !== null) headers.Origin = origin;
-  const socket = io(`http://127.0.0.1:${String(appPort())}${options.namespace ?? ''}`, {
-    path: '/socket.io/',
-    transports: [options.transport ?? 'websocket'],
-    extraHeaders: headers,
-    forceNew: true,
-    reconnection: false,
-    timeout: TIMEOUT_MS,
-  });
+  const socket = io(
+    `${options.url ?? `http://127.0.0.1:${String(appPort())}`}${options.namespace ?? ''}`,
+    {
+      path: '/socket.io/',
+      transports: [options.transport ?? 'websocket'],
+      extraHeaders: headers,
+      forceNew: true,
+      reconnection: false,
+      timeout: TIMEOUT_MS,
+    },
+  );
   opened.add(socket);
   return socket;
 }

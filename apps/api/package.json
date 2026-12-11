@@ -19,6 +19,8 @@
     "@nestjs/platform-express": "12.6.3",
     "@prisma/adapter-pg": "7.10.1",
     "@prisma/client": "7.10.1",
+    "@redis/client": "6.4.0",
+    "@socket.io/redis-adapter": "8.3.0",
     "@workaholyx/contracts": "workspace:*",
     "jose": "6.2.17",
     "nodemailer": "10.5.0",

@@ -60,6 +60,7 @@ beforeEach(() => {
   delete process.env.GOOGLE_CLIENT_ID;
   delete process.env.SMTP_URL;
   delete process.env.MAIL_FROM;
+  delete process.env.REDIS_URL;
 });
 
 afterEach(() => {
@@ -164,6 +165,7 @@ describe('environment validation', () => {
       },
       googleClientId: undefined,
       email: undefined,
+      redisUrl: undefined,
     });
     expect(parseEnvironment({ ...BASE_ENV, PORT: '4100' }).port).toBe(4100);
   });
@@ -596,6 +598,35 @@ describe('Google client ID', () => {
 
       expect(run).toThrow('GOOGLE_CLIENT_ID (invalid: must be a Google web client ID)');
       expect(run).not.toThrow(/fake/i);
+    }
+  });
+});
+
+describe('Redis URL', () => {
+  const REDIS_URL = 'redis://fake-redis-user:fake-redis-password@redis.example.test:6379';
+
+  it('is off when absent or empty', () => {
+    expect(parseEnvironment(BASE_ENV).redisUrl).toBeUndefined();
+    expect(parseEnvironment({ ...BASE_ENV, REDIS_URL: '' }).redisUrl).toBeUndefined();
+  });
+
+  it('reads redis and rediss addresses', () => {
+    expect(parseEnvironment({ ...BASE_ENV, REDIS_URL }).redisUrl).toBe(REDIS_URL);
+    expect(
+      parseEnvironment({ ...BASE_ENV, REDIS_URL: 'rediss://redis.example.test:6380' }).redisUrl,
+    ).toBe('rediss://redis.example.test:6380');
+  });
+
+  it('rejects another shape without printing it', () => {
+    for (const value of [
+      'http://fake-redis-user:fake-redis-password@redis.example.test:6379',
+      'fake-redis-user:fake-redis-password@redis.example.test:6379',
+      'redis://',
+    ]) {
+      const run = (): Environment => parseEnvironment({ ...BASE_ENV, REDIS_URL: value });
+
+      expect(run).toThrow(/REDIS_URL \(invalid: /);
+      expect(run).not.toThrow(/fake-redis/);
     }
   });
 });

@@ -12,6 +12,7 @@ import { PrismaService } from '../../common/database/prisma.service';
 import { ApiException } from '../../common/http/exception.filter';
 import { declareRateLimit, RateLimitedException, RateLimiter } from '../../common/http/rate-limit';
 import { ApiLogger, exceptionDetails } from '../../common/logging/logger.module';
+import { RedisLink } from './redis-adapter';
 import { refusalOf, RevocationCounter, requireSubscribable } from './subscription-access';
 import { createHandshake, ownRoom, userIdOf } from './socket-handshake';
 
@@ -42,6 +43,7 @@ export const roomOf = (scope: RealtimeScope, id: string): string => `${scope}:${
 export class RealtimeGateway implements OnApplicationBootstrap, OnModuleDestroy {
   private io: Server | undefined;
   private readonly sockets = new Map<string, number>();
+  private onClusterRevoke: ((userId: string) => void) | undefined;
 
   constructor(
     private readonly httpAdapter: HttpAdapterHost,
@@ -50,6 +52,7 @@ export class RealtimeGateway implements OnApplicationBootstrap, OnModuleDestroy 
     private readonly limiter: RateLimiter,
     private readonly logger: ApiLogger,
     private readonly revocations: RevocationCounter,
+    private readonly redis: RedisLink,
   ) {}
 
   /** The Socket.IO server; throws before the application has started. */
@@ -58,12 +61,26 @@ export class RealtimeGateway implements OnApplicationBootstrap, OnModuleDestroy 
     return this.io;
   }
 
+  /**
+   * Registers what runs when another API process reports a membership change of an account (the
+   * `revoke` message of `RealtimeRevocation`). Set once, before the application starts.
+   */
+  onRevokeFromOtherProcess(handler: (userId: string) => void): void {
+    this.onClusterRevoke = handler;
+  }
+
   onApplicationBootstrap(): void {
     const io = new Server(this.httpAdapter.httpAdapter.getHttpServer() as HttpServer, {
       path: '/socket.io/',
       serveClient: false,
       maxHttpBufferSize: MAX_MESSAGE_BYTES,
       transports: ['polling', 'websocket'],
+      // Without REDIS_URL the default in-memory adapter serves the one process.
+      ...(this.redis.configured ? { adapter: this.redis.adapter() } : {}),
+    });
+    // A message from another process's `serverSideEmit`; the payload is checked like any input.
+    io.on('revoke', (userId: unknown) => {
+      if (typeof userId === 'string') this.onClusterRevoke?.(userId);
     });
     io.use(
       createHandshake({
@@ -87,9 +104,13 @@ export class RealtimeGateway implements OnApplicationBootstrap, OnModuleDestroy 
     this.io = io;
   }
 
-  /** Disconnects every socket and closes the engine. The HTTP server is closed after this by Nest. */
+  /**
+   * Disconnects every socket and closes the engine; the adapter unsubscribes from Redis while it
+   * closes, so the Redis clients are destroyed after it. The HTTP server is closed after this by Nest.
+   */
   async onModuleDestroy(): Promise<void> {
     await this.io?.close();
+    this.redis.close();
   }
 
   private onMessage(socket: Socket, event: 'subscribe' | 'unsubscribe', args: unknown[]): void {

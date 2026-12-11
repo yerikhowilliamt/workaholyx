@@ -1,10 +1,6 @@
 import { Injectable } from '@nestjs/common';
-import {
-  type ErrorCode,
-  type RealtimeScope,
-  realtimeScopeSchema,
-  type SubscriptionRevoked,
-} from '@workaholyx/contracts';
+import { type ErrorCode, type RealtimeScope, realtimeScopeSchema } from '@workaholyx/contracts';
+import type { Socket } from 'socket.io';
 import type { PrismaService } from '../../common/database/prisma.service';
 import { ApiException } from '../../common/http/exception.filter';
 import {
@@ -112,20 +108,12 @@ export async function refusalOf(
   }
 }
 
-/** What the checks need of a socket: a local `Socket` and the `RemoteSocket` a room lookup returns. */
-export interface RoomHolder {
-  readonly rooms: ReadonlySet<string>;
-  readonly data: unknown;
-  leave(room: string): void | Promise<void>;
-  emit(event: 'subscription.revoked', payload: SubscriptionRevoked): unknown;
-}
-
 /**
  * Checks every room the socket subscribed to again (the rule of `requireSubscribable`) and leaves each one that is
  * refused now, telling the client once with `subscription.revoked`. A failure other than a
  * refusal leaves the remaining rooms as they are and is thrown.
  */
-export async function reauthorizeRooms(prisma: PrismaService, socket: RoomHolder): Promise<void> {
+export async function reauthorizeRooms(prisma: PrismaService, socket: Socket): Promise<void> {
   const { userId } = socket.data as SocketData;
   for (const room of [...socket.rooms]) {
     const subscription = subscriptionOf(room);
@@ -134,7 +122,8 @@ export async function reauthorizeRooms(prisma: PrismaService, socket: RoomHolder
     if (refusal === null) continue;
     // A revocation and a periodic pass can wait on the same check; the one that finds the room
     // already left sends nothing, so the client hears of each room once. Nothing awaits between
-    // this test and the leave. `socket` is a live socket here, never a snapshot of one.
+    // this test and the leave. The type is a live local `Socket`: a `RemoteSocket` holds a copy of
+    // its rooms, so this test would always pass.
     if (!socket.rooms.has(room)) continue;
     await socket.leave(room);
     socket.emit('subscription.revoked', subscription);

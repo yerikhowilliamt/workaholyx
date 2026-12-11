@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { RealtimeGateway } from './realtime.gateway';
 import { RealtimePublisher } from './realtime-publisher';
+import { RedisLinkModule } from './redis-adapter';
 import { RealtimeReauthorization } from './reauthorization';
 import { RealtimeRevocation } from './revocation';
 import { RevocationCounter } from './subscription-access';
@@ -11,6 +12,7 @@ import { RevocationCounter } from './subscription-access';
  * database pool closes (System Design §6.1); the shutdown e2e test checks that order.
  */
 @Module({
+  imports: [RedisLinkModule],
   providers: [
     RealtimeGateway,
     RealtimePublisher,

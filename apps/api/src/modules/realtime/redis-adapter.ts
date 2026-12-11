@@ -1,0 +1,152 @@
+import { Global, Injectable, Module } from '@nestjs/common';
+import { createClient } from '@redis/client';
+import { createAdapter } from '@socket.io/redis-adapter';
+import { AppConfig } from '../../common/config/config.module';
+import { REALTIME_CHECK } from '../../common/health/health.service';
+import { ApiLogger } from '../../common/logging/logger.module';
+
+const noop = (): void => undefined;
+
+/**
+ * The adapter calls these without awaiting or catching them, so a call that fails (the link is
+ * down, or the client is closed at shutdown) would end the process as an unhandled rejection.
+ * The call still returns its promise; only the rejection nobody reads is marked as handled.
+ */
+function ignoreRejections(client: object, names: readonly string[]): void {
+  const target = client as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+  for (const name of names) {
+    const original = target[name];
+    if (original === undefined) throw new Error(`The Redis client has no ${name}.`);
+    target[name] = (...args) => {
+      const call = original.apply(client, args);
+      call.catch(noop);
+      return call;
+    };
+  }
+}
+
+function newClients(url: string) {
+  const socket = { reconnectStrategy: (retries: number) => Math.min((retries + 1) * 100, 2_000) };
+  return {
+    pub: createClient({ url, socket, disableOfflineQueue: true }),
+    sub: createClient({ url, socket }),
+  };
+}
+
+/**
+ * A subscribe that was sent and then lost with its connection is rejected, and the client does not
+ * restore a subscription that never succeeded, so the adapter, which asks once, would stay deaf
+ * for good. The call is made again each time the client is ready, until it succeeds or the client
+ * is closed; a subscription that did succeed is restored by the client itself.
+ */
+function resubscribeUntilDone(client: object, names: readonly string[]): void {
+  const target = client as unknown as Record<string, (...args: unknown[]) => Promise<unknown>> & {
+    isOpen: boolean;
+    once(event: 'ready', listener: () => void): void;
+  };
+  for (const name of names) {
+    const original = target[name];
+    if (original === undefined) throw new Error(`The Redis client has no ${name}.`);
+    const call = (args: unknown[]): Promise<unknown> => {
+      const sent = original.apply(client, args);
+      sent.catch(() => {
+        if (target.isOpen) {
+          target.once('ready', () => {
+            void call(args);
+          });
+        }
+      });
+      return sent;
+    };
+    target[name] = (...args) => call(args);
+  }
+}
+
+/**
+ * The link to Redis that carries realtime signals between API processes (System Design §8.2,
+ * ADR-0006); it exists only when `REDIS_URL` is set, otherwise one process uses Socket.IO's
+ * in-memory adapter. Losing Redis costs cross-process delivery, never a committed write.
+ *
+ * The publishing client has no offline queue: a send while the link is down fails at once instead
+ * of being delivered late, because a late signal is stale and the revision probe repairs a lost
+ * one. The subscribing client keeps its queue, so the API starts while Redis is down and joins
+ * its channels when Redis answers. Clients reconnect by themselves.
+ */
+@Injectable()
+export class RedisLink {
+  private readonly clients: ReturnType<typeof newClients> | undefined;
+  private reported: 'up' | 'down' | undefined;
+
+  constructor(
+    config: AppConfig,
+    private readonly logger: ApiLogger,
+  ) {
+    const url = config.env.redisUrl;
+    if (url === undefined) return;
+    const { pub, sub } = newClients(url);
+    ignoreRejections(pub, ['publish']);
+    resubscribeUntilDone(sub, ['subscribe', 'pSubscribe']);
+    ignoreRejections(sub, ['unsubscribe', 'pUnsubscribe']);
+    for (const client of [pub, sub]) {
+      for (const event of ['ready', 'end', 'error', 'reconnecting']) {
+        // Without an `error` listener the client throws it; the state change is logged instead.
+        client.on(event, () => {
+          this.update(event === 'ready');
+        });
+      }
+      // A rejected first connect only means the client was closed before Redis answered.
+      void client.connect().catch(noop);
+    }
+    this.clients = { pub, sub };
+  }
+
+  get configured(): boolean {
+    return this.clients !== undefined;
+  }
+
+  /** Both clients are connected. Always true without Redis, which has nothing to lose. */
+  get isUp(): boolean {
+    return this.clients === undefined || (this.clients.pub.isReady && this.clients.sub.isReady);
+  }
+
+  /** The adapter for the Socket.IO server; call only when `configured`. */
+  adapter(): ReturnType<typeof createAdapter> {
+    if (this.clients === undefined) throw new Error('Redis is not configured.');
+    return createAdapter(this.clients.pub, this.clients.sub);
+  }
+
+  /** Resolves when Redis answers; rejects at once when the link is down. */
+  async ping(): Promise<void> {
+    if (this.clients === undefined || !this.isUp) throw new Error('The Redis link is down.');
+    await this.clients.pub.ping();
+  }
+
+  /** Closes both clients. Call it after the Socket.IO server has closed its adapter. */
+  close(): void {
+    this.clients?.pub.destroy();
+    this.clients?.sub.destroy();
+  }
+
+  /**
+   * One line per change of state, never one per reconnect attempt. At start the first client to
+   * become ready is not a `down`: the other one is still connecting.
+   */
+  private update(becameReady: boolean): void {
+    const state = this.isUp ? 'up' : 'down';
+    if (state === this.reported) return;
+    if (this.reported === undefined && state === 'down' && becameReady) return;
+    this.reported = state;
+    this.logger.write(
+      state === 'up' ? 'info' : 'warn',
+      { event: 'realtime.redis', state },
+      'Realtime Redis link changed',
+    );
+  }
+}
+
+@Global()
+@Module({
+  providers: [RedisLink, { provide: REALTIME_CHECK, useExisting: RedisLink }],
+  exports: [RedisLink, REALTIME_CHECK],
+})
+export class RedisLinkModule {}

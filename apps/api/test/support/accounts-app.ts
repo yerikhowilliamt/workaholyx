@@ -159,6 +159,8 @@ export function setupAccountsApp({
         DATABASE_URL: db.url,
         PUBLIC_ORIGIN,
         GOOGLE_CLIENT_ID: google ? GOOGLE_CLIENT_ID : undefined,
+        // One process: the specs that need Redis start API processes of their own.
+        REDIS_URL: undefined,
         ...env(),
       }),
       values,

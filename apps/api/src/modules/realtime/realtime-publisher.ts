@@ -4,6 +4,7 @@ import { ApiLogger, exceptionDetails } from '../../common/logging/logger.module'
 import { Prisma } from '../../generated/prisma/client';
 import { workspaceReadableBy } from '../organizations/access';
 import { RealtimeGateway, roomOf } from './realtime.gateway';
+import { RedisLink } from './redis-adapter';
 import { ownRoom } from './socket-handshake';
 
 /**
@@ -19,6 +20,7 @@ export class RealtimePublisher {
   constructor(
     private readonly gateway: RealtimeGateway,
     private readonly logger: ApiLogger,
+    private readonly redis: RedisLink,
   ) {}
 
   /**
@@ -33,6 +35,9 @@ export class RealtimePublisher {
           signal.scope === 'notifications' ? ownRoom(signal.id) : roomOf(signal.scope, signal.id);
         server.to(room).emit('invalidate', signal);
       }
+      // The sockets of this process were served above; the other processes were not, and the
+      // adapter drops that send without a word (the offline queue is off).
+      if (!this.redis.isUp) throw new Error('The Redis link is down.');
     } catch (error) {
       this.logger.write(
         'error',
