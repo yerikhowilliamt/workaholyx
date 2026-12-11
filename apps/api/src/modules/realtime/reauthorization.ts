@@ -70,7 +70,7 @@ export class RealtimeReauthorization implements OnApplicationBootstrap, OnModule
     let failed = 0;
     let firstError: unknown;
     for (const socket of sockets) {
-      if (this.stopped) return;
+      if (this.stopped) break;
       try {
         const token = readSessionToken(socket.request.headers.cookie);
         const session = token === null ? null : await findSession(this.prisma, this.config, token);

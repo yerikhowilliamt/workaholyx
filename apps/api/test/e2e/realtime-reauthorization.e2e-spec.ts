@@ -340,6 +340,24 @@ describe('the timer', () => {
     expect(nextPassDelay(30_000, 45_000)).toBe(0);
   });
 
+  it('still logs the sockets that failed in a pass that shutdown cut short', async () => {
+    const s = await scene();
+    await subscribed(s.member, s);
+    await subscribed(s.owner, s);
+    const { reauthorization } = another();
+    const mark = logMark();
+    // The first socket fails while the module is being stopped: the second one is never checked.
+    jest.spyOn(appGet(PrismaService), '$queryRaw').mockImplementationOnce((() => {
+      void reauthorization.onModuleDestroy();
+      return Promise.reject(new Error('unreadable'));
+    }) as never);
+
+    await reauthorization.sweep();
+
+    expect(logged('realtime.reauthorization_failed', mark)).toHaveLength(1);
+    expect(logged('realtime.reauthorization_failed', mark)[0]).toMatchObject({ sockets: 1 });
+  });
+
   it('clears the pending timer when it stops', async () => {
     const { reauthorization, timers, cleared } = another();
     jest.spyOn(reauthorization, 'sweep').mockResolvedValue(undefined);
