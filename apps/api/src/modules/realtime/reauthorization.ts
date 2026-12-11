@@ -43,21 +43,32 @@ export class RealtimeReauthorization implements OnApplicationBootstrap, OnModule
     await this.running;
   }
 
-  /** The next pass starts one interval after the last one ended, so passes never overlap. */
-  private schedule(): void {
+  /**
+   * The next pass starts one interval after the last one began, or right away when that pass took
+   * longer, so a socket waits at most one interval between two checks (System Design §4.8.3) and
+   * passes never overlap.
+   */
+  private schedule(delayMs = this.intervalMs()): void {
     if (this.stopped) return;
     this.timer = setTimeout(() => {
+      const began = performance.now();
       this.running = this.sweep().finally(() => {
-        this.schedule();
+        this.schedule(nextPassDelay(this.intervalMs(), performance.now() - began));
       });
-    }, this.config.values.realtimeReauthorizationIntervalSeconds * 1000);
+    }, delayMs);
     this.timer.unref();
+  }
+
+  private intervalMs(): number {
+    return this.config.values.realtimeReauthorizationIntervalSeconds * 1000;
   }
 
   /** One pass over the sockets of this process. Never throws. */
   async sweep(): Promise<void> {
     const sockets = [...this.gateway.server.sockets.sockets.values()];
     this.counter.prune(new Set(sockets.map((socket) => userIdOf(socket))));
+    let failed = 0;
+    let firstError: unknown;
     for (const socket of sockets) {
       if (this.stopped) return;
       try {
@@ -69,16 +80,28 @@ export class RealtimeReauthorization implements OnApplicationBootstrap, OnModule
         }
         await reauthorizeRooms(this.prisma, socket);
       } catch (error) {
-        this.logger.write(
-          'error',
-          {
-            event: 'realtime.reauthorization_failed',
-            source: 'sweep',
-            error: exceptionDetails(error),
-          },
-          'Realtime reauthorization failed',
-        );
+        failed += 1;
+        firstError ??= error;
       }
     }
+    // One line for the pass, however many sockets failed: a database that is down would
+    // otherwise write a line per socket every interval.
+    if (failed > 0) {
+      this.logger.write(
+        'error',
+        {
+          event: 'realtime.reauthorization_failed',
+          source: 'sweep',
+          sockets: failed,
+          error: exceptionDetails(firstError),
+        },
+        'Realtime reauthorization failed',
+      );
+    }
   }
+}
+
+/** Milliseconds to wait after a pass that took `elapsedMs`, never negative. */
+export function nextPassDelay(intervalMs: number, elapsedMs: number): number {
+  return Math.max(0, intervalMs - elapsedMs);
 }

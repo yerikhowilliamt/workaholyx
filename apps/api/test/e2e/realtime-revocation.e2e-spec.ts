@@ -7,6 +7,7 @@ import type { InvalidateSignal, RealtimeScope, SubscriptionRevoked } from '@work
 import { invalidateSignalSchema } from '@workaholyx/contracts';
 import type { Socket } from 'socket.io-client';
 import { PrismaService } from '../../src/common/database/prisma.service';
+import { RealtimeReauthorization } from '../../src/modules/realtime/reauthorization';
 import { RealtimeRevocation } from '../../src/modules/realtime/revocation';
 import {
   insertBoard,
@@ -23,6 +24,7 @@ import {
   fixtureClient,
   logged,
   logMark,
+  openClient,
   ownedOrganization,
   ownedWorkspace,
   recordSecret,
@@ -30,6 +32,7 @@ import {
   uniqueBoardName,
   uniqueWorkspaceName,
   workspaceActorIn,
+  workspaceIn,
 } from '../support/governance-app';
 import { ask, closeSockets, connectSocket, deliveredTo, realtime } from '../support/sockets';
 
@@ -92,8 +95,9 @@ async function watch(
   who: { token: string; userId: string },
   s: Scene,
   scopes: readonly RealtimeScope[] = ['organization', 'workspace', 'board', 'card'],
+  transport: 'websocket' | 'polling' = 'websocket',
 ): Promise<Watched> {
-  const socket = await connectSocket({ token: who.token });
+  const socket = await connectSocket({ token: who.token, transport });
   const revoked: SubscriptionRevoked[] = [];
   const signals: InvalidateSignal[] = [];
   socket.on('subscription.revoked', (event: SubscriptionRevoked) => revoked.push(event));
@@ -113,6 +117,48 @@ async function flush(watched: Watched): Promise<void> {
 
 const revokedRooms = (watched: Watched): string[] =>
   watched.revoked.map(({ scope, id }) => nameOf(scope, id)).sort();
+
+/** A second workspace of the scene's organization, with a board, that the owner created. */
+async function secondWorkspace(s: Scene) {
+  const workspaceId = await workspaceIn(s.organizationId, s.owner.userId);
+  const boardId = await insertBoard(fixtureClient(), {
+    workspaceId,
+    createdByUserId: s.owner.userId,
+    name: uniqueBoardName(),
+  });
+  return {
+    workspaceId,
+    boardId,
+    rooms: [nameOf('workspace', workspaceId), nameOf('board', boardId)],
+  };
+}
+
+/** Puts `who` in the second workspace and subscribes the socket to its workspace and board room. */
+async function joinSecond(
+  s: Scene,
+  second: Awaited<ReturnType<typeof secondWorkspace>>,
+  who: { userId: string; episodeId: string | null },
+  role: 'MEMBER' | 'OWNER',
+  socket?: Socket,
+): Promise<void> {
+  await insertWorkspaceMembership(fixtureClient(), {
+    workspaceId: second.workspaceId,
+    organizationId: s.organizationId,
+    userId: who.userId,
+    organizationMembershipId: who.episodeId ?? undefined,
+    role,
+  });
+  if (socket === undefined) return;
+  expect(await ask(socket, 'subscribe', { scope: 'workspace', id: second.workspaceId })).toEqual({
+    ok: true,
+  });
+  expect(await ask(socket, 'subscribe', { scope: 'board', id: second.boardId })).toEqual({
+    ok: true,
+  });
+}
+
+const signalKeys = (watched: Watched): string[] =>
+  watched.signals.map(({ scope, id }) => `${scope}:${id}`).sort();
 
 describe('a membership change at organization scope', () => {
   const act: Record<string, (s: Scene) => Promise<unknown>> = {
@@ -157,6 +203,44 @@ describe('a membership change at organization scope', () => {
       ]);
     },
   );
+
+  it('takes every socket out of every room of the organization, across two workspaces', async () => {
+    const s = await scene();
+    const second = await secondWorkspace(s);
+    await joinSecond(s, second, s.member, 'MEMBER');
+    const a = await watch(s.member, s);
+    const b = await watch(s.member, s, ['board'], 'polling');
+    for (const [scope, id] of [
+      ['workspace', second.workspaceId],
+      ['board', second.boardId],
+    ] as const) {
+      expect(await ask(a.socket, 'subscribe', { scope, id })).toEqual({ ok: true });
+    }
+    const bystander = await watch(s.organizationOwner, s, ['organization', 'workspace']);
+    expect(
+      await ask(bystander.socket, 'subscribe', { scope: 'workspace', id: second.workspaceId }),
+    ).toEqual({ ok: true });
+
+    await as(s.organizationOwner.token)
+      .post(`/organizations/${s.organizationId}/members/${s.memberOrganizationEpisodeId}/remove`)
+      .expect(200);
+    await flush(a);
+    await flush(b);
+    await flush(bystander);
+
+    expect(revokedRooms(a)).toEqual([...allRooms(s), ...second.rooms].sort());
+    expect(revokedRooms(b)).toEqual([nameOf('board', s.boardId)]);
+    expect(a.signals).toEqual([]);
+    expect(b.signals).toEqual([]);
+    // One organization signal and one signal per affected workspace, each once.
+    expect(signalKeys(bystander)).toEqual(
+      [
+        nameOf('organization', s.organizationId),
+        nameOf('workspace', s.workspaceId),
+        nameOf('workspace', second.workspaceId),
+      ].sort(),
+    );
+  });
 
   it('does not join the rooms again on reactivation: a new subscribe is needed', async () => {
     const s = await scene();
@@ -230,6 +314,58 @@ describe('a membership change at workspace scope', () => {
 
     expect(watched.revoked).toEqual([]);
     expect(await deliveredTo(watched.socket, watched.userId, allRooms(s))).toEqual(allRooms(s));
+  });
+
+  it('keeps the rooms of the other workspace of an owner who is removed from this one', async () => {
+    const s = await scene();
+    const second = await secondWorkspace(s);
+    await joinSecond(s, second, s.member, 'OWNER');
+    const member = await watch(s.member, s);
+    for (const [scope, id] of [
+      ['workspace', second.workspaceId],
+      ['board', second.boardId],
+    ] as const) {
+      expect(await ask(member.socket, 'subscribe', { scope, id })).toEqual({ ok: true });
+    }
+
+    await as(s.owner.token)
+      .post(`/workspaces/${s.workspaceId}/members/${s.memberEpisodeId}/remove`)
+      .expect(200);
+    await flush(member);
+
+    expect(revokedRooms(member)).toEqual(
+      [
+        nameOf('workspace', s.workspaceId),
+        nameOf('board', s.boardId),
+        nameOf('card', s.cardId),
+      ].sort(),
+    );
+    expect(
+      await deliveredTo(member.socket, member.userId, [...allRooms(s), ...second.rooms]),
+    ).toEqual([nameOf('organization', s.organizationId), ...second.rooms]);
+  });
+
+  it('does not join the workspace rooms again on reactivation: a new subscribe is needed', async () => {
+    const s = await scene();
+    const member = await watch(s.member, s);
+    const path = `/workspaces/${s.workspaceId}/members/${s.memberEpisodeId}`;
+    await as(s.owner.token).post(`${path}/deactivate`).expect(200);
+    await as(s.owner.token).post(`${path}/reactivate`).expect(200);
+    await flush(member);
+
+    expect(revokedRooms(member)).toEqual(
+      [
+        nameOf('workspace', s.workspaceId),
+        nameOf('board', s.boardId),
+        nameOf('card', s.cardId),
+      ].sort(),
+    );
+    expect(await deliveredTo(member.socket, member.userId, allRooms(s))).toEqual([
+      nameOf('organization', s.organizationId),
+    ]);
+    expect(
+      await ask(member.socket, 'subscribe', { scope: 'workspace', id: s.workspaceId }),
+    ).toEqual({ ok: true });
   });
 
   it('sends the person nothing of the scope after their own removal, not even its signal', async () => {
@@ -323,6 +459,27 @@ describe('the signals of the governance paths', () => {
     ]);
   });
 
+  it('signals the status labels only when a label changed', async () => {
+    const s = await scene();
+    const bystander = await watch(s.owner, s, ['workspace']);
+    const rename = (name: string) =>
+      as(s.owner.token)
+        .patch(`/workspaces/${s.workspaceId}/status-labels`)
+        .send({ labels: { TO_DO: name } })
+        .expect(200);
+    const name = recordSecret(`Label ${uniqueBoardName()}`).slice(0, 40);
+
+    await rename(name);
+    await flush(bystander);
+    expect(bystander.signals).toEqual([
+      { scope: 'workspace', id: s.workspaceId, boardRevision: null },
+    ]);
+
+    await rename(name); // the same label again: nothing changed
+    await flush(bystander);
+    expect(bystander.signals).toHaveLength(1);
+  });
+
   it('sends no signal for a request that is refused', async () => {
     const s = await scene();
     const bystander = await watch(s.owner, s, ['workspace']);
@@ -394,9 +551,17 @@ describe('a subscribe against a revocation', () => {
 });
 
 describe('a revocation that cannot read the database', () => {
-  it('keeps the rooms, writes one line and does not throw; the periodic check repairs it', async () => {
+  it('keeps the rooms, writes one line and does not throw; the next periodic pass repairs it', async () => {
     const s = await scene();
     const member = await watch(s.member, s, ['workspace']);
+    const room = nameOf('workspace', s.workspaceId);
+    // The membership ended with no command, so nothing but the revocation below looks at it.
+    await fixtureClient().query(
+      `UPDATE workspace_memberships
+          SET status = 'ENDED', end_reason = 'REMOVED', ended_at = now(), updated_at = now()
+        WHERE id = $1`,
+      [s.memberEpisodeId],
+    );
     const mark = logMark();
     jest.spyOn(appGet(PrismaService), '$queryRaw').mockRejectedValueOnce(new Error('unreadable'));
 
@@ -408,8 +573,57 @@ describe('a revocation that cannot read the database', () => {
     expect(logged('realtime.reauthorization_failed', mark)[0]).toMatchObject({
       source: 'revocation',
     });
-    expect(
-      await deliveredTo(member.socket, member.userId, [nameOf('workspace', s.workspaceId)]),
-    ).toEqual([nameOf('workspace', s.workspaceId)]);
+    expect(await deliveredTo(member.socket, member.userId, [room])).toEqual([room]);
+
+    await appGet(RealtimeReauthorization).sweep();
+    await flush(member);
+    expect(member.revoked).toEqual([{ scope: 'workspace', id: s.workspaceId }]);
+    expect(await deliveredTo(member.socket, member.userId, [room])).toEqual([]);
+  });
+});
+
+describe('a revocation and a periodic pass that wait on the same check', () => {
+  /** Polls PostgreSQL until `count` backends of this database wait for a lock on `boards`. */
+  async function waitForWaitersOnBoards(count: number): Promise<void> {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const { rows } = await fixtureClient().query<{ waiting: number }>(
+        `SELECT count(*)::int AS waiting
+           FROM pg_locks l
+           JOIN pg_class c ON c.oid = l.relation
+          WHERE c.relname = 'boards' AND NOT l.granted
+            AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+      );
+      if (rows[0]?.waiting === count) return;
+      if (Date.now() > deadline) throw new Error(`Never ${String(count)} waiters on boards.`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  it('sends one subscription.revoked per room, whichever of them leaves it', async () => {
+    const s = await scene();
+    const member = await watch(s.member, s, ['board']);
+    const locker = await openClient();
+    await locker.query('BEGIN');
+    await locker.query('LOCK TABLE boards IN ACCESS EXCLUSIVE MODE');
+    let removal: Promise<void>;
+    let pass: Promise<void>;
+    try {
+      removal = as(s.owner.token)
+        .post(`/workspaces/${s.workspaceId}/members/${s.memberEpisodeId}/remove`)
+        .expect(200)
+        .then(() => undefined);
+      await waitForWaitersOnBoards(1); // the revocation reads the board
+      pass = appGet(RealtimeReauthorization).sweep();
+      await waitForWaitersOnBoards(2); // so does the pass, on the same socket
+    } finally {
+      await locker.query('COMMIT');
+      await locker.end();
+    }
+    await removal;
+    await pass;
+    await flush(member);
+
+    expect(member.revoked).toEqual([{ scope: 'board', id: s.boardId }]);
   });
 });

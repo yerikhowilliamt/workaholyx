@@ -122,8 +122,8 @@ export interface RoomHolder {
 
 /**
  * Checks every room the socket subscribed to again (the rule of `requireSubscribable`) and leaves each one that is
- * refused now, telling the client with `subscription.revoked`. A failure other than a refusal
- * leaves the remaining rooms as they are.
+ * refused now, telling the client once with `subscription.revoked`. A failure other than a
+ * refusal leaves the remaining rooms as they are and is thrown.
  */
 export async function reauthorizeRooms(prisma: PrismaService, socket: RoomHolder): Promise<void> {
   const { userId } = socket.data as SocketData;
@@ -132,6 +132,10 @@ export async function reauthorizeRooms(prisma: PrismaService, socket: RoomHolder
     if (subscription === null) continue;
     const refusal = await refusalOf(prisma, subscription.scope, subscription.id, userId);
     if (refusal === null) continue;
+    // A revocation and a periodic pass can wait on the same check; the one that finds the room
+    // already left sends nothing, so the client hears of each room once. Nothing awaits between
+    // this test and the leave. `socket` is a live socket here, never a snapshot of one.
+    if (!socket.rooms.has(room)) continue;
     await socket.leave(room);
     socket.emit('subscription.revoked', subscription);
   }

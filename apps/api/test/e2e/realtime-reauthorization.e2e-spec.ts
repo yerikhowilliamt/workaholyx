@@ -8,8 +8,10 @@ import { PrismaService } from '../../src/common/database/prisma.service';
 import { AppConfig } from '../../src/common/config/config.module';
 import { ApiLogger } from '../../src/common/logging/logger.module';
 import { RealtimeGateway } from '../../src/modules/realtime/realtime.gateway';
-import { RealtimeReauthorization } from '../../src/modules/realtime/reauthorization';
+import { SESSION_TOUCH_INTERVAL_SECONDS } from '../../src/modules/identity/sessions';
+import { nextPassDelay, RealtimeReauthorization } from '../../src/modules/realtime/reauthorization';
 import { RevocationCounter } from '../../src/modules/realtime/subscription-access';
+import { api, cookie, NEW_PASSWORD, newSession, PASSWORD } from '../support/accounts-app';
 import { insertBoard, insertCard } from '../support/fixtures';
 import {
   appGet,
@@ -128,18 +130,27 @@ describe('the rooms', () => {
     expect(await deliveredTo(kept.socket, kept.userId, roomNames(s))).toEqual(roomNames(s));
   });
 
-  it('leaves the rooms and the socket as they are when a pass cannot read the database, and logs it once', async () => {
+  it('leaves the rooms and the sockets as they are when a pass cannot read the database, and logs the pass once', async () => {
     const s = await scene();
     const member = await subscribed(s.member, s);
+    const owner = await subscribed(s.owner, s);
     const mark = logMark();
-    jest.spyOn(appGet(PrismaService), '$queryRaw').mockRejectedValueOnce(new Error('unreadable'));
+    const unreadable = jest
+      .spyOn(appGet(PrismaService), '$queryRaw')
+      .mockRejectedValue(new Error('unreadable'));
 
     await sweep();
+    unreadable.mockRestore();
 
     expect(member.socket.connected).toBe(true);
+    expect(owner.socket.connected).toBe(true);
     expect(member.revoked).toEqual([]);
+    // Two sockets failed, one line.
     expect(logged('realtime.reauthorization_failed', mark)).toHaveLength(1);
-    expect(logged('realtime.reauthorization_failed', mark)[0]).toMatchObject({ source: 'sweep' });
+    expect(logged('realtime.reauthorization_failed', mark)[0]).toMatchObject({
+      source: 'sweep',
+      sockets: 2,
+    });
     expect(await deliveredTo(member.socket, member.userId, roomNames(s))).toEqual(roomNames(s));
   });
 });
@@ -148,13 +159,50 @@ describe('the session and the email', () => {
   it('disconnects a socket whose session was revoked by logout, and the next handshake is refused', async () => {
     const s = await scene();
     const socket = await connectSocket({ token: s.member.token });
+    const events: string[] = [];
+    socket.onAny((event: string) => events.push(event));
     const gone = closed(socket);
 
     await as(s.member.token).post('/auth/logout').expect(204);
     await sweep();
 
     expect(await gone).toBe('io server disconnect');
+    // The contract has no event for it: the client learns at its next handshake.
+    expect(events).toEqual([]);
     await expect(refusedWith({ token: s.member.token })).resolves.toBe('UNAUTHENTICATED');
+  });
+
+  it('disconnects a socket whose session has been idle past the idle lifetime', async () => {
+    const s = await scene();
+    const socket = await connectSocket({ token: s.member.token });
+    const gone = closed(socket);
+
+    await fixtureClient().query(
+      `UPDATE sessions SET last_seen_at = now() - ($2::integer + 60) * interval '1 second'
+        WHERE token_verifier = $1`,
+      [verifierOf(s.member.token), CONFIGURED_VALUES.sessions.idleExpirySeconds],
+    );
+    await sweep();
+
+    expect(await gone).toBe('io server disconnect');
+  });
+
+  it('disconnects the sockets of the sessions a password change revoked and keeps the one that changed it', async () => {
+    const s = await scene();
+    const other = await newSession(s.member.email);
+    const revoked = await connectSocket({ token: s.member.token });
+    const kept = await connectSocket({ token: other });
+    const gone = closed(revoked);
+
+    await api()
+      .put('/me/password')
+      .set('Cookie', cookie(other))
+      .send({ currentPassword: PASSWORD, newPassword: NEW_PASSWORD })
+      .expect(204);
+    await sweep();
+
+    expect(await gone).toBe('io server disconnect');
+    expect(kept.connected).toBe(true);
   });
 
   it('disconnects a socket whose session has expired', async () => {
@@ -188,26 +236,31 @@ describe('the session and the email', () => {
     const s = await scene();
     await connectSocket({ token: s.member.token });
     const lastSeen = () =>
-      fixtureClient().query<{ seen: Date }>(
-        'SELECT last_seen_at AS seen FROM sessions WHERE token_verifier = $1',
+      fixtureClient().query<{ seen: Date; expires: Date }>(
+        'SELECT last_seen_at AS seen, expires_at AS expires FROM sessions WHERE token_verifier = $1',
         [verifierOf(s.member.token)],
       );
+    // Older than the age at which a request would move it, or a touch could not be seen.
     await fixtureClient().query(
-      `UPDATE sessions SET last_seen_at = now() - interval '10 minutes' WHERE token_verifier = $1`,
-      [verifierOf(s.member.token)],
+      `UPDATE sessions SET last_seen_at = now() - ($2::integer + 3600) * interval '1 second'
+        WHERE token_verifier = $1`,
+      [verifierOf(s.member.token), SESSION_TOUCH_INTERVAL_SECONDS],
     );
-    const before = (await lastSeen()).rows[0]?.seen;
+    const before = (await lastSeen()).rows[0];
 
     await sweep();
 
-    expect((await lastSeen()).rows[0]?.seen).toEqual(before);
+    expect((await lastSeen()).rows[0]).toEqual(before);
   });
 });
 
 describe('the timer', () => {
-  // An interval no other timer of the process has, so only this instance's timer is captured.
+  // A second instance's timers wait between 6 and 7.123 s here: the application's own timer
+  // waits one second at most and no other timer of the process waits that long. A timer outside
+  // the range is left to the real clock.
   const INTERVAL_SECONDS = 7.123;
   const INTERVAL_MS = INTERVAL_SECONDS * 1000;
+  const CAPTURED_FROM_MS = 6000;
 
   /**
    * A second instance on the application's own parts, with its own interval, and a way to
@@ -226,14 +279,14 @@ describe('the timer', () => {
       appGet(ApiLogger),
     );
     const real = globalThis.setTimeout;
-    const timers: { fire: () => void; handle: NodeJS.Timeout }[] = [];
+    const timers: { fire: () => void; handle: NodeJS.Timeout; delay: number }[] = [];
     jest
       .spyOn(globalThis, 'setTimeout')
       .mockImplementation((callback: () => void, delay?: number, ...args: unknown[]) => {
-        if (delay !== INTERVAL_MS)
+        if (delay === undefined || delay <= CAPTURED_FROM_MS || delay > INTERVAL_MS)
           return Reflect.apply(real, globalThis, [callback, delay, ...args]) as NodeJS.Timeout;
         const handle = { unref: () => handle } as unknown as NodeJS.Timeout;
-        timers.push({ fire: callback, handle });
+        timers.push({ fire: callback, handle, delay });
         return handle;
       });
     const cleared = jest.spyOn(globalThis, 'clearTimeout');
@@ -257,6 +310,34 @@ describe('the timer', () => {
     await turn();
     expect(timers).toHaveLength(2);
     await reauthorization.onModuleDestroy();
+  });
+
+  it('starts the next pass one interval after the last one began, not after it ended', async () => {
+    const { reauthorization, timers } = another();
+    const gate = Promise.withResolvers<undefined>();
+    jest.spyOn(reauthorization, 'sweep').mockImplementation(() => gate.promise);
+    // The pass "takes" half a second without the test waiting for it.
+    const clock = performance.now.bind(performance);
+    let skipped = 0;
+    jest.spyOn(performance, 'now').mockImplementation(() => clock() + skipped);
+
+    reauthorization.onApplicationBootstrap();
+    timers[0]?.fire();
+    await turn();
+    skipped = 500;
+    gate.resolve(undefined);
+    await turn();
+
+    expect(timers).toHaveLength(2);
+    expect(timers[1]?.delay).toBeLessThanOrEqual(INTERVAL_MS - 500);
+    expect(timers[1]?.delay).toBeGreaterThan(CAPTURED_FROM_MS);
+    await reauthorization.onModuleDestroy();
+  });
+
+  it('waits only what is left of the interval, and nothing after a pass that took longer', () => {
+    expect(nextPassDelay(30_000, 2_000)).toBe(28_000);
+    expect(nextPassDelay(30_000, 30_000)).toBe(0);
+    expect(nextPassDelay(30_000, 45_000)).toBe(0);
   });
 
   it('clears the pending timer when it stops', async () => {
