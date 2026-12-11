@@ -46,9 +46,12 @@ export interface CardPath {
   readonly advancesBoardRevision: boolean;
   /**
    * The scopes whose clients must refetch after COMMIT; `governance` is the revocation event a
-   * membership change publishes (System Design §4.8.3, "Realtime revocation").
+   * membership change publishes (System Design §4.8.3, "Realtime revocation"); `notifications` is
+   * the badge signal of each person who is told (a row with `notifies`) or who reads one.
    */
-  readonly invalidates: readonly ('organization' | 'workspace' | 'board' | 'card' | 'governance')[];
+  readonly invalidates: readonly (
+    'organization' | 'workspace' | 'board' | 'card' | 'notifications' | 'governance'
+  )[];
   /**
    * The holds and admission checks, by the error code each one answers. A path outside the card
    * module names only the state of the workspace or the board it is admitted in: holds, cases and
@@ -110,7 +113,7 @@ export const CARD_PATHS = {
       { level: 'board', table: 'boards', mode: 'UPDATE' },
     ],
     advancesBoardRevision: true,
-    invalidates: ['board'],
+    invalidates: ['board', 'notifications'],
     checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'ASSIGNMENT_INVALID'],
     // FR-25: a person named at creation is newly assigned.
     notifies: [
@@ -121,19 +124,26 @@ export const CARD_PATHS = {
   'card.start': TRANSITION,
   'card.submit': {
     ...TRANSITION,
+    invalidates: ['board', 'card', 'notifications'],
     notifies: [{ event: 'SUBMITTED_FOR_REVIEW', to: 'reviewer' }],
   },
   'card.complete': TRANSITION,
   'card.begin-review': TRANSITION,
   'card.request-revision': {
     ...TRANSITION,
+    invalidates: ['board', 'card', 'notifications'],
     notifies: [{ event: 'REVISION_REQUESTED', to: 'assignee' }],
   },
-  'card.approve': { ...TRANSITION, notifies: [{ event: 'APPROVED', to: 'assignee' }] },
+  'card.approve': {
+    ...TRANSITION,
+    invalidates: ['board', 'card', 'notifications'],
+    notifies: [{ event: 'APPROVED', to: 'assignee' }],
+  },
   // FR-32: any Workspace Owner; the hold of an invalid assignment does not stop it (cancellation
   // of a held card is allowed).
   'card.cancel': {
     ...TRANSITION,
+    invalidates: ['board', 'card', 'notifications'],
     checks: [
       'FORBIDDEN',
       'WORKSPACE_NOT_ACTIVE',
@@ -151,7 +161,7 @@ export const CARD_PATHS = {
   'card.edit-metadata': {
     locks: CARD_WRITE_LOCKS,
     advancesBoardRevision: true,
-    invalidates: ['board', 'card'],
+    invalidates: ['board', 'card', 'notifications'],
     checks: [
       'FORBIDDEN',
       'WORKSPACE_NOT_ACTIVE',
@@ -171,7 +181,7 @@ export const CARD_PATHS = {
   'card.replace-assignment': {
     locks: CARD_WRITE_LOCKS,
     advancesBoardRevision: true,
-    invalidates: ['board', 'card'],
+    invalidates: ['board', 'card', 'notifications'],
     checks: [
       'FORBIDDEN',
       'WORKSPACE_NOT_ACTIVE',
@@ -443,7 +453,8 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
   'board.create': {
     ...UNLOCKED,
     locks: [ORGANIZATION_SHARE, WORKSPACE_SHARE],
-    invalidates: ['board'],
+    // The new board has no subscriber; the workspace's board list is what changed.
+    invalidates: ['workspace'],
   },
   'board.update': {
     locks: [
@@ -481,7 +492,8 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
   // B5: one autocommit INSERT ... ON CONFLICT of the receipt row.
   'operation.reconcile': UNLOCKED,
   // B8: one autocommit UPDATE of the caller's own notification; it takes no lock of the hierarchy.
-  'notification.read': UNLOCKED,
+  // It signals the caller's badge the first time it sets `readAt` (B9.2).
+  'notification.read': { ...UNLOCKED, invalidates: ['notifications'] },
 } as const satisfies Record<string, CardPath>;
 
 /** Every command and job path with code, B2 to B8. */

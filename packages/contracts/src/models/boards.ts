@@ -99,6 +99,17 @@ export const boardSummarySchema = z.strictObject({
 });
 export type BoardSummary = z.output<typeof boardSummarySchema>;
 
+/**
+ * `GET /boards/:boardId/revision`: the revision probe (ADR-0006). A client that may have missed a
+ * signal compares it with the last `boardRevision` it saw and refetches the summary when it is
+ * higher.
+ */
+export const boardRevisionSchema = z.strictObject({
+  boardId: z.uuid(),
+  boardRevision: z.number().int().nonnegative(),
+});
+export type BoardRevision = z.output<typeof boardRevisionSchema>;
+
 /** `PUT /boards/:boardId/preference`: the caller's sort mode on the board. */
 export const boardPreferenceSchema = z.strictObject({ sortMode: boardSortModeSchema });
 export type BoardPreference = z.output<typeof boardPreferenceSchema>;

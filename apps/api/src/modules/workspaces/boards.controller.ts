@@ -2,6 +2,7 @@ import { Body, Controller, Get, Param, Patch, Post, Put, Query } from '@nestjs/c
 import {
   type Board,
   type BoardPreference,
+  type BoardRevision,
   type BoardSummary,
   type CreateBoardRequest,
   createBoardRequestSchema,
@@ -47,7 +48,8 @@ export class WorkspaceBoardsController {
 
 /**
  * A board addressed by its ID; its workspace and organization come from the stored rows. The
- * summary is a read and has no rate limit; the preference shares `workspace.write`.
+ * summary and the revision probe are reads and have no rate limit; the preference shares
+ * `workspace.write`.
  */
 @Controller('boards')
 export class BoardsController {
@@ -62,6 +64,15 @@ export class BoardsController {
     @Param('boardId', { schema: idParamSchema }) boardId: string,
   ): Promise<BoardSummary> {
     return this.summaries.read(session.userId, boardId);
+  }
+
+  /** The revision probe: a read, so no rate limit. */
+  @Get(':boardId/revision')
+  revision(
+    @CurrentUser() session: FoundSession,
+    @Param('boardId', { schema: idParamSchema }) boardId: string,
+  ): Promise<BoardRevision> {
+    return this.boards.revision(session.userId, boardId);
   }
 
   @Patch(':boardId')

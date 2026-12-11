@@ -11,6 +11,7 @@ import { RequestValidationException } from '../../common/validation/zod-validati
 import { Prisma } from '../../generated/prisma/client';
 import { workspaceReadableBy } from '../organizations/access';
 import { type Page, toPage } from '../organizations/organizations.service';
+import { notificationSignals, RealtimePublisher } from '../realtime/realtime-publisher';
 import { inReadOnlySnapshot } from '../workspaces/board-summary.service';
 
 interface NotificationRow extends Omit<
@@ -39,7 +40,10 @@ const readable = (userId: string): Prisma.Sql =>
  */
 @Injectable()
 export class NotificationsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly publisher: RealtimePublisher,
+  ) {}
 
   /**
    * A page of the caller's visible notifications, newest first (`createdAt`, then ID; ERD Q-09),
@@ -98,17 +102,22 @@ export class NotificationsService {
    * Marks the caller's own visible notification read. One statement: `read_at` keeps the value it
    * has, so the first time wins and a repeat answers it again. Another person's notification, a
    * hidden one and an unknown ID all answer 404, which tells nothing about a card the caller may
-   * not read.
+   * not read. The first read tells the caller's other tabs (the badge), a repeat tells no one.
    */
   async markRead(userId: string, notificationId: string): Promise<MarkReadResult> {
-    const rows = await this.prisma.$queryRaw<{ notificationId: string; readAt: Date }[]>`
+    const rows = await this.prisma.$queryRaw<
+      { notificationId: string; readAt: Date; firstRead: boolean }[]
+    >`
       UPDATE notifications n SET read_at = COALESCE(n.read_at, clock_timestamp())
         FROM cards c JOIN workspaces w ON w.id = c.workspace_id
        WHERE n.id = ${notificationId}::uuid AND n.recipient_user_id = ${userId}::uuid
          AND c.id = n.card_id AND ${readable(userId)}
-      RETURNING n.id AS "notificationId", n.read_at AS "readAt"`;
+      RETURNING n.id AS "notificationId", n.read_at AS "readAt",
+                old.read_at IS NULL AS "firstRead"`;
     const [row] = rows;
     if (row === undefined) throw new ApiException('NOT_FOUND');
+    // The statement has committed (autocommit). A repeat changed nothing, so it signals nothing.
+    if (row.firstRead) this.publisher.publish(notificationSignals([userId]));
     return { notificationId: row.notificationId, readAt: row.readAt.toISOString() };
   }
 }

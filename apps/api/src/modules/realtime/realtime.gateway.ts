@@ -26,7 +26,8 @@ export const MESSAGE_LIMIT = declareRateLimit({
 /** Bytes of one message: a scope and an ID are far smaller. */
 export const MAX_MESSAGE_BYTES = 4_096;
 
-const roomOf = (scope: RealtimeScope, id: string): string => `${scope}:${id}`;
+/** The room of a scope and an ID; signals and subscriptions share it. */
+export const roomOf = (scope: RealtimeScope, id: string): string => `${scope}:${id}`;
 
 /**
  * Socket.IO on the API's HTTP server (ADR-0006). Plain Socket.IO and not a Nest

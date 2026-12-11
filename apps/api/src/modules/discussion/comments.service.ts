@@ -30,6 +30,7 @@ import {
   requireAuthor,
   requireCommenter,
 } from './discussion-policy';
+import { cardSignal } from '../realtime/realtime-publisher';
 
 // Comments (FR-23), in the command order of card-commands.service.ts. A creation records no card
 // change (ERD §2.4). An edit or a delete is a card change with its own anchor and anchor job
@@ -121,6 +122,7 @@ export class CommentsService {
             INSERT INTO comment_versions (id, comment_id, version_no, body, created_at)
             VALUES (${uuidv7()}::uuid, ${commentId}::uuid, 1, ${input.body.toWellFormed()},
                     ${at})`;
+          this.commands.signalAfterCommit(context, [cardSignal(cardId)]);
           return { status: 'APPLIED', resultRef: { commentId, versionNo: 1 } };
         });
         if (outcome.status === 'APPLIED') target.commentId = String(outcome.resultRef.commentId);
@@ -250,6 +252,7 @@ export class CommentsService {
               at,
             }),
           );
+          this.commands.signalAfterCommit(context, [cardSignal(scope.cardId)]);
           return { status: 'APPLIED', resultRef: { commentId, versionNo } };
         });
         await anchorChanges(

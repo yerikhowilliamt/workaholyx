@@ -3,6 +3,7 @@ import {
   type CardCommandResult,
   cardCommandResultSchema,
   type CreateCardRequest,
+  type InvalidateSignal,
 } from '@workaholyx/contracts';
 import type { z } from 'zod';
 import { AppConfig } from '../../common/config/config.module';
@@ -26,6 +27,11 @@ import {
   requireWorkspaceOwner,
 } from '../organizations/access';
 import { recordNotifications } from '../notifications/notification-writer';
+import {
+  boardSignals,
+  notificationSignals,
+  RealtimePublisher,
+} from '../realtime/realtime-publisher';
 import { anchorChanges, recordCreatedChange } from './card-changes';
 import { findBoardScope, requireValidAssignments } from './card-policy';
 
@@ -91,7 +97,22 @@ export class CardCommandsService {
     private readonly prisma: PrismaService,
     private readonly config: AppConfig,
     private readonly logger: ApiLogger,
+    private readonly publisher: RealtimePublisher,
   ) {}
+
+  /**
+   * Registers `signals` to be sent once the transaction commits. Every card and discussion command
+   * calls it from inside `executeOnce`, in the branch that applied the command, so a duplicate, a
+   * stored refusal and a rollback send nothing (System Design §4.7).
+   */
+  signalAfterCommit(
+    { afterCommit }: TransactionContext,
+    signals: readonly InvalidateSignal[],
+  ): void {
+    afterCommit(() => {
+      this.publisher.publish(signals);
+    });
+  }
 
   /**
    * Creates a card at the end of the board's To Do column at version 0, for an effective
@@ -113,7 +134,8 @@ export class CardCommandsService {
       targetId: boardId,
       cardId,
     };
-    return this.run('card.create', userId, target, async ({ tx, lockRows }) => {
+    return this.run('card.create', userId, target, async (context) => {
+      const { tx, lockRows } = context;
       const { workspace } = await findBoardScope(tx, boardId);
       await lockRows('organization', 'organizations', [workspace.organizationId], 'SHARE');
       await lockRows('workspace', 'workspaces', [workspace.id], 'UPDATE');
@@ -170,7 +192,7 @@ export class CardCommandsService {
         });
         changeIds.push(changeId);
         // A person named at creation is newly assigned (FR-25); the creator is never told.
-        await recordNotifications(tx, {
+        const told = await recordNotifications(tx, {
           eventType: 'ASSIGNED',
           cardId,
           cardChangeId: changeId,
@@ -178,6 +200,11 @@ export class CardCommandsService {
           recipientUserIds: [input.assigneeUserId, reviewerUserId],
           at,
         });
+        // The card has no subscriber yet: its board shows it.
+        this.signalAfterCommit(context, [
+          ...(await boardSignals(tx, boardId)),
+          ...notificationSignals(told),
+        ]);
         return { status: 'APPLIED', resultRef: { cardId, version: 0 } };
       });
       await anchorChanges(

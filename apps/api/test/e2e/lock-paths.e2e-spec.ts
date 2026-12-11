@@ -20,7 +20,9 @@ import {
 } from '../../src/common/logging/logger.module';
 import { JOB_HANDLERS, JOB_RUNNER_DEFAULTS, JobRunner } from '../../src/modules/jobs/job-runner';
 import { createSendEmailHandler } from '../../src/modules/jobs/send-email.handler';
+import { RealtimePublisher } from '../../src/modules/realtime/realtime-publisher';
 import { WorkerModule } from '../../src/worker.module';
+import { appGet } from '../support/accounts-app';
 import { type CardPath, type PathKey, PATHS } from '../support/card-paths';
 import { insertBoard, insertCard, insertNotification } from '../support/fixtures';
 import { fakeSubject } from '../support/google-id-tokens';
@@ -957,6 +959,9 @@ async function revisionTotal(): Promise<{ boards: number; total: number }> {
   return { boards: row?.boards ?? 0, total: Number(row?.total ?? 0) };
 }
 
+/** The scopes whose paths signal from B9.3 on; `board.create` is the one B9.2 path that names `workspace`. */
+const PENDING_SCOPES: readonly string[] = ['governance', 'organization', 'workspace'];
+
 describe('the path table', () => {
   it('has one runner per row and one row per runner', () => {
     expect(Object.keys(RUNNERS).sort()).toEqual([...KEYS].sort());
@@ -1000,6 +1005,7 @@ describe('the path table', () => {
       const keptBefore = await Promise.all(kept.map(boardRevision));
       const events: LockEvent[] = [];
       useTransactionHooks({ beforeLock: (event) => void events.push(event) });
+      const published = jest.spyOn(appGet(RealtimePublisher), 'publish');
       const [clock] = await testDb().prisma.$queryRaw<{ now: Date }[]>`
         SELECT clock_timestamp() AS now`;
       const started = clock?.now ?? new Date(0);
@@ -1027,6 +1033,14 @@ describe('the path table', () => {
         expect(cardLock?.ids).toHaveLength(prepared.columnCards);
       }
       await expectNotified(row.notifies, started);
+      // The scopes the run signals are the row's `invalidates` (B9.2). The governance, organization
+      // and workspace-settings rows send theirs from B9.3 on: until then they send nothing.
+      // shortcut: the rows below send no signal yet, B9.3 turns this into the same check.
+      const sends =
+        key === 'board.create' || !row.invalidates.some((scope) => PENDING_SCOPES.includes(scope));
+      const scopes = published.mock.calls.flatMap(([signals]) => signals.map(({ scope }) => scope));
+      expect([...new Set(scopes)].sort()).toEqual(sends ? [...row.invalidates].sort() : []);
+      published.mockRestore();
     },
   );
 });

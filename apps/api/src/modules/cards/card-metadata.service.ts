@@ -10,6 +10,7 @@ import {
   requireWorkspaceOwner,
 } from '../organizations/access';
 import { recordNotifications } from '../notifications/notification-writer';
+import { boardSignals, notificationSignals } from '../realtime/realtime-publisher';
 import { anchorChanges, type FieldValue, recordMetadataChange } from './card-changes';
 import { CardCommandsService, refusalOf } from './card-commands.service';
 import { findCardScope, lockCard, requireNotHeld } from './card-policy';
@@ -99,7 +100,7 @@ export class CardMetadataService {
           at,
         });
         changeIds.push(changeId);
-        await recordNotifications(tx, {
+        const told = await recordNotifications(tx, {
           eventType: 'CARD_INFO_CHANGED',
           cardId,
           cardChangeId: changeId,
@@ -126,6 +127,11 @@ export class CardMetadataService {
           await tx.$executeRaw`
             UPDATE boards SET board_revision = board_revision + 1 WHERE id = ${scope.boardId}::uuid`;
         }
+        // A description-only edit leaves the revision as it was; the card still changed.
+        this.commands.signalAfterCommit(context, [
+          ...(await boardSignals(tx, scope.boardId, cardId)),
+          ...notificationSignals(told),
+        ]);
         return { status: 'APPLIED', resultRef: { cardId, version } };
       });
       await anchorChanges(
