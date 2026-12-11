@@ -27,11 +27,7 @@ import {
   requireWorkspaceOwner,
 } from '../organizations/access';
 import { recordNotifications } from '../notifications/notification-writer';
-import {
-  boardSignals,
-  notificationSignals,
-  RealtimePublisher,
-} from '../realtime/realtime-publisher';
+import { boardSignals, notifiedSignals, RealtimePublisher } from '../realtime/realtime-publisher';
 import { anchorChanges, recordCreatedChange } from './card-changes';
 import { findBoardScope, requireValidAssignments } from './card-policy';
 
@@ -203,7 +199,7 @@ export class CardCommandsService {
         // The card has no subscriber yet: its board shows it.
         this.signalAfterCommit(context, [
           ...(await boardSignals(tx, boardId)),
-          ...notificationSignals(told),
+          ...(await notifiedSignals(tx, workspace, told)),
         ]);
         return { status: 'APPLIED', resultRef: { cardId, version: 0 } };
       });

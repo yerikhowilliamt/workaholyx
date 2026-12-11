@@ -959,8 +959,10 @@ async function revisionTotal(): Promise<{ boards: number; total: number }> {
   return { boards: row?.boards ?? 0, total: Number(row?.total ?? 0) };
 }
 
-/** The scopes whose paths signal from B9.3 on; `board.create` is the one B9.2 path that names `workspace`. */
+/** The scopes whose paths signal from B9.3 on. */
 const PENDING_SCOPES: readonly string[] = ['governance', 'organization', 'workspace'];
+/** The two B9.2 paths that name `workspace`: a new board and a rename change the board list. */
+const SENDS_WORKSPACE: readonly string[] = ['board.create', 'board.update'];
 
 describe('the path table', () => {
   it('has one runner per row and one row per runner', () => {
@@ -1037,7 +1039,8 @@ describe('the path table', () => {
       // and workspace-settings rows send theirs from B9.3 on: until then they send nothing.
       // shortcut: the rows below send no signal yet, B9.3 turns this into the same check.
       const sends =
-        key === 'board.create' || !row.invalidates.some((scope) => PENDING_SCOPES.includes(scope));
+        SENDS_WORKSPACE.includes(key) ||
+        !row.invalidates.some((scope) => PENDING_SCOPES.includes(scope));
       const scopes = published.mock.calls.flatMap(([signals]) => signals.map(({ scope }) => scope));
       expect([...new Set(scopes)].sort()).toEqual(sends ? [...row.invalidates].sort() : []);
       published.mockRestore();

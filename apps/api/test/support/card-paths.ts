@@ -196,7 +196,8 @@ export const CARD_PATHS = {
   // FR-39: an owner moves a card within its column. The card lock covers every card of that
   // column, in ID order (System Design §4.8.3 "Reorder"). It writes no card change, but the
   // details of the column's cards show their positions. A move changes no status, so the hold of
-  // an invalid assignment does not stop it.
+  // an invalid assignment does not stop it. Only the moved card gets a `card` signal: the board
+  // signal's new revision makes a client refetch the summary, which carries every position.
   'card.move': {
     locks: CARD_WRITE_LOCKS,
     advancesBoardRevision: true,
@@ -463,7 +464,8 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
       { level: 'board', table: 'boards', mode: 'UPDATE' },
     ],
     advancesBoardRevision: false,
-    invalidates: ['board'],
+    // The workspace's board list shows the name too.
+    invalidates: ['board', 'workspace'],
     checks: ['BOARD_ARCHIVED'],
     notifies: [],
   },

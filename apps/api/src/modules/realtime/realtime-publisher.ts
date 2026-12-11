@@ -1,7 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import type { InvalidateSignal } from '@workaholyx/contracts';
 import { ApiLogger, exceptionDetails } from '../../common/logging/logger.module';
-import type { Prisma } from '../../generated/prisma/client';
+import { Prisma } from '../../generated/prisma/client';
+import { workspaceReadableBy } from '../organizations/access';
 import { RealtimeGateway, roomOf } from './realtime.gateway';
 import { ownRoom } from './socket-handshake';
 
@@ -72,6 +73,30 @@ export const cardSignal = (cardId: string): InvalidateSignal => ({
   boardRevision: null,
 });
 
-/** The badge signal of each person who was just given a notification or read one. */
+/** The badge signal of each person who read a notification. */
 export const notificationSignals = (userIds: readonly string[]): InvalidateSignal[] =>
   userIds.map((id) => ({ scope: 'notifications', id, boardRevision: null }));
+
+/**
+ * The badge signals of the people a command just notified, for those who may still read the
+ * card's workspace (FR-10, the rule of the inbox): a person who was removed or deactivated keeps
+ * their notification row, hidden, but is not told live (System Design §8.2). Call it after the
+ * command's last write, inside the transaction, so the rule is read under the command's locks.
+ */
+export async function notifiedSignals(
+  tx: Prisma.TransactionClient,
+  workspace: { readonly id: string; readonly organizationId: string },
+  userIds: readonly string[],
+): Promise<InvalidateSignal[]> {
+  const readers: string[] = [];
+  for (const userId of userIds) {
+    const [row] = await tx.$queryRaw<{ readable: boolean }[]>`
+      SELECT ${workspaceReadableBy(
+        Prisma.sql`${workspace.id}::uuid`,
+        Prisma.sql`${workspace.organizationId}::uuid`,
+        userId,
+      )} AS readable`;
+    if (row?.readable === true) readers.push(userId);
+  }
+  return notificationSignals(readers);
+}

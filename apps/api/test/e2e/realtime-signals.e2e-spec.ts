@@ -49,8 +49,12 @@ async function boardRevision(boardId: string): Promise<number> {
 }
 
 /** A workspace with an owner, the card's assignee and reviewer, and a reader who is neither. */
-async function scene() {
+async function scene(reviewRequired = true) {
   const { organizationId, workspaceId, owner } = await ownedWorkspace();
+  await fixtureClient().query('UPDATE workspaces SET review_required = $2 WHERE id = $1', [
+    workspaceId,
+    reviewRequired,
+  ]);
   await fixtureClient().query(
     'UPDATE workspace_memberships SET reviewer_eligible = true WHERE id = $1',
     [owner.workspaceEpisodeId],
@@ -72,7 +76,7 @@ async function scene() {
     operationId: uuidv7(),
     title: recordSecret(`Card ${uuidv7()}`),
     assigneeUserId: assignee.userId,
-    reviewerUserId: reviewer.userId,
+    ...(reviewRequired ? { reviewerUserId: reviewer.userId } : {}),
   });
   const create = async (): Promise<string> => {
     const response = await as(owner.token).post(`/boards/${boardId}/cards`).send(createBody());
@@ -338,7 +342,7 @@ describe('the signals of a command that applied', () => {
     expect(await received(reader)).toEqual([card(cardId)]);
   });
 
-  it('signals the board of a rename at the revision it has, and a rename that changes nothing sends nothing', async () => {
+  it('signals the board of a rename at the revision it has, and its workspace; a rename that changes nothing sends nothing', async () => {
     const s = await scene();
     const reader = await watch(s);
     await received(reader);
@@ -346,7 +350,12 @@ describe('the signals of a command that applied', () => {
     const name = uniqueBoardName();
 
     expect((await as(s.owner.token).patch(`/boards/${s.boardId}`).send({ name })).status).toBe(200);
-    expect(await received(reader)).toEqual([board(s.boardId, revision)]);
+    expect(sorted(await received(reader))).toEqual(
+      sorted([
+        board(s.boardId, revision),
+        { scope: 'workspace', id: s.workspaceId, boardRevision: null },
+      ]),
+    );
 
     expect((await as(s.owner.token).patch(`/boards/${s.boardId}`).send({ name })).status).toBe(200);
     expect(await received(reader)).toEqual([]);
@@ -365,6 +374,84 @@ describe('the signals of a command that applied', () => {
     expect(await received(reader)).toEqual([
       { scope: 'workspace', id: s.workspaceId, boardRevision: null },
     ]);
+  });
+});
+
+describe('the signals of the paths a command table cannot tell apart', () => {
+  it('card.complete signals the board with its revision and the card, and no badge', async () => {
+    const s = await scene(false);
+    const { cardId, version } = await cardAt(s, ['start']);
+    const reader = await watch(s, cardId);
+    await received(reader);
+
+    const response = await command(s.assignee.token, cardId, 'complete', version, {
+      workSummary: recordSecret(`Summary ${uuidv7()}`),
+    });
+
+    expect(response.status).toBe(200);
+    const revision = await boardRevision(s.boardId);
+    expect(sorted(await received(reader))).toEqual(
+      sorted([board(s.boardId, revision), card(cardId)]),
+    );
+  });
+
+  it('card.replace-assignment signals the board, the card and only the new holder', async () => {
+    const s = await scene();
+    const cardId = await s.create();
+    const next = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace member');
+    const reader = await watch(s, cardId);
+    const holder = await listen(next);
+    const previous = await listen(s.assignee);
+    await Promise.all([received(reader), received(holder), received(previous)]);
+    await fixtureClient().query(
+      `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'LEFT', ended_at = now()
+        WHERE id = $1`,
+      [s.assignee.workspaceEpisodeId],
+    );
+
+    const response = await command(s.owner.token, cardId, 'replace-assignment', 0, {
+      role: 'ASSIGNEE',
+      newUserId: next.userId,
+    });
+
+    expect(response.status).toBe(200);
+    const revision = await boardRevision(s.boardId);
+    expect(sorted(await received(reader))).toEqual(
+      sorted([board(s.boardId, revision), card(cardId)]),
+    );
+    expect(await received(holder)).toEqual([badge(next.userId)]);
+    expect(await received(previous)).toEqual([]);
+  });
+
+  /** An uploaded file of the card, finalized; returns its ID (the upload attempt's ID). */
+  async function finalized(s: Scene, cardId: string): Promise<string> {
+    const upload = await as(s.assignee.token)
+      .post(`/cards/${cardId}/upload-attempts`)
+      .query({ filename: recordSecret(`notes-${uuidv7()}.txt`) })
+      .set('Content-Type', 'application/octet-stream')
+      .send(Buffer.from('Signal notes\n'));
+    expect(upload.status).toBe(200);
+    return String(dataOf(upload.body).uploadAttemptId);
+  }
+
+  it('attachment.finalize and attachment.remove signal the card only', async () => {
+    const s = await scene();
+    const cardId = await s.create();
+    const attachmentId = await finalized(s, cardId);
+    const reader = await watch(s, cardId);
+    await received(reader);
+
+    const added = await as(s.assignee.token)
+      .post(`/cards/${cardId}/attachments`)
+      .send({ operationId: uuidv7(), expectedVersion: 0, uploadAttemptId: attachmentId });
+    expect(added.status).toBe(200);
+    expect(await received(reader)).toEqual([card(cardId)]);
+
+    const removed = await as(s.assignee.token)
+      .post(`/attachments/${attachmentId}/remove`)
+      .send({ operationId: uuidv7(), expectedVersion: 1 });
+    expect(removed.status).toBe(200);
+    expect(await received(reader)).toEqual([card(cardId)]);
   });
 });
 
@@ -416,6 +503,32 @@ describe('the badge signal', () => {
     expect(response.status).toBe(200);
     expect(await received(owner)).toEqual([]);
     expect(await received(reviewer)).toEqual([badge(s.reviewer.userId)]);
+  });
+
+  it('does not tell a person who can no longer read the card, and keeps their notification', async () => {
+    const s = await scene();
+    const cardId = await s.create();
+    const assignee = await listen(s.assignee);
+    const reviewer = await listen(s.reviewer);
+    await Promise.all([received(assignee), received(reviewer)]);
+    // The assignee leaves the workspace: the card is on hold and its owner may still cancel it.
+    await fixtureClient().query(
+      `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'LEFT', ended_at = now()
+        WHERE id = $1`,
+      [s.assignee.workspaceEpisodeId],
+    );
+
+    const response = await command(s.owner.token, cardId, 'cancel', 0, {
+      reason: recordSecret(`Reason ${uuidv7()}`),
+    });
+
+    expect(response.status).toBe(200);
+    expect(await received(reviewer)).toEqual([badge(s.reviewer.userId)]);
+    expect(await received(assignee)).toEqual([]);
+    const [kept] = await testDb().prisma.$queryRaw<{ n: number }[]>`
+      SELECT count(*)::int AS n FROM notifications
+       WHERE recipient_user_id = ${s.assignee.userId}::uuid AND event_type = 'CARD_CANCELLED'`;
+    expect(kept?.n).toBe(1);
   });
 
   it('tells the caller once when a notification is first read, and not again', async () => {

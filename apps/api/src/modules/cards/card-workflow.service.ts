@@ -18,7 +18,7 @@ import {
 } from '../organizations/access';
 import type { NotificationEvent } from '../../generated/prisma/client';
 import { recordNotifications } from '../notifications/notification-writer';
-import { boardSignals, notificationSignals } from '../realtime/realtime-publisher';
+import { boardSignals, notifiedSignals } from '../realtime/realtime-publisher';
 import { anchorChanges, recordTransitionChange, type TransitionChange } from './card-changes';
 import { CardCommandsService, refusalOf } from './card-commands.service';
 import { closeGap, endOfColumn } from './card-placement';
@@ -273,7 +273,7 @@ export class CardWorkflowService {
           UPDATE boards SET board_revision = board_revision + 1 WHERE id = ${scope.boardId}::uuid`;
         this.commands.signalAfterCommit(context, [
           ...(await boardSignals(tx, scope.boardId, cardId)),
-          ...notificationSignals(told),
+          ...(await notifiedSignals(tx, scope.workspace, told)),
         ]);
         return { status: 'APPLIED', resultRef: { cardId, version } };
       });

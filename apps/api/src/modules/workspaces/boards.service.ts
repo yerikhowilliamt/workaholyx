@@ -199,7 +199,11 @@ export class BoardsService {
            AND (name, description) IS DISTINCT FROM (${name}::text, ${description}::text)`;
       // A request that changes nothing sends nothing: there is nothing to refetch.
       if (changed > 0) {
-        const signals = await boardSignals(tx, boardId);
+        // The workspace's board list shows the name too.
+        const signals = [
+          ...(await boardSignals(tx, boardId)),
+          { scope: 'workspace' as const, id: workspace.id, boardRevision: null },
+        ];
         context.afterCommit(() => {
           this.publisher.publish(signals);
         });

@@ -10,7 +10,7 @@ import {
   requireWorkspaceOwner,
 } from '../organizations/access';
 import { recordNotifications } from '../notifications/notification-writer';
-import { boardSignals, notificationSignals } from '../realtime/realtime-publisher';
+import { boardSignals, notifiedSignals } from '../realtime/realtime-publisher';
 import { anchorChanges, type FieldValue, recordMetadataChange } from './card-changes';
 import { CardCommandsService, refusalOf } from './card-commands.service';
 import { findCardScope, lockCard, requireNotHeld } from './card-policy';
@@ -130,7 +130,7 @@ export class CardMetadataService {
         // A description-only edit leaves the revision as it was; the card still changed.
         this.commands.signalAfterCommit(context, [
           ...(await boardSignals(tx, scope.boardId, cardId)),
-          ...notificationSignals(told),
+          ...(await notifiedSignals(tx, scope.workspace, told)),
         ]);
         return { status: 'APPLIED', resultRef: { cardId, version } };
       });
