@@ -1,0 +1,337 @@
+// The periodic check of every socket (System Design §6.2, §8.2) on real PostgreSQL and
+// real Socket.IO clients. The interval is overridden through the AppConfig values, so
+// a test waits for an event and never for a fixed time; most tests call `sweep()` themselves, which
+// is the same pass the timer runs.
+import type { RealtimeScope, SubscriptionRevoked } from '@workaholyx/contracts';
+import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
+import { PrismaService } from '../../src/common/database/prisma.service';
+import { AppConfig } from '../../src/common/config/config.module';
+import { ApiLogger } from '../../src/common/logging/logger.module';
+import { RealtimeGateway } from '../../src/modules/realtime/realtime.gateway';
+import { RealtimeReauthorization } from '../../src/modules/realtime/reauthorization';
+import { RevocationCounter } from '../../src/modules/realtime/subscription-access';
+import { insertBoard, insertCard } from '../support/fixtures';
+import {
+  appGet,
+  as,
+  closeApp,
+  fixtureClient,
+  logged,
+  logMark,
+  ownedWorkspace,
+  recordSecret,
+  setupGovernanceApp,
+  uniqueBoardName,
+  verifierOf,
+  workspaceActorIn,
+} from '../support/governance-app';
+import {
+  ask,
+  closeSockets,
+  closed,
+  connectSocket,
+  deliveredTo,
+  refusedWith,
+} from '../support/sockets';
+
+jest.setTimeout(60_000);
+
+setupGovernanceApp({
+  values: { ...CONFIGURED_VALUES, realtimeReauthorizationIntervalSeconds: 1 },
+});
+afterEach(() => {
+  closeSockets();
+  jest.restoreAllMocks();
+});
+
+async function scene() {
+  const base = await ownedWorkspace();
+  const boardId = await insertBoard(fixtureClient(), {
+    workspaceId: base.workspaceId,
+    createdByUserId: base.owner.userId,
+    name: uniqueBoardName(),
+  });
+  const { cardId } = await insertCard(fixtureClient(), {
+    boardId,
+    workspaceId: base.workspaceId,
+    createdByUserId: base.owner.userId,
+    assigneeUserId: base.owner.userId,
+    title: recordSecret('Reauthorization card'),
+  });
+  const member = await workspaceActorIn(base.workspaceId, base.organizationId, 'workspace member');
+  return { ...base, boardId, cardId, member };
+}
+type Scene = Awaited<ReturnType<typeof scene>>;
+
+const rooms = (s: Scene): Record<RealtimeScope, string> => ({
+  organization: s.organizationId,
+  workspace: s.workspaceId,
+  board: s.boardId,
+  card: s.cardId,
+});
+const roomNames = (s: Scene): string[] =>
+  Object.entries(rooms(s)).map(([scope, id]) => `${scope}:${id}`);
+
+/** A connected socket in the four rooms, with the `subscription.revoked` events it gets. */
+async function subscribed(who: { token: string; userId: string }, s: Scene) {
+  const socket = await connectSocket({ token: who.token });
+  const revoked: SubscriptionRevoked[] = [];
+  socket.on('subscription.revoked', (event: SubscriptionRevoked) => revoked.push(event));
+  for (const [scope, id] of Object.entries(rooms(s))) {
+    expect(await ask(socket, 'subscribe', { scope, id })).toEqual({ ok: true });
+  }
+  return { socket, userId: who.userId, revoked };
+}
+
+/** The member's workspace episode ended in the database only: no command, no revocation. */
+const endWorkspaceEpisode = (episodeId: string | null) =>
+  fixtureClient().query(
+    `UPDATE workspace_memberships
+        SET status = 'ENDED', end_reason = 'REMOVED', ended_at = now(), updated_at = now()
+      WHERE id = $1`,
+    [episodeId],
+  );
+
+const sweep = (): Promise<void> => appGet(RealtimeReauthorization).sweep();
+
+describe('the rooms', () => {
+  it('leaves, within one interval and without any command, the rooms a membership no longer allows', async () => {
+    const s = await scene();
+    const member = await subscribed(s.member, s);
+    const third = new Promise<void>((resolve) => {
+      member.socket.on('subscription.revoked', () => {
+        if (member.revoked.length === 3) resolve();
+      });
+    });
+
+    await endWorkspaceEpisode(s.member.workspaceEpisodeId);
+    await third; // the timer's own pass, no call from the test
+
+    expect(member.revoked.map(({ scope }) => scope).sort()).toEqual(['board', 'card', 'workspace']);
+    expect(await deliveredTo(member.socket, member.userId, roomNames(s))).toEqual([
+      `organization:${s.organizationId}`,
+    ]);
+  });
+
+  it('leaves a socket whose rooms all still pass untouched, while another socket loses its rooms', async () => {
+    const s = await scene();
+    const kept = await subscribed(s.owner, s);
+    const lost = await subscribed(s.member, s);
+
+    await endWorkspaceEpisode(s.member.workspaceEpisodeId);
+    await sweep();
+    await deliveredTo(lost.socket, lost.userId, []);
+    await deliveredTo(kept.socket, kept.userId, []);
+
+    expect(lost.revoked).toHaveLength(3);
+    expect(kept.revoked).toEqual([]);
+    expect(await deliveredTo(kept.socket, kept.userId, roomNames(s))).toEqual(roomNames(s));
+  });
+
+  it('leaves the rooms and the socket as they are when a pass cannot read the database, and logs it once', async () => {
+    const s = await scene();
+    const member = await subscribed(s.member, s);
+    const mark = logMark();
+    jest.spyOn(appGet(PrismaService), '$queryRaw').mockRejectedValueOnce(new Error('unreadable'));
+
+    await sweep();
+
+    expect(member.socket.connected).toBe(true);
+    expect(member.revoked).toEqual([]);
+    expect(logged('realtime.reauthorization_failed', mark)).toHaveLength(1);
+    expect(logged('realtime.reauthorization_failed', mark)[0]).toMatchObject({ source: 'sweep' });
+    expect(await deliveredTo(member.socket, member.userId, roomNames(s))).toEqual(roomNames(s));
+  });
+});
+
+describe('the session and the email', () => {
+  it('disconnects a socket whose session was revoked by logout, and the next handshake is refused', async () => {
+    const s = await scene();
+    const socket = await connectSocket({ token: s.member.token });
+    const gone = closed(socket);
+
+    await as(s.member.token).post('/auth/logout').expect(204);
+    await sweep();
+
+    expect(await gone).toBe('io server disconnect');
+    await expect(refusedWith({ token: s.member.token })).resolves.toBe('UNAUTHENTICATED');
+  });
+
+  it('disconnects a socket whose session has expired', async () => {
+    const s = await scene();
+    const socket = await connectSocket({ token: s.member.token });
+    const gone = closed(socket);
+
+    await fixtureClient().query(
+      `UPDATE sessions SET expires_at = now() - interval '1 second' WHERE token_verifier = $1`,
+      [verifierOf(s.member.token)],
+    );
+    await sweep();
+
+    expect(await gone).toBe('io server disconnect');
+  });
+
+  it('disconnects a socket whose email is no longer verified', async () => {
+    const s = await scene();
+    const socket = await connectSocket({ token: s.member.token });
+    const gone = closed(socket);
+
+    await fixtureClient().query('UPDATE users SET email_verified_at = NULL WHERE id = $1', [
+      s.member.userId,
+    ]);
+    await sweep();
+
+    expect(await gone).toBe('io server disconnect');
+  });
+
+  it('does not touch the session: an open socket is not activity', async () => {
+    const s = await scene();
+    await connectSocket({ token: s.member.token });
+    const lastSeen = () =>
+      fixtureClient().query<{ seen: Date }>(
+        'SELECT last_seen_at AS seen FROM sessions WHERE token_verifier = $1',
+        [verifierOf(s.member.token)],
+      );
+    await fixtureClient().query(
+      `UPDATE sessions SET last_seen_at = now() - interval '10 minutes' WHERE token_verifier = $1`,
+      [verifierOf(s.member.token)],
+    );
+    const before = (await lastSeen()).rows[0]?.seen;
+
+    await sweep();
+
+    expect((await lastSeen()).rows[0]?.seen).toEqual(before);
+  });
+});
+
+describe('the timer', () => {
+  // An interval no other timer of the process has, so only this instance's timer is captured.
+  const INTERVAL_SECONDS = 7.123;
+  const INTERVAL_MS = INTERVAL_SECONDS * 1000;
+
+  /**
+   * A second instance on the application's own parts, with its own interval, and a way to
+   * fire its timer by hand. Only a timer of that interval is captured: the application's own
+   * (one second) keeps running on the real clock, so no fake clock is installed.
+   */
+  function another() {
+    const reauthorization = new RealtimeReauthorization(
+      appGet(RealtimeGateway),
+      appGet(RevocationCounter),
+      appGet(PrismaService),
+      new AppConfig(appGet(AppConfig).env, {
+        ...CONFIGURED_VALUES,
+        realtimeReauthorizationIntervalSeconds: INTERVAL_SECONDS,
+      }),
+      appGet(ApiLogger),
+    );
+    const real = globalThis.setTimeout;
+    const timers: { fire: () => void; handle: NodeJS.Timeout }[] = [];
+    jest
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation((callback: () => void, delay?: number, ...args: unknown[]) => {
+        if (delay !== INTERVAL_MS)
+          return Reflect.apply(real, globalThis, [callback, delay, ...args]) as NodeJS.Timeout;
+        const handle = { unref: () => handle } as unknown as NodeJS.Timeout;
+        timers.push({ fire: callback, handle });
+        return handle;
+      });
+    const cleared = jest.spyOn(globalThis, 'clearTimeout');
+    return { reauthorization, timers, cleared };
+  }
+  const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+  it('schedules the next pass only after the running one has ended', async () => {
+    const { reauthorization, timers } = another();
+    const gate = Promise.withResolvers<undefined>();
+    const pass = jest.spyOn(reauthorization, 'sweep').mockImplementation(() => gate.promise);
+
+    reauthorization.onApplicationBootstrap();
+    expect(timers).toHaveLength(1);
+    timers[0]?.fire();
+    await turn();
+    expect(pass).toHaveBeenCalledTimes(1);
+    expect(timers).toHaveLength(1); // the pass is still running
+
+    gate.resolve(undefined);
+    await turn();
+    expect(timers).toHaveLength(2);
+    await reauthorization.onModuleDestroy();
+  });
+
+  it('clears the pending timer when it stops', async () => {
+    const { reauthorization, timers, cleared } = another();
+    jest.spyOn(reauthorization, 'sweep').mockResolvedValue(undefined);
+
+    reauthorization.onApplicationBootstrap();
+    await reauthorization.onModuleDestroy();
+
+    expect(cleared).toHaveBeenCalledWith(timers[0]?.handle);
+  });
+
+  it('does not finish stopping until the pass that is running has ended, and then schedules nothing', async () => {
+    const { reauthorization, timers } = another();
+    const gate = Promise.withResolvers<undefined>();
+    jest.spyOn(reauthorization, 'sweep').mockImplementation(() => gate.promise);
+
+    reauthorization.onApplicationBootstrap();
+    timers[0]?.fire();
+    await turn();
+    let stopped = false;
+    const stopping = reauthorization.onModuleDestroy().then(() => {
+      stopped = true;
+    });
+    await turn();
+    expect(stopped).toBe(false);
+
+    gate.resolve(undefined);
+    await stopping;
+    expect(stopped).toBe(true);
+    expect(timers).toHaveLength(1);
+  });
+});
+
+// Last: it closes the application, and the spec's own afterAll closes it again.
+describe('shutdown', () => {
+  it('stops the timer and waits for a pass that is running before the database pool closes', async () => {
+    const s = await scene();
+    await connectSocket({ token: s.member.token });
+    const order: string[] = [];
+    const started = Promise.withResolvers<undefined>();
+    const gate = Promise.withResolvers<undefined>();
+    const reauthorization = appGet(RealtimeReauthorization);
+    const passes = jest.spyOn(reauthorization, 'sweep').mockImplementation(async () => {
+      started.resolve(undefined);
+      await gate.promise;
+      order.push('pass ended');
+    });
+    const prisma = appGet(PrismaService);
+    const closePool = prisma.onModuleDestroy.bind(prisma);
+    jest.spyOn(prisma, 'onModuleDestroy').mockImplementation(async () => {
+      order.push('pool');
+      await closePool();
+    });
+
+    const scheduled = jest.spyOn(globalThis, 'setTimeout');
+    await started.promise; // the timer started a pass, and it is held
+    // The pass is released once the module has begun to stop: one that ends before is not the case
+    // this test is about.
+    const stopping = Promise.withResolvers<undefined>();
+    const stop = reauthorization.onModuleDestroy.bind(reauthorization);
+    jest.spyOn(reauthorization, 'onModuleDestroy').mockImplementation(() => {
+      const stopped = stop();
+      stopping.resolve(undefined);
+      return stopped;
+    });
+    const closing = closeApp();
+    await stopping.promise;
+    gate.resolve(undefined);
+    await closing;
+    // A pass the timer started after the close would be a second call.
+    expect(passes).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['pass ended', 'pool']);
+    // The pass that ended during the close did not schedule the next one.
+    expect(scheduled.mock.calls.filter(([, delay]) => delay === 1000)).toEqual([]);
+    expect(appGet(RealtimeGateway).server.sockets.sockets.size).toBe(0);
+  });
+});

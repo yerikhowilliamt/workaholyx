@@ -21,6 +21,7 @@ import {
 import { JOB_HANDLERS, JOB_RUNNER_DEFAULTS, JobRunner } from '../../src/modules/jobs/job-runner';
 import { createSendEmailHandler } from '../../src/modules/jobs/send-email.handler';
 import { RealtimePublisher } from '../../src/modules/realtime/realtime-publisher';
+import { RealtimeRevocation } from '../../src/modules/realtime/revocation';
 import { WorkerModule } from '../../src/worker.module';
 import { appGet } from '../support/accounts-app';
 import { type CardPath, type PathKey, PATHS } from '../support/card-paths';
@@ -959,11 +960,6 @@ async function revisionTotal(): Promise<{ boards: number; total: number }> {
   return { boards: row?.boards ?? 0, total: Number(row?.total ?? 0) };
 }
 
-/** The scopes whose paths signal from B9.3 on. */
-const PENDING_SCOPES: readonly string[] = ['governance', 'organization', 'workspace'];
-/** The two B9.2 paths that name `workspace`: a new board and a rename change the board list. */
-const SENDS_WORKSPACE: readonly string[] = ['board.create', 'board.update'];
-
 describe('the path table', () => {
   it('has one runner per row and one row per runner', () => {
     expect(Object.keys(RUNNERS).sort()).toEqual([...KEYS].sort());
@@ -1008,6 +1004,7 @@ describe('the path table', () => {
       const events: LockEvent[] = [];
       useTransactionHooks({ beforeLock: (event) => void events.push(event) });
       const published = jest.spyOn(appGet(RealtimePublisher), 'publish');
+      const revoked = jest.spyOn(appGet(RealtimeRevocation), 'revoke');
       const [clock] = await testDb().prisma.$queryRaw<{ now: Date }[]>`
         SELECT clock_timestamp() AS now`;
       const started = clock?.now ?? new Date(0);
@@ -1035,15 +1032,13 @@ describe('the path table', () => {
         expect(cardLock?.ids).toHaveLength(prepared.columnCards);
       }
       await expectNotified(row.notifies, started);
-      // The scopes the run signals are the row's `invalidates` (B9.2). The governance, organization
-      // and workspace-settings rows send theirs from B9.3 on: until then they send nothing.
-      // shortcut: the rows below send no signal yet, B9.3 turns this into the same check.
-      const sends =
-        SENDS_WORKSPACE.includes(key) ||
-        !row.invalidates.some((scope) => PENDING_SCOPES.includes(scope));
+      // The scopes the run signals are the row's `invalidates`, and it re-authorizes someone
+      // exactly when the row says `revokes` (B9.2, B9.3).
       const scopes = published.mock.calls.flatMap(([signals]) => signals.map(({ scope }) => scope));
-      expect([...new Set(scopes)].sort()).toEqual(sends ? [...row.invalidates].sort() : []);
+      expect([...new Set(scopes)].sort()).toEqual([...row.invalidates].sort());
+      expect(revoked).toHaveBeenCalledTimes('revokes' in row ? 1 : 0);
       published.mockRestore();
+      revoked.mockRestore();
     },
   );
 });

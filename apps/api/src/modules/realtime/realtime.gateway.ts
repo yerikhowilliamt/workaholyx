@@ -12,7 +12,7 @@ import { PrismaService } from '../../common/database/prisma.service';
 import { ApiException } from '../../common/http/exception.filter';
 import { declareRateLimit, RateLimitedException, RateLimiter } from '../../common/http/rate-limit';
 import { ApiLogger, exceptionDetails } from '../../common/logging/logger.module';
-import { requireSubscribable } from './subscription-access';
+import { refusalOf, RevocationCounter, requireSubscribable } from './subscription-access';
 import { createHandshake, ownRoom, userIdOf } from './socket-handshake';
 
 /** Subscriptions one socket may hold (System Design §7.1); a repeated subscribe is not a new one. */
@@ -49,6 +49,7 @@ export class RealtimeGateway implements OnApplicationBootstrap, OnModuleDestroy 
     private readonly config: AppConfig,
     private readonly limiter: RateLimiter,
     private readonly logger: ApiLogger,
+    private readonly revocations: RevocationCounter,
   ) {}
 
   /** The Socket.IO server; throws before the application has started. */
@@ -127,8 +128,11 @@ export class RealtimeGateway implements OnApplicationBootstrap, OnModuleDestroy 
       await socket.leave(room);
       return { ok: true };
     }
+    const userId = userIdOf(socket);
+    // Read before the check: a revocation that commits after it moves the number (System Design §8.2).
+    const revocations = this.revocations.get(userId);
     try {
-      await requireSubscribable(this.prisma, scope, id, userIdOf(socket));
+      await requireSubscribable(this.prisma, scope, id, userId);
     } catch (error) {
       if (error instanceof ApiException) return { ok: false, code: error.code };
       this.logger.write(
@@ -143,7 +147,36 @@ export class RealtimeGateway implements OnApplicationBootstrap, OnModuleDestroy 
       return { ok: false, code: 'RATE_LIMITED' };
     }
     await socket.join(room);
+    if (this.revocations.get(userId) !== revocations)
+      return this.checkAgain(socket, room, scope, id);
     return { ok: true };
+  }
+
+  /**
+   * A revocation ran between the check and the join, and may have missed this room because the
+   * socket was not in it yet: decide again, and leave the room unless it is allowed. When the
+   * answer cannot be read, the room is left too: the client holds no room it was told about.
+   */
+  private async checkAgain(
+    socket: Socket,
+    room: string,
+    scope: RealtimeScope,
+    id: string,
+  ): Promise<SubscriptionAck> {
+    try {
+      const refusal = await refusalOf(this.prisma, scope, id, userIdOf(socket));
+      if (refusal === null) return { ok: true };
+      await socket.leave(room);
+      return { ok: false, code: refusal };
+    } catch (error) {
+      await socket.leave(room);
+      this.logger.write(
+        'error',
+        { event: 'realtime.subscribe_failed', scope, error: exceptionDetails(error) },
+        'Subscribe failed',
+      );
+      return { ok: false, code: 'INTERNAL_ERROR' };
+    }
   }
 
   private subscriptionsOf(socket: Socket): number {

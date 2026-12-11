@@ -1,6 +1,9 @@
 import { Module } from '@nestjs/common';
 import { RealtimeGateway } from './realtime.gateway';
 import { RealtimePublisher } from './realtime-publisher';
+import { RealtimeReauthorization } from './reauthorization';
+import { RealtimeRevocation } from './revocation';
+import { RevocationCounter } from './subscription-access';
 
 /**
  * The realtime module (System Design §4.1, ADR-0006). On shutdown Nest runs the hooks of a global
@@ -8,7 +11,13 @@ import { RealtimePublisher } from './realtime-publisher';
  * database pool closes (System Design §6.1); the shutdown e2e test checks that order.
  */
 @Module({
-  providers: [RealtimeGateway, RealtimePublisher],
-  exports: [RealtimeGateway, RealtimePublisher],
+  providers: [
+    RealtimeGateway,
+    RealtimePublisher,
+    RevocationCounter,
+    RealtimeRevocation,
+    RealtimeReauthorization,
+  ],
+  exports: [RealtimeGateway, RealtimePublisher, RealtimeRevocation],
 })
 export class RealtimeModule {}

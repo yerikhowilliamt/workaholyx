@@ -45,13 +45,18 @@ export interface CardPath {
   /** Whether an applied run advances the board's `boardRevision` by one. */
   readonly advancesBoardRevision: boolean;
   /**
-   * The scopes whose clients must refetch after COMMIT; `governance` is the revocation event a
-   * membership change publishes (System Design §4.8.3, "Realtime revocation"); `notifications` is
-   * the badge signal of each person who is told (a row with `notifies`) or who reads one.
+   * The scopes whose clients must refetch after COMMIT, as an applied run of the row signals
+   * them; `notifications` is the badge signal of each person who is told (a row with `notifies`)
+   * or who reads one.
    */
   readonly invalidates: readonly (
-    'organization' | 'workspace' | 'board' | 'card' | 'notifications' | 'governance'
+    'organization' | 'workspace' | 'board' | 'card' | 'notifications'
   )[];
+  /**
+   * Whether an applied run also re-authorizes the sockets of the person whose access changed
+   * (System Design §4.8.3, "Realtime revocation"), before its signals are sent. Absent: no.
+   */
+  readonly revokes?: boolean;
   /**
    * The holds and admission checks, by the error code each one answers. A path outside the card
    * module names only the state of the workspace or the board it is admitted in: holds, cases and
@@ -337,7 +342,9 @@ const userPath = (lock: PathLock): CardPath => ({ ...UNLOCKED, locks: [lock] });
 const ORGANIZATION_MEMBERSHIP: CardPath = {
   locks: [ORGANIZATION_UPDATE, WORKSPACE_UPDATE],
   advancesBoardRevision: false,
-  invalidates: ['governance'],
+  // The organization, and every workspace where the person holds an episode.
+  invalidates: ['organization', 'workspace'],
+  revokes: true,
   checks: [],
   notifies: [],
 };
@@ -345,6 +352,7 @@ const ORGANIZATION_MEMBERSHIP: CardPath = {
 const WORKSPACE_MEMBERSHIP: CardPath = {
   ...ORGANIZATION_MEMBERSHIP,
   locks: [ORGANIZATION_UPDATE, WORKSPACE_UPDATE, EPISODE_UPDATE],
+  invalidates: ['workspace'],
 };
 /**
  * An invitation at organization scope: the organization row, then the invitation row. The
@@ -408,9 +416,11 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
     label: 'invitation.create',
     locks: [ORGANIZATION_UPDATE],
   },
+  // The pending invitation is returned as it is: nothing changed, so nothing is signalled.
   'invitation.create (organization, pending)': {
     ...ORGANIZATION_INVITATION,
     label: 'invitation.create',
+    invalidates: [],
   },
   'invitation.create (workspace)': {
     ...WORKSPACE_INVITATION,
@@ -421,6 +431,7 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
   'invitation.create (workspace, pending)': {
     ...WORKSPACE_INVITATION,
     label: 'invitation.create',
+    invalidates: [],
     checks: ['WORKSPACE_NOT_ACTIVE'],
   },
   'invitation.cancel (organization)': { ...ORGANIZATION_INVITATION, label: 'invitation.cancel' },
@@ -430,12 +441,14 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
   'invitation.accept (organization)': {
     ...ORGANIZATION_INVITATION,
     label: 'invitation.accept',
-    invalidates: ['governance'],
+    revokes: true,
   },
+  // The recipient may join the organization too, so its member list changes with the workspace's.
   'invitation.accept (workspace)': {
     ...WORKSPACE_INVITATION,
     label: 'invitation.accept',
-    invalidates: ['governance'],
+    invalidates: ['organization', 'workspace'],
+    revokes: true,
   },
   // B3 and B4: workspaces and boards.
   'workspace.create': { ...UNLOCKED, locks: [ORGANIZATION_SHARE], invalidates: ['organization'] },
@@ -444,12 +457,12 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
   'workspace.reviewer_grant': {
     ...WORKSPACE_SETTINGS,
     locks: [ORGANIZATION_SHARE, WORKSPACE_UPDATE, EPISODE_UPDATE],
-    invalidates: ['governance'],
+    revokes: true,
   },
   'workspace.reviewer_revoke': {
     ...WORKSPACE_SETTINGS,
     locks: [ORGANIZATION_SHARE, WORKSPACE_UPDATE, EPISODE_UPDATE],
-    invalidates: ['governance'],
+    revokes: true,
   },
   'board.create': {
     ...UNLOCKED,

@@ -73,6 +73,13 @@ export const cardSignal = (cardId: string): InvalidateSignal => ({
   boardRevision: null,
 });
 
+/** A signal for a scope that carries no board revision: an organization or a workspace. */
+export const scopeSignal = (scope: 'organization' | 'workspace', id: string): InvalidateSignal => ({
+  scope,
+  id,
+  boardRevision: null,
+});
+
 /** The badge signal of each person who read a notification. */
 export const notificationSignals = (userIds: readonly string[]): InvalidateSignal[] =>
   userIds.map((id) => ({ scope: 'notifications', id, boardRevision: null }));
