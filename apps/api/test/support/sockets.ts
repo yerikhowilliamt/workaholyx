@@ -103,6 +103,30 @@ export function closed(socket: Socket): Promise<string> {
 export const realtime = (): RealtimeGateway => appGet(RealtimeGateway);
 
 /**
+ * Holds the join of `room` on the server's side of `socket` until `release()`, so a test can
+ * commit a change between a subscribe's access check and its join. `reached` resolves when the
+ * subscribe has passed its check and asks to join.
+ */
+export function holdJoin(socket: Socket, room: string) {
+  const server = realtime().server.sockets.sockets.get(socket.id ?? '');
+  if (server === undefined) throw new Error('The server holds no socket for the client.');
+  const reached = Promise.withResolvers<undefined>();
+  const gate = Promise.withResolvers<undefined>();
+  const join = server.join.bind(server);
+  server.join = (target: string | string[]) => {
+    if (target !== room) return join(target);
+    reached.resolve(undefined);
+    return gate.promise.then(() => join(target));
+  };
+  return {
+    reached: reached.promise,
+    release: () => {
+      gate.resolve(undefined);
+    },
+  };
+}
+
+/**
  * Sends a probe to each room, then a marker to the socket's own room, and returns the rooms
  * whose probe reached the socket before the marker. `userId` is the socket's account.
  */

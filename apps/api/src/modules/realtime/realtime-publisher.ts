@@ -25,30 +25,38 @@ export class RealtimePublisher {
 
   /**
    * Best effort: a failure is logged once and never reaches the caller, because the change is
-   * committed and a lost signal is repaired by the revision probe.
+   * committed and a lost signal is repaired by the revision probe. The sockets of this process
+   * are served first; a send to the other processes that Redis does not take, whether the link is
+   * down or Redis refuses it, is logged when its rejection arrives.
    */
   publish(signals: readonly InvalidateSignal[]): void {
     try {
       const { server } = this.gateway;
-      for (const signal of signals) {
-        const room =
-          signal.scope === 'notifications' ? ownRoom(signal.id) : roomOf(signal.scope, signal.id);
-        server.to(room).emit('invalidate', signal);
-      }
-      // The sockets of this process were served above; the other processes were not, and the
-      // adapter drops that send without a word (the offline queue is off).
-      if (!this.redis.isUp) throw new Error('The Redis link is down.');
+      const sent = this.redis.failureOf(() => {
+        for (const signal of signals) {
+          const room =
+            signal.scope === 'notifications' ? ownRoom(signal.id) : roomOf(signal.scope, signal.id);
+          server.to(room).emit('invalidate', signal);
+        }
+      });
+      void sent.then((error) => {
+        if (error !== undefined) this.logFailure(signals, error);
+      });
     } catch (error) {
-      this.logger.write(
-        'error',
-        {
-          event: 'realtime.publish_failed',
-          scopes: [...new Set(signals.map(({ scope }) => scope))],
-          error: exceptionDetails(error),
-        },
-        'Realtime publish failed',
-      );
+      this.logFailure(signals, error);
     }
+  }
+
+  private logFailure(signals: readonly InvalidateSignal[], error: unknown): void {
+    this.logger.write(
+      'error',
+      {
+        event: 'realtime.publish_failed',
+        scopes: [...new Set(signals.map(({ scope }) => scope))],
+        error: exceptionDetails(error),
+      },
+      'Realtime publish failed',
+    );
   }
 }
 

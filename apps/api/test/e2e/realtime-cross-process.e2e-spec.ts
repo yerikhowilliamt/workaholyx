@@ -5,11 +5,19 @@
 // reaches the sockets of the other. Each process reaches Redis through its own proxy, so a test
 // injures one process's link and no other. "Nothing arrived" is shown by a later signal of the
 // same sender on the same socket, never by a sleep: Redis delivers one publisher's messages in the
-// order sent and Socket.IO delivers to one connection in the order sent.
+// order sent and Socket.IO delivers to one connection in the order sent. The application that
+// Jest runs is a third process on the same Redis, for the specs that must hold a step of its own
+// (a subscribe between its check and its join).
+import { createClient } from '@redis/client';
+import { createAdapter } from '@socket.io/redis-adapter';
+import { Server } from 'socket.io';
 import type { InvalidateSignal, SubscriptionRevoked } from '@workaholyx/contracts';
 import request from 'supertest';
 import type { Socket } from 'socket.io-client';
+import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
+import { roomOf } from '../../src/modules/realtime/realtime.gateway';
+import { RevocationCounter } from '../../src/modules/realtime/subscription-access';
 import { insertBoard, insertWorkspaceMembership } from '../support/fixtures';
 import {
   BUILD_AND_START_TIMEOUT_MS,
@@ -17,7 +25,7 @@ import {
   buildApi,
   startApiProcess,
 } from '../support/api-process';
-import { cookie } from '../support/accounts-app';
+import { appGet, cookie } from '../support/accounts-app';
 import {
   fixtureClient,
   ownedWorkspace,
@@ -27,12 +35,12 @@ import {
   workspaceActorIn,
   workspaceIn,
 } from '../support/governance-app';
-import { type RedisProxy, startRedisProxy } from '../support/redis-proxy';
-import { ask, closeSockets, connectSocket } from '../support/sockets';
+import { type RedisProxy, redisUrl, startRedisProxy } from '../support/redis-proxy';
+import { ask, closeSockets, connectSocket, holdJoin, realtime } from '../support/sockets';
 
 jest.setTimeout(120_000);
 
-setupGovernanceApp();
+setupGovernanceApp({ env: () => ({ REDIS_URL: redisUrl() }) });
 afterEach(closeSockets);
 
 beforeAll(async () => {
@@ -93,6 +101,53 @@ const logLines = (child: ApiProcess, event: string): Record<string, unknown>[] =
     .filter((line) => line.startsWith('{'))
     .map((line) => JSON.parse(line) as Record<string, unknown>)
     .filter((line) => line.event === event);
+
+/**
+ * A revocation that reached a socket sooner than this cannot have come from the periodic check,
+ * which first runs one interval after its process starts. A machine too slow to get here in time
+ * fails the test loudly instead of letting the periodic check stand in for the message.
+ */
+function expectBeforeFirstSweep(processStartedAt: number): void {
+  expect(Date.now() - processStartedAt).toBeLessThan(
+    CONFIGURED_VALUES.realtimeReauthorizationIntervalSeconds * 1000,
+  );
+}
+
+/**
+ * A Redis account that may connect, subscribe and ping but not publish, so Redis itself refuses
+ * every send of a process that uses it while its link stays up. Removed when the test ends.
+ */
+async function refusingPublishUrl(): Promise<{ url: string; password: string }> {
+  const name = `fake-readonly-${uuidv7()}`;
+  const password = `fake-password-${uuidv7()}`;
+  const admin = createClient({ url: redisUrl() });
+  await admin.connect();
+  await admin.sendCommand([
+    'ACL',
+    'SETUSER',
+    name,
+    'on',
+    `>${password}`,
+    '~*',
+    '&*',
+    '-@all',
+    '+@connection',
+    '+subscribe',
+    '+psubscribe',
+    '+unsubscribe',
+    '+punsubscribe',
+  ]);
+  started.push({
+    stop: async () => {
+      await admin.sendCommand(['ACL', 'DELUSER', name]);
+      admin.destroy();
+    },
+  });
+  const url = new URL(redisUrl());
+  url.username = name;
+  url.password = password;
+  return { url: url.toString(), password };
+}
 
 const post = (child: ApiProcess, token: string, path: string, body: object = {}) =>
   request(child.url).post(path).set('Cookie', cookie(token)).send(body);
@@ -297,6 +352,78 @@ describe('a process that loses Redis (V-10)', () => {
   });
 });
 
+describe('a process whose own Redis link fails (V-10)', () => {
+  it('still signals and revokes its own sockets, and says so when it cannot tell the others', async () => {
+    const startedAt = Date.now();
+    const { a, linkA } = await startPair();
+    const w = await workspace();
+    const member = await workspaceActorIn(w.workspaceId, w.organizationId, 'workspace member');
+    const local = await listen(a, member, [w.boardId]);
+
+    linkA.cut();
+    await linkIs(a, 'down');
+    await w.addCard(a);
+    await received(local, w.boardId);
+    const removal = await post(
+      a,
+      w.owner.token,
+      `/workspaces/${w.workspaceId}/members/${String(member.workspaceEpisodeId)}/remove`,
+    );
+    expect(removal.status).toBe(200);
+    await waitUntil(() => local.revoked.length > 0, 'the revocation of its own socket');
+
+    expectBeforeFirstSweep(startedAt);
+    expect(local.revoked).toEqual([{ scope: 'board', id: w.boardId }]);
+    await waitUntil(
+      () => logLines(a, 'realtime.reauthorization_failed').length > 0,
+      'the line for the revocation it could not send',
+    );
+    expect(logLines(a, 'realtime.reauthorization_failed')).toEqual([
+      expect.objectContaining({ source: 'revocation_send' }),
+    ]);
+    expect((await request(a.url).get('/health/live')).status).toBe(200);
+  });
+
+  it('logs the sends that Redis refuses while its link counts as up, and never prints the credentials', async () => {
+    const startedAt = Date.now();
+    const { url, password } = await refusingPublishUrl();
+    const child = await startApiProcess(testDb().url, { REDIS_URL: url });
+    started.push({ stop: () => child.stop() });
+    await linkIs(child, 'up');
+    const w = await workspace();
+    const member = await workspaceActorIn(w.workspaceId, w.organizationId, 'workspace member');
+    const local = await listen(child, member, [w.boardId]);
+
+    await w.addCard(child); // answers 200, commits and reaches the subscriber of its own process
+    await received(local, w.boardId);
+    await waitUntil(
+      () => logLines(child, 'realtime.publish_failed').length > 0,
+      'the line for the send Redis refused',
+    );
+    expect(logLines(child, 'realtime.publish_failed')).toEqual([
+      expect.objectContaining({ scopes: ['board'] }),
+    ]);
+    expect(await linkStatus(child)).toBe('up');
+
+    const removal = await post(
+      child,
+      w.owner.token,
+      `/workspaces/${w.workspaceId}/members/${String(member.workspaceEpisodeId)}/remove`,
+    );
+    expect(removal.status).toBe(200);
+    await waitUntil(() => local.revoked.length > 0, 'the revocation of its own socket');
+    expectBeforeFirstSweep(startedAt);
+    await waitUntil(
+      () => logLines(child, 'realtime.reauthorization_failed').length > 0,
+      'the line for the revocation Redis refused',
+    );
+    expect(logLines(child, 'realtime.reauthorization_failed')).toEqual([
+      expect.objectContaining({ source: 'revocation_send' }),
+    ]);
+    expect(child.output()).not.toContain(password);
+  });
+});
+
 describe('a stopped process (V-10)', () => {
   it('lets a client of a killed process connect to the other, subscribe and read the current revision', async () => {
     const { a, b } = await startPair();
@@ -325,6 +452,7 @@ describe('a stopped process (V-10)', () => {
 
 describe('a revocation across processes (V-10)', () => {
   it('takes the socket of the other process out of the room, and sends it nothing after', async () => {
+    const startedAt = Date.now();
     const { a, b } = await startPair();
     const w = await workspace();
     const member = await workspaceActorIn(w.workspaceId, w.organizationId, 'workspace member');
@@ -359,6 +487,7 @@ describe('a revocation across processes (V-10)', () => {
     );
     expect(removal.status).toBe(200);
     await waitUntil(() => socket.revoked.length > 0, 'the revocation on the other process');
+    expectBeforeFirstSweep(startedAt);
     expect(socket.revoked).toEqual([{ scope: 'board', id: w.boardId }]);
 
     socket.signals.length = 0;
@@ -372,6 +501,75 @@ describe('a revocation across processes (V-10)', () => {
     await received(socket, keptBoard);
 
     expect(signalsOf(socket, w.boardId)).toEqual([]);
+  });
+});
+
+describe('a subscribe against a revocation across processes (V-10)', () => {
+  it('ends out of the room when the removal commits through another process between its check and its join', async () => {
+    const a = await startApiProcess(testDb().url, { REDIS_URL: redisUrl() });
+    started.push({ stop: () => a.stop() });
+    await linkIs(a, 'up');
+    const w = await workspace();
+    const member = await workspaceActorIn(w.workspaceId, w.organizationId, 'workspace member');
+    // The application Jest runs is the third process: its subscribe is the one held.
+    const socket = await connectSocket({ token: member.token });
+    const room = roomOf('board', w.boardId);
+    const held = holdJoin(socket, room);
+
+    const pending = ask(socket, 'subscribe', { scope: 'board', id: w.boardId });
+    await held.reached; // the check passed: the person was still a member
+    const counted = appGet(RevocationCounter).get(member.userId);
+    const removal = await post(
+      a,
+      w.owner.token,
+      `/workspaces/${w.workspaceId}/members/${String(member.workspaceEpisodeId)}/remove`,
+    );
+    expect(removal.status).toBe(200);
+    await waitUntil(
+      () => appGet(RevocationCounter).get(member.userId) > counted,
+      'the revocation message on the process that holds the subscribe',
+    );
+    held.release();
+
+    expect(await pending).toEqual({ ok: false, code: 'NOT_FOUND' });
+    expect(
+      realtime()
+        .server.sockets.adapter.rooms.get(room)
+        ?.has(socket.id ?? '') ?? false,
+    ).toBe(false);
+  });
+});
+
+describe('what another Redis client can read of a socket', () => {
+  it('holds no session cookie, however the handshake carried it', async () => {
+    const a = await startApiProcess(testDb().url, { REDIS_URL: redisUrl() });
+    started.push({ stop: () => a.stop() });
+    await linkIs(a, 'up');
+    const w = await workspace();
+    const reader = await workspaceActorIn(w.workspaceId, w.organizationId, 'workspace member');
+    const client = await listen(a, reader);
+
+    // Any process on this Redis can ask every other one for its sockets, handshake included.
+    const pub = createClient({ url: redisUrl() });
+    const sub = pub.duplicate();
+    await Promise.all([pub.connect(), sub.connect()]);
+    const outsider = new Server({ adapter: createAdapter(pub, sub) });
+    try {
+      // The first request can leave before this adapter's own subscription is in place, and its
+      // answers are then lost: ask again until the socket is in an answer.
+      let mine: Awaited<ReturnType<typeof outsider.fetchSockets>>[number] | undefined;
+      await waitUntil(async () => {
+        mine = (await outsider.fetchSockets()).find(({ id }) => id === client.socket.id);
+        return mine !== undefined;
+      }, 'the socket in a remote fetch');
+      expect(mine).toBeDefined();
+      expect(mine?.handshake.headers.cookie).toBeUndefined();
+      expect(JSON.stringify(mine?.handshake)).not.toContain(reader.token);
+    } finally {
+      // The server has no HTTP server to close; its adapter ends with its clients.
+      pub.destroy();
+      sub.destroy();
+    }
   });
 });
 

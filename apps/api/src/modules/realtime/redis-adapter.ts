@@ -10,9 +10,14 @@ const noop = (): void => undefined;
 /**
  * The adapter calls these without awaiting or catching them, so a call that fails (the link is
  * down, or the client is closed at shutdown) would end the process as an unhandled rejection.
- * The call still returns its promise; only the rejection nobody reads is marked as handled.
+ * The call still returns its promise; only the rejection nobody reads is marked as handled, and
+ * `seen` gets each call so that a caller can look at its result (`RedisLink.failureOf`).
  */
-function ignoreRejections(client: object, names: readonly string[]): void {
+function ignoreRejections(
+  client: object,
+  names: readonly string[],
+  seen?: (call: Promise<unknown>) => void,
+): void {
   const target = client as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
   for (const name of names) {
     const original = target[name];
@@ -20,6 +25,7 @@ function ignoreRejections(client: object, names: readonly string[]): void {
     target[name] = (...args) => {
       const call = original.apply(client, args);
       call.catch(noop);
+      seen?.(call);
       return call;
     };
   }
@@ -76,6 +82,8 @@ function resubscribeUntilDone(client: object, names: readonly string[]): void {
 export class RedisLink {
   private readonly clients: ReturnType<typeof newClients> | undefined;
   private reported: 'up' | 'down' | undefined;
+  /** The sends made inside a running `failureOf`. */
+  private collecting: Promise<unknown>[] | undefined;
 
   constructor(
     config: AppConfig,
@@ -84,7 +92,7 @@ export class RedisLink {
     const url = config.env.redisUrl;
     if (url === undefined) return;
     const { pub, sub } = newClients(url);
-    ignoreRejections(pub, ['publish']);
+    ignoreRejections(pub, ['publish'], (call) => this.collecting?.push(call));
     resubscribeUntilDone(sub, ['subscribe', 'pSubscribe']);
     ignoreRejections(sub, ['unsubscribe', 'pUnsubscribe']);
     for (const client of [pub, sub]) {
@@ -107,6 +115,28 @@ export class RedisLink {
   /** Both clients are connected. Always true without Redis, which has nothing to lose. */
   get isUp(): boolean {
     return this.clients === undefined || (this.clients.pub.isReady && this.clients.sub.isReady);
+  }
+
+  /**
+   * Runs `send`, which emits through the adapter, and resolves to the error of the first send that
+   * Redis or the client rejected, or to `undefined` when every send went out; always `undefined`
+   * without Redis. The adapter publishes in the same tick it is called and never reports the
+   * outcome, so this is the only way to log a failed send by what happened to it and not by what
+   * the link looked like a moment before: a half-open connection or a command Redis refuses
+   * leaves the link counted as up. A throw of `send` itself reaches the caller.
+   */
+  failureOf(send: () => void): Promise<unknown> {
+    const calls: Promise<unknown>[] = [];
+    this.collecting = calls;
+    try {
+      send();
+    } finally {
+      this.collecting = undefined;
+    }
+    return Promise.all(calls).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
   }
 
   /** The adapter for the Socket.IO server; call only when `configured`. */

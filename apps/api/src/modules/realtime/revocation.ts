@@ -34,14 +34,25 @@ export class RealtimeRevocation {
    * leaves, within the reauthorization interval, also when Redis loses the message.
    */
   async revoke(userId: string): Promise<void> {
-    if (this.redis.configured) {
-      try {
-        this.gateway.server.serverSideEmit('revoke', userId);
-      } catch (error) {
-        this.logFailure(error);
-      }
-    }
+    if (this.redis.configured) this.tellOtherProcesses(userId);
     await this.revokeHere(userId);
+  }
+
+  /** A message Redis does not take is logged; the periodic check of the other processes repairs it. */
+  private tellOtherProcesses(userId: string): void {
+    const failed = (error: unknown): void => {
+      this.logFailure(error, 'revocation_send');
+    };
+    try {
+      const sent = this.redis.failureOf(() => {
+        this.gateway.server.serverSideEmit('revoke', userId);
+      });
+      void sent.then((error) => {
+        if (error !== undefined) failed(error);
+      });
+    } catch (error) {
+      failed(error);
+    }
   }
 
   /** The sockets of this process only. */
@@ -61,12 +72,12 @@ export class RealtimeRevocation {
     }
   }
 
-  private logFailure(error: unknown): void {
+  private logFailure(error: unknown, source = 'revocation'): void {
     this.logger.write(
       'error',
       {
         event: 'realtime.reauthorization_failed',
-        source: 'revocation',
+        source,
         error: exceptionDetails(error),
       },
       'Realtime revocation failed',

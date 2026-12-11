@@ -78,6 +78,19 @@ export interface HandshakeDeps {
 }
 
 /**
+ * `socket.handshake` is what the Redis adapter sends to any process that asks for the sockets of
+ * the others (`fetchSockets`), and its headers are the request's, session cookie included, so
+ * every client of the same Redis could read every user's session. The handshake gets a copy
+ * without the cookie; `socket.request.headers` keeps it for the periodic check, which reads the
+ * session again, and for nothing that leaves the process.
+ */
+function withoutCookie(socket: Socket): void {
+  socket.handshake.headers = Object.fromEntries(
+    Object.entries(socket.handshake.headers).filter(([name]) => name !== 'cookie'),
+  );
+}
+
+/**
  * The `io.use` middleware that admits a socket, in this order: the origin rule, the
  * connection-attempt limit, the session cookie, a verified email, the per-account socket limit.
  * A refusal is a `connect_error` whose `message` and `data.code` are the code, and one
@@ -104,6 +117,7 @@ export function createHandshake(
       throw refusal('RATE_LIMITED');
     }
     const token = readSessionToken(request.headers.cookie);
+    withoutCookie(socket);
     const session = token === null ? null : await findSession(prisma, config, token);
     if (session === null) throw refusal('UNAUTHENTICATED');
     // Once, as the HTTP guard does; the periodic check of B9.3 touches nothing.
