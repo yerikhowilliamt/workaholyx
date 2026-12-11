@@ -423,8 +423,8 @@ describe('the signals of the paths a command table cannot tell apart', () => {
     expect(await received(previous)).toEqual([]);
   });
 
-  /** An uploaded file of the card, finalized; returns its ID (the upload attempt's ID). */
-  async function finalized(s: Scene, cardId: string): Promise<string> {
+  /** Uploads a file to the card without finalizing it; returns the upload attempt's ID. */
+  async function uploaded(s: Scene, cardId: string): Promise<string> {
     const upload = await as(s.assignee.token)
       .post(`/cards/${cardId}/upload-attempts`)
       .query({ filename: recordSecret(`notes-${uuidv7()}.txt`) })
@@ -437,7 +437,7 @@ describe('the signals of the paths a command table cannot tell apart', () => {
   it('attachment.finalize and attachment.remove signal the card only', async () => {
     const s = await scene();
     const cardId = await s.create();
-    const attachmentId = await finalized(s, cardId);
+    const attachmentId = await uploaded(s, cardId);
     const reader = await watch(s, cardId);
     await received(reader);
 
