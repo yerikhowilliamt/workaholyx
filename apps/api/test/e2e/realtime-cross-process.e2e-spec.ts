@@ -16,7 +16,9 @@ import request from 'supertest';
 import type { Socket } from 'socket.io-client';
 import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
+import { REDACTED } from '../../src/common/logging/redaction';
 import { roomOf } from '../../src/modules/realtime/realtime.gateway';
+import { SOCKET_TIMEOUT_MS } from '../../src/modules/realtime/redis-adapter';
 import { RevocationCounter } from '../../src/modules/realtime/subscription-access';
 import { insertBoard, insertWorkspaceMembership } from '../support/fixtures';
 import {
@@ -117,7 +119,7 @@ function expectBeforeFirstSweep(processStartedAt: number): void {
  * A Redis account that may connect, subscribe and ping but not publish, so Redis itself refuses
  * every send of a process that uses it while its link stays up. Removed when the test ends.
  */
-async function refusingPublishUrl(): Promise<{ url: string; password: string }> {
+async function refusingPublishUrl(): Promise<{ url: string; name: string; password: string }> {
   const name = `fake-readonly-${uuidv7()}`;
   const password = `fake-password-${uuidv7()}`;
   const admin = createClient({ url: redisUrl() });
@@ -146,7 +148,7 @@ async function refusingPublishUrl(): Promise<{ url: string; password: string }> 
   const url = new URL(redisUrl());
   url.username = name;
   url.password = password;
-  return { url: url.toString(), password };
+  return { url: url.toString(), name, password };
 }
 
 const post = (child: ApiProcess, token: string, path: string, body: object = {}) =>
@@ -386,7 +388,7 @@ describe('a process whose own Redis link fails (V-10)', () => {
 
   it('logs the sends that Redis refuses while its link counts as up, and never prints the credentials', async () => {
     const startedAt = Date.now();
-    const { url, password } = await refusingPublishUrl();
+    const { url, name, password } = await refusingPublishUrl();
     const child = await startApiProcess(testDb().url, { REDIS_URL: url });
     started.push({ stop: () => child.stop() });
     await linkIs(child, 'up');
@@ -400,8 +402,10 @@ describe('a process whose own Redis link fails (V-10)', () => {
       () => logLines(child, 'realtime.publish_failed').length > 0,
       'the line for the send Redis refused',
     );
+    // The error type and nothing of what Redis said: its message names the command and the user.
+    const redactedError = { type: 'Error', message: REDACTED, stack: REDACTED, cause: REDACTED };
     expect(logLines(child, 'realtime.publish_failed')).toEqual([
-      expect.objectContaining({ scopes: ['board'] }),
+      expect.objectContaining({ scopes: ['board'], error: redactedError }),
     ]);
     expect(await linkStatus(child)).toBe('up');
 
@@ -418,9 +422,60 @@ describe('a process whose own Redis link fails (V-10)', () => {
       'the line for the revocation Redis refused',
     );
     expect(logLines(child, 'realtime.reauthorization_failed')).toEqual([
-      expect.objectContaining({ source: 'revocation_send' }),
+      expect.objectContaining({ source: 'revocation_send', error: redactedError }),
     ]);
-    expect(child.output()).not.toContain(password);
+    for (const secret of [password, name, 'redis://', 'NOPERM']) {
+      expect(child.output()).not.toContain(secret);
+    }
+  });
+});
+
+describe('a process whose Redis link freezes (V-10)', () => {
+  it('logs the send the link never answers, reports the link down, and both directions work again once it thaws', async () => {
+    const { a, b, linkA } = await startPair();
+    const w = await workspace();
+    const reader = await workspaceActorIn(w.workspaceId, w.organizationId, 'workspace member');
+    const heardByB = await listen(b, reader, [w.boardId]);
+    const heardByA = await listen(a, reader, [w.boardId]);
+
+    linkA.freeze();
+    await w.addCard(a); // answers 200 and commits; the send is written and never answered
+    await waitUntil(
+      () => logLines(a, 'realtime.publish_failed').length > 0,
+      'the line for the send a frozen link never answered',
+    );
+    expect(logLines(a, 'realtime.publish_failed')).toEqual([
+      expect.objectContaining({ scopes: ['board'] }),
+    ]);
+    await linkIs(a, 'down');
+    expect(signalsOf(heardByB, w.boardId)).toEqual([]);
+
+    linkA.thaw();
+    await linkIs(a, 'up');
+    heardByA.signals.length = 0;
+    await w.addCard(a);
+    await received(heardByB, w.boardId); // a sends again
+    await w.addCard(b);
+    await received(heardByA, w.boardId); // a hears again: its subscriptions were restored
+    expect(a.output()).not.toMatch(/unhandled/i);
+  });
+});
+
+describe('a healthy link with no traffic', () => {
+  it('stays open past the socket timeout: the pings keep it from looking stalled', async () => {
+    const link = await startRedisProxy();
+    started.push({ stop: () => link.close() });
+    const child = await startApiProcess(testDb().url, { REDIS_URL: link.url });
+    started.push({ stop: () => child.stop() });
+    await linkIs(child, 'up');
+    const connections = link.accepted(); // one per client
+
+    // Only time can show that a connection survives its own timeout; nothing is requested of the
+    // process meanwhile, so nothing but its own pings crosses the link.
+    await new Promise((resolve) => setTimeout(resolve, SOCKET_TIMEOUT_MS + 2_000));
+
+    expect(link.accepted()).toBe(connections);
+    expect(logLines(child, 'realtime.redis').map(({ state }) => state)).toEqual(['up']);
   });
 });
 

@@ -31,11 +31,26 @@ function ignoreRejections(
   }
 }
 
+/**
+ * A link that stalls with its connection still open (a paused Redis, a network that drops packets
+ * without a reset) raises no error by itself, and the client has no default limit for a command
+ * that was written and never answered: the send would wait for ever and leave no log line. A
+ * ping every `PING_INTERVAL_MS` keeps a healthy link from looking idle, and a socket that gets
+ * nothing back for `SOCKET_TIMEOUT_MS` is closed, which rejects the pending sends and starts a
+ * reconnect.
+ */
+const PING_INTERVAL_MS = 2_000;
+export const SOCKET_TIMEOUT_MS = 5_000;
+
 function newClients(url: string) {
-  const socket = { reconnectStrategy: (retries: number) => Math.min((retries + 1) * 100, 2_000) };
+  const socket = {
+    reconnectStrategy: (retries: number) => Math.min((retries + 1) * 100, 2_000),
+    socketTimeout: SOCKET_TIMEOUT_MS,
+  };
+  const options = { url, socket, pingInterval: PING_INTERVAL_MS };
   return {
-    pub: createClient({ url, socket, disableOfflineQueue: true }),
-    sub: createClient({ url, socket }),
+    pub: createClient({ ...options, disableOfflineQueue: true }),
+    sub: createClient(options),
   };
 }
 
