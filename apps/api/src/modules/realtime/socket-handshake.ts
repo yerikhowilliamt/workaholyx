@@ -110,6 +110,12 @@ export function createHandshake(
     await touchSession(prisma, config, session.sessionId);
     if (!session.emailVerified) throw refusal('EMAIL_NOT_VERIFIED');
 
+    // A connection that closed during the awaits above emits no second `close` and Socket.IO
+    // drops the socket without a `disconnect`, so nothing would give its slot back: count none.
+    // The state is set before `close` is emitted, so this check and the listener below cannot be
+    // separated by a close.
+    if (socket.conn.readyState !== 'open') return;
+
     // From here no await: the check and the count are one step, so concurrent handshakes of one
     // account cannot all pass the limit.
     const open = sockets.get(session.userId) ?? 0;

@@ -21,17 +21,20 @@ export interface ClientOptions {
   readonly transport?: 'websocket' | 'polling';
   /** More request headers, such as Sec-Fetch-Site or X-Forwarded-For. */
   readonly headers?: Record<string, string>;
+  /** The namespace to join; default the default namespace `/`. */
+  readonly namespace?: string;
 }
 
 const opened = new Set<Socket>();
 const TIMEOUT_MS = 10_000;
 
-function client(options: ClientOptions): Socket {
+/** Starts a handshake and returns the socket at once, for a test that acts while it is pending. */
+export function openSocket(options: ClientOptions): Socket {
   const headers: Record<string, string> = { ...options.headers };
   if (options.token !== undefined) headers.Cookie = cookie(options.token);
   const origin = options.origin === undefined ? PUBLIC_ORIGIN : options.origin;
   if (origin !== null) headers.Origin = origin;
-  const socket = io(`http://127.0.0.1:${String(appPort())}`, {
+  const socket = io(`http://127.0.0.1:${String(appPort())}${options.namespace ?? ''}`, {
     path: '/socket.io/',
     transports: [options.transport ?? 'websocket'],
     extraHeaders: headers,
@@ -43,25 +46,37 @@ function client(options: ClientOptions): Socket {
   return socket;
 }
 
+/** The `connect_error` of a refused handshake: its message and the `data.code` it carries. */
+type RefusalError = Error & { data?: { code?: string } };
+
 /** A connected socket; rejects with the refusal code of a refused handshake. */
 export function connectSocket(options: ClientOptions = {}): Promise<Socket> {
-  const socket = client(options);
+  const socket = openSocket(options);
   return new Promise((resolve, reject) => {
     socket.once('connect', () => {
       resolve(socket);
     });
-    socket.once('connect_error', (error: Error & { data?: { code?: string } }) => {
-      reject(new Error(error.data?.code ?? error.message));
+    socket.once('connect_error', (error: RefusalError) => {
+      reject(error);
     });
   });
 }
 
-/** The code the handshake is refused with; fails when the socket connects. */
+/**
+ * The code the handshake is refused with; fails when the socket connects, and when the error's
+ * message and `data.code` are not both that code.
+ */
 export async function refusedWith(options: ClientOptions = {}): Promise<string> {
   try {
     await connectSocket(options);
   } catch (error) {
-    return (error as Error).message;
+    const { message, data } = error as RefusalError;
+    if (data?.code !== message) {
+      throw new Error(`The refusal has message ${message} and code ${String(data?.code)}.`, {
+        cause: error,
+      });
+    }
+    return message;
   }
   throw new Error('The handshake was not refused.');
 }

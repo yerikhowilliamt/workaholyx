@@ -15,21 +15,26 @@ import {
   MAX_SOCKETS_PER_ACCOUNT,
   ownRoom,
 } from '../../src/modules/realtime/socket-handshake';
-import { insertBoard, insertCard } from '../support/fixtures';
+import * as sessions from '../../src/modules/identity/sessions';
+import { insertBoard, insertCard, insertWorkspaceMembership } from '../support/fixtures';
 import {
   OTHER_ORIGIN,
   PUBLIC_ORIGIN,
   WORKSPACE_ACTOR_STATES,
   account,
   api,
+  actorIn,
   appGet,
   closeApp,
   as,
   expectNoSecretLogged,
   extraSession,
   fixtureClient,
+  linesSince,
   logMark,
+  lockWaiterPid,
   logged,
+  openClient,
   ownedWorkspace,
   recordSecret,
   setupGovernanceApp,
@@ -47,6 +52,7 @@ import {
   closed,
   connectSocket,
   deliveredTo,
+  openSocket,
   realtime,
   refusedWith,
 } from '../support/sockets';
@@ -230,6 +236,51 @@ describe('the handshake', () => {
     expect(await refusedWith({ token: user.token })).toBe('RATE_LIMITED');
   });
 
+  it('answers a foreign origin FORBIDDEN even when the address has used up its attempts', async () => {
+    const user = await verifiedAccount();
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      expect(await refusedWith({})).toBe('UNAUTHENTICATED');
+    }
+    expect(await refusedWith({ token: user.token, origin: OTHER_ORIGIN })).toBe('FORBIDDEN');
+    expect(await refusedWith({ token: user.token })).toBe('RATE_LIMITED');
+  });
+
+  it('does not count an attempt that the origin rule refused', async () => {
+    const user = await verifiedAccount();
+    for (let attempt = 0; attempt < 61; attempt += 1) {
+      expect(await refusedWith({ token: user.token, origin: OTHER_ORIGIN })).toBe('FORBIDDEN');
+    }
+    await connectSocket({ token: user.token });
+  });
+
+  it('serves no client, sends no CORS header and has only the default namespace', async () => {
+    const user = await verifiedAccount();
+    const handshake = await api()
+      .get('/socket.io/?EIO=4&transport=polling')
+      .set('Origin', OTHER_ORIGIN);
+    // The probe opened an engine session; close it so it does not outlive this test.
+    const sid = (JSON.parse(handshake.text.slice(1)) as { sid: string }).sid;
+    // `clients` is protected in the typings; the engine keeps its sessions there.
+    const engine = realtime().server.engine as unknown as {
+      clients: Record<string, { close(discard: boolean): void } | undefined>;
+    };
+    engine.clients[sid]?.close(true);
+    expect(handshake.headers['access-control-allow-origin']).toBeUndefined();
+    expect(handshake.headers['access-control-allow-credentials']).toBeUndefined();
+    const preflight = await api()
+      .options('/socket.io/?EIO=4&transport=polling')
+      .set('Origin', OTHER_ORIGIN)
+      .set('Access-Control-Request-Method', 'POST');
+    expect(preflight.headers['access-control-allow-origin']).toBeUndefined();
+    const script = await api().get('/socket.io/socket.io.js');
+    expect(script.status).not.toBe(200);
+    expect(script.headers['content-type'] ?? '').not.toContain('javascript');
+    const refused = await new Promise<Error>((resolve) => {
+      openSocket({ token: user.token, namespace: '/admin' }).once('connect_error', resolve);
+    });
+    expect(refused.message).toBe('Invalid namespace');
+  });
+
   it('keys the limit on the first address from the right that is not a trusted proxy', () => {
     const request = (peer: string, forwarded?: string): IncomingMessage =>
       ({
@@ -312,6 +363,27 @@ describe('subscribing and the authorization matrix', () => {
       expect(await readAnswer(s.owner.token, scope, id)).toEqual({ ok: false, code: 'NOT_FOUND' });
     });
   });
+
+  it.each(SCOPES)(
+    'lets an active Organization Owner subscribe to the %s scope although their workspace episode is DEACTIVATED, as the route does',
+    async (scope) => {
+      const s = await scene();
+      const actor = await actorIn(s.organizationId, 'owner');
+      await insertWorkspaceMembership(fixtureClient(), {
+        workspaceId: s.workspaceId,
+        organizationId: s.organizationId,
+        userId: actor.userId,
+        organizationMembershipId: actor.episodeId ?? undefined,
+        role: 'MEMBER',
+        status: 'DEACTIVATED',
+        deactivatedAt: new Date('2026-11-01T00:00:00.000Z'),
+      });
+      const socket = await connectSocket({ token: actor.token });
+      const ack = await ask(socket, 'subscribe', { scope, id: idOf(s, scope) });
+      expect(ack).toEqual({ ok: true });
+      expect(ack).toEqual(await readAnswer(actor.token, scope, idOf(s, scope)));
+    },
+  );
 
   it('lets an Organization Owner subscribe to a workspace that is pending activation, as the route does', async () => {
     const s = await sharedScene();
@@ -443,6 +515,19 @@ describe('subscribing and the authorization matrix', () => {
   });
 });
 
+describe('logging', () => {
+  it('writes no line for a subscribe, an unsubscribe or a message that is refused', async () => {
+    const s = await sharedScene();
+    const socket = await connectSocket({ token: s.owner.token });
+    const mark = logMark();
+    await ask(socket, 'subscribe', { scope: 'board', id: s.boardId });
+    await ask(socket, 'subscribe', { scope: 'board', id: uuidv7() });
+    await ask(socket, 'subscribe', { scope: 'nowhere', id: s.boardId });
+    await ask(socket, 'unsubscribe', { scope: 'board', id: s.boardId });
+    expect(linesSince(mark)).toEqual([]);
+  });
+});
+
 describe('the limits', () => {
   it('admits ten sockets of one account in this process and refuses the eleventh', async () => {
     const user = await verifiedAccount();
@@ -458,6 +543,44 @@ describe('the limits', () => {
     await until(async () => (await openSocketsOf(user.userId)) === MAX_SOCKETS_PER_ACCOUNT - 1);
     await connectSocket({ token: user.token });
     expect(await refusedWith({ token: user.token })).toBe('RATE_LIMITED');
+  });
+
+  it('gives no slot to a connection that closes while its handshake waits on the database', async () => {
+    const user = await verifiedAccount();
+    let touched!: () => void;
+    const touchDone = new Promise<void>((resolve) => {
+      touched = resolve;
+    });
+    const realTouch = sessions.touchSession;
+    const touch = jest.spyOn(sessions, 'touchSession').mockImplementation(async (...args) => {
+      const result = await realTouch(...args);
+      touched();
+      return result;
+    });
+    const enginesBefore = realtime().server.engine.clientsCount;
+    const locker = await openClient();
+    try {
+      await locker.query('BEGIN');
+      await locker.query('LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE');
+      const pending = openSocket({ token: user.token });
+      // PostgreSQL shows the handshake waiting on the session lookup.
+      await lockWaiterPid();
+      pending.disconnect();
+      await until(() => Promise.resolve(realtime().server.engine.clientsCount === enginesBefore));
+      await locker.query('ROLLBACK');
+    } finally {
+      await locker.end();
+    }
+    // The rest of the handshake runs as microtasks after touchSession resolves; a macrotask
+    // turn lets all of them finish before the ten sockets below are counted.
+    await touchDone;
+    await new Promise((resolve) => setImmediate(resolve));
+    touch.mockRestore();
+    expect(realtime().server.of('/').sockets.size).toBe(0);
+    for (let n = 0; n < MAX_SOCKETS_PER_ACCOUNT; n += 1) {
+      await connectSocket({ token: user.token });
+    }
+    expect(await openSocketsOf(user.userId)).toBe(MAX_SOCKETS_PER_ACCOUNT);
   });
 
   it('refuses the twenty-first subscription, not a repeat of one held, and counts again after an unsubscribe', async () => {
