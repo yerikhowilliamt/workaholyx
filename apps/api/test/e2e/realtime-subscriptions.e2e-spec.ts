@@ -15,7 +15,6 @@ import {
   MAX_SOCKETS_PER_ACCOUNT,
   ownRoom,
 } from '../../src/modules/realtime/socket-handshake';
-import * as sessions from '../../src/modules/identity/sessions';
 import { insertBoard, insertCard, insertWorkspaceMembership } from '../support/fixtures';
 import {
   OTHER_ORIGIN,
@@ -545,43 +544,86 @@ describe('the limits', () => {
     expect(await refusedWith({ token: user.token })).toBe('RATE_LIMITED');
   });
 
-  it('gives no slot to a connection that closes while its handshake waits on the database', async () => {
-    const user = await verifiedAccount();
-    let touched!: () => void;
-    const touchDone = new Promise<void>((resolve) => {
-      touched = resolve;
+  /**
+   * Starts a handshake for `token`, holds it on a PostgreSQL lock taken by `lock`, closes the
+   * client while PostgreSQL shows it waiting, releases the lock, and returns once the handshake
+   * middleware has called `next` for it, whatever it awaited.
+   */
+  async function closeWhileHandshakeWaits(
+    token: string,
+    lock: (locker: Awaited<ReturnType<typeof openClient>>) => Promise<void>,
+  ): Promise<void> {
+    // `_fns` holds the middleware of the namespace; it is private in the typings, and the only
+    // place a test can see the handshake end without depending on which query it awaited.
+    const namespace = realtime().server.of('/') as unknown as {
+      _fns: ((socket: unknown, next: (error?: Error) => void) => void)[];
+    };
+    const handshake = namespace._fns[0];
+    if (handshake === undefined) throw new Error('The namespace has no middleware.');
+    let ended!: () => void;
+    const done = new Promise<void>((resolve) => {
+      ended = resolve;
     });
-    const realTouch = sessions.touchSession;
-    const touch = jest.spyOn(sessions, 'touchSession').mockImplementation(async (...args) => {
-      const result = await realTouch(...args);
-      touched();
-      return result;
-    });
+    namespace._fns[0] = (socket, next) => {
+      handshake(socket, (error) => {
+        next(error);
+        ended();
+      });
+    };
     const enginesBefore = realtime().server.engine.clientsCount;
     const locker = await openClient();
     try {
       await locker.query('BEGIN');
-      await locker.query('LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE');
-      const pending = openSocket({ token: user.token });
-      // PostgreSQL shows the handshake waiting on the session lookup.
+      await lock(locker);
+      const pending = openSocket({ token });
+      // PostgreSQL shows the handshake waiting on the lock.
       await lockWaiterPid();
       pending.disconnect();
       await until(() => Promise.resolve(realtime().server.engine.clientsCount === enginesBefore));
       await locker.query('ROLLBACK');
+      await done;
     } finally {
+      namespace._fns[0] = handshake;
       await locker.end();
     }
-    // The rest of the handshake runs as microtasks after touchSession resolves; a macrotask
-    // turn lets all of them finish before the ten sockets below are counted.
-    await touchDone;
-    await new Promise((resolve) => setImmediate(resolve));
-    touch.mockRestore();
     expect(realtime().server.of('/').sockets.size).toBe(0);
-    for (let n = 0; n < MAX_SOCKETS_PER_ACCOUNT; n += 1) {
-      await connectSocket({ token: user.token });
-    }
-    expect(await openSocketsOf(user.userId)).toBe(MAX_SOCKETS_PER_ACCOUNT);
-  });
+  }
+
+  it.each([
+    [
+      'the session lookup waits on the table',
+      async (locker: Awaited<ReturnType<typeof openClient>>): Promise<void> => {
+        await locker.query('LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE');
+      },
+      false,
+    ],
+    [
+      'the session touch waits on the row',
+      async (locker: Awaited<ReturnType<typeof openClient>>): Promise<void> => {
+        await locker.query('SELECT 1 FROM sessions FOR UPDATE');
+      },
+      true,
+    ],
+  ] as const)(
+    'gives no slot to a connection that closes while %s',
+    async (_name, lock, staleSession) => {
+      const user = await verifiedAccount();
+      // A session seen within the last hour is not touched; make it stale so the touch writes.
+      if (staleSession) {
+        await fixtureClient().query(
+          `UPDATE sessions SET last_seen_at = now() - interval '2 hours' WHERE token_verifier = $1`,
+          [verifierOf(user.token)],
+        );
+      }
+      await closeWhileHandshakeWaits(user.token, lock);
+      for (let n = 0; n < MAX_SOCKETS_PER_ACCOUNT; n += 1) {
+        await connectSocket({ token: user.token });
+      }
+      expect(await openSocketsOf(user.userId)).toBe(MAX_SOCKETS_PER_ACCOUNT);
+      // The cancelled handshake neither took a slot nor gave one back.
+      expect(await refusedWith({ token: user.token })).toBe('RATE_LIMITED');
+    },
+  );
 
   it('refuses the twenty-first subscription, not a repeat of one held, and counts again after an unsubscribe', async () => {
     const s = await scene();
