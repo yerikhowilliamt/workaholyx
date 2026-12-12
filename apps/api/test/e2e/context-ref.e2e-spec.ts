@@ -566,7 +566,7 @@ describe("a command with a context that is not the caller's", () => {
   );
 
   it.each(['attachment finalize', 'attachment remove'])(
-    'on a file, the rules of step 1 come before the context: %s on an archived board or a pending workspace answers its own refusal, stored, whatever the token',
+    'on a file, the rules of step 1 come before the context: %s on a held assignment, an archived board or a pending workspace answers its own stored refusal, whatever the token',
     async (name) => {
       const s = await setup();
       const cardId = await newCard(s);
@@ -582,6 +582,22 @@ describe("a command with a context that is not the caller's", () => {
           }),
         ),
       ];
+      const stored = async (code: string): Promise<number> => {
+        const { rows } = await db().query<{ total: string }>(
+          `SELECT count(*)::text AS total FROM operation_receipts
+            WHERE card_id = $1 AND status = 'REJECTED' AND outcome_code = $2`,
+          [cardId, code],
+        );
+        return Number(rows[0]?.total);
+      };
+
+      await db().query('UPDATE workspace_memberships SET reviewer_eligible = false WHERE id = $1', [
+        s.reviewer.workspaceEpisodeId,
+      ]);
+      for (const token of await tokens()) {
+        expectError(await target.send(token), 'ASSIGNMENT_ON_HOLD', 409);
+      }
+      expect(await stored('ASSIGNMENT_ON_HOLD')).toBe(2);
 
       await db().query(
         `UPDATE boards SET status = 'ARCHIVED', archived_at = now(), archived_by_user_id = $2
@@ -591,6 +607,7 @@ describe("a command with a context that is not the caller's", () => {
       for (const token of await tokens()) {
         expectError(await target.send(token), 'BOARD_ARCHIVED', 409);
       }
+      expect(await stored('BOARD_ARCHIVED')).toBe(2);
       await db().query(
         `UPDATE workspaces SET status = 'PENDING_ACTIVATION', activated_at = NULL WHERE id = $1`,
         [s.workspaceId],
@@ -598,6 +615,9 @@ describe("a command with a context that is not the caller's", () => {
       for (const token of await tokens()) {
         expectError(await target.send(token), 'WORKSPACE_NOT_ACTIVE', 409);
       }
+      expect(await stored('WORKSPACE_NOT_ACTIVE')).toBe(2);
+      expect(await stored('CONTEXT_INVALID')).toBe(0);
+      expect(await stored('CONTEXT_EXPIRED')).toBe(0);
     },
   );
 
