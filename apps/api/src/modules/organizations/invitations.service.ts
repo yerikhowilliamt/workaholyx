@@ -22,6 +22,8 @@ import {
 } from '../../common/tokens/emailed-tokens';
 import { Prisma } from '../../generated/prisma/client';
 import { enqueueJob, invitationEmailJob } from '../jobs/job-queue';
+import { RealtimePublisher, scopeSignal } from '../realtime/realtime-publisher';
+import { RealtimeRevocation } from '../realtime/revocation';
 import {
   canAdministerWorkspace,
   clockAfterLocks,
@@ -160,7 +162,20 @@ export class InvitationsService {
     private readonly prisma: PrismaService,
     private readonly config: AppConfig,
     private readonly logger: ApiLogger,
+    private readonly publisher: RealtimePublisher,
+    private readonly revocation: RealtimeRevocation,
   ) {}
+
+  /** After COMMIT: the scope's invitation list changed (the organization's page holds both). */
+  private signalInvitations({ afterCommit }: TransactionContext, scope: Scope): void {
+    const signal =
+      scope.workspace === null
+        ? scopeSignal('organization', scope.organizationId)
+        : scopeSignal('workspace', scope.workspace.id);
+    afterCommit(() => {
+      this.publisher.publish([signal]);
+    });
+  }
 
   /**
    * Issues an invitation of the scope: at organization scope for an active OWNER (FR-05), at
@@ -199,6 +214,7 @@ export class InvitationsService {
            WHERE id = ${pending.id}::uuid`;
       }
       const created = await this.insert(tx, scope, userId, input, null, at);
+      this.signalInvitations(context, scope);
       return { invitation: toInvitation(created), created: true };
     });
   }
@@ -217,6 +233,7 @@ export class InvitationsService {
            WHERE i.id = ${invitationId}::uuid
           RETURNING ${COLUMNS}`;
         if (row === undefined) throw new Error('The cancelled invitation was not read back.');
+        this.signalInvitations(context, scope);
         return { invitation: toInvitation(row), created: false };
       },
       invitationId,
@@ -246,6 +263,7 @@ export class InvitationsService {
           UPDATE invitations SET status = 'SUPERSEDED', closed_at = ${at}
            WHERE id = ${invitationId}::uuid`;
         const created = await this.insert(tx, scope, userId, old, invitationId, at);
+        this.signalInvitations(context, scope);
         return { invitation: toInvitation(created), created: true };
       },
       invitationId,
@@ -286,7 +304,7 @@ export class InvitationsService {
     try {
       result = await runInTransaction(
         this.prisma,
-        async ({ tx, lockRows }): Promise<AcceptResult> => {
+        async ({ tx, lockRows, afterCommit }): Promise<AcceptResult> => {
           if (!isEmailedTokenFormat(input.token)) throw new ApiException('TOKEN_INVALID');
           // Unlocked: only to learn which rows to lock first (System Design §4.8.3).
           const [found] = await tx.$queryRaw<
@@ -337,6 +355,16 @@ export class InvitationsService {
             UPDATE invitations
                SET status = 'ACCEPTED', accepted_by_user_id = ${userId}::uuid, accepted_at = ${at}
              WHERE id = ${invitationId}::uuid`;
+          // The recipient's rooms are checked again (harmless for a join; a promotion keeps
+          // them). The organization's member and invitation lists changed at either scope.
+          const signals = [
+            scopeSignal('organization', organizationId),
+            ...(workspaceId === null ? [] : [scopeSignal('workspace', workspaceId)]),
+          ];
+          afterCommit(async () => {
+            await this.revocation.revoke(userId);
+            this.publisher.publish(signals);
+          });
           return {
             kind: 'granted',
             acceptance: { organizationId, workspaceId, role: invitation.role, outcome },

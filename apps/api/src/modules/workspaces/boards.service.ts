@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import type {
   Board,
   BoardPreference,
+  BoardRevision,
   BoardStatus,
   CreateBoardRequest,
   PageQuery,
@@ -24,6 +25,7 @@ import {
   type WorkspaceRef,
 } from '../organizations/access';
 import { type Page, toPage } from '../organizations/organizations.service';
+import { boardSignals, RealtimePublisher } from '../realtime/realtime-publisher';
 
 // Boards (PRD FR-13, FR-41). Each write logs one line with a fixed event, an outcome code and
 // IDs: never a name or a description.
@@ -112,6 +114,7 @@ export class BoardsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly logger: ApiLogger,
+    private readonly publisher: RealtimePublisher,
   ) {}
 
   /**
@@ -132,6 +135,10 @@ export class BoardsService {
                             created_at, updated_at)
         VALUES (${boardId}::uuid, ${workspace.id}::uuid, ${input.name},
                 ${input.description ?? null}, 'ACTIVE', ${userId}::uuid, ${at}, ${at})`;
+      // Nobody can hold the new board's room: the workspace's board list is what changed.
+      context.afterCommit(() => {
+        this.publisher.publish([{ scope: 'workspace', id: workspace.id, boardRevision: null }]);
+      });
       return toBoard(await boardRow(tx, boardId));
     });
   }
@@ -186,10 +193,21 @@ export class BoardsService {
       const name = input.name ?? current.name;
       const description = input.description === undefined ? current.description : input.description;
       const at = await clockAfterLocks(tx);
-      await tx.$executeRaw`
+      const changed = await tx.$executeRaw`
         UPDATE boards SET name = ${name}, description = ${description}, updated_at = ${at}
          WHERE id = ${boardId}::uuid
            AND (name, description) IS DISTINCT FROM (${name}::text, ${description}::text)`;
+      // A request that changes nothing sends nothing: there is nothing to refetch.
+      if (changed > 0) {
+        // The workspace's board list shows the name too.
+        const signals = [
+          ...(await boardSignals(tx, boardId)),
+          { scope: 'workspace' as const, id: workspace.id, boardRevision: null },
+        ];
+        context.afterCommit(() => {
+          this.publisher.publish(signals);
+        });
+      }
       return toBoard(await boardRow(tx, boardId));
     });
   }
@@ -227,6 +245,21 @@ export class BoardsService {
         return { sortMode: input.sortMode };
       },
     );
+  }
+
+  /**
+   * The board's current revision for a reader of its workspace, with the answers of
+   * `GET /boards/:boardId` and no lock (ADR-0006: the probe that repairs a missed signal).
+   */
+  async revision(userId: string, boardId: string): Promise<BoardRevision> {
+    const [row] = await this.prisma.$queryRaw<{ workspaceId: string; boardRevision: bigint }[]>`
+      SELECT workspace_id AS "workspaceId", board_revision AS "boardRevision"
+        FROM boards WHERE id = ${boardId}::uuid`;
+    if (row === undefined) throw new ApiException('NOT_FOUND');
+    const workspace = await findWorkspace(this.prisma, row.workspaceId);
+    if (workspace === null) throw new ApiException('NOT_FOUND');
+    await requireWorkspaceMember(this.prisma, workspace, userId);
+    return { boardId, boardRevision: Number(row.boardRevision) };
   }
 
   /** Runs one board write in a transaction and logs its outcome: OK, or the error code. */

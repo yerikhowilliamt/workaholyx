@@ -10,6 +10,7 @@ import { requireWorkspaceMember, requireWorkspaceOwner } from '../organizations/
 import { CardCommandsService, refusalOf } from './card-commands.service';
 import { resolveMove } from './card-placement';
 import { findCardScope } from './card-policy';
+import { boardSignals } from '../realtime/realtime-publisher';
 
 // The shared reorder of FR-39 (System Design §4.6, §6.2, D-17), in the command order of
 // card-commands.service.ts with the lock chain of System Design §4.8.3 "Reorder": organization and
@@ -45,7 +46,8 @@ export class CardReorderService {
       'card.move',
       userId,
       target,
-      async ({ tx, lockRows }) => {
+      async (context) => {
+        const { tx, lockRows } = context;
         const scope = await findCardScope(tx, cardId);
         await lockRows('organization', 'organizations', [scope.workspace.organizationId], 'SHARE');
         await lockRows('workspace', 'workspaces', [scope.workspace.id], 'SHARE');
@@ -98,6 +100,7 @@ export class CardReorderService {
           await tx.$executeRaw`
             UPDATE boards SET board_revision = board_revision + 1 WHERE id = ${scope.boardId}::uuid`;
           const boardRevision = state.boardRevision + 1;
+          this.commands.signalAfterCommit(context, await boardSignals(tx, scope.boardId, cardId));
           return { status: 'APPLIED', resultRef: { cardId, boardRevision } };
         });
       },

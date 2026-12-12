@@ -22,6 +22,7 @@ import { ApiLogger, createJsonLogger } from '../../src/common/logging/logger.mod
 import { registerRequestId } from '../../src/common/middleware/request-id.middleware';
 import { quoteName, withAdmin } from './global-setup';
 import { connectTestDatabase, workerKey } from './database';
+import { type RedisProxy, startRedisProxy } from '../support/redis-proxy';
 
 // Obviously fake values for the failure scenarios; none is a real credential.
 const FAKE_DB_PASSWORD = 'fake-db-password-health-test';
@@ -29,7 +30,7 @@ const FAKE_S3_KEY_ID = 'fake-s3-key-id-health-test';
 const FAKE_S3_SECRET = 'fake-s3-secret-health-test';
 
 /** Short deadlines, only for the scenarios that wait for one to pass. */
-const SHORT_TIMEOUTS: HealthCheckTimeouts = { databaseMs: 300, storageMs: 300 };
+const SHORT_TIMEOUTS: HealthCheckTimeouts = { databaseMs: 300, storageMs: 300, realtimeMs: 300 };
 
 const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -51,9 +52,13 @@ const checkSchema = z.discriminatedUnion('status', [
   z.strictObject({ status: z.literal('down'), reason: z.enum(['TIMEOUT', 'UNAVAILABLE']) }),
 ]);
 const liveSchema = z.strictObject({ status: z.literal('up') });
+const realtimeSchema = z.discriminatedUnion('status', [
+  ...checkSchema.options,
+  z.strictObject({ status: z.literal('not_configured') }),
+]);
 const readySchema = z.strictObject({
   status: z.enum(['ready', 'degraded', 'unavailable']),
-  checks: z.strictObject({ database: checkSchema, storage: checkSchema }),
+  checks: z.strictObject({ database: checkSchema, storage: checkSchema, realtime: realtimeSchema }),
 });
 
 /** Text that must never reach a response, a header or a log line. */
@@ -141,6 +146,8 @@ interface StartOptions {
   /** A storage endpoint (default: the Compose MinIO). Fake credentials go with it. */
   readonly storageEndpoint?: string;
   readonly timeouts?: HealthCheckTimeouts;
+  /** A Redis address for the realtime link (default: none, so the check is `not_configured`). */
+  readonly redisUrl?: string;
   /** The capture logger's level (default: the production level, info). */
   readonly logLevel?: 'debug';
   /** Test-only controllers added next to AppModule's own. */
@@ -190,6 +197,7 @@ async function start(options: StartOptions = {}): Promise<Running> {
     parseEnvironment({
       ...process.env,
       DATABASE_URL: options.unreachableDatabaseUrl ?? databaseUrl,
+      REDIS_URL: options.redisUrl,
       ...storage,
     }),
     CONFIGURED_VALUES,
@@ -397,7 +405,11 @@ describe('GET /health/live and /health/ready', () => {
     expect(httpStatus).toBe(200);
     expect(report).toEqual({
       status: 'ready',
-      checks: { database: { status: 'up' }, storage: { status: 'up' } },
+      checks: {
+        database: { status: 'up' },
+        storage: { status: 'up' },
+        realtime: { status: 'not_configured' },
+      },
     });
     expect(logged(running.transcript, 'health.dependency_down')).toEqual([]);
   });
@@ -461,6 +473,7 @@ describe('GET /health/live and /health/ready', () => {
       checks: {
         database: { status: 'down', reason: 'UNAVAILABLE' },
         storage: { status: 'up' },
+        realtime: { status: 'not_configured' },
       },
     });
   });
@@ -496,6 +509,7 @@ describe('GET /health/live and /health/ready', () => {
       checks: {
         database: { status: 'up' },
         storage: { status: 'down', reason: 'UNAVAILABLE' },
+        realtime: { status: 'not_configured' },
       },
     });
     expect(logged(running.transcript, 'health.dependency_down')).toEqual([
@@ -545,6 +559,7 @@ describe('GET /health/live and /health/ready', () => {
       checks: {
         database: { status: 'down', reason: 'TIMEOUT' },
         storage: { status: 'down', reason: 'TIMEOUT' },
+        realtime: { status: 'not_configured' },
       },
     });
     // The counters work: ready reached both servers.
@@ -566,6 +581,104 @@ describe('GET /health/live and /health/ready', () => {
       expect(result.report.checks.storage).toEqual({ status: 'down', reason: 'TIMEOUT' });
     }
     expect(storage.connections()).toBe(1);
+  });
+});
+
+/** Polls until `done` holds, for a state a client reaches by itself (a reconnect). */
+async function waitUntil(done: () => boolean | Promise<boolean>): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!(await done())) {
+    if (Date.now() > deadline) throw new Error('The expected state was not reached');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+describe('the realtime link in /health/ready', () => {
+  let proxy: RedisProxy;
+
+  beforeEach(async () => {
+    proxy = await startRedisProxy();
+  });
+
+  afterEach(async () => {
+    await proxy.close();
+  });
+
+  it('is up and ready while Redis answers', async () => {
+    running = await start({ redisUrl: proxy.url });
+
+    await waitUntil(async () => (await ready()).report.checks.realtime.status === 'up');
+    const { httpStatus, report } = await ready();
+
+    expect(httpStatus).toBe(200);
+    expect(report.status).toBe('ready');
+    expect(logged(running.transcript, 'realtime.redis')).toEqual([
+      expect.objectContaining({ state: 'up' }),
+    ]);
+  });
+
+  it('is degraded with 200 while the link is down, and ready again after it returns', async () => {
+    running = await start({ redisUrl: proxy.url });
+    await waitUntil(async () => (await ready()).report.checks.realtime.status === 'up');
+
+    proxy.cut();
+    await waitUntil(async () => (await ready()).report.checks.realtime.status === 'down');
+    const down = await ready();
+    // The reconnect attempts of the cut link are counted by the proxy, so the next assertion
+    // sees several of them and not one.
+    await waitUntil(() => proxy.refused() >= 3);
+
+    expect(down.httpStatus).toBe(200);
+    expect(down.report.status).toBe('degraded');
+    expect(down.report.checks.realtime).toEqual({ status: 'down', reason: 'UNAVAILABLE' });
+    expect(logged(running.transcript, 'realtime.redis').map(({ state }) => state)).toEqual([
+      'up',
+      'down',
+    ]);
+
+    proxy.restore();
+    await waitUntil(async () => (await ready()).report.checks.realtime.status === 'up');
+    expect((await ready()).report.status).toBe('ready');
+    expect(logged(running.transcript, 'realtime.redis').map(({ state }) => state)).toEqual([
+      'up',
+      'down',
+      'up',
+    ]);
+  });
+
+  it('starts while Redis is down and reports one down line until it answers', async () => {
+    proxy.cut();
+    running = await start({ redisUrl: proxy.url });
+    await waitUntil(() => proxy.refused() >= 3);
+
+    const { httpStatus, report } = await ready();
+
+    expect(httpStatus).toBe(200);
+    expect(report.status).toBe('degraded');
+    expect(report.checks.realtime).toEqual({ status: 'down', reason: 'UNAVAILABLE' });
+    expect(logged(running.transcript, 'realtime.redis').map(({ state }) => state)).toEqual([
+      'down',
+    ]);
+
+    proxy.restore();
+    await waitUntil(async () => (await ready()).report.checks.realtime.status === 'up');
+  });
+
+  it('stays unavailable when the database is down too', async () => {
+    const database = await silentServer();
+    silent.push(database);
+    proxy.cut();
+    running = await start({
+      unreachableDatabaseUrl: `postgresql://health-user:${FAKE_DB_PASSWORD}@127.0.0.1:${String(database.port)}/health`,
+      redisUrl: proxy.url,
+      timeouts: SHORT_TIMEOUTS,
+    });
+
+    const { httpStatus, report } = await ready();
+
+    expect(httpStatus).toBe(503);
+    expect(report.status).toBe('unavailable');
+    expect(report.checks.realtime).toEqual({ status: 'down', reason: 'UNAVAILABLE' });
   });
 });
 
@@ -634,7 +747,10 @@ describe('completion lines of health probes', () => {
     running = await start({
       storageEndpoint: `http://127.0.0.1:${String(storage.port)}`,
       // Longer than the test itself, so the check cannot answer before the client aborts.
-      timeouts: { databaseMs: DEFAULT_HEALTH_CHECK_TIMEOUTS.databaseMs, storageMs: 60_000 },
+      timeouts: {
+        ...DEFAULT_HEALTH_CHECK_TIMEOUTS,
+        storageMs: 60_000,
+      },
     });
     const port = (running.server.address() as AddressInfo).port;
 

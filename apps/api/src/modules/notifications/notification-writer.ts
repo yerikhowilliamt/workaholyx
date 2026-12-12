@@ -32,6 +32,8 @@ export interface NotificationInput {
  * no card or board lock. So a card command can wait but not deadlock, and only a path that
  * already holds the card may call this.
  *
+ * Returns the people it wrote a notification for, so the command can signal their badges.
+ *
  * Limit: it writes the events of a card change only, so an actor and a change are required and the
  * dedupe key is built from the change. A case event (no actor or no change, a `disputeCaseId`,
  * other recipients) needs this contract extended, with its path-table roles, before it is written.
@@ -39,7 +41,7 @@ export interface NotificationInput {
 export async function recordNotifications(
   tx: Prisma.TransactionClient,
   input: NotificationInput,
-): Promise<void> {
+): Promise<string[]> {
   const recipients = new Set(input.recipientUserIds);
   recipients.delete(null);
   recipients.delete(input.actorUserId);
@@ -52,4 +54,5 @@ export async function recordNotifications(
               ${input.cardChangeId}::uuid, ${`${input.eventType}:${input.cardChangeId}`},
               ${input.at})`;
   }
+  return [...recipients] as string[];
 }

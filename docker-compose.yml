@@ -1,6 +1,6 @@
 # Local development infrastructure (B0.5). Not used for any deployed environment.
 # Every port is bound to 127.0.0.1. Defaults match .env.example; a local .env overrides them.
-# Redis arrives with B9, Object Lock buckets with B11.
+# Object Lock buckets arrive with B11.
 name: workaholyx
 
 services:
@@ -72,6 +72,18 @@ services:
       - 127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025
     healthcheck:
       test: ["CMD", "/mailpit", "readyz"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  # Realtime state is not durable (ERD §1), so no volume: a restart starts empty.
+  redis:
+    image: redis:8.6.10-trixie
+    ports:
+      - 127.0.0.1:${REDIS_PORT:-56379}:6379
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
       retries: 10

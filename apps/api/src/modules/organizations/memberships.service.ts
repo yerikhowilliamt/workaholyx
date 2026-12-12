@@ -14,6 +14,8 @@ import { ApiException } from '../../common/http/exception.filter';
 import { uuidv7 } from '../../common/ids/uuidv7';
 import { ApiLogger } from '../../common/logging/logger.module';
 import { Prisma } from '../../generated/prisma/client';
+import { RealtimePublisher, scopeSignal } from '../realtime/realtime-publisher';
+import { RealtimeRevocation } from '../realtime/revocation';
 import {
   clockAfterLocks,
   currentOrganizationEpisode,
@@ -131,7 +133,33 @@ export class MembershipsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly logger: ApiLogger,
+    private readonly publisher: RealtimePublisher,
+    private readonly revocation: RealtimeRevocation,
   ) {}
+
+  /**
+   * After COMMIT: the person's sockets leave the rooms they may no longer read, then the scopes
+   * that changed are signalled, so the person is not told of their own removal in this process
+   * (with Redis another process can deliver the signal before it has rechecked, within the 30 s
+   * residual of System Design §4.8.3). A change at organization scope signals the organization
+   * and each workspace of the person's episodes.
+   */
+  private signalMembership(
+    { afterCommit }: TransactionContext,
+    userId: string,
+    scopes: { organizationId?: string; workspaceIds: readonly string[] },
+  ): void {
+    const signals = [
+      ...(scopes.organizationId === undefined
+        ? []
+        : [scopeSignal('organization', scopes.organizationId)]),
+      ...scopes.workspaceIds.map((id) => scopeSignal('workspace', id)),
+    ];
+    afterCommit(async () => {
+      await this.revocation.revoke(userId);
+      this.publisher.publish(signals);
+    });
+  }
 
   /**
    * Ends another member's episode as REMOVED, and with it every current workspace episode of
@@ -174,17 +202,19 @@ export class MembershipsService {
    */
   async leave(userId: string, organizationId: string): Promise<void> {
     const target: LogTarget = { organizationId };
-    await this.logged('membership.leave', userId, target, async ({ tx, lockRows }) => {
+    await this.logged('membership.leave', userId, target, async (context) => {
+      const { tx, lockRows } = context;
       await lockRows('organization', 'organizations', [organizationId], 'UPDATE');
       const episode = await currentOrganizationEpisode(tx, organizationId, userId);
       if (episode === null) throw new ApiException('NOT_FOUND');
       target.membershipId = episode.id;
       if (episode.status !== 'ACTIVE') throw new ApiException('FORBIDDEN');
-      await lockWorkspaces(tx, lockRows, organizationId, userId);
+      const workspaceIds = await lockWorkspaces(tx, lockRows, organizationId, userId);
       const at = await clockAfterLocks(tx);
       await refuseLastOwner(tx, organizationId, userId);
       await endEpisode(tx, organizationId, episode.id, userId, 'LEFT', userId, at);
       await invalidateInvitations(tx, organizationId, userId, at);
+      this.signalMembership(context, userId, { organizationId, workspaceIds });
     });
   }
 
@@ -204,7 +234,8 @@ export class MembershipsService {
       `membership.${command}`,
       actorId,
       { organizationId, membershipId },
-      async ({ tx, lockRows }) => {
+      async (context) => {
+        const { tx, lockRows } = context;
         await lockRows('organization', 'organizations', [organizationId], 'UPDATE');
         await requireOrganizationOwner(tx, organizationId, actorId);
         const [subject] = await tx.$queryRaw<{ userId: string; status: MembershipStatus }[]>`
@@ -217,7 +248,7 @@ export class MembershipsService {
         if (command !== 'remove' && subject.status === target) {
           throw new ApiException('MEMBERSHIP_STATE_CONFLICT');
         }
-        await lockWorkspaces(tx, lockRows, organizationId, subject.userId);
+        const workspaceIds = await lockWorkspaces(tx, lockRows, organizationId, subject.userId);
         const at = await clockAfterLocks(tx);
         if (command === 'reactivate') {
           await tx.$executeRaw`
@@ -265,6 +296,7 @@ export class MembershipsService {
             FROM organization_memberships m JOIN users u ON u.id = m.user_id
            WHERE m.id = ${membershipId}::uuid`;
         if (row === undefined) throw new Error('The administered episode was not read back.');
+        this.signalMembership(context, subject.userId, { organizationId, workspaceIds });
         return toMember(row);
       },
     );
@@ -349,6 +381,7 @@ export class MembershipsService {
       await refuseLastOwner(tx, workspace.organizationId, userId, workspaceId);
       await endWorkspaceEpisode(tx, episode.id, 'LEFT', userId, at);
       await invalidateWorkspaceInvitations(tx, workspace, userId, at);
+      this.signalMembership(context, userId, { workspaceIds: [workspaceId] });
     });
   }
 
@@ -413,6 +446,7 @@ export class MembershipsService {
           FROM workspace_memberships m ${WORKSPACE_MEMBER_JOINS}
          WHERE m.id = ${membershipId}::uuid`;
       if (row === undefined) throw new Error('The administered episode was not read back.');
+      this.signalMembership(context, subject.userId, { workspaceIds: [workspaceId] });
       return toAdministeredWorkspaceMember(row);
     });
   }
@@ -507,24 +541,22 @@ async function invalidateWorkspaceInvitations(
 /**
  * Locks, FOR UPDATE and in ID order, every workspace in which the user has a current episode in
  * the organization: the scopes a change of the organization episode affects (System Design
- * §4.8.3). Read under the organization row lock, which every membership write takes first.
+ * §4.8.3), and returns their IDs. Read under the organization row lock, which every membership
+ * write takes first.
  */
 async function lockWorkspaces(
   tx: Prisma.TransactionClient,
   lockRows: TransactionContext['lockRows'],
   organizationId: string,
   userId: string,
-): Promise<void> {
+): Promise<string[]> {
   const rows = await tx.$queryRaw<{ workspaceId: string }[]>`
     SELECT workspace_id AS "workspaceId" FROM workspace_memberships
      WHERE organization_id = ${organizationId}::uuid AND user_id = ${userId}::uuid
        AND status <> 'ENDED'`;
-  await lockRows(
-    'workspace',
-    'workspaces',
-    rows.map((row) => row.workspaceId),
-    'UPDATE',
-  );
+  const workspaceIds = rows.map((row) => row.workspaceId);
+  await lockRows('workspace', 'workspaces', workspaceIds, 'UPDATE');
+  return workspaceIds;
 }
 
 /**

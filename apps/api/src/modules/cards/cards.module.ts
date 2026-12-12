@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { RealtimeModule } from '../realtime/realtime.module';
 import { CardAssignmentsService } from './card-assignments.service';
 import { CardCommandsService } from './card-commands.service';
 import { CardHistoryService } from './card-history.service';
@@ -10,6 +11,7 @@ import { CardsController } from './cards.controller';
 
 /** Card workflow (System Design §4.1): card commands and card reads. */
 @Module({
+  imports: [RealtimeModule],
   controllers: [CardsController],
   providers: [
     CardAssignmentsService,

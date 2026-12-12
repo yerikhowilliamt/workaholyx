@@ -16,6 +16,7 @@ import { uuidv7 } from '../../common/ids/uuidv7';
 import { ApiLogger } from '../../common/logging/logger.module';
 import { RequestValidationException } from '../../common/validation/zod-validation.pipe';
 import { Prisma } from '../../generated/prisma/client';
+import { RealtimePublisher, scopeSignal } from '../realtime/realtime-publisher';
 import {
   clockAfterLocks,
   type PolicyDb,
@@ -161,6 +162,7 @@ export class OrganizationsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly logger: ApiLogger,
+    private readonly publisher: RealtimePublisher,
   ) {}
 
   /**
@@ -245,7 +247,7 @@ export class OrganizationsService {
     try {
       row = await runInTransaction(
         this.prisma,
-        async ({ tx, lockRows }) => {
+        async ({ tx, lockRows, afterCommit }) => {
           await lockRows('organization', 'organizations', [organizationId], 'UPDATE');
           await requireOrganizationOwner(tx, organizationId, userId);
           const at = await clockAfterLocks(tx);
@@ -259,6 +261,9 @@ export class OrganizationsService {
             1,
           );
           if (updated === undefined) throw new Error('The updated organization was not read back.');
+          afterCommit(() => {
+            this.publisher.publish([scopeSignal('organization', organizationId)]);
+          });
           return updated;
         },
         { label: 'organization.update' },

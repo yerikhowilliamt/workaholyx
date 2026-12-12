@@ -19,6 +19,8 @@
     "@nestjs/platform-express": "12.6.3",
     "@prisma/adapter-pg": "7.10.1",
     "@prisma/client": "7.10.1",
+    "@redis/client": "6.4.0",
+    "@socket.io/redis-adapter": "8.3.0",
     "@workaholyx/contracts": "workspace:*",
     "jose": "6.2.17",
     "nodemailer": "10.5.0",
@@ -26,6 +28,7 @@
     "pino-http": "11.0.0",
     "reflect-metadata": "0.2.2",
     "rxjs": "7.8.2",
+    "socket.io": "4.8.4",
     "zod": "4.6.7"
   },
   "devDependencies": {
@@ -37,6 +40,7 @@
     "jest": "30.5.2",
     "pg": "8.23.1",
     "prisma": "7.10.1",
+    "socket.io-client": "4.8.4",
     "supertest": "7.3.1",
     "ts-jest": "29.4.14"
   }

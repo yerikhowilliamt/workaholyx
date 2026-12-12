@@ -228,6 +228,12 @@ const environmentSchema = z
         ),
     ),
     MAIL_FROM: optional(z.email()),
+    // Absent: one process with the in-memory realtime adapter. May hold credentials.
+    REDIS_URL: optional(
+      z
+        .url({ protocol: /^rediss?$/ })
+        .refine((value) => URL.parse(value)?.hostname !== '', { message: 'must name a host' }),
+    ),
   })
   .superRefine((env, context) => {
     for (const { name, message } of pairIssues(env)) {
@@ -258,6 +264,7 @@ const environmentSchema = z
       env.SMTP_URL !== undefined && env.MAIL_FROM !== undefined
         ? Object.freeze({ smtpUrl: env.SMTP_URL, from: env.MAIL_FROM })
         : undefined,
+    redisUrl: env.REDIS_URL,
   }));
 
 export type Environment = Readonly<z.output<typeof environmentSchema>>;

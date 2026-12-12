@@ -15,6 +15,7 @@ import { IdentityModule } from './modules/identity/identity.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
 import { OperationsModule } from './modules/operations/operations.module';
 import { OrganizationsModule } from './modules/organizations/organizations.module';
+import { RealtimeModule } from './modules/realtime/realtime.module';
 import { SessionGuard } from './modules/identity/session.guard';
 import { WorkspacesModule } from './modules/workspaces/workspaces.module';
 
@@ -34,6 +35,7 @@ import { WorkspacesModule } from './modules/workspaces/workspaces.module';
     CardsModule,
     DiscussionModule,
     NotificationsModule,
+    RealtimeModule,
   ],
   providers: [
     { provide: APP_PIPE, useClass: ZodValidationPipe },

@@ -20,7 +20,10 @@ import {
 } from '../../src/common/logging/logger.module';
 import { JOB_HANDLERS, JOB_RUNNER_DEFAULTS, JobRunner } from '../../src/modules/jobs/job-runner';
 import { createSendEmailHandler } from '../../src/modules/jobs/send-email.handler';
+import { RealtimePublisher } from '../../src/modules/realtime/realtime-publisher';
+import { RealtimeRevocation } from '../../src/modules/realtime/revocation';
 import { WorkerModule } from '../../src/worker.module';
+import { appGet } from '../support/accounts-app';
 import { type CardPath, type PathKey, PATHS } from '../support/card-paths';
 import { insertBoard, insertCard, insertNotification } from '../support/fixtures';
 import { fakeSubject } from '../support/google-id-tokens';
@@ -1000,6 +1003,8 @@ describe('the path table', () => {
       const keptBefore = await Promise.all(kept.map(boardRevision));
       const events: LockEvent[] = [];
       useTransactionHooks({ beforeLock: (event) => void events.push(event) });
+      const published = jest.spyOn(appGet(RealtimePublisher), 'publish');
+      const revoked = jest.spyOn(appGet(RealtimeRevocation), 'revoke');
       const [clock] = await testDb().prisma.$queryRaw<{ now: Date }[]>`
         SELECT clock_timestamp() AS now`;
       const started = clock?.now ?? new Date(0);
@@ -1027,6 +1032,13 @@ describe('the path table', () => {
         expect(cardLock?.ids).toHaveLength(prepared.columnCards);
       }
       await expectNotified(row.notifies, started);
+      // The scopes the run signals are the row's `invalidates`, and it re-authorizes someone
+      // exactly when the row says `revokes` (B9.2, B9.3).
+      const scopes = published.mock.calls.flatMap(([signals]) => signals.map(({ scope }) => scope));
+      expect([...new Set(scopes)].sort()).toEqual([...row.invalidates].sort());
+      expect(revoked).toHaveBeenCalledTimes('revokes' in row ? 1 : 0);
+      published.mockRestore();
+      revoked.mockRestore();
     },
   );
 });
