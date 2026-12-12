@@ -26,7 +26,7 @@ import {
   findAttachmentScope,
   lockDiscussedCard,
   readAttachableCard,
-  requireAttachable,
+  requireFilesOpen,
   requireCommenter,
   requireFreeSlot,
   requireRemover,
@@ -131,10 +131,9 @@ export class AttachmentsService {
         const outcome = await executeOnce(tx, intent, async (): Promise<Outcome> => {
           const refusal = await refusalOf(async () => {
             await requireCommenter(tx, scope.workspace.id, card, userId);
+            await requireFilesOpen(tx, scope.workspace.id, card);
             const observed = await verifyCardContext(tx, this.config, userId, cardId, input);
-            await requireAttachable(tx, scope.workspace.id, card).catch(
-              lockedAtBase(tx, cardId, card, observed),
-            );
+            await requireFilesAtBase(tx, cardId, card, observed);
             await refuseStale(tx, cardId, card.version, observed, [
               attachmentElement(attachmentId),
             ]);
@@ -228,10 +227,9 @@ export class AttachmentsService {
       const outcome = await executeOnce(tx, intent, async (): Promise<Outcome> => {
         const refusal = await refusalOf(async () => {
           await requireRemover(tx, scope.workspace.id, card, file.uploaderUserId, userId);
+          await requireFilesOpen(tx, scope.workspace.id, card);
           const observed = await verifyCardContext(tx, this.config, userId, cardId, input);
-          await requireAttachable(tx, scope.workspace.id, card).catch(
-            lockedAtBase(tx, cardId, card, observed),
-          );
+          await requireFilesAtBase(tx, cardId, card, observed);
           await refuseStale(tx, cardId, card.version, observed, [attachmentElement(attachmentId)]);
           if (file.state !== 'ACTIVE') throw new ApiException('ATTACHMENT_NOT_ACTIVE');
         });
@@ -332,25 +330,23 @@ async function lockedFile(tx: Prisma.TransactionClient, attachmentId: string): P
 }
 
 /**
- * What a command on a card that does not take files answers, for `requireAttachable(...).catch`.
+ * What a command on a card that does not take files answers, after its context is verified.
  * The status at the command's base is read before the stale rule, so a base already locked
  * answers ATTACHMENTS_LOCKED even when a change of the same file followed it, and STALE_REFRESH
  * when files were allowed at the base. The read has no write set: only a version above the
- * card's refuses in it. Another refusal passes through.
+ * card's refuses in it.
  */
-function lockedAtBase(
+async function requireFilesAtBase(
   tx: Prisma.TransactionClient,
   cardId: string,
   card: AttachableCard,
   observed: VerifiedContext,
-): (error: unknown) => Promise<never> {
-  return async (error) => {
-    if (!(error instanceof ApiException) || error.code !== 'ATTACHMENTS_LOCKED') throw error;
-    const later = await refuseStale(tx, cardId, card.version, observed, []);
-    throw new ApiException(
-      takesFiles(statusAtBase(card.status, later)) ? 'STALE_REFRESH' : 'ATTACHMENTS_LOCKED',
-    );
-  };
+): Promise<void> {
+  if (takesFiles(card.status)) return;
+  const later = await refuseStale(tx, cardId, card.version, observed, []);
+  throw new ApiException(
+    takesFiles(statusAtBase(card.status, later)) ? 'STALE_REFRESH' : 'ATTACHMENTS_LOCKED',
+  );
 }
 
 interface AttachmentChange {

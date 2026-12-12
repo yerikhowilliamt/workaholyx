@@ -158,11 +158,12 @@ const TAKES_FILES: readonly CardStatus[] = ['TO_DO', 'IN_PROGRESS'];
 export const takesFiles = (status: CardStatus): boolean => TAKES_FILES.includes(status);
 
 /**
- * The rules a file command meets after the person's authority (requireCommenter: FR-22 names the
- * same people as FR-23), in this order: an active workspace and board, no assignment on hold (a
- * file is card data, held as a metadata edit is), and a status that takes files.
+ * The first rules a file command meets after the person's authority (requireCommenter: FR-22
+ * names the same people as FR-23), in this order: an active workspace and board, and no
+ * assignment on hold (a file is card data, held as a metadata edit is). They do not depend on
+ * what the caller saw, so a command judges them before its observed context.
  */
-export async function requireAttachable(
+export async function requireFilesOpen(
   db: PolicyDb,
   workspaceId: string,
   card: AttachableCard,
@@ -173,6 +174,15 @@ export async function requireAttachable(
   if (heldRolesOf(members, card.reviewRequired, card).length > 0) {
     throw new ApiException('ASSIGNMENT_ON_HOLD');
   }
+}
+
+/** Every rule a file command meets after the person's authority: `requireFilesOpen`, then the status. */
+export async function requireAttachable(
+  db: PolicyDb,
+  workspaceId: string,
+  card: AttachableCard,
+): Promise<void> {
+  await requireFilesOpen(db, workspaceId, card);
   if (!takesFiles(card.status)) throw new ApiException('ATTACHMENTS_LOCKED');
 }
 

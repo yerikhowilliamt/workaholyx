@@ -117,8 +117,13 @@ function readClaims(ring: TokenKeyRing, token: string): z.output<typeof claimsSc
   const keyVersion = /^v([1-9]\d{0,8})$/.exec(head)?.[1];
   if (keyVersion === undefined || !SEGMENT.test(body) || !SEGMENT.test(signature)) return null;
   const payload = Buffer.from(body, 'base64url');
-  const expected = mac(ring, Number(keyVersion), payload);
   const presented = Buffer.from(signature, 'base64url');
+  // The spare bits of a last character decode to the same bytes: only the spelling the signer
+  // wrote is a token, so one token has one text.
+  if (payload.toString('base64url') !== body || presented.toString('base64url') !== signature) {
+    return null;
+  }
+  const expected = mac(ring, Number(keyVersion), payload);
   if (expected === null) return null;
   if (presented.length !== expected.length || !timingSafeEqual(presented, expected)) return null;
   try {

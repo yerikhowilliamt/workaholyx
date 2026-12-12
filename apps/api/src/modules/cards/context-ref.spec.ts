@@ -121,6 +121,24 @@ describe('contextRef', () => {
     }
   });
 
+  it('changed byte: no other spelling of the claims or of the signature is accepted, whatever the last character', () => {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const [head, body, signature] = signContext(keys, card).split('.') as [string, string, string];
+    const respelled = (text: string) =>
+      alphabet
+        .split('')
+        .filter((character) => character !== text.slice(-1))
+        .map((character) => `${text.slice(0, -1)}${character}`);
+    for (const token of [
+      ...respelled(body).map((changed) => `${head}.${changed}.${signature}`),
+      ...respelled(signature).map((changed) => `${head}.${body}.${changed}`),
+    ]) {
+      expect(refusal(() => checkContext(keys, token, expectCard, NOW, LIFETIME)).code).toBe(
+        'CONTEXT_INVALID',
+      );
+    }
+  });
+
   it('key version: a ring with two keys verifies tokens of both, and a token of an unknown or other key is invalid', () => {
     const both = ring([
       [1, KEY_1],

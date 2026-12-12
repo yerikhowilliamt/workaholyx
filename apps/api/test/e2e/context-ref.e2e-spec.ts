@@ -254,7 +254,8 @@ interface Target {
   /** The `expectedVersion` (card) or `expectedVersionNo` (comment) the command sends. */
   readonly version: number;
   readonly commentId?: string;
-  readonly send: (contextRef: string) => Promise<Response>;
+  /** `token` is the session of another caller, when a test sends the command as someone else. */
+  readonly send: (contextRef: string, token?: string) => Promise<Response>;
 }
 
 const COMMANDS: readonly [
@@ -299,8 +300,8 @@ const COMMANDS: readonly [
         actor: s.owner,
         cardId,
         version: 0,
-        send: (contextRef) =>
-          as(s.owner.token)
+        send: (contextRef, token) =>
+          as(token ?? s.owner.token)
             .patch(`/cards/${cardId}`)
             .send({ operationId: uuidv7(), expectedVersion: 0, contextRef, priority: 'HIGH' }),
       }),
@@ -314,14 +315,16 @@ const COMMANDS: readonly [
         actor: s.owner,
         cardId,
         version: 0,
-        send: (contextRef) =>
-          as(s.owner.token).post(`/cards/${cardId}/replace-assignment`).send({
-            operationId: uuidv7(),
-            expectedVersion: 0,
-            contextRef,
-            role: 'ASSIGNEE',
-            newUserId: s.reviewer.userId,
-          }),
+        send: (contextRef, token) =>
+          as(token ?? s.owner.token)
+            .post(`/cards/${cardId}/replace-assignment`)
+            .send({
+              operationId: uuidv7(),
+              expectedVersion: 0,
+              contextRef,
+              role: 'ASSIGNEE',
+              newUserId: s.reviewer.userId,
+            }),
       }),
   ],
   [
@@ -334,13 +337,15 @@ const COMMANDS: readonly [
         actor: s.assignee,
         cardId,
         version: 0,
-        send: (contextRef) =>
-          as(s.assignee.token).post(`/cards/${cardId}/attachments`).send({
-            operationId: uuidv7(),
-            expectedVersion: 0,
-            contextRef,
-            uploadAttemptId: attemptId,
-          }),
+        send: (contextRef, token) =>
+          as(token ?? s.assignee.token)
+            .post(`/cards/${cardId}/attachments`)
+            .send({
+              operationId: uuidv7(),
+              expectedVersion: 0,
+              contextRef,
+              uploadAttemptId: attemptId,
+            }),
       };
     },
   ],
@@ -363,8 +368,8 @@ const COMMANDS: readonly [
         actor: s.assignee,
         cardId,
         version: 1,
-        send: (contextRef) =>
-          as(s.assignee.token)
+        send: (contextRef, token) =>
+          as(token ?? s.assignee.token)
             .post(`/attachments/${attemptId}/remove`)
             .send({ operationId: uuidv7(), expectedVersion: 1, contextRef }),
       };
@@ -381,8 +386,8 @@ const COMMANDS: readonly [
         cardId,
         commentId,
         version: 1,
-        send: (contextRef) =>
-          as(s.assignee.token)
+        send: (contextRef, token) =>
+          as(token ?? s.assignee.token)
             .patch(`/comments/${commentId}`)
             .send({ operationId: uuidv7(), expectedVersionNo: 1, contextRef, body: 'Edited' }),
       };
@@ -399,8 +404,8 @@ const COMMANDS: readonly [
         cardId,
         commentId,
         version: 1,
-        send: (contextRef) =>
-          as(s.assignee.token)
+        send: (contextRef, token) =>
+          as(token ?? s.assignee.token)
             .post(`/comments/${commentId}/delete`)
             .send({ operationId: uuidv7(), expectedVersionNo: 1, contextRef }),
       };
@@ -414,8 +419,8 @@ function card(actor: WorkspaceActor, cardId: string, command: string, fields: ob
     actor,
     cardId,
     version: 0,
-    send: (contextRef) =>
-      as(actor.token)
+    send: (contextRef, token) =>
+      as(token ?? actor.token)
         .post(`/cards/${cardId}/${command}`)
         .send({ operationId: uuidv7(), expectedVersion: 0, contextRef, ...fields }),
   };
@@ -536,6 +541,66 @@ describe("a command with a context that is not the caller's", () => {
     }
   });
 
+  it.each(COMMANDS)(
+    '%s keeps the refusal of a caller who may not act, with a forged token as with a good one',
+    async (_name, review, build) => {
+      const s = await setup(review);
+      const cardId = await newCard(s);
+      const target = await build(s, cardId, cardId);
+      const outsider = await workspaceActorIn(s.workspaceId, s.organizationId, 'none');
+      const bystander = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace member');
+      for (const caller of [outsider, bystander]) {
+        const good =
+          target.kind === 'CARD'
+            ? await cardContextRef(db(), caller.userId, cardId, { version: target.version })
+            : await commentContextRef(db(), caller.userId, target.commentId ?? '');
+        const answers: [number, string][] = [];
+        for (const token of ['forged.token.value', secret(good)]) {
+          const response = await target.send(token, caller.token);
+          answers.push([response.status, errorEnvelopeSchema.parse(response.body).code]);
+        }
+        expect(answers[0]).toEqual(answers[1]);
+        expect(answers[0]?.[1]).not.toMatch(/^CONTEXT_/);
+      }
+    },
+  );
+
+  it.each(['attachment finalize', 'attachment remove'])(
+    'on a file, the rules of step 1 come before the context: %s on an archived board or a pending workspace answers its own refusal, stored, whatever the token',
+    async (name) => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      const build = COMMANDS.find(([commandName]) => commandName === name)?.[2];
+      if (build === undefined) throw new Error(`No command ${name}.`);
+      const target = await build(s, cardId, cardId);
+      const tokens = async () => [
+        'not-a-token',
+        secret(
+          await cardContextRef(db(), target.actor.userId, cardId, {
+            version: target.version,
+            issuedAt: await minutesAgo(16),
+          }),
+        ),
+      ];
+
+      await db().query(
+        `UPDATE boards SET status = 'ARCHIVED', archived_at = now(), archived_by_user_id = $2
+          WHERE id = $1`,
+        [s.boardId, s.owner.userId],
+      );
+      for (const token of await tokens()) {
+        expectError(await target.send(token), 'BOARD_ARCHIVED', 409);
+      }
+      await db().query(
+        `UPDATE workspaces SET status = 'PENDING_ACTIVATION', activated_at = NULL WHERE id = $1`,
+        [s.workspaceId],
+      );
+      for (const token of await tokens()) {
+        expectError(await target.send(token), 'WORKSPACE_NOT_ACTIVE', 409);
+      }
+    },
+  );
+
   it("is stored as the operation's refusal: the same body again answers the same, and one receipt holds it", async () => {
     const s = await setup();
     const cardId = await newCard(s);
@@ -564,6 +629,35 @@ describe("a command with a context that is not the caller's", () => {
       [body.operationId],
     );
     expect(rows).toEqual([{ status: 'REJECTED', code: 'CONTEXT_INVALID' }]);
+  });
+});
+
+describe('an expired context is stored as a refusal', () => {
+  it('the same body again answers the same 409, and one REJECTED receipt holds the code and the field', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const body = {
+      operationId: uuidv7(),
+      expectedVersion: 0,
+      contextRef: secret(
+        await cardContextRef(db(), s.assignee.userId, cardId, { issuedAt: await minutesAgo(16) }),
+      ),
+    };
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expectRefusal(
+        await as(s.assignee.token).post(`/cards/${cardId}/start`).send(body),
+        'CONTEXT_EXPIRED',
+      );
+    }
+    const { rows } = await db().query<{ status: string; code: string; ref: unknown }>(
+      `SELECT status::text AS status, outcome_code AS code, result_ref AS ref
+         FROM operation_receipts WHERE id = $1`,
+      [body.operationId],
+    );
+    expect(rows).toEqual([
+      { status: 'REJECTED', code: 'CONTEXT_EXPIRED', ref: { field: 'body.contextRef' } },
+    ]);
+    expect(await cardVersion(cardId)).toBe(0);
   });
 });
 
