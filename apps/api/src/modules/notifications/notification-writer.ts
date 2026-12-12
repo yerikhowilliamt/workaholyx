@@ -13,7 +13,8 @@ import type { NotificationEvent, Prisma } from '../../generated/prisma/client';
 export interface NotificationInput {
   readonly eventType: NotificationEvent;
   readonly cardId: string;
-  readonly cardChangeId: string;
+  /** The change the event is about; null for a case event, which is about its `disputeCaseId`. */
+  readonly cardChangeId: string | null;
   readonly actorUserId: string;
   /** Who is told; `null` (a role nobody holds) and the actor are left out, a repeat counts once. */
   readonly recipientUserIds: readonly (string | null)[];
@@ -42,13 +43,16 @@ export interface NotificationInput {
  * Returns the people it wrote a notification for, so the command can signal their badges.
  *
  * A case event passes its `disputeCaseId` and a `dedupeSource` (its objection or its case), so one
- * objection tells a person once. Limit: an actor and a change are still required; an event with
- * neither (a system release of a handler) needs this contract extended first.
+ * objection tells a person once, and no `cardChangeId`: the inbox item then names no change and
+ * no "final on" date (B8 notification contract). Limit: an actor is still required; an event
+ * without one (a system release of a handler) needs this contract extended first.
  */
 export async function recordNotifications(
   tx: Prisma.TransactionClient,
   input: NotificationInput,
 ): Promise<string[]> {
+  const source = input.dedupeSource ?? input.cardChangeId;
+  if (source === null) throw new Error('A notification names a change or a dedupe source.');
   const recipients = new Set(input.recipientUserIds);
   recipients.delete(null);
   recipients.delete(input.actorUserId);
@@ -59,7 +63,7 @@ export async function recordNotifications(
       VALUES (${uuidv7()}::uuid, ${recipient}::uuid, ${input.actorUserId}::uuid,
               ${input.eventType}::notification_event, ${input.cardId}::uuid,
               ${input.cardChangeId}::uuid, ${input.disputeCaseId ?? null}::uuid,
-              ${`${input.eventType}:${input.dedupeSource ?? input.cardChangeId}`}, ${input.at})`;
+              ${`${input.eventType}:${source}`}, ${input.at})`;
   }
   return [...recipients] as string[];
 }

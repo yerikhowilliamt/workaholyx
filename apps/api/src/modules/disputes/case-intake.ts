@@ -105,7 +105,7 @@ export async function registerConflict(
 
   const event = {
     cardId,
-    cardChangeId: found.target.id,
+    cardChangeId: null,
     actorUserId: input.actorUserId,
     disputeCaseId: caseId,
     dedupeSource: objectionId,

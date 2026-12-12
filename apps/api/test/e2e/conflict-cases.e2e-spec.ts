@@ -26,7 +26,13 @@ import {
   type WorkspaceActor,
   workspaceActorIn,
 } from '../support/governance-app';
-import { cardContextRef, insertBoard, setChangeWindow } from '../support/fixtures';
+import {
+  cardContextRef,
+  insertBoard,
+  insertDisputeCase,
+  insertDisputeDecision,
+  setChangeWindow,
+} from '../support/fixtures';
 
 jest.setTimeout(30_000);
 
@@ -242,13 +248,14 @@ async function openedCase(s: Setup): Promise<{
   started: ChangeRow;
   recorded: ReturnType<typeof expectRecorded>;
   operationId: string;
+  sent: Sent;
 }> {
   const cardId = await newCard(s);
   await step(s.assignee, cardId, 'start');
   const started = await lastChange(cardId);
   const sent = await bodyOf(s.owner, cardId, 0, cancelFields());
   const recorded = expectRecorded(await post(s.owner, cardId, 'cancel', sent));
-  return { cardId, started, recorded, operationId: sent.operationId };
+  return { cardId, started, recorded, operationId: sent.operationId, sent };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -353,16 +360,119 @@ describe('step 4: a conflict with a change that can still be disputed is recorde
     const cardId = await newCard(s);
     await step(s.assignee, cardId, 'start');
     await step(s.assignee, cardId, 'submit', submitFields());
-    const started = (await changesOf(cardId)).find((change) => change.type === 'STARTED');
+    const submitted = (await changesOf(cardId)).find((change) => change.type === 'SUBMITTED');
 
-    // Editable at its base (to do), locked now (awaiting review): the status moves caused it.
+    // Editable at its base (to do) and still after the start; locked only by the submission, which
+    // is the change the edit conflicts with (System Design §4.8.2 step 4: the change that made the
+    // command invalid, not the first status move after its base).
     const data = expectRecorded(
       await edit(s.owner, cardId, 0, { title: recordSecret(`Late ${uuidv7()}`) }),
     );
 
     expect((await objectionsOf(cardId))[0]).toMatchObject({
       id: data.objectionId,
-      target: started?.id,
+      target: submitted?.id,
+      by: s.owner.userId,
+    });
+    expect(await toldOf(cardId)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ event: 'CONFLICT_WARNING', to: s.assignee.userId }),
+      ]),
+    );
+  });
+
+  it('answers the refusal of its own base when the command was invalid there already', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await step(s.assignee, cardId, 'start');
+    // The reviewer's view is the to-do card: an approval was never allowed from it, so it is
+    // refused on its own and records nothing, although the start overlaps its status.
+    const sent = await bodyOf(s.reviewer, cardId, 0);
+    expectError(
+      await post(s.reviewer, cardId, 'approve', sent),
+      'CARD_TRANSITION_NOT_ALLOWED',
+      409,
+    );
+    expect(await receiptOf(sent.operationId)).toMatchObject({
+      status: 'REJECTED',
+      outcomeCode: 'CARD_TRANSITION_NOT_ALLOWED',
+    });
+    expect(await casesOf(cardId)).toEqual([]);
+    await step(s.assignee, cardId, 'submit', submitFields());
+  });
+
+  /** Ends the person's membership of the workspace, which puts their assignments on hold. */
+  const leave = (actor: WorkspaceActor) =>
+    fixtureClient().query(
+      `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'LEFT', ended_at = now() WHERE id = $1`,
+      [actor.workspaceEpisodeId],
+    );
+  const newMember = async (s: Setup) => {
+    const member = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace member');
+    await makeEligible(member);
+    return member;
+  };
+
+  it("targets the cancellation, not the other role's replacement, for a reviewer replacement", async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await leave(s.assignee);
+    await leave(s.reviewer);
+    const [first, second] = [await newMember(s), await newMember(s)];
+    const replace = (role: string, userId: string, version: number) =>
+      bodyOf(s.owner, cardId, version, { role, newUserId: userId });
+    expect(
+      (
+        await post(
+          s.owner,
+          cardId,
+          'replace-assignment',
+          await replace('ASSIGNEE', first.userId, 0),
+        )
+      ).status,
+    ).toBe(200);
+    await step(s.owner, cardId, 'cancel', cancelFields());
+    const cancelled = await lastChange(cardId);
+
+    // Held and replaceable at its base; a finished card holds nothing now.
+    const data = expectRecorded(
+      await post(
+        s.owner,
+        cardId,
+        'replace-assignment',
+        await replace('REVIEWER', second.userId, 0),
+      ),
+    );
+
+    expect((await objectionsOf(cardId))[0]).toMatchObject({
+      id: data.objectionId,
+      target: cancelled.id,
+    });
+  });
+
+  it('targets the replacement that made the new holder invalid', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await leave(s.assignee);
+    await leave(s.reviewer);
+    const person = await newMember(s);
+    const asAssignee = await bodyOf(s.owner, cardId, 0, {
+      role: 'ASSIGNEE',
+      newUserId: person.userId,
+    });
+    expect((await post(s.owner, cardId, 'replace-assignment', asAssignee)).status).toBe(200);
+    const replaced = await lastChange(cardId);
+
+    // Valid at its base; invalid now because the person is the assignee (self-review).
+    const asReviewer = await bodyOf(s.owner, cardId, 0, {
+      role: 'REVIEWER',
+      newUserId: person.userId,
+    });
+    const data = expectRecorded(await post(s.owner, cardId, 'replace-assignment', asReviewer));
+
+    expect((await objectionsOf(cardId))[0]).toMatchObject({
+      id: data.objectionId,
+      target: replaced.id,
     });
   });
 
@@ -611,7 +721,92 @@ describe('an open case freezes the card (FR-39)', () => {
   });
 });
 
+describe('the freeze reaches a command that did not conflict', () => {
+  it('refuses a command based before the case that wrote other elements, and stores it', async () => {
+    const s = await setup();
+    const { cardId } = await openedCase(s);
+
+    // Both are based on the to-do card, before the start the case is about: step 3 runs them, so
+    // only the freeze stops them.
+    const metadata = await bodyOf(s.owner, cardId, 0, { priority: 'HIGH' });
+    expectError(await patch(s.owner, cardId, metadata), 'CARD_UNDER_CASE', 409);
+    expect(await receiptOf(metadata.operationId)).toMatchObject({ status: 'REJECTED' });
+    const replace = await bodyOf(s.owner, cardId, 0, {
+      role: 'ASSIGNEE',
+      newUserId: s.reviewer.userId,
+    });
+    expectError(await post(s.owner, cardId, 'replace-assignment', replace), 'CARD_UNDER_CASE', 409);
+    expect(await objectionsOf(cardId)).toHaveLength(1);
+  });
+});
+
+describe('a resolution is never disputed', () => {
+  it('answers STALE_REFRESH when the only change the command overlaps is a resolution', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const sent = await bodyOf(s.owner, cardId, 0, cancelFields());
+    const client = fixtureClient();
+    const { caseId } = await insertDisputeCase(client, {
+      cardId,
+      status: 'CLOSED',
+      closedAt: new Date(),
+    });
+    const decisionId = uuidv7();
+    await client.query('BEGIN');
+    try {
+      // The change and its decision name each other: the deferred keys allow it until COMMIT.
+      await client.query(
+        `INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, decision_id,
+           base_card_version, resulting_card_version, persisted_at, dispute_closes_at, finality)
+         VALUES ($1, $2, (SELECT COALESCE(MAX(sequence), 0) + 1 FROM card_changes WHERE card_id = $2),
+           'RESOLUTION_APPLIED', $3, $4, 0, 1, now(), NULL, 'NOT_APPLICABLE')`,
+        [uuidv7(), cardId, s.owner.userId, decisionId],
+      );
+      await insertDisputeDecision(client, {
+        id: decisionId,
+        caseId,
+        decidedByUserId: s.owner.userId,
+      });
+      await client.query('UPDATE cards SET version = 1 WHERE id = $1', [cardId]);
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    }
+
+    expectError(await post(s.owner, cardId, 'cancel', sent), 'STALE_REFRESH', 409);
+    expect(await receiptOf(sent.operationId)).toMatchObject({
+      status: 'REJECTED',
+      outcomeCode: 'STALE_REFRESH',
+    });
+    expect(await objectionsOf(cardId)).toEqual([]);
+  });
+});
+
 describe('the stored answer of a recorded conflict', () => {
+  it('reconciles as DISPUTE_RECORDED and replays unchanged after the case closed', async () => {
+    const s = await setup();
+    const { cardId, recorded, operationId, sent } = await openedCase(s);
+
+    const reconciled = await as(s.owner.token)
+      .post(`/operations/${operationId}/reconcile`)
+      .send({});
+    expect(reconciled.status).toBe(200);
+    expect((reconciled.body as { data: unknown }).data).toMatchObject({
+      operationId,
+      status: 'DISPUTE_RECORDED',
+      outcomeCode: 'DISPUTE_RECORDED',
+      resultRef: { cardId, caseId: recorded.caseId, objectionId: recorded.objectionId },
+    });
+
+    await fixtureClient().query(
+      `UPDATE dispute_cases SET status = 'CLOSED', closed_at = now() WHERE id = $1`,
+      [recorded.caseId],
+    );
+    expect(expectRecorded(await post(s.owner, cardId, 'cancel', sent))).toEqual(recorded);
+    expect(await objectionsOf(cardId)).toHaveLength(1);
+  });
+
   it('replays the same answer for the same request and stores one objection', async () => {
     const s = await setup();
     const cardId = await newCard(s);
@@ -726,6 +921,34 @@ describe('two conflicts at the card gate', () => {
     expect(objections).toHaveLength(2);
     // The time is sampled after the locks (§4.4): the waiter registers after the holder released.
     expect(objections[1]?.registeredAt.getTime()).toBeGreaterThanOrEqual(releasedAt);
+  });
+});
+
+describe('who is told', () => {
+  it('leaves out an owner whose membership is deactivated', async () => {
+    const s = await setup();
+    await fixtureClient().query(
+      `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now() WHERE id = $1`,
+      [s.otherOwner.workspaceEpisodeId],
+    );
+    const { cardId } = await openedCase(s);
+    expect(sorted(await toldOf(cardId))).toEqual([`CONFLICT_WARNING:${s.assignee.userId}`]);
+  });
+
+  it('shows a case event in the inbox with no change and no final-on date', async () => {
+    const s = await setup();
+    const { cardId } = await openedCase(s);
+    for (const [actor, event] of [
+      [s.assignee, 'CONFLICT_WARNING'],
+      [s.otherOwner, 'CONFLICT_DETECTED'],
+    ] as const) {
+      const page = await as(actor.token).get('/notifications');
+      const items = (
+        page.body as { data: { eventType: string; card: { id: string }; cardChangeId: unknown }[] }
+      ).data;
+      const item = items.find((one) => one.eventType === event && one.card.id === cardId);
+      expect(item).toMatchObject({ cardChangeId: null, disputeClosesAt: null });
+    }
   });
 });
 

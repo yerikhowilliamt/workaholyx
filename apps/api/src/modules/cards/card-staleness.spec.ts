@@ -4,13 +4,14 @@ import { ApiException } from '../../common/http/exception.filter';
 import {
   assignmentsAtBase,
   attachmentElement,
-  causalChanges,
   COMMAND_WRITE_SETS,
   ConflictFound,
+  invalidatingChange,
   isStale,
   type LaterChange,
   settleConflict,
   statusAtBase,
+  statusBefore,
   writeSetOf,
 } from './card-staleness';
 
@@ -277,21 +278,62 @@ describe('settleConflict: the target of step 4 and the answer of step 5', () => 
   });
 });
 
-describe('causalChanges: what a command valid at its base can have become invalid because of', () => {
-  const moved = { ...change('STARTED', [], [], 'TO_DO'), id: 'moved' };
-  const replaced = {
-    ...change('ASSIGNMENT_REPLACED', [], ['REVIEWER']),
-    id: 'replaced',
-    replaced: [{ role: 'REVIEWER' as const, previousUserId: ACTOR_ID }],
-  };
-  const edit = { ...change('METADATA_EDITED', ['TITLE']), id: 'edit' };
+describe('invalidatingChange: the change a command valid at its base is invalid now because of', () => {
+  const moved = (id: string, from: CardStatus) => ({
+    ...change('STARTED', [], [], from),
+    id,
+  });
+  const editable = (status: CardStatus) => status === 'TO_DO' || status === 'IN_PROGRESS';
+  const cause = (current: CardStatus, later: LaterChange[]) =>
+    invalidatingChange(later, current, statusBefore, editable)?.id;
 
-  it('a status move counts for every command', () => {
-    expect(causalChanges([edit, moved, replaced]).map((c) => c.id)).toEqual(['moved']);
+  it('is the change that locked the fields, not the first status move', () => {
+    const later = [moved('start', 'TO_DO'), moved('submit', 'IN_PROGRESS')];
+    expect(cause('AWAITING_REVIEW', later)).toBe('submit');
   });
 
-  it('a replacement counts only for a command on an assignment, whichever role it replaced', () => {
-    expect(causalChanges([moved, replaced], true).map((c) => c.id)).toEqual(['moved', 'replaced']);
-    expect(causalChanges([moved, replaced]).map((c) => c.id)).toEqual(['moved']);
+  it('is the last locking step when the card came back and was locked again', () => {
+    const later = [
+      moved('start', 'TO_DO'),
+      moved('submit', 'IN_PROGRESS'),
+      moved('begin', 'AWAITING_REVIEW'),
+      moved('revise', 'IN_REVIEW'),
+      moved('submit again', 'IN_PROGRESS'),
+    ];
+    expect(cause('AWAITING_REVIEW', later)).toBe('submit again');
+  });
+
+  it('is undefined when the command is valid now', () => {
+    expect(cause('IN_PROGRESS', [moved('start', 'TO_DO')])).toBeUndefined();
+  });
+
+  it('is undefined when the card was locked for a while and is open again', () => {
+    const later = [
+      moved('submit', 'IN_PROGRESS'),
+      moved('begin', 'AWAITING_REVIEW'),
+      moved('revise', 'IN_REVIEW'),
+    ];
+    expect(cause('IN_PROGRESS', later)).toBeUndefined();
+  });
+
+  it('is undefined when the command was already invalid at its base', () => {
+    expect(cause('IN_REVIEW', [moved('begin', 'AWAITING_REVIEW')])).toBeUndefined();
+  });
+
+  it('replays any state, not only the status: a holder replaced twice', () => {
+    const replaced = (id: string, role: 'ASSIGNEE' | 'REVIEWER', previousUserId: string) => ({
+      ...change('ASSIGNMENT_REPLACED', [], [role]),
+      id,
+      replaced: [{ role, previousUserId }],
+    });
+    // The reviewer was `a`, then `b`, now `c`; the command is valid only while the reviewer is `a`.
+    const later = [replaced('first', 'REVIEWER', 'a'), replaced('second', 'REVIEWER', 'b')];
+    const found = invalidatingChange(
+      later,
+      'c',
+      (after, c) => c.replaced[0]?.previousUserId ?? after,
+      (reviewer) => reviewer === 'a',
+    );
+    expect(found?.id).toBe('first');
   });
 });

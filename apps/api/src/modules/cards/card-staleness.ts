@@ -154,18 +154,36 @@ export function settleConflict(candidates: readonly LaterChange[], registeredAt:
 }
 
 /**
- * The changes after the base a command that was valid at its base can have become invalid because
- * of (System Design §4.8.2 step 4, "invalid now only because of s"): those that moved the card's
- * status and, for a command on an assignment, those that replaced either holder: one person may
- * hold both roles only as an owner, so a replacement of the other role can invalidate it too.
+ * The change a command that was valid at its base is invalid now only because of (System Design
+ * §4.8.2 step 4): replays `later` from the state at the base, as `before` undoes each change from
+ * the current state, and returns the change that made the command invalid and left it invalid
+ * until now, the last such step of the replay; `valid` judges the command on a state. Undefined
+ * when the command is valid now or was never valid. `S` is the part of the card the rule reads
+ * (its status, or its status and holders).
  */
-export const causalChanges = (
+export function invalidatingChange<S>(
   later: readonly LaterChange[],
-  assignments = false,
-): readonly LaterChange[] =>
-  later.filter(
-    (change) => change.fromStatus !== null || (assignments && change.replaced.length > 0),
-  );
+  current: S,
+  before: (after: S, change: LaterChange) => S,
+  valid: (state: S) => boolean,
+): LaterChange | undefined {
+  const states: S[] = [current];
+  for (const change of [...later].reverse()) {
+    states.unshift(before(states[0] as S, change));
+  }
+  let culprit: LaterChange | undefined;
+  later.forEach((change, index) => {
+    const wasValid = valid(states[index] as S);
+    const isValid = valid(states[index + 1] as S);
+    if (wasValid && !isValid) culprit = change;
+    else if (isValid) culprit = undefined;
+  });
+  return culprit;
+}
+
+/** The card's status before `change` given its status after it: a change that moved it names it. */
+export const statusBefore = (after: CardStatus, change: LaterChange): CardStatus =>
+  change.fromStatus ?? after;
 
 /** Whether a command based on `expectedVersion` must refresh instead of running now. */
 export function isStale(
@@ -259,6 +277,12 @@ export interface Classified {
    * assignment that changed since the base) is registered at. Null when nothing was read.
    */
   readonly registeredAt: string | null;
+  /**
+   * What `refusedAtBase` answered: the refusal the command deserves now and deserved at its base
+   * too, so it is not a conflict (System Design §4.8.2 step 1, FR-29) whatever it overlaps. Null
+   * when it answered none or nothing was read.
+   */
+  readonly refusalAtBase: ApiException | null;
 }
 
 /**
@@ -266,7 +290,9 @@ export interface Classified {
  * card's row lock. Returns the changes recorded since, oldest first (none at the current version)
  * when the command runs. Throws ConflictFound for a conflict with a change that can still be
  * disputed (step 4), STALE_FINAL or STALE_REFRESH for step 5, and STALE_REFRESH for a version
- * the card never had.
+ * the card never had. `refusedAtBase` is asked once the later changes are read: a refusal it
+ * answers skips the overlap rule, and comes back in `refusalAtBase` for the caller's own check to
+ * throw after the admission check.
  */
 export async function classifyStale(
   db: PolicyDb,
@@ -274,17 +300,21 @@ export async function classifyStale(
   currentVersion: number,
   context: VerifiedContext,
   writes: readonly WriteElement[],
+  refusedAtBase?: (later: readonly LaterChange[]) => ApiException | null,
 ): Promise<Classified> {
   const expectedVersion = context.version;
-  if (expectedVersion === currentVersion) return { later: [], registeredAt: null };
+  if (expectedVersion === currentVersion) {
+    return { later: [], registeredAt: null, refusalAtBase: null };
+  }
   if (expectedVersion > currentVersion) throw new ApiException('STALE_REFRESH');
   const registeredAt = await registrationTime(db);
   const later = await laterChanges(db, cardId, context, registeredAt);
+  const refusalAtBase = refusedAtBase?.(later) ?? null;
   const overlapping = later.filter((change) =>
     writeSetOf(change).some((element) => writes.some((written) => overlaps(element, written))),
   );
-  if (overlapping.length > 0) settleConflict(overlapping, registeredAt);
-  return { later, registeredAt };
+  if (refusalAtBase === null && overlapping.length > 0) settleConflict(overlapping, registeredAt);
+  return { later, registeredAt, refusalAtBase };
 }
 
 /**

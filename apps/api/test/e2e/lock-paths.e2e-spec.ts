@@ -1151,7 +1151,8 @@ async function expectNotified(notifies: CardPath['notifies'], started: Date): Pr
            END AS "to",
            n.actor_user_id AS actor, c.assignee_user_id AS assignee, c.reviewer_user_id AS reviewer
       FROM notifications n JOIN cards c ON c.id = n.card_id
-      LEFT JOIN card_changes ch ON ch.id = n.card_change_id
+      LEFT JOIN dispute_objections o ON n.dedupe_key = n.event_type::text || ':' || o.id::text
+      LEFT JOIN card_changes ch ON ch.id = o.target_change_id
      WHERE n.created_at > ${started}`;
   const first = written[0];
   if (first === undefined) {

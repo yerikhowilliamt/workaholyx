@@ -15,7 +15,13 @@ import { boardSignals, notifiedSignals } from '../realtime/realtime-publisher';
 import { anchorChanges, type FieldValue, recordMetadataChange } from './card-changes';
 import { type CardCommandAnswer, CardCommandsService, outcomeOf } from './card-commands.service';
 import { findCardScope, lockCard, requireNotHeld } from './card-policy';
-import { causalChanges, classifyStale, settleConflict, statusAtBase } from './card-staleness';
+import {
+  classifyStale,
+  invalidatingChange,
+  settleConflict,
+  statusAtBase,
+  statusBefore,
+} from './card-staleness';
 import { verifyCardContext } from './context-ref';
 
 // The metadata edit of FR-15, in the command order of card-commands.service.ts. Inside the
@@ -76,22 +82,26 @@ export class CardMetadataService {
             if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
             if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
             await requireNotHeld(tx, scope.workspace.id, card);
-            const { later, registeredAt } = await classifyStale(
+            const { later, registeredAt, refusalAtBase } = await classifyStale(
               tx,
               cardId,
               card.version,
               await verifyCardContext(tx, this.config, userId, cardId, input),
               sentFields(input).map(({ field }) => field),
+              (changes) =>
+                !EDITABLE.includes(card.status) &&
+                !EDITABLE.includes(statusAtBase(card.status, changes))
+                  ? new ApiException('CARD_FIELDS_LOCKED')
+                  : null,
             );
             // Valid at its base and invalid now only because a later change locked the fields:
-            // step 4 against that change (System Design §4.8.2).
+            // step 4 against the change that locked them (System Design §4.8.2).
             const locked = !EDITABLE.includes(card.status);
-            if (
-              locked &&
-              registeredAt !== null &&
-              EDITABLE.includes(statusAtBase(card.status, later))
-            ) {
-              settleConflict(causalChanges(later), registeredAt);
+            if (locked && registeredAt !== null && refusalAtBase === null) {
+              const cause = invalidatingChange(later, card.status, statusBefore, (status) =>
+                EDITABLE.includes(status),
+              );
+              settleConflict(cause === undefined ? [] : [cause], registeredAt);
             }
             await requireAdmitted(tx, cardId);
             if (locked) throw new ApiException('CARD_FIELDS_LOCKED');
