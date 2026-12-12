@@ -5,7 +5,7 @@
 //
 //   const alice = await connectSocket({ token: account.token });
 //   await ask(alice, 'subscribe', { scope: 'board', id });          // { ok: true }
-//   expect(await deliveredTo(alice, [`board:${id}`])).toEqual([`board:${id}`]);
+//   expect(await deliveredTo(alice, account.userId, [`board:${id}`])).toEqual([`board:${id}`]);
 //   await expect(refusedWith({})).resolves.toBe('UNAUTHENTICATED');
 import { type Socket, io } from 'socket.io-client';
 import type { SubscriptionAck } from '@workaholyx/contracts';

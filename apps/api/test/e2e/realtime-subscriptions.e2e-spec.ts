@@ -458,6 +458,34 @@ describe('subscribing and the authorization matrix', () => {
     expect(await ask(socket, 'unsubscribe', message)).toEqual({ ok: true });
   });
 
+  it('leaves the rooms it holds when a repeated subscribe is refused, though no revocation ran', async () => {
+    const s = await scene();
+    const member = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace member');
+    const socket = await connectSocket({ token: member.token });
+    const rooms = [`board:${s.boardId}`, `organization:${s.organizationId}`];
+    const board = { scope: 'board', id: s.boardId };
+    const organization = { scope: 'organization', id: s.organizationId };
+    expect(await ask(socket, 'subscribe', board)).toEqual({ ok: true });
+    expect(await ask(socket, 'subscribe', organization)).toEqual({ ok: true });
+    // Changed in the database only, as when the revocation was lost: this socket was never told.
+    await fixtureClient().query(
+      `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'REMOVED',
+              ended_at = now(), updated_at = now() WHERE id = $1`,
+      [member.workspaceEpisodeId],
+    );
+    await fixtureClient().query(
+      `UPDATE organization_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+        WHERE id = $1`,
+      [member.episodeId],
+    );
+    expect(await deliveredTo(socket, member.userId, rooms)).toEqual(rooms);
+
+    expect(await ask(socket, 'subscribe', board)).toEqual({ ok: false, code: 'NOT_FOUND' });
+    expect(await ask(socket, 'subscribe', organization)).toEqual({ ok: false, code: 'FORBIDDEN' });
+
+    expect(await deliveredTo(socket, member.userId, rooms)).toEqual([]);
+  });
+
   it('lets the caller name only the four scopes, never the own room', async () => {
     const s = await sharedScene();
     const socket = await connectSocket({ token: s.owner.token });

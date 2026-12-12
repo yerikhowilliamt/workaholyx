@@ -139,8 +139,10 @@ export class MembershipsService {
 
   /**
    * After COMMIT: the person's sockets leave the rooms they may no longer read, then the scopes
-   * that changed are signalled, so the person is not told of their own removal. A change at
-   * organization scope signals the organization and each workspace of the person's episodes.
+   * that changed are signalled, so the person is not told of their own removal in this process
+   * (with Redis another process can deliver the signal before it has rechecked, within the 30 s
+   * residual of System Design §4.8.3). A change at organization scope signals the organization
+   * and each workspace of the person's episodes.
    */
   private signalMembership(
     { afterCommit }: TransactionContext,

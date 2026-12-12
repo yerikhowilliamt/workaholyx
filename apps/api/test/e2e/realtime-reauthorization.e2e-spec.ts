@@ -230,6 +230,27 @@ describe('the session and the email', () => {
     await sweep();
 
     expect(await gone).toBe('io server disconnect');
+    // The handshake that follows names the cause, so a client can tell it from a sign-out.
+    await expect(refusedWith({ token: s.member.token })).resolves.toBe('EMAIL_NOT_VERIFIED');
+  });
+
+  it('gives the account slots of the sockets it disconnected back', async () => {
+    const s = await scene();
+    const sockets = [];
+    for (let i = 0; i < 10; i += 1) sockets.push(await connectSocket({ token: s.member.token }));
+    await expect(refusedWith({ token: s.member.token })).resolves.toBe('RATE_LIMITED');
+    await fixtureClient().query('UPDATE users SET email_verified_at = NULL WHERE id = $1', [
+      s.member.userId,
+    ]);
+    await sweep();
+    await Promise.all(sockets.map((socket) => closed(socket)));
+    await fixtureClient().query('UPDATE users SET email_verified_at = now() WHERE id = $1', [
+      s.member.userId,
+    ]);
+
+    // Ten again are admitted, and an eleventh is refused: the slots were counted back, no more.
+    for (let i = 0; i < 10; i += 1) await connectSocket({ token: s.member.token });
+    await expect(refusedWith({ token: s.member.token })).resolves.toBe('RATE_LIMITED');
   });
 
   it('does not touch the session: an open socket is not activity', async () => {

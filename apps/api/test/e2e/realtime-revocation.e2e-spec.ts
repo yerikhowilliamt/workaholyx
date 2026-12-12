@@ -16,10 +16,13 @@ import {
   insertWorkspaceMembership,
 } from '../support/fixtures';
 import {
+  accept,
   actorIn,
   appGet,
   as,
+  createdWorkspace,
   expectError,
+  expectInvitation,
   fakeEmail,
   fixtureClient,
   logged,
@@ -29,8 +32,10 @@ import {
   ownedWorkspace,
   recordSecret,
   setupGovernanceApp,
+  tokenOfInvitation,
   uniqueBoardName,
   uniqueWorkspaceName,
+  verifiedAccount,
   workspaceActorIn,
   workspaceIn,
 } from '../support/governance-app';
@@ -626,4 +631,82 @@ describe('a revocation and a periodic pass that wait on the same check', () => {
 
     expect(member.revoked).toEqual([{ scope: 'board', id: s.boardId }]);
   });
+});
+
+describe('the other governance paths: the exact signal and the person they re-authorize', () => {
+  const scoped = (scope: RealtimeScope, id: string): InvalidateSignal => ({
+    scope,
+    id,
+    boardRevision: null,
+  });
+
+  it('tells the organization, and only it, that a workspace was created', async () => {
+    const s = await scene();
+    const bystander = await watch(s.organizationOwner, s, ['organization', 'workspace']);
+
+    await createdWorkspace(s.organizationOwner.token, s.organizationId);
+    await flush(bystander);
+
+    expect(bystander.signals).toEqual([scoped('organization', s.organizationId)]);
+  });
+
+  it('tells the workspace, not the organization, that a workspace invitation was issued', async () => {
+    const s = await scene();
+    const bystander = await watch(s.owner, s, ['organization', 'workspace']);
+
+    expectInvitation(
+      await as(s.owner.token)
+        .post(`/workspaces/${s.workspaceId}/invitations`)
+        .send({ email: fakeEmail(), role: 'MEMBER' }),
+      201,
+    );
+    await flush(bystander);
+
+    expect(bystander.signals).toEqual([scoped('workspace', s.workspaceId)]);
+  });
+
+  it('tells the organization and the workspace of an accepted invitation, and re-authorizes the one who accepted', async () => {
+    const s = await scene();
+    const invitee = await verifiedAccount();
+    const invitation = expectInvitation(
+      await as(s.owner.token)
+        .post(`/workspaces/${s.workspaceId}/invitations`)
+        .send({ email: invitee.email, role: 'MEMBER' }),
+      201,
+    );
+    const token = await tokenOfInvitation(invitation.id);
+    const bystander = await watch(s.owner, s, ['organization', 'workspace']);
+    const revoke = jest.spyOn(appGet(RealtimeRevocation), 'revoke');
+
+    await accept(invitee.token, token).expect(200);
+    await flush(bystander);
+
+    expect(bystander.signals).toHaveLength(2);
+    expect(bystander.signals).toEqual(
+      expect.arrayContaining([
+        scoped('organization', s.organizationId),
+        scoped('workspace', s.workspaceId),
+      ]),
+    );
+    expect(revoke.mock.calls).toEqual([[invitee.userId]]);
+  });
+
+  it.each(['grant-reviewer', 'revoke-reviewer'])(
+    'tells the workspace of %s and re-authorizes the member, not the Workspace Owner who did it',
+    async (command) => {
+      const s = await scene();
+      const path = (name: string) =>
+        `/workspaces/${s.workspaceId}/members/${s.memberEpisodeId}/${name}`;
+      if (command === 'revoke-reviewer')
+        await as(s.owner.token).post(path('grant-reviewer')).expect(200);
+      const bystander = await watch(s.owner, s, ['organization', 'workspace']);
+      const revoke = jest.spyOn(appGet(RealtimeRevocation), 'revoke');
+
+      await as(s.owner.token).post(path(command)).expect(200);
+      await flush(bystander);
+
+      expect(bystander.signals).toEqual([scoped('workspace', s.workspaceId)]);
+      expect(revoke.mock.calls).toEqual([[s.member.userId]]);
+    },
+  );
 });

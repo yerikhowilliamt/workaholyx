@@ -37,7 +37,8 @@ export const roomOf = (scope: RealtimeScope, id: string): string => `${scope}:${
  * DatabaseModule, so every socket is gone before the pool closes (System Design §6.1).
  *
  * Transports are WebSocket and long polling, the default namespace only, no client served and no
- * CORS header: the handshake checks the origin itself. `server` is for the signals of later slices.
+ * CORS header: the handshake checks the origin itself. `server` is what the publisher, the
+ * revocation and the periodic check send through.
  */
 @Injectable()
 export class RealtimeGateway implements OnApplicationBootstrap, OnModuleDestroy {
@@ -155,7 +156,12 @@ export class RealtimeGateway implements OnApplicationBootstrap, OnModuleDestroy 
     try {
       await requireSubscribable(this.prisma, scope, id, userId);
     } catch (error) {
-      if (error instanceof ApiException) return { ok: false, code: error.code };
+      if (error instanceof ApiException) {
+        // A refusal is also the socket's state: a room it still holds (its revocation never
+        // reached this process) is left, as `checkAgain` does, so the ack can be trusted.
+        await socket.leave(room);
+        return { ok: false, code: error.code };
+      }
       this.logger.write(
         'error',
         { event: 'realtime.subscribe_failed', scope, error: exceptionDetails(error) },
