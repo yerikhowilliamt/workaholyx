@@ -97,17 +97,16 @@ export class CardMetadataService {
               await verifyCardContext(tx, this.config, userId, cardId, input),
               sentFields(input).map(({ field }) => field),
               {
+                // Refused now and refused at its base, whichever the reasons: locked or changing
+                // nothing. It answers what the command gets on the card now (the lock first).
                 refusedAtBase: (changes) => {
-                  if (locked) {
-                    return EDITABLE.includes(statusAtBase(card.status, changes))
-                      ? null
-                      : new ApiException('CARD_FIELDS_LOCKED');
-                  }
+                  if (!locked && fields.length > 0) return null;
                   const atBase = fieldsAtBase(metadataValues(current), changes);
-                  return fields.length === 0 &&
-                    sentFields(input).every(({ field, after }) => atBase[field] === after)
-                    ? new ApiException('CARD_UNCHANGED')
-                    : null;
+                  const refusedAtBase =
+                    !EDITABLE.includes(statusAtBase(card.status, changes)) ||
+                    sentFields(input).every(({ field, after }) => atBase[field] === after);
+                  if (!refusedAtBase) return null;
+                  return new ApiException(locked ? 'CARD_FIELDS_LOCKED' : 'CARD_UNCHANGED');
                 },
                 invalidatedBy: (changes) =>
                   locked

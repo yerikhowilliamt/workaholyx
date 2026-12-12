@@ -293,14 +293,8 @@ async function registrationTime(db: PolicyDb): Promise<string> {
   return row.at;
 }
 
-/** What `classifyStale` answers when the command runs: the later changes and the read's time. */
+/** What `classifyStale` answers when the command runs. */
 export interface Classified {
-  readonly later: readonly LaterChange[];
-  /**
-   * The time the window was judged at; the one a conflict found afterwards (the status or an
-   * assignment that changed since the base) is registered at. Null when nothing was read.
-   */
-  readonly registeredAt: string | null;
   /**
    * What `judge.refusedAtBase` answered: the refusal the command deserves now and deserved at its
    * base too, so it is not a conflict (System Design §4.8.2 step 1, FR-29) whatever it overlaps.
@@ -329,8 +323,8 @@ export interface StaleJudgement {
 
 /**
  * Steps 2 to 5 for the command based on the version of its verified `context`, read under the
- * card's row lock. Returns the changes recorded since, oldest first (none at the current version)
- * when the command runs. Throws ConflictFound for a conflict with a change that can still be
+ * card's row lock. Returns when the command runs (or is refused on its own, see `Classified`).
+ * Throws ConflictFound for a conflict with a change that can still be
  * disputed (step 4), STALE_FINAL or STALE_REFRESH for step 5, and STALE_REFRESH for a version
  * the card never had. `judge` is asked once the later changes are read.
  */
@@ -344,7 +338,7 @@ export async function classifyStale(
 ): Promise<Classified> {
   const expectedVersion = context.version;
   if (expectedVersion === currentVersion) {
-    return { later: [], registeredAt: null, refusalAtBase: null };
+    return { refusalAtBase: null };
   }
   if (expectedVersion > currentVersion) throw new ApiException('STALE_REFRESH');
   const registeredAt = await registrationTime(db);
@@ -358,7 +352,7 @@ export async function classifyStale(
     );
     if (overlapping.length > 0) settleConflict(overlapping, registeredAt);
   }
-  return { later, registeredAt, refusalAtBase };
+  return { refusalAtBase };
 }
 
 /**

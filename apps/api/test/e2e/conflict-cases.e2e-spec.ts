@@ -1098,6 +1098,128 @@ describe('a command refused on its own base is never a conflict', () => {
   });
 });
 
+describe('a metadata edit refused on its base and now, for different reasons, is its own refusal', () => {
+  const priorityOf = async (cardId: string) => {
+    const [card] = await testDb().prisma.$queryRaw<{ priority: string }[]>`
+      SELECT priority::text AS priority FROM cards WHERE id = ${cardId}::uuid`;
+    return card?.priority ?? 'NORMAL';
+  };
+
+  it('answers CARD_FIELDS_LOCKED to an edit that changed nothing at its base, once the card is locked', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const sent = await bodyOf(s.owner, cardId, 0, { priority: await priorityOf(cardId) });
+    await step(s.assignee, cardId, 'start');
+    await step(s.assignee, cardId, 'submit', submitFields());
+
+    // At its base it changed nothing; now the fields are locked: refused on both, no case.
+    expectError(await patch(s.owner, cardId, sent), 'CARD_FIELDS_LOCKED', 409);
+    expect(await casesOf(cardId)).toEqual([]);
+    expect(await receiptOf(sent.operationId)).toMatchObject({ status: 'REJECTED' });
+  });
+
+  it('answers CARD_UNCHANGED to an edit from a locked view that lands on the value another edit set', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const other = (await priorityOf(cardId)) === 'HIGH' ? 'LOW' : 'HIGH';
+    await step(s.assignee, cardId, 'start');
+    await step(s.assignee, cardId, 'submit', submitFields());
+    const sent = await bodyOf(s.owner, cardId, 2, { priority: other });
+    await step(s.reviewer, cardId, 'begin-review');
+    await step(s.reviewer, cardId, 'request-revision', cancelFields());
+    const { version } = await cardRow(cardId);
+    expect((await edit(s.owner, cardId, version, { priority: other })).status).toBe(200);
+
+    // Locked at its base, and it changes nothing on the card now: refused on both, no case.
+    expectError(await patch(s.owner, cardId, sent), 'CARD_UNCHANGED', 409);
+    expect(await casesOf(cardId)).toEqual([]);
+  });
+});
+
+describe('a metadata edit refused only at its base is not refused', () => {
+  it('records an edit from a locked view that would change the card now and overlaps an edit', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const [card] = await testDb().prisma.$queryRaw<{ priority: string }[]>`
+      SELECT priority::text AS priority FROM cards WHERE id = ${cardId}::uuid`;
+    const [first, second] = card?.priority === 'HIGH' ? ['LOW', 'NORMAL'] : ['HIGH', 'LOW'];
+    await step(s.assignee, cardId, 'start');
+    await step(s.assignee, cardId, 'submit', submitFields());
+    const sent = await bodyOf(s.owner, cardId, 2, { priority: second });
+    await step(s.reviewer, cardId, 'begin-review');
+    await step(s.reviewer, cardId, 'request-revision', cancelFields());
+    const { version } = await cardRow(cardId);
+    expect((await edit(s.owner, cardId, version, { priority: first })).status).toBe(200);
+    const target = await lastChange(cardId);
+
+    // Locked at its base, valid now (the card is open and the value differs): the current state
+    // decides, so it is a conflict with the edit it overlaps, not a refusal.
+    const data = expectRecorded(await patch(s.owner, cardId, sent));
+    expect((await objectionsOf(cardId))[0]).toMatchObject({
+      id: data.objectionId,
+      target: target.id,
+    });
+  });
+});
+
+describe('step 5 judges the change that made a command invalid, not the earlier overlap', () => {
+  const past = () => new Date(Date.now() - 60_000);
+
+  /** A title edit based on the to-do card, after another title edit, a start and a submission. */
+  async function lockedAfterOverlap(s: Setup) {
+    const cardId = await newCard(s);
+    const sent = await bodyOf(s.otherOwner, cardId, 0, { title: recordSecret(`Late ${uuidv7()}`) });
+    expect(
+      (await edit(s.owner, cardId, 0, { title: recordSecret(`First ${uuidv7()}`) })).status,
+    ).toBe(200);
+    const overlap = await lastChange(cardId);
+    await step(s.assignee, cardId, 'start');
+    await step(s.assignee, cardId, 'submit', submitFields());
+    return { cardId, sent, overlap, cause: await lastChange(cardId) };
+  }
+
+  it('answers STALE_FINAL when the cause is final although the earlier overlap is still open', async () => {
+    const s = await setup();
+    const { cardId, sent, cause } = await lockedAfterOverlap(s);
+    await setChangeWindow(fixtureClient(), cause.id, {
+      finality: 'FINAL',
+      disputeClosesAt: past(),
+      anchorVerified: true,
+    });
+    expectError(await patch(s.otherOwner, cardId, sent), 'STALE_FINAL', 409);
+    expect(await casesOf(cardId)).toEqual([]);
+  });
+
+  it('records against the cause when it is open although the earlier overlap is final', async () => {
+    const s = await setup();
+    const { cardId, sent, overlap, cause } = await lockedAfterOverlap(s);
+    await setChangeWindow(fixtureClient(), overlap.id, {
+      finality: 'FINAL',
+      disputeClosesAt: past(),
+      anchorVerified: true,
+    });
+    const data = expectRecorded(await patch(s.otherOwner, cardId, sent));
+    expect((await objectionsOf(cardId))[0]).toMatchObject({
+      id: data.objectionId,
+      target: cause.id,
+    });
+  });
+
+  it.each(['SUPERSEDED', 'RESOLVED'] as const)(
+    'answers STALE_FINAL when the cause is %s',
+    async (finality) => {
+      const s = await setup();
+      const { cardId, sent, cause } = await lockedAfterOverlap(s);
+      await setChangeWindow(fixtureClient(), cause.id, {
+        finality,
+        disputeClosesAt: past(),
+        anchorVerified: true,
+      });
+      expectError(await patch(s.otherOwner, cardId, sent), 'STALE_FINAL', 409);
+    },
+  );
+});
+
 describe('who is told', () => {
   it('leaves out an owner whose membership is deactivated', async () => {
     const s = await setup();
