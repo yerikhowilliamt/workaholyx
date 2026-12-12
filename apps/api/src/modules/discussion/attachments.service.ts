@@ -24,6 +24,7 @@ import {
   attachmentElement,
   classifyStale,
   invalidatingChange,
+  type LaterChange,
   type StaleJudgement,
   statusAtBase,
   statusBefore,
@@ -151,15 +152,19 @@ export class AttachmentsService {
                 await requireCommenter(tx, scope.workspace.id, card, userId);
                 await requireFilesOpen(tx, scope.workspace.id, card);
                 const observed = await verifyCardContext(tx, this.config, userId, cardId, input);
-                await classifyStale(
+                const { refusalAtBase } = await classifyStale(
                   tx,
                   cardId,
                   card.version,
                   observed,
                   [attachmentElement(attachmentId)],
-                  filesJudgement(card),
+                  filesJudgement(
+                    card,
+                    fullAtBase(card, this.config.values.attachments.maxActiveFilesPerCard),
+                  ),
                 );
                 await requireAdmitted(tx, cardId);
+                if (refusalAtBase !== null) throw refusalAtBase;
                 if (!takesFiles(card.status)) throw new ApiException('ATTACHMENTS_LOCKED');
                 const now = await attemptOf(tx, attachmentId, userId);
                 if (now === undefined || !usable(now, cardId) || copied === null) {
@@ -276,15 +281,16 @@ export class AttachmentsService {
               await requireRemover(tx, scope.workspace.id, card, file.uploaderUserId, userId);
               await requireFilesOpen(tx, scope.workspace.id, card);
               const observed = await verifyCardContext(tx, this.config, userId, cardId, input);
-              await classifyStale(
+              const { refusalAtBase } = await classifyStale(
                 tx,
                 cardId,
                 card.version,
                 observed,
                 [attachmentElement(attachmentId)],
-                filesJudgement(card),
+                filesJudgement(card, inactiveAtBase(file, attachmentId)),
               );
               await requireAdmitted(tx, cardId);
+              if (refusalAtBase !== null) throw refusalAtBase;
               if (!takesFiles(card.status)) throw new ApiException('ATTACHMENTS_LOCKED');
               if (file.state !== 'ACTIVE') throw new ApiException('ATTACHMENT_NOT_ACTIVE');
             },
@@ -300,7 +306,7 @@ export class AttachmentsService {
                   workspace: scope.workspace,
                   actorUserId: userId,
                   command: 'attachment.remove',
-                  body: input,
+                  body: { ...input, attachmentId },
                   cardVersion: card.version,
                   found,
                   board,
@@ -405,18 +411,49 @@ async function lockedFile(tx: Prisma.TransactionClient, attachmentId: string): P
 }
 
 /**
- * What a file command says about itself to `classifyStale` (System Design §4.8.2 steps 4 and 5):
- * files were locked at its base and are now too, so ATTACHMENTS_LOCKED is its own refusal, never a
- * conflict; files were allowed at its base and a status change locked them since, so that change is
- * the one it conflicts with. Both read the status the card had at the command's base.
+ * What a file command says about itself to `classifyStale` (System Design §4.8.2 steps 1, 4 and
+ * 5): a refusal that holds at its base and still holds now is its own refusal, never a conflict.
+ * Files locked at both is ATTACHMENTS_LOCKED; otherwise `own` is the command's rule on the card
+ * or the file (a full card, a file that is not active). Files allowed at its base and locked by a
+ * status change since make that change the one it conflicts with. Both read the status the card
+ * had at the command's base.
  */
-function filesJudgement(card: AttachableCard): StaleJudgement {
+function filesJudgement(
+  card: AttachableCard,
+  own: (later: readonly LaterChange[]) => ApiException | null,
+): StaleJudgement {
   return {
     refusedAtBase: (later) =>
       takesFiles(card.status) || takesFiles(statusAtBase(card.status, later))
-        ? null
+        ? own(later)
         : new ApiException('ATTACHMENTS_LOCKED'),
     invalidatedBy: (later) => invalidatingChange(later, card.status, statusBefore, takesFiles),
+  };
+}
+
+/** The card was full at its base and is full now: the cap is a validation failure, never a conflict (FR-29). */
+function fullAtBase(card: AttachableCard, maxActiveFiles: number) {
+  return (later: readonly LaterChange[]): ApiException | null => {
+    const added = later.filter((change) => change.changeType === 'ATTACHMENT_ADDED').length;
+    const removed = later.filter((change) => change.changeType === 'ATTACHMENT_REMOVED').length;
+    const atBase = card.activeAttachments - added + removed;
+    return card.activeAttachments >= maxActiveFiles && atBase >= maxActiveFiles
+      ? new ApiException('ATTACHMENT_LIMIT_REACHED')
+      : null;
+  };
+}
+
+/**
+ * The file was not active at its base and is not now: a removal of it is refused on its own. A
+ * file added since its base was not active then but is now, so that is a conflict, not this.
+ */
+function inactiveAtBase(file: LockedFile, attachmentId: string) {
+  return (later: readonly LaterChange[]): ApiException | null => {
+    if (file.state === 'ACTIVE') return null;
+    const mine = later.filter((change) => change.attachmentId === attachmentId);
+    return mine.some((change) => change.changeType === 'ATTACHMENT_REMOVED')
+      ? null
+      : new ApiException('ATTACHMENT_NOT_ACTIVE');
   };
 }
 

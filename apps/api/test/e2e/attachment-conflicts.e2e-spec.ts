@@ -10,6 +10,7 @@ import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { StorageService } from '../../src/common/storage/storage.service';
 import {
   cardContextRef,
+  insertAttachment,
   insertBoard,
   insertDisputeCase,
   insertUploadAttempt,
@@ -349,11 +350,45 @@ describe('step 4: a conflict with a change that can still be disputed is recorde
 
     const data = expectRecorded(await remove(s.owner, file, held));
 
+    // The file is in the route, not the body, so the stored proposal must carry it.
     expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
       targetId: submitted.id,
       targetType: 'SUBMITTED',
+      proposed: { command: 'attachment.remove', attachmentId: file },
     });
     expect(await activeFiles(cardId)).toBe(1);
+  });
+
+  // System Design §4.8.2 step 1 (a file cap is never a conflict, FR-29) and step 4 (valid at its
+  // base): the card was full at its base and still is, so the cap answers, not the submission.
+  it('a finalization on a card already full at its base answers ATTACHMENT_LIMIT_REACHED and records nothing', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    for (let index = 0; index < 5; index += 1) {
+      await insertAttachment(fixtureClient(), { cardId });
+    }
+    const attemptId = await storedAttempt(s.assignee, cardId);
+    await step(s.assignee, cardId, 'start');
+    const held = await finalizeBody(s.assignee, cardId, attemptId, await versionOf(cardId));
+    await step(s.assignee, cardId, 'submit', { workSummary: recordSecret(`Summary ${uuidv7()}`) });
+
+    expectError(await finalize(s.assignee, cardId, held), 'ATTACHMENT_LIMIT_REACHED', 409);
+
+    await expectNoCase(cardId);
+  });
+
+  it('a removal of a file that was not active at its base answers ATTACHMENT_NOT_ACTIVE and records nothing', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const file = await addFile(s.assignee, cardId);
+    await applyRemove(s.owner, cardId, file);
+    await step(s.assignee, cardId, 'start');
+    const held = await removeBody(s.owner, cardId, await versionOf(cardId));
+    await step(s.assignee, cardId, 'submit', { workSummary: recordSecret(`Summary ${uuidv7()}`) });
+
+    expectError(await remove(s.owner, file, held), 'ATTACHMENT_NOT_ACTIVE', 409);
+
+    await expectNoCase(cardId);
   });
 
   it('a base that was already locked answers ATTACHMENTS_LOCKED and records nothing', async () => {
@@ -471,7 +506,35 @@ describe('the freeze: file commands wait while a case is open', () => {
     expect(await casesOf(cardId)).toEqual([expect.objectContaining({ revision: 1 })]);
   });
 
-  it('a command refused for its own reasons is not frozen first: ATTACHMENT_NOT_ACTIVE needs no open case to be judged', async () => {
+  // The freeze is judged before the applicability checks: with a case open, a command that the
+  // status would refuse (ATTACHMENTS_LOCKED) answers CARD_UNDER_CASE.
+  it('answers CARD_UNDER_CASE before the status refusal when a case is open', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const file = await addFile(s.assignee, cardId);
+    const attemptId = await storedAttempt(s.assignee, cardId);
+    await step(s.assignee, cardId, 'start');
+    await step(s.assignee, cardId, 'submit', { workSummary: recordSecret(`Summary ${uuidv7()}`) });
+    await insertDisputeCase(fixtureClient(), { cardId });
+    const version = await versionOf(cardId);
+
+    expectError(
+      await remove(s.owner, file, await removeBody(s.owner, cardId, version)),
+      'CARD_UNDER_CASE',
+      409,
+    );
+    expectError(
+      await finalize(
+        s.assignee,
+        cardId,
+        await finalizeBody(s.assignee, cardId, attemptId, version),
+      ),
+      'CARD_UNDER_CASE',
+      409,
+    );
+  });
+
+  it('a command refused on its own with no case open is judged by its own rule: ATTACHMENT_NOT_ACTIVE', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     const file = await addFile(s.assignee, cardId);
