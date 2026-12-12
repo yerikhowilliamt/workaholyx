@@ -32,6 +32,7 @@ const change = (
   changeType,
   fromStatus,
   fields,
+  fieldValues: [],
   roles,
   replaced: [],
   attachmentId,

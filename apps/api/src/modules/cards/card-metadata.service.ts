@@ -17,8 +17,8 @@ import { type CardCommandAnswer, CardCommandsService, outcomeOf } from './card-c
 import { findCardScope, lockCard, requireNotHeld } from './card-policy';
 import {
   classifyStale,
+  fieldsAtBase,
   invalidatingChange,
-  settleConflict,
   statusAtBase,
   statusBefore,
 } from './card-staleness';
@@ -52,9 +52,11 @@ export class CardMetadataService {
    * with a before and after row per changed field (a field sent with its current value is not a
    * change; an edit that changes nothing is refused with CARD_UNCHANGED); `version` advances, and
    * `boardRevision` unless only the description changed, which the board summary does not show.
-   * A field locked by a status change made after the command's base answers STALE_REFRESH; one
-   * already locked at the base answers CARD_FIELDS_LOCKED. A card with an assignment on hold
-   * answers ASSIGNMENT_ON_HOLD.
+   * A field locked by a status change made after the command's base is a conflict with the change
+   * that locked it (DISPUTE_RECORDED, or STALE_FINAL when that change can no longer be disputed);
+   * one already locked at the base answers CARD_FIELDS_LOCKED, and an edit that changed nothing
+   * at its base and changes nothing now answers CARD_UNCHANGED, never a conflict. A card with an
+   * assignment on hold answers ASSIGNMENT_ON_HOLD.
    */
   edit(userId: string, cardId: string, input: CardMetadataEditRequest): Promise<CardCommandAnswer> {
     const intent: Intent = {
@@ -82,30 +84,41 @@ export class CardMetadataService {
             if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
             if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
             await requireNotHeld(tx, scope.workspace.id, card);
-            const { later, registeredAt, refusalAtBase } = await classifyStale(
+            const current = await metadataOf(tx, cardId);
+            const locked = !EDITABLE.includes(card.status);
+            fields = changedFields(current, input);
+            // Valid at its base and invalid now only because a later change locked the fields:
+            // step 4 against the change that locked them, even when an earlier edit overlaps
+            // (System Design §4.8.2). Refused at its base too: its own refusal.
+            await classifyStale(
               tx,
               cardId,
               card.version,
               await verifyCardContext(tx, this.config, userId, cardId, input),
               sentFields(input).map(({ field }) => field),
-              (changes) =>
-                !EDITABLE.includes(card.status) &&
-                !EDITABLE.includes(statusAtBase(card.status, changes))
-                  ? new ApiException('CARD_FIELDS_LOCKED')
-                  : null,
+              {
+                refusedAtBase: (changes) => {
+                  if (locked) {
+                    return EDITABLE.includes(statusAtBase(card.status, changes))
+                      ? null
+                      : new ApiException('CARD_FIELDS_LOCKED');
+                  }
+                  const atBase = fieldsAtBase(metadataValues(current), changes);
+                  return fields.length === 0 &&
+                    sentFields(input).every(({ field, after }) => atBase[field] === after)
+                    ? new ApiException('CARD_UNCHANGED')
+                    : null;
+                },
+                invalidatedBy: (changes) =>
+                  locked
+                    ? invalidatingChange(changes, card.status, statusBefore, (status) =>
+                        EDITABLE.includes(status),
+                      )
+                    : undefined,
+              },
             );
-            // Valid at its base and invalid now only because a later change locked the fields:
-            // step 4 against the change that locked them (System Design §4.8.2).
-            const locked = !EDITABLE.includes(card.status);
-            if (locked && registeredAt !== null && refusalAtBase === null) {
-              const cause = invalidatingChange(later, card.status, statusBefore, (status) =>
-                EDITABLE.includes(status),
-              );
-              settleConflict(cause === undefined ? [] : [cause], registeredAt);
-            }
             await requireAdmitted(tx, cardId);
             if (locked) throw new ApiException('CARD_FIELDS_LOCKED');
-            fields = changedFields(await metadataOf(tx, cardId), input);
             if (fields.length === 0) throw new ApiException('CARD_UNCHANGED');
           },
           (found) =>
@@ -207,15 +220,20 @@ function sentFields(input: CardMetadataEditRequest): Omit<FieldValue, 'before'>[
 
 /** The sent fields whose value differs from the card's; a due time compares as an instant. */
 function changedFields(current: Metadata, input: CardMetadataEditRequest): FieldValue[] {
-  const before: Record<FieldValue['field'], string | null> = {
+  const before = metadataValues(current);
+  return sentFields(input)
+    .map((sent) => ({ ...sent, before: before[sent.field] }))
+    .filter(({ before: value, after }) => value !== after);
+}
+
+/** The card's fields as the changes store them (ERD §2.3): text, an ISO instant, or null. */
+function metadataValues(current: Metadata): Record<FieldValue['field'], string | null> {
+  return {
     TITLE: current.title,
     DESCRIPTION: current.description,
     DUE_AT: current.dueAt?.toISOString() ?? null,
     PRIORITY: current.priority,
   };
-  return sentFields(input)
-    .map((sent) => ({ ...sent, before: before[sent.field] }))
-    .filter(({ before: value, after }) => value !== after);
 }
 
 async function metadataOf(tx: PolicyDb, cardId: string): Promise<Metadata> {

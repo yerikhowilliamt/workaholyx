@@ -54,6 +54,18 @@ const makeEligible = (actor: WorkspaceActor) =>
     actor.workspaceEpisodeId,
   ]);
 
+/** Ends the person's membership of the workspace, which puts their assignments on hold. */
+const leave = (actor: WorkspaceActor) =>
+  fixtureClient().query(
+    `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'LEFT', ended_at = now() WHERE id = $1`,
+    [actor.workspaceEpisodeId],
+  );
+const newMember = async (s: Setup) => {
+  const member = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace member');
+  await makeEligible(member);
+  return member;
+};
+
 /** An active workspace with review required, two owners, an assignee, a reviewer and a board. */
 async function setup(): Promise<Setup> {
   const { organizationId, workspaceId, owner } = await ownedWorkspace();
@@ -401,18 +413,6 @@ describe('step 4: a conflict with a change that can still be disputed is recorde
     await step(s.assignee, cardId, 'submit', submitFields());
   });
 
-  /** Ends the person's membership of the workspace, which puts their assignments on hold. */
-  const leave = (actor: WorkspaceActor) =>
-    fixtureClient().query(
-      `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'LEFT', ended_at = now() WHERE id = $1`,
-      [actor.workspaceEpisodeId],
-    );
-  const newMember = async (s: Setup) => {
-    const member = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace member');
-    await makeEligible(member);
-    return member;
-  };
-
   it("targets the cancellation, not the other role's replacement, for a reviewer replacement", async () => {
     const s = await setup();
     const cardId = await newCard(s);
@@ -721,6 +721,26 @@ describe('an open case freezes the card (FR-39)', () => {
   });
 });
 
+describe('the freeze reaches a replacement that would apply', () => {
+  it('refuses a valid replacement of a held assignee with CARD_UNDER_CASE', async () => {
+    const s = await setup();
+    const { cardId } = await openedCase(s);
+    await leave(s.assignee);
+    const { version } = await cardRow(cardId);
+    const sent = await bodyOf(s.owner, cardId, version, {
+      role: 'ASSIGNEE',
+      newUserId: (await newMember(s)).userId,
+    });
+
+    expectError(await post(s.owner, cardId, 'replace-assignment', sent), 'CARD_UNDER_CASE', 409);
+    expect(await receiptOf(sent.operationId)).toMatchObject({
+      status: 'REJECTED',
+      outcomeCode: 'CARD_UNDER_CASE',
+    });
+    expect((await cardRow(cardId)).version).toBe(version);
+  });
+});
+
 describe('the freeze reaches a command that did not conflict', () => {
   it('refuses a command based before the case that wrote other elements, and stores it', async () => {
     const s = await setup();
@@ -921,6 +941,160 @@ describe('two conflicts at the card gate', () => {
     expect(objections).toHaveLength(2);
     // The time is sampled after the locks (§4.4): the waiter registers after the holder released.
     expect(objections[1]?.registeredAt.getTime()).toBeGreaterThanOrEqual(releasedAt);
+  });
+});
+
+describe('a command that is invalid now is judged against the change that made it so', () => {
+  it('targets the approval, not the earlier overlapping submission, of a cancellation', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await step(s.assignee, cardId, 'start');
+    // The owner's view: In Progress. The card is then submitted, reviewed and approved.
+    const sent = await bodyOf(s.owner, cardId, 1, cancelFields());
+    await step(s.assignee, cardId, 'submit', submitFields());
+    await step(s.reviewer, cardId, 'begin-review');
+    await step(s.reviewer, cardId, 'approve');
+    const approved = await lastChange(cardId);
+    expect(approved.type).toBe('APPROVED');
+
+    // Valid at its base and invalid now (a finished card): the conflict is with the approval,
+    // the change that made it invalid, which stays disputable (System Design §4.8.2 step 4).
+    const data = expectRecorded(await post(s.owner, cardId, 'cancel', sent));
+
+    expect((await objectionsOf(cardId))[0]).toMatchObject({
+      id: data.objectionId,
+      target: approved.id,
+    });
+    expect((await changesOf(cardId)).at(-1)?.finality).toBe('UNDER_CASE');
+  });
+
+  it('targets the last revision request, not the first, of an approval based before two rounds', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await step(s.assignee, cardId, 'start');
+    await step(s.assignee, cardId, 'submit', submitFields());
+    await step(s.reviewer, cardId, 'begin-review');
+    const sent = await bodyOf(s.reviewer, cardId, 3);
+    for (let round = 0; round < 2; round += 1) {
+      if (round > 0) {
+        await step(s.assignee, cardId, 'submit', submitFields());
+        await step(s.reviewer, cardId, 'begin-review');
+      }
+      await step(s.reviewer, cardId, 'request-revision', cancelFields());
+    }
+    const [first, second] = (await changesOf(cardId)).filter(
+      (change) => change.type === 'REVISION_REQUESTED',
+    );
+    expect(first?.id).not.toBe(second?.id);
+
+    // In review at its base, and in review again in between: only the second request made it
+    // invalid for good, and the first one is not what it conflicts with.
+    const data = expectRecorded(await post(s.reviewer, cardId, 'approve', sent));
+
+    expect((await objectionsOf(cardId))[0]).toMatchObject({
+      id: data.objectionId,
+      target: second?.id,
+    });
+  });
+
+  it('records an edit that lands on the value another edit just set', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const [card] = await testDb().prisma.$queryRaw<{ priority: string }[]>`
+      SELECT priority::text AS priority FROM cards WHERE id = ${cardId}::uuid`;
+    const other = card?.priority === 'HIGH' ? 'LOW' : 'HIGH';
+    const sent = await bodyOf(s.otherOwner, cardId, 0, { priority: other });
+    expect((await edit(s.owner, cardId, 0, { priority: other })).status).toBe(200);
+    const target = await lastChange(cardId);
+
+    // It would have changed the card at its base: it is a conflict, not a no-op of its own.
+    const data = expectRecorded(await patch(s.otherOwner, cardId, sent).then((r) => r));
+    expect((await objectionsOf(cardId))[0]).toMatchObject({
+      id: data.objectionId,
+      target: target.id,
+    });
+  });
+
+  it('answers STALE_FINAL when the change that made it invalid can no longer be disputed', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await step(s.assignee, cardId, 'start');
+    await step(s.assignee, cardId, 'submit', submitFields());
+    const submitted = await lastChange(cardId);
+    await setChangeWindow(fixtureClient(), submitted.id, {
+      finality: 'FINAL',
+      disputeClosesAt: new Date(Date.now() - 60_000),
+      anchorVerified: true,
+    });
+
+    // The start does not settle it: the submission locked the fields, and it is final.
+    const sent = await bodyOf(s.owner, cardId, 0, { title: recordSecret(`Late ${uuidv7()}`) });
+    expectError(await patch(s.owner, cardId, sent), 'STALE_FINAL', 409);
+    expect(await casesOf(cardId)).toEqual([]);
+  });
+
+  it('records an approval from a view before the review began: it overlaps the review start', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await step(s.assignee, cardId, 'start');
+    await step(s.assignee, cardId, 'submit', submitFields());
+    const view = await bodyOf(s.reviewer, cardId, 2);
+    await step(s.reviewer, cardId, 'begin-review');
+    const started = await lastChange(cardId);
+
+    // Not allowed from the awaiting-review view, allowed on the card now: a step overlaps the
+    // status another change wrote, so it is a conflict with that change, not a refusal.
+    const data = expectRecorded(await post(s.reviewer, cardId, 'approve', view));
+
+    expect((await objectionsOf(cardId))[0]).toMatchObject({
+      id: data.objectionId,
+      target: started.id,
+    });
+    expect((await cardRow(cardId)).status).toBe('IN_REVIEW');
+  });
+});
+
+describe('a command refused on its own base is never a conflict', () => {
+  it('refuses a submission from a to-do view after the card was started and submitted', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const sent = await bodyOf(s.assignee, cardId, 0, submitFields());
+    await step(s.assignee, cardId, 'start');
+    await step(s.assignee, cardId, 'submit', submitFields());
+
+    // Allowed in between (in progress), refused at its base and now.
+    expectError(await post(s.assignee, cardId, 'submit', sent), 'CARD_TRANSITION_NOT_ALLOWED', 409);
+    expect(await casesOf(cardId)).toEqual([]);
+  });
+
+  it('refuses a title edit from a locked view after the card came back and was locked again', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await step(s.assignee, cardId, 'start');
+    await step(s.assignee, cardId, 'submit', submitFields());
+    const sent = await bodyOf(s.owner, cardId, 2, { title: recordSecret(`Late ${uuidv7()}`) });
+    await step(s.reviewer, cardId, 'begin-review');
+    await step(s.reviewer, cardId, 'request-revision', cancelFields());
+    await step(s.assignee, cardId, 'submit', submitFields());
+
+    expectError(await patch(s.owner, cardId, sent), 'CARD_FIELDS_LOCKED', 409);
+    expect(await casesOf(cardId)).toEqual([]);
+  });
+
+  it('refuses an edit that changed nothing at its base and changes nothing now', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const [card] = await testDb().prisma.$queryRaw<{ priority: string }[]>`
+      SELECT priority::text AS priority FROM cards WHERE id = ${cardId}::uuid`;
+    const priority = card?.priority ?? 'NORMAL';
+    const other = priority === 'HIGH' ? 'LOW' : 'HIGH';
+    const sent = await bodyOf(s.otherOwner, cardId, 0, { priority });
+    expect((await edit(s.owner, cardId, 0, { priority: other })).status).toBe(200);
+    expect((await edit(s.owner, cardId, 1, { priority })).status).toBe(200);
+
+    // At its base the card already had this priority, and it has it again now.
+    expectError(await patch(s.otherOwner, cardId, sent), 'CARD_UNCHANGED', 409);
+    expect(await casesOf(cardId)).toEqual([]);
   });
 });
 

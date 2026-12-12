@@ -29,7 +29,13 @@ import {
   requireAssigned,
   requireNotHeld,
 } from './card-policy';
-import { classifyStale, COMMAND_WRITE_SETS, statusAtBase } from './card-staleness';
+import {
+  classifyStale,
+  COMMAND_WRITE_SETS,
+  invalidatingChange,
+  statusAtBase,
+  statusBefore,
+} from './card-staleness';
 import { verifyCardContext } from './context-ref';
 
 // The workflow transitions of FR-16 (System Design §5.1), in the command order of
@@ -154,16 +160,30 @@ export class CardWorkflowService {
         throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');
       }
       // Not allowed from the status at its base either: its own refusal below, never a conflict.
+      // A step valid at its base and invalid now conflicts with the change that made it invalid
+      // (System Design §4.8.2 step 4). One that is valid now conflicts with the earliest
+      // overlapping change, although it was not allowed at its base: it overlaps what another wrote.
       await classifyStale(
         tx,
         cardId,
         card.version,
         await verifyCardContext(tx, this.config, userId, cardId, input),
         COMMAND_WRITE_SETS[command],
-        (later) =>
-          card.status !== step.from && statusAtBase(card.status, later) !== step.from
-            ? new ApiException('CARD_TRANSITION_NOT_ALLOWED')
-            : null,
+        {
+          refusedAtBase: (later) =>
+            card.status !== step.from && statusAtBase(card.status, later) !== step.from
+              ? new ApiException('CARD_TRANSITION_NOT_ALLOWED')
+              : null,
+          invalidatedBy: (later) =>
+            card.status === step.from
+              ? undefined
+              : invalidatingChange(
+                  later,
+                  card.status,
+                  statusBefore,
+                  (status) => status === step.from,
+                ),
+        },
       );
       await requireAdmitted(tx, cardId);
       if (card.status !== step.from) throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');
@@ -189,11 +209,19 @@ export class CardWorkflowService {
         card.version,
         await verifyCardContext(tx, this.config, userId, cardId, input),
         COMMAND_WRITE_SETS['card.cancel'],
-        (later) =>
-          !UNFINISHED.includes(card.status) &&
-          !UNFINISHED.includes(statusAtBase(card.status, later))
-            ? new ApiException('CARD_TRANSITION_NOT_ALLOWED')
-            : null,
+        {
+          refusedAtBase: (later) =>
+            !UNFINISHED.includes(card.status) &&
+            !UNFINISHED.includes(statusAtBase(card.status, later))
+              ? new ApiException('CARD_TRANSITION_NOT_ALLOWED')
+              : null,
+          invalidatedBy: (later) =>
+            UNFINISHED.includes(card.status)
+              ? undefined
+              : invalidatingChange(later, card.status, statusBefore, (status) =>
+                  UNFINISHED.includes(status),
+                ),
+        },
       );
       await requireAdmitted(tx, cardId);
       if (!UNFINISHED.includes(card.status)) throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');

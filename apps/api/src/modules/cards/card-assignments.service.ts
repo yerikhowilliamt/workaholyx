@@ -27,7 +27,6 @@ import {
   classifyStale,
   invalidatingChange,
   type LaterChange,
-  settleConflict,
   statusAtBase,
   statusBefore,
 } from './card-staleness';
@@ -37,7 +36,7 @@ import { verifyCardContext } from './context-ref';
 // the owner's authority, the workspace and the board (step 1 of System Design §4.8.2); the stale
 // rule on the role the body names; the role must be on hold; the new holder must satisfy the
 // creation rules for it. A replacement behind the card's version that fails the last two only
-// because of a change since its base refreshes instead. The hold check of the other commands does
+// because of a change since its base is a conflict with that change (step 4), not a refusal. The hold check of the other commands does
 // not apply: replacement is how a hold ends. The handler-only repair during a case (FR-37) is not
 // here.
 
@@ -113,41 +112,40 @@ export class CardAssignmentsService {
                 status: statusAtBase(card.status, changes),
               });
               const refusedNow = refusalOn(card);
-              const { later, registeredAt, refusalAtBase } = await classifyStale(
+              const { refusalAtBase } = await classifyStale(
                 tx,
                 cardId,
                 card.version,
                 await verifyCardContext(tx, this.config, userId, cardId, input),
                 [role],
-                (changes) => (refusedNow === null ? null : refusalOn(baseState(changes))),
+                {
+                  refusedAtBase: (changes) =>
+                    refusedNow === null ? null : refusalOn(baseState(changes)),
+                  invalidatedBy: (changes) =>
+                    refusedNow === null
+                      ? undefined
+                      : invalidatingChange(
+                          changes,
+                          {
+                            assigneeUserId: card.assigneeUserId,
+                            reviewerUserId: card.reviewerUserId,
+                            status: card.status,
+                          },
+                          (after, change) => ({
+                            status: statusBefore(after.status, change),
+                            assigneeUserId:
+                              change.replaced.find((row) => row.role === 'ASSIGNEE')
+                                ?.previousUserId ?? after.assigneeUserId,
+                            reviewerUserId:
+                              change.replaced.find((row) => row.role === 'REVIEWER')
+                                ?.previousUserId ?? after.reviewerUserId,
+                          }),
+                          (state) => refusalOn({ ...card, ...state }) === null,
+                        ),
+                },
               );
-              if (refusedNow === null) {
-                await requireAdmitted(tx, cardId);
-                return;
-              }
-              if (refusalAtBase === null && registeredAt !== null) {
-                const cause = invalidatingChange(
-                  later,
-                  {
-                    assigneeUserId: card.assigneeUserId,
-                    reviewerUserId: card.reviewerUserId,
-                    status: card.status,
-                  },
-                  (after, change) => ({
-                    status: statusBefore(after.status, change),
-                    assigneeUserId:
-                      change.replaced.find((row) => row.role === 'ASSIGNEE')?.previousUserId ??
-                      after.assigneeUserId,
-                    reviewerUserId:
-                      change.replaced.find((row) => row.role === 'REVIEWER')?.previousUserId ??
-                      after.reviewerUserId,
-                  }),
-                  (state) => refusalOn({ ...card, ...state }) === null,
-                );
-                settleConflict(cause === undefined ? [] : [cause], registeredAt);
-              }
               await requireAdmitted(tx, cardId);
-              throw refusalAtBase ?? refusedNow;
+              if (refusedNow !== null) throw refusalAtBase ?? refusedNow;
             },
             (found) =>
               registerConflict(

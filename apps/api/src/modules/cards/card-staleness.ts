@@ -55,6 +55,8 @@ export interface LaterChange {
   /** The card's status before the change, for a change that moved it; else null. */
   readonly fromStatus: CardStatus | null;
   readonly fields: readonly string[];
+  /** The value each field held before the change, for a metadata edit; else empty. */
+  readonly fieldValues: readonly { readonly field: string; readonly before: string | null }[];
   readonly roles: readonly string[];
   /** The holder each assignment row replaced, for a replacement; else empty. */
   readonly replaced: readonly { readonly role: AssignmentRole; readonly previousUserId: string }[];
@@ -208,8 +210,8 @@ function overlaps(a: WriteElement, b: WriteElement): boolean {
 /**
  * The card's status at the command's base version: the status the first later change that moved
  * the card moved it from, or the current one when none did. A rule that depends on the status
- * uses it to tell a command that was valid at its base and is invalid now (STALE_REFRESH) from
- * one that was invalid already (its own refusal).
+ * uses it to tell a command that was valid at its base and is invalid now (a conflict, step 4)
+ * from one that was invalid already (its own refusal).
  */
 export function statusAtBase(current: CardStatus, later: readonly LaterChange[]): CardStatus {
   return later.find((change) => change.fromStatus !== null)?.fromStatus ?? current;
@@ -233,6 +235,24 @@ export function assignmentsAtBase<
   };
 }
 
+/**
+ * The value of each metadata field at the command's base version: what the first later edit of
+ * it replaced, or the current value when none touched it. A metadata edit uses it to tell a
+ * command that changed nothing at its base and changes nothing now (its own refusal) from one
+ * that merely lands on a value other edits passed through.
+ */
+export function fieldsAtBase(
+  current: Readonly<Record<string, string | null>>,
+  later: readonly LaterChange[],
+): Record<string, string | null> {
+  const atBase: Record<string, string | null> = { ...current };
+  for (const field of Object.keys(current)) {
+    const first = later.flatMap((change) => change.fieldValues).find((row) => row.field === field);
+    if (first !== undefined) atBase[field] = first.before;
+  }
+  return atBase;
+}
+
 /** The changes recorded after the context's last change sequence, oldest first. */
 async function laterChanges(
   db: PolicyDb,
@@ -247,6 +267,10 @@ async function laterChanges(
            ch.change_type::text AS "changeType", ch.from_status::text AS "fromStatus",
            ARRAY(SELECT f.field::text FROM card_field_changes f
                   WHERE f.change_id = ch.id) AS fields,
+           COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                              'field', f.field, 'before', f.before_value))
+                       FROM card_field_changes f WHERE f.change_id = ch.id),
+                    '[]'::jsonb) AS "fieldValues",
            ARRAY(SELECT a.role::text FROM card_assignment_changes a
                   WHERE a.change_id = ch.id) AS roles,
            COALESCE((SELECT jsonb_agg(jsonb_build_object(
@@ -278,11 +302,29 @@ export interface Classified {
    */
   readonly registeredAt: string | null;
   /**
-   * What `refusedAtBase` answered: the refusal the command deserves now and deserved at its base
-   * too, so it is not a conflict (System Design §4.8.2 step 1, FR-29) whatever it overlaps. Null
-   * when it answered none or nothing was read.
+   * What `judge.refusedAtBase` answered: the refusal the command deserves now and deserved at its
+   * base too, so it is not a conflict (System Design §4.8.2 step 1, FR-29) whatever it overlaps.
+   * Null when it answered none or nothing was read.
    */
   readonly refusalAtBase: ApiException | null;
+}
+
+/** What a command says about itself to `classifyStale`, judged on the changes read under the lock. */
+export interface StaleJudgement {
+  /**
+   * The refusal the command deserves on the card now and deserved on the card as it was at its
+   * base, or null. It is its own refusal, never a conflict, whatever it overlaps; the caller
+   * throws it after the admission check.
+   */
+  readonly refusedAtBase?: (later: readonly LaterChange[]) => ApiException | null;
+  /**
+   * The change that made a command valid at its base invalid now (`invalidatingChange`), or
+   * undefined when it is valid now. The conflict is against that change even when an earlier
+   * one overlaps the command (System Design §4.8.2 step 4: the change `s` the command conflicts
+   * with is the one that made it invalid); a command valid now conflicts with the earliest
+   * overlapping change.
+   */
+  readonly invalidatedBy?: (later: readonly LaterChange[]) => LaterChange | undefined;
 }
 
 /**
@@ -290,9 +332,7 @@ export interface Classified {
  * card's row lock. Returns the changes recorded since, oldest first (none at the current version)
  * when the command runs. Throws ConflictFound for a conflict with a change that can still be
  * disputed (step 4), STALE_FINAL or STALE_REFRESH for step 5, and STALE_REFRESH for a version
- * the card never had. `refusedAtBase` is asked once the later changes are read: a refusal it
- * answers skips the overlap rule, and comes back in `refusalAtBase` for the caller's own check to
- * throw after the admission check.
+ * the card never had. `judge` is asked once the later changes are read.
  */
 export async function classifyStale(
   db: PolicyDb,
@@ -300,7 +340,7 @@ export async function classifyStale(
   currentVersion: number,
   context: VerifiedContext,
   writes: readonly WriteElement[],
-  refusedAtBase?: (later: readonly LaterChange[]) => ApiException | null,
+  judge: StaleJudgement = {},
 ): Promise<Classified> {
   const expectedVersion = context.version;
   if (expectedVersion === currentVersion) {
@@ -309,11 +349,15 @@ export async function classifyStale(
   if (expectedVersion > currentVersion) throw new ApiException('STALE_REFRESH');
   const registeredAt = await registrationTime(db);
   const later = await laterChanges(db, cardId, context, registeredAt);
-  const refusalAtBase = refusedAtBase?.(later) ?? null;
-  const overlapping = later.filter((change) =>
-    writeSetOf(change).some((element) => writes.some((written) => overlaps(element, written))),
-  );
-  if (refusalAtBase === null && overlapping.length > 0) settleConflict(overlapping, registeredAt);
+  const refusalAtBase = judge.refusedAtBase?.(later) ?? null;
+  if (refusalAtBase === null) {
+    const cause = judge.invalidatedBy?.(later);
+    if (cause !== undefined) settleConflict([cause], registeredAt);
+    const overlapping = later.filter((change) =>
+      writeSetOf(change).some((element) => writes.some((written) => overlaps(element, written))),
+    );
+    if (overlapping.length > 0) settleConflict(overlapping, registeredAt);
+  }
   return { later, registeredAt, refusalAtBase };
 }
 
