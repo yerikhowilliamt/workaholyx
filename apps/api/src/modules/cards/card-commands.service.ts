@@ -262,20 +262,40 @@ export class CardCommandsService {
    * step 4): its answer is `{ cardId, version }` when applied, and a `Recorded` answer (code
    * `DISPUTE_RECORDED`, status 200) when it became an objection.
    */
-  async runRecordable(
+  runRecordable(
     command: CardCommand,
     userId: string,
     target: CommandTarget,
     work: (context: TransactionContext) => Promise<StoredOutcome>,
   ): Promise<CardCommandAnswer> {
+    return this.runRecordableWith(command, userId, target, work, {
+      applied: cardCommandResultSchema,
+      recorded: disputeRecordedResultSchema,
+    });
+  }
+
+  /**
+   * As `runRecordable`, for a command whose answers are not the card's: `schemas.applied` for an
+   * applied command and `schemas.recorded` (which names the case) for a recorded one, as a comment
+   * edit or delete or a file command answers.
+   */
+  async runRecordableWith<A, R extends { readonly caseId: string }>(
+    command: CardCommand,
+    userId: string,
+    target: CommandTarget,
+    work: (context: TransactionContext) => Promise<StoredOutcome>,
+    schemas: { readonly applied: z.ZodType<A>; readonly recorded: z.ZodType<R> },
+  ): Promise<A | Recorded<R>> {
     const answer = await this.runWith(
       command,
       userId,
       target,
       work,
-      z.union([cardCommandResultSchema, disputeRecordedResultSchema]),
+      z.union([schemas.recorded, schemas.applied]),
     );
-    return 'caseId' in answer ? recorded(answer) : answer;
+    return typeof answer === 'object' && answer !== null && 'caseId' in answer
+      ? recorded(answer as R)
+      : answer;
   }
 
   /** As `run`, for a command whose answer is not `{ cardId, version }`. */

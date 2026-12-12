@@ -53,16 +53,18 @@ export interface DiscussedCard {
  * organization, workspace and board FOR SHARE (comments are not summary-visible), then the card
  * FOR SHARE for a creation, so new comments do not wait for each other, or FOR UPDATE for an edit
  * or a delete, which takes the card's next change sequence; then the card read under it. 404
- * NOT_FOUND when the card is gone by then.
+ * NOT_FOUND when the card is gone by then. A command that must record a conflict takes the board
+ * FOR UPDATE (`boardMode`, "Objection registration"), in a second attempt (case-intake.ts).
  */
 export async function lockDiscussedCard(
   { tx, lockRows }: TransactionContext,
   scope: CardScope,
   cardMode: 'SHARE' | 'UPDATE',
+  boardMode: 'SHARE' | 'UPDATE' = 'SHARE',
 ): Promise<DiscussedCard> {
   await lockRows('organization', 'organizations', [scope.workspace.organizationId], 'SHARE');
   await lockRows('workspace', 'workspaces', [scope.workspace.id], 'SHARE');
-  await lockRows('board', 'boards', [scope.boardId], 'SHARE');
+  await lockRows('board', 'boards', [scope.boardId], boardMode);
   await lockRows('card', 'cards', [scope.cardId], cardMode);
   const [card] = await tx.$queryRaw<DiscussedCard[]>`
     SELECT c.version::integer AS version, c.assignee_user_id AS "assigneeUserId",

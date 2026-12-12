@@ -1,4 +1,4 @@
-// The write sets of System Design §4.8.2 and the stale rule of steps 2 and 3, without a database.
+// The write sets of System Design §4.8.2 and the overlap rule of steps 3 and 4, without a database.
 import type { CardStatus } from '@workaholyx/contracts';
 import { ApiException } from '../../common/http/exception.filter';
 import {
@@ -6,9 +6,10 @@ import {
   attachmentElement,
   COMMAND_WRITE_SETS,
   ConflictFound,
+  commentElement,
   invalidatingChange,
-  isStale,
   type LaterChange,
+  overlappingChanges,
   settleConflict,
   statusAtBase,
   statusBefore,
@@ -24,6 +25,7 @@ const change = (
   roles: string[] = [],
   fromStatus: CardStatus | null = null,
   attachmentId: string | null = null,
+  commentId: string | null = null,
 ): LaterChange => ({
   id: CHANGE_ID,
   actorUserId: ACTOR_ID,
@@ -36,11 +38,16 @@ const change = (
   roles,
   replaced: [],
   attachmentId,
+  commentId,
 });
 const FILE_A = '01936f0e-6a4b-7c3d-8e9f-0a1b2c3d4e5f';
 const FILE_B = '01936f0e-6a4b-7c3d-8e9f-0a1b2c3d4e60';
 const fileChange = (changeType: string, attachmentId: string) =>
   change(changeType, [], [], null, attachmentId);
+const COMMENT_A = '01936f0e-6a4b-7c3d-8e9f-0a1b2c3d4e63';
+const COMMENT_B = '01936f0e-6a4b-7c3d-8e9f-0a1b2c3d4e64';
+const commentChange = (changeType: string, commentId: string) =>
+  change(changeType, [], [], null, null, commentId);
 
 const EVERY = [
   'STATUS',
@@ -66,8 +73,6 @@ describe('writeSetOf: the elements a recorded change wrote', () => {
     ['DELETION_REQUESTED', ['STATUS']],
     ['ATTACHMENT_ADDED', ['ATTACHMENT']],
     ['ATTACHMENT_REMOVED', ['ATTACHMENT']],
-    ['COMMENT_EDITED', []],
-    ['COMMENT_DELETED', []],
     ['RESOLUTION_APPLIED', EVERY],
     ['CREATED', EVERY],
   ])('%s writes %p', (changeType, elements) => {
@@ -82,6 +87,16 @@ describe('writeSetOf: the elements a recorded change wrote', () => {
   it('an attachment change writes the file it names only', () => {
     expect(writeSetOf(fileChange('ATTACHMENT_ADDED', FILE_A))).toEqual([`ATTACHMENT:${FILE_A}`]);
     expect(writeSetOf(fileChange('ATTACHMENT_REMOVED', FILE_B))).toEqual([`ATTACHMENT:${FILE_B}`]);
+  });
+
+  it('a comment change writes its own comment only, and a comment change without one nothing', () => {
+    expect(writeSetOf(commentChange('COMMENT_EDITED', COMMENT_A))).toEqual([
+      `COMMENT:${COMMENT_A}`,
+    ]);
+    expect(writeSetOf(commentChange('COMMENT_DELETED', COMMENT_B))).toEqual([
+      `COMMENT:${COMMENT_B}`,
+    ]);
+    expect(writeSetOf(change('COMMENT_EDITED'))).toEqual([]);
   });
 
   it('a replacement writes the roles of its rows only', () => {
@@ -108,17 +123,14 @@ describe('COMMAND_WRITE_SETS', () => {
   });
 });
 
-describe('isStale (steps 2 and 3)', () => {
+const overlaps = (
+  later: readonly LaterChange[],
+  writes: Parameters<typeof overlappingChanges>[1],
+) => overlappingChanges(later, writes).length > 0;
+
+describe('overlappingChanges (steps 3 and 4)', () => {
   const status = COMMAND_WRITE_SETS['card.start'];
   const submit = COMMAND_WRITE_SETS['card.submit'];
-
-  it('step 2: at the current version the command runs', () => {
-    expect(isStale(4, 4, [], status)).toBe(false);
-  });
-
-  it('an expected version above the card version must refresh', () => {
-    expect(isStale(5, 4, [], status)).toBe(true);
-  });
 
   it('step 3: behind, with every later change disjoint, the command runs', () => {
     const later = [
@@ -126,33 +138,46 @@ describe('isStale (steps 2 and 3)', () => {
       change('ATTACHMENT_ADDED'),
       change('ASSIGNMENT_REPLACED', [], ['REVIEWER']),
     ];
-    expect(isStale(1, 4, later, status)).toBe(false);
+    expect(overlaps(later, status)).toBe(false);
   });
 
   it('behind, with one later change on the same element, the command must refresh', () => {
-    expect(isStale(1, 3, [change('METADATA_EDITED', ['TITLE']), change('STARTED')], status)).toBe(
-      true,
-    );
+    expect(overlaps([change('METADATA_EDITED', ['TITLE']), change('STARTED')], status)).toBe(true);
   });
 
   it('a file command overlaps a later change of the same file only (System Design §4.8.2)', () => {
     const fileA = [attachmentElement(FILE_A)];
-    expect(isStale(1, 2, [fileChange('ATTACHMENT_ADDED', FILE_B)], fileA)).toBe(false);
-    expect(isStale(1, 2, [fileChange('ATTACHMENT_REMOVED', FILE_A)], fileA)).toBe(true);
-    expect(isStale(1, 2, [change('METADATA_EDITED', ['TITLE']), change('STARTED')], fileA)).toBe(
-      false,
-    );
+    expect(overlaps([fileChange('ATTACHMENT_ADDED', FILE_B)], fileA)).toBe(false);
+    expect(overlaps([fileChange('ATTACHMENT_REMOVED', FILE_A)], fileA)).toBe(true);
+    expect(overlaps([change('METADATA_EDITED', ['TITLE']), change('STARTED')], fileA)).toBe(false);
   });
 
   it('a change of unknown type, or an attachment change without its file, overlaps every file', () => {
     const fileA = [attachmentElement(FILE_A)];
-    expect(isStale(1, 2, [change('RESOLUTION_APPLIED')], fileA)).toBe(true);
-    expect(isStale(1, 2, [change('ATTACHMENT_ADDED')], fileA)).toBe(true);
+    expect(overlaps([change('RESOLUTION_APPLIED')], fileA)).toBe(true);
+    expect(overlaps([change('ATTACHMENT_ADDED')], fileA)).toBe(true);
   });
 
   it('a submission after a title edit overlaps; after an attachment it does not (System Design §4.8.2)', () => {
-    expect(isStale(2, 3, [change('METADATA_EDITED', ['TITLE'])], submit)).toBe(true);
-    expect(isStale(2, 3, [change('ATTACHMENT_ADDED')], submit)).toBe(false);
+    expect(overlaps([change('METADATA_EDITED', ['TITLE'])], submit)).toBe(true);
+    expect(overlaps([change('ATTACHMENT_ADDED')], submit)).toBe(false);
+  });
+
+  it('two comments of a card never overlap; an edit and a delete of one comment do (System Design §4.8.2)', () => {
+    const commentA = [commentElement(COMMENT_A)];
+    expect(overlaps([commentChange('COMMENT_EDITED', COMMENT_B)], commentA)).toBe(false);
+    expect(overlaps([commentChange('COMMENT_EDITED', COMMENT_A)], commentA)).toBe(true);
+    expect(overlaps([commentChange('COMMENT_DELETED', COMMENT_A)], commentA)).toBe(true);
+  });
+
+  it('a comment change overlaps no card command, and a card change no comment command', () => {
+    expect(overlaps([commentChange('COMMENT_EDITED', COMMENT_A)], submit)).toBe(false);
+    expect(
+      overlaps(
+        [change('SUBMITTED'), change('METADATA_EDITED', ['TITLE'])],
+        [commentElement(COMMENT_A)],
+      ),
+    ).toBe(false);
   });
 });
 
@@ -174,12 +199,12 @@ describe('statusAtBase: the status a stale command was based on', () => {
 
 describe('an edit is stale on the fields it names only (System Design §4.8.2)', () => {
   it('a title edit runs after a priority edit and refreshes after a title edit', () => {
-    expect(isStale(1, 2, [change('METADATA_EDITED', ['PRIORITY'])], ['TITLE'])).toBe(false);
-    expect(isStale(1, 2, [change('METADATA_EDITED', ['TITLE'])], ['TITLE'])).toBe(true);
+    expect(overlaps([change('METADATA_EDITED', ['PRIORITY'])], ['TITLE'])).toBe(false);
+    expect(overlaps([change('METADATA_EDITED', ['TITLE'])], ['TITLE'])).toBe(true);
   });
 
   it('a status change does not overlap an edit; the field lock decides it', () => {
-    expect(isStale(1, 2, [change('SUBMITTED', [], [], 'IN_PROGRESS')], ['TITLE'])).toBe(false);
+    expect(overlaps([change('SUBMITTED', [], [], 'IN_PROGRESS')], ['TITLE'])).toBe(false);
   });
 });
 
@@ -190,13 +215,11 @@ describe('a replacement is stale on the role it names only (FR-20, System Design
       change('STARTED', [], [], 'TO_DO'),
       change('METADATA_EDITED', ['TITLE']),
     ];
-    expect(isStale(0, 3, later, ['REVIEWER'])).toBe(false);
+    expect(overlaps(later, ['REVIEWER'])).toBe(false);
   });
 
   it('refreshes after a replacement of the same role', () => {
-    expect(isStale(0, 1, [change('ASSIGNMENT_REPLACED', [], ['REVIEWER'])], ['REVIEWER'])).toBe(
-      true,
-    );
+    expect(overlaps([change('ASSIGNMENT_REPLACED', [], ['REVIEWER'])], ['REVIEWER'])).toBe(true);
   });
 });
 

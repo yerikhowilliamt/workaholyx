@@ -97,8 +97,10 @@ describe('contextRef', () => {
       version: 7,
       lastChangeSequence: 12n,
     });
+    // System Design 4.8.2 "Write sets": for a comment, b and v are the comment's version, so the
+    // verified version is the comment's number (3), never the card's (7) the token also holds.
     expect(checkContext(keys, signContext(keys, comment), expectComment, NOW, LIFETIME)).toEqual({
-      version: 7,
+      version: 3,
       lastChangeSequence: 12n,
     });
   });

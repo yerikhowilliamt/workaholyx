@@ -8,11 +8,12 @@ import { finalizeAttachmentResultSchema, successEnvelopeSchema } from '@workahol
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { waitUntilBlocked } from '../support/barrier';
-import { cardContextRef, insertAttachment, insertBoard } from '../support/fixtures';
+import { cardContextRef, insertAttachment, insertBoard, objectionOf } from '../support/fixtures';
 import {
   appGet,
   as,
   expectError,
+  expectRecorded,
   fixtureClient,
   lockWaiterPid,
   ownedWorkspace,
@@ -357,7 +358,9 @@ describe('a removal holds the card', () => {
     return row?.count ?? 0;
   }
 
-  it('a second removal of the same file from the same base waits on the card row, then answers STALE_REFRESH, stored', async () => {
+  // System Design §4.8.2 step 4: the second removal overlaps the first, which is still
+  // disputable, so once it has waited and read the committed change it is recorded as an objection.
+  it('a second removal of the same file from the same base waits on the card row, then is recorded against the first', async () => {
     const s = await setup();
     const attemptId = await upload(s.assignee, s.cardId);
     expect((await finalize(s.assignee, s.cardId, attemptId)).status).toBe(200);
@@ -376,10 +379,14 @@ describe('a removal holds the card', () => {
     held.release();
 
     expect((await one).status).toBe(200);
-    expectError(await two, 'STALE_REFRESH', 409);
+    const data = expectRecorded(await two);
+    expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
+      kind: 'CONFLICT_PROPOSAL',
+      targetType: 'ATTACHMENT_REMOVED',
+    });
     expect(await receiptOf(secondOperation)).toEqual({
-      status: 'REJECTED',
-      code: 'STALE_REFRESH',
+      status: 'DISPUTE_RECORDED',
+      code: 'DISPUTE_RECORDED',
     });
     expect(await removalChanges(s.cardId)).toBe(1);
     expect(await activeFiles(s.cardId)).toEqual([]);

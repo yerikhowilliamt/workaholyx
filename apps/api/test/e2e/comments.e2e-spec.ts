@@ -4,7 +4,9 @@
 // edits or deletes it, while still allowed to comment. A creation records no card change; an edit
 // or a delete is a COMMENT_EDITED or COMMENT_DELETED change with its anchor job that keeps the
 // card version and the board revision (D-22). An edit or a delete names the comment version it
-// was based on; any other version answers STALE_REFRESH (System Design §4.8.2). Every comment text
+// was based on; a version the comment never had answers STALE_REFRESH, and a command based on an
+// older one overlaps the later changes of that comment: it is recorded as an objection (System
+// Design §4.8.2 step 4, comment-conflicts.e2e-spec.ts). Every comment text
 // here is a recorded secret: none may reach a log line, a receipt or a job.
 import {
   cardHistoryItemSchema,
@@ -19,11 +21,12 @@ import type { Response, Test } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { waitUntilBlocked } from '../support/barrier';
 import { CARD_PATHS } from '../support/card-paths';
-import { cardContextRef, commentContextRef, insertBoard } from '../support/fixtures';
+import { cardContextRef, commentContextRef, insertBoard, objectionOf } from '../support/fixtures';
 import {
   account,
   api,
   as,
+  expectCommentRecorded,
   expectError,
   expectFields,
   expectLimited,
@@ -503,9 +506,7 @@ describe('editing and deleting a comment (FR-23)', () => {
 
   describe('the comment version check (System Design §4.8.2, D-22)', () => {
     it.each([
-      ['an edit based on an older version', 'edit', 1],
       ['an edit based on a version the comment never had', 'edit', 3],
-      ['a delete based on an older version', 'delete', 1],
       ['a delete based on a version the comment never had', 'delete', 5],
     ] as const)('%s answers STALE_REFRESH, stored, and changes nothing', async (_, kind, base) => {
       const s = await setup();
@@ -526,6 +527,36 @@ describe('editing and deleting a comment (FR-23)', () => {
       expect(await stateOf(s, cardId)).toEqual(before);
     });
 
+    // System Design §4.8.2 step 4: a command based on an older version overlaps the edit that wrote
+    // the newer one, which can still be disputed, so it is recorded and changes the comment not.
+    it.each([
+      ['an edit based on an older version', 'edit'],
+      ['a delete based on an older version', 'delete'],
+    ] as const)('%s is recorded against the edit that made it stale', async (_, kind) => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      const commentId = await commentOn(s.assignee, cardId);
+      expectResult(await edit(s.assignee.token, commentId, editBody(1)));
+      const before = await commentRow(commentId);
+      const request = kind === 'edit' ? editBody(1) : deleteBody(1);
+      const response =
+        kind === 'edit'
+          ? await edit(s.assignee.token, commentId, request)
+          : await remove(s.assignee.token, commentId, request);
+      const data = expectCommentRecorded(response);
+      expect(data).toMatchObject({ commentId, versionNo: 2 });
+      expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
+        kind: 'CONFLICT_PROPOSAL',
+        targetType: 'COMMENT_EDITED',
+        targetFinality: 'UNDER_CASE',
+      });
+      expect(await receiptOf(request.operationId)).toMatchObject({
+        status: 'DISPUTE_RECORDED',
+        outcomeCode: 'DISPUTE_RECORDED',
+      });
+      expect(await commentRow(commentId)).toEqual(before);
+    });
+
     it('an edit or a delete of a deleted comment at its current version answers STALE_REFRESH', async () => {
       const s = await setup();
       const cardId = await newCard(s);
@@ -544,15 +575,17 @@ describe('editing and deleting a comment (FR-23)', () => {
       expect(await stateOf(s, cardId)).toEqual(before);
     });
 
-    it('checks the version before the text: a stale edit with the current text answers STALE_REFRESH', async () => {
+    it('classifies before the text: a stale edit with the current text is recorded, not COMMENT_UNCHANGED', async () => {
       const s = await setup();
       const cardId = await newCard(s);
       const commentId = await commentOn(s.assignee, cardId);
       const current = editBody(1);
       expectResult(await edit(s.assignee.token, commentId, current));
       const stale = editBody(1, current.body);
-      expectError(await edit(s.assignee.token, commentId, stale), 'STALE_REFRESH', 409);
-      expect(await receiptOf(stale.operationId)).toMatchObject({ outcomeCode: 'STALE_REFRESH' });
+      expectCommentRecorded(await edit(s.assignee.token, commentId, stale));
+      expect(await receiptOf(stale.operationId)).toMatchObject({
+        outcomeCode: 'DISPUTE_RECORDED',
+      });
     });
 
     it('checks the author before the version: another person editing a deleted comment gets 403', async () => {
@@ -564,8 +597,9 @@ describe('editing and deleting a comment (FR-23)', () => {
     });
 
     // Two tabs of one author based on version 1: the second waits on the card row the first holds
-    // FOR UPDATE, proven in pg_stat_activity, then reads the committed version 2 and refreshes.
-    it('two edits from one version: the second waits for the first, then answers STALE_REFRESH', async () => {
+    // FOR UPDATE, proven in pg_stat_activity, then reads the committed version 2 and is recorded as
+    // an objection against the first edit (System Design §4.8.2 step 4).
+    it('two edits from one version: the second waits for the first, then is recorded against it', async () => {
       const s = await setup();
       const cardId = await newCard(s);
       const commentId = await commentOn(s.assignee, cardId);
@@ -582,10 +616,14 @@ describe('editing and deleting a comment (FR-23)', () => {
       expect(wait.waitEventType).toBe('Lock');
       held.release();
       expect(expectResult(await first).versionNo).toBe(2);
-      expectError(await second, 'STALE_REFRESH', 409);
+      const data = expectCommentRecorded(await second);
+      expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
+        kind: 'CONFLICT_PROPOSAL',
+        targetType: 'COMMENT_EDITED',
+      });
       expect(await receiptOf(secondBody.operationId)).toMatchObject({
-        status: 'REJECTED',
-        outcomeCode: 'STALE_REFRESH',
+        status: 'DISPUTE_RECORDED',
+        outcomeCode: 'DISPUTE_RECORDED',
       });
       const comment = await commentRow(commentId);
       expect(comment?.versions.map((version) => version.versionNo)).toEqual([1, 2]);

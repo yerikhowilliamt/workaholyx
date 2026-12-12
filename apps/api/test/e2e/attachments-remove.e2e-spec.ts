@@ -21,6 +21,7 @@ import {
   insertAttachment,
   insertBoard,
   insertCardChange,
+  objectionOf,
 } from '../support/fixtures';
 import {
   api,
@@ -32,6 +33,7 @@ import {
   expectFields,
   expectLimited,
   expectNoSecretLogged,
+  expectRecorded,
   fixtureClient,
   INFO,
   logged,
@@ -633,7 +635,10 @@ describe('the card', () => {
 });
 
 describe('a file that is not active', () => {
-  it('a second removal from the same base answers STALE_REFRESH, from a later base ATTACHMENT_NOT_ACTIVE, both stored', async () => {
+  // System Design §4.8.2 step 4: a second removal from the same base overlaps the first removal,
+  // which is still disputable, so it is recorded as an objection of the card's case. The later base
+  // is judged first here: once a case is open, the freeze answers before the file's own state.
+  it('a second removal from the same base is recorded against the first, from a later base ATTACHMENT_NOT_ACTIVE', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     const file = await addFile(s.assignee, cardId);
@@ -641,15 +646,6 @@ describe('a file that is not active', () => {
     expectApplied(await remove(s.owner.token, file.attachmentId, removeBody(base)));
     const before = await cardState(cardId);
 
-    const sameBase = removeBody(base);
-    await expectStoredRefusal(
-      await remove(s.owner.token, file.attachmentId, sameBase),
-      sameBase,
-      'STALE_REFRESH',
-      409,
-      cardId,
-      before,
-    );
     const laterBase = removeBody(before.version);
     await expectStoredRefusal(
       await remove(s.owner.token, file.attachmentId, laterBase),
@@ -659,6 +655,21 @@ describe('a file that is not active', () => {
       cardId,
       before,
     );
+    const sameBase = removeBody(base);
+    const data = expectRecorded(await remove(s.owner.token, file.attachmentId, sameBase));
+    expect(data).toMatchObject({ cardId, version: before.version });
+    expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
+      kind: 'CONFLICT_PROPOSAL',
+      targetType: 'ATTACHMENT_REMOVED',
+      targetFinality: 'UNDER_CASE',
+      proposed: { command: 'attachment.remove', expectedVersion: base },
+    });
+    // An open case is summary-visible: the board revision advances once (System Design §4.8.3).
+    expect(await cardState(cardId)).toEqual({ ...before, boardRevision: before.boardRevision + 1 });
+    expect(await receiptOf(sameBase.operationId)).toEqual({
+      status: 'DISPUTE_RECORDED',
+      code: 'DISPUTE_RECORDED',
+    });
   });
 
   it('a purged file answers ATTACHMENT_NOT_ACTIVE like a removed one', async () => {
@@ -746,14 +757,23 @@ describe('the order of the checks', () => {
     await expectFirst(cardId, s.owner, file.attachmentId, 99, 'STALE_REFRESH', 409);
   });
 
-  it('a base open when the card locked answers STALE_REFRESH: files were allowed at its base', async () => {
+  // Step 4: valid at its base (files allowed) and invalid now only because of the submission that
+  // locked them, so the submission is the change it conflicts with.
+  it('a base open when the card locked is recorded against the status change that locked it', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     const file = await addFile(s.assignee, cardId);
     await walk(s, cardId, ['start']);
     const base = (await cardState(cardId)).version;
     await walk(s, cardId, ['submit']);
-    await expectFirst(cardId, s.owner, file.attachmentId, base, 'STALE_REFRESH', 409);
+    const before = await cardState(cardId);
+    const data = expectRecorded(await remove(s.owner.token, file.attachmentId, removeBody(base)));
+    expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
+      kind: 'CONFLICT_PROPOSAL',
+      targetType: 'SUBMITTED',
+    });
+    // An open case is summary-visible: the board revision advances once (System Design §4.8.3).
+    expect(await cardState(cardId)).toEqual({ ...before, boardRevision: before.boardRevision + 1 });
   });
 
   it('a base already locked, behind a later status change, answers ATTACHMENTS_LOCKED, not STALE_REFRESH', async () => {
@@ -794,13 +814,16 @@ describe('the order of the checks', () => {
     await expectFirst(cardId, s.owner, file.attachmentId, base, 'ATTACHMENTS_LOCKED', 409);
   });
 
-  it('the stale rule before a file that is no longer active: STALE_REFRESH, not ATTACHMENT_NOT_ACTIVE', async () => {
+  it('the classification before a file that is no longer active: recorded, not ATTACHMENT_NOT_ACTIVE', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     const file = await addFile(s.assignee, cardId);
     const base = (await cardState(cardId)).version;
     expectApplied(await remove(s.owner.token, file.attachmentId, removeBody(base)));
-    await expectFirst(cardId, s.owner, file.attachmentId, base, 'STALE_REFRESH', 409);
+    const data = expectRecorded(await remove(s.owner.token, file.attachmentId, removeBody(base)));
+    expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
+      targetType: 'ATTACHMENT_REMOVED',
+    });
   });
 });
 

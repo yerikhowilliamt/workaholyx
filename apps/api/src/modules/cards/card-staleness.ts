@@ -7,11 +7,12 @@
 // STALE_FINAL and with one that cannot be disputed STALE_REFRESH (step 5). A command whose
 // expected version is above the card's answers STALE_REFRESH.
 //
-// `refuseStale` is the older form, for the discussion paths that do not record a conflict yet:
-// any overlap is STALE_REFRESH.
+// A comment edit or delete is classified the same way over the changes of that one comment (System
+// Design §4.8.2 "Write sets"): its write set is the comment itself, and a delete leaves the comment's
+// version as it was, so it reads the changes after the token's sequence whatever the version says.
 //
-// The later changes are read by `sequence`, the order of the card's changes; comment changes, which
-// do not advance the card version, write no element of the card write set.
+// The later changes are read by `sequence`, the order of the card's changes; a comment change does
+// not advance the card version and writes no element of the card write set, only its own comment.
 import type { AssignmentRole, CardStatus } from '@workaholyx/contracts';
 import { ApiException } from '../../common/http/exception.filter';
 import type { PolicyDb } from '../organizations/access';
@@ -21,15 +22,24 @@ export const METADATA = ['TITLE', 'DESCRIPTION', 'DUE_AT', 'PRIORITY'] as const;
 
 /**
  * An element of the card write set: status, a metadata field, an assignment, or one attachment
- * by its ID (System Design §4.8.2 "each attachment ID"). `ATTACHMENT` alone stands for every
- * attachment: what a change of unknown type wrote.
+ * by its ID (System Design §4.8.2 "each attachment ID"); and one comment, which only a change of
+ * that comment writes. `ATTACHMENT` alone stands for every attachment: what a change of unknown
+ * type wrote.
  */
 export type WriteElement =
-  'STATUS' | (typeof METADATA)[number] | AssignmentRole | 'ATTACHMENT' | `ATTACHMENT:${string}`;
+  | 'STATUS'
+  | (typeof METADATA)[number]
+  | AssignmentRole
+  | 'ATTACHMENT'
+  | `ATTACHMENT:${string}`
+  | `COMMENT:${string}`;
 
 /** The write-set element of one attachment. */
 export const attachmentElement = (attachmentId: string): WriteElement =>
   `ATTACHMENT:${attachmentId}`;
+
+/** The write-set element of one comment: two comments of a card never conflict. */
+export const commentElement = (commentId: string): WriteElement => `COMMENT:${commentId}`;
 
 const EVERY_ELEMENT: readonly WriteElement[] = [
   'STATUS',
@@ -62,13 +72,16 @@ export interface LaterChange {
   readonly replaced: readonly { readonly role: AssignmentRole; readonly previousUserId: string }[];
   /** The file an attachment change added or removed; else null. */
   readonly attachmentId: string | null;
+  /** The comment a comment change edited or deleted; else null. */
+  readonly commentId: string | null;
 }
 
 /**
  * The elements a recorded change wrote. Every workflow transition, cancellation and deletion
  * request writes the status; a metadata edit writes the fields of its rows; a replacement the
- * roles of its rows; an attachment change the file it added or removed; a comment change none. A resolution, and any type not listed, counts as
- * writing every element, so an unknown change can only refuse, never let a command through.
+ * roles of its rows; an attachment change the file it added or removed; a comment change its
+ * comment. A resolution, and any type not listed, counts as writing every element, so an unknown
+ * change can only refuse, never let a command through.
  */
 export function writeSetOf(change: LaterChange): readonly WriteElement[] {
   switch (change.changeType) {
@@ -90,7 +103,7 @@ export function writeSetOf(change: LaterChange): readonly WriteElement[] {
       return [change.attachmentId === null ? 'ATTACHMENT' : attachmentElement(change.attachmentId)];
     case 'COMMENT_EDITED':
     case 'COMMENT_DELETED':
-      return [];
+      return change.commentId === null ? [] : [commentElement(change.commentId)];
     default:
       return EVERY_ELEMENT;
   }
@@ -187,15 +200,12 @@ export function invalidatingChange<S>(
 export const statusBefore = (after: CardStatus, change: LaterChange): CardStatus =>
   change.fromStatus ?? after;
 
-/** Whether a command based on `expectedVersion` must refresh instead of running now. */
-export function isStale(
-  expectedVersion: number,
-  currentVersion: number,
+/** The changes that wrote an element the command writes, oldest first. */
+export function overlappingChanges(
   later: readonly LaterChange[],
   writes: readonly WriteElement[],
-): boolean {
-  if (expectedVersion > currentVersion) return true;
-  return later.some((change) =>
+): LaterChange[] {
+  return later.filter((change) =>
     writeSetOf(change).some((element) => writes.some((written) => overlaps(element, written))),
   );
 }
@@ -259,6 +269,7 @@ async function laterChanges(
   cardId: string,
   context: VerifiedContext,
   registeredAt: string,
+  commentId: string | null,
 ): Promise<LaterChange[]> {
   return db.$queryRaw<LaterChange[]>`
     SELECT ch.id, ch.actor_user_id AS "actorUserId", ch.finality::text AS finality,
@@ -279,10 +290,12 @@ async function laterChanges(
                       WHERE a.change_id = ch.id AND a.previous_user_id IS NOT NULL),
                     '[]'::jsonb) AS replaced,
            (SELECT a.id FROM attachments a
-             WHERE a.added_change_id = ch.id OR a.removed_change_id = ch.id) AS "attachmentId"
+             WHERE a.added_change_id = ch.id OR a.removed_change_id = ch.id) AS "attachmentId",
+           ch.comment_id AS "commentId"
       FROM card_changes ch
      WHERE ch.card_id = ${cardId}::uuid
        AND ch.sequence > ${context.lastChangeSequence}
+       AND (${commentId}::uuid IS NULL OR ch.comment_id = ${commentId}::uuid)
      ORDER BY ch.sequence`;
 }
 
@@ -319,11 +332,18 @@ export interface StaleJudgement {
    * overlapping change.
    */
   readonly invalidatedBy?: (later: readonly LaterChange[]) => LaterChange | undefined;
+  /**
+   * The comment of a comment edit or delete: S is limited to that comment's changes (System
+   * Design §4.8.2 "Write sets") and is read even when the version number matches, because a
+   * delete leaves the comment's version as it was.
+   */
+  readonly onlyComment?: string;
 }
 
 /**
- * Steps 2 to 5 for the command based on the version of its verified `context`, read under the
- * card's row lock. Returns when the command runs (or is refused on its own, see `Classified`).
+ * Steps 2 to 5 for the command based on the version of its verified `context` (the card's version,
+ * or for a comment command with `judge.onlyComment` the comment's, in `currentVersion`), read under
+ * the card's row lock. Returns when the command runs (or is refused on its own, see `Classified`).
  * Throws ConflictFound for a conflict with a change that can still be
  * disputed (step 4), STALE_FINAL or STALE_REFRESH for step 5, and STALE_REFRESH for a version
  * the card never had. `judge` is asked once the later changes are read.
@@ -337,45 +357,19 @@ export async function classifyStale(
   judge: StaleJudgement = {},
 ): Promise<Classified> {
   const expectedVersion = context.version;
-  if (expectedVersion === currentVersion) {
+  const commentId = judge.onlyComment ?? null;
+  if (expectedVersion === currentVersion && commentId === null) {
     return { refusalAtBase: null };
   }
   if (expectedVersion > currentVersion) throw new ApiException('STALE_REFRESH');
   const registeredAt = await registrationTime(db);
-  const later = await laterChanges(db, cardId, context, registeredAt);
+  const later = await laterChanges(db, cardId, context, registeredAt, commentId);
   const refusalAtBase = judge.refusedAtBase?.(later) ?? null;
   if (refusalAtBase === null) {
     const cause = judge.invalidatedBy?.(later);
     if (cause !== undefined) settleConflict([cause], registeredAt);
-    const overlapping = later.filter((change) =>
-      writeSetOf(change).some((element) => writes.some((written) => overlaps(element, written))),
-    );
+    const overlapping = overlappingChanges(later, writes);
     if (overlapping.length > 0) settleConflict(overlapping, registeredAt);
   }
   return { refusalAtBase };
-}
-
-/**
- * 409 STALE_REFRESH when the command based on the version of its verified `context` overlaps a
- * change recorded after the context's last change sequence, or names a version the card never had.
- * Read under the card's row lock. Returns the changes recorded since, oldest first (none at the
- * current version).
- */
-export async function refuseStale(
-  db: PolicyDb,
-  cardId: string,
-  currentVersion: number,
-  context: VerifiedContext,
-  writes: readonly WriteElement[],
-): Promise<readonly LaterChange[]> {
-  const expectedVersion = context.version;
-  if (expectedVersion === currentVersion) return [];
-  const later =
-    expectedVersion > currentVersion
-      ? []
-      : await laterChanges(db, cardId, context, await registrationTime(db));
-  if (isStale(expectedVersion, currentVersion, later, writes)) {
-    throw new ApiException('STALE_REFRESH');
-  }
-  return later;
 }

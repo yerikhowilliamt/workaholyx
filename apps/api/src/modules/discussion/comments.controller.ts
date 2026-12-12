@@ -18,12 +18,12 @@ import { CARD_WRITE_LIMIT } from '../cards/cards.controller';
 import { CurrentUser } from '../identity/session.guard';
 import type { FoundSession } from '../identity/sessions';
 import type { Page } from '../organizations/organizations.service';
-import { CommentsService } from './comments.service';
+import { type CommentCommandAnswer, CommentsService } from './comments.service';
 
 /**
  * Comments. Every route needs a verified session. A command answers its stored outcome, so a
- * first request and its duplicate get the same status (200 for an applied outcome, the refusal's
- * own status for a stored refusal); the commands share `card.write` with the card commands, and
+ * first request and its duplicate get the same status (200 for an applied or recorded outcome, the
+ * refusal's own status for a stored refusal); the commands share `card.write` with the card commands, and
  * the two pages have no limit, as every read.
  */
 @Controller()
@@ -47,7 +47,7 @@ export class CommentsController {
     @CurrentUser() session: FoundSession,
     @Param('commentId', { schema: idParamSchema }) commentId: string,
     @Body({ schema: editCommentRequestSchema }) input: EditCommentRequest,
-  ): Promise<CommentCommandResult> {
+  ): Promise<CommentCommandAnswer> {
     return this.comments.edit(session.userId, commentId, input);
   }
 
@@ -58,7 +58,7 @@ export class CommentsController {
     @CurrentUser() session: FoundSession,
     @Param('commentId', { schema: idParamSchema }) commentId: string,
     @Body({ schema: deleteCommentRequestSchema }) input: DeleteCommentRequest,
-  ): Promise<CommentCommandResult> {
+  ): Promise<CommentCommandAnswer> {
     return this.comments.delete(session.userId, commentId, input);
   }
 

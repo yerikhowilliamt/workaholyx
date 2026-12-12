@@ -1,5 +1,6 @@
 import {
   commentCommandResultSchema,
+  commentDisputeRecordedResultSchema,
   commentItemSchema,
   commentVersionItemSchema,
   createCommentRequestSchema,
@@ -100,5 +101,21 @@ describe('the comment answers', () => {
     expect(commentCommandResultSchema.safeParse({ ...result, cardId: COMMENT }).success).toBe(
       false,
     );
+  });
+
+  it('the recorded result of a comment names the comment, its version, the case and the objection', () => {
+    const recorded = {
+      commentId: COMMENT,
+      versionNo: 2,
+      caseId: OPERATION,
+      objectionId: OPERATION,
+    };
+    expect(commentDisputeRecordedResultSchema.safeParse(recorded).success).toBe(true);
+    expect(
+      commentDisputeRecordedResultSchema.safeParse({ ...recorded, cardId: COMMENT }).success,
+    ).toBe(false);
+    expect(
+      commentDisputeRecordedResultSchema.safeParse({ commentId: COMMENT, versionNo: 2 }).success,
+    ).toBe(false);
   });
 });

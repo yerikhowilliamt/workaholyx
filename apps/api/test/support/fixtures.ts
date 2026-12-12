@@ -1501,6 +1501,41 @@ export async function insertCardSubtree(client: Queryable): Promise<CardSubtreeF
   }
 }
 
+/**
+ * The objection a recorded answer names (System Design §4.8.2 step 4): its kind, the change it
+ * targets with that change's type and finality, and the command it proposes.
+ */
+export async function objectionOf(
+  client: Queryable,
+  objectionId: string,
+): Promise<{
+  caseId: string;
+  kind: string;
+  status: string;
+  targetId: string;
+  targetType: string;
+  targetFinality: string;
+  proposed: Record<string, unknown> | null;
+}> {
+  const { rows } = await client.query<{
+    caseId: string;
+    kind: string;
+    status: string;
+    targetId: string;
+    targetType: string;
+    targetFinality: string;
+    proposed: Record<string, unknown> | null;
+  }>(
+    `SELECT o.case_id AS "caseId", o.kind::text AS kind, o.status::text AS status,
+            o.target_change_id AS "targetId", ch.change_type::text AS "targetType",
+            ch.finality::text AS "targetFinality", o.proposed_command AS proposed
+       FROM dispute_objections o JOIN card_changes ch ON ch.id = o.target_change_id
+      WHERE o.id = $1`,
+    [objectionId],
+  );
+  return firstRow(rows);
+}
+
 export interface ContextRefOptions {
   /**
    * The card version the token says the actor saw; default the card's current version. A token
@@ -1551,7 +1586,9 @@ export async function cardContextRef(
 
 /**
  * A comment token as the comment page would issue it to `actorId`. `version` is the comment's
- * version number (default its current one); the card's version and sequence are its current ones.
+ * version number (default its current one). The card's version and sequence are its current ones,
+ * except for an older comment version: then the sequence is the one just before the change that
+ * wrote the next version, as a client that read the comment then would hold.
  */
 export async function commentContextRef(
   client: Queryable,
@@ -1566,8 +1603,13 @@ export async function commentContextRef(
   const cardId = comment.rows[0]?.cardId ?? commentId;
   const seen = await client.query<{ now: Date; version: string; seq: string }>(
     `SELECT now() AS now, (SELECT version FROM cards WHERE id = $1)::text AS version,
-            COALESCE((SELECT max(sequence) FROM card_changes WHERE card_id = $1), 0)::text AS seq`,
-    [cardId],
+            COALESCE((SELECT ch.sequence - 1
+                        FROM card_changes ch
+                        JOIN comment_versions v ON v.id = ch.comment_version_id
+                       WHERE v.comment_id = $2 AND v.version_no = $3 + 1),
+                     (SELECT max(sequence) FROM card_changes WHERE card_id = $1),
+                     0)::text AS seq`,
+    [cardId, commentId, options.version ?? comment.rows[0]?.versionNo ?? 1],
   );
   return signContext(keyRing(), {
     kind: 'COMMENT',

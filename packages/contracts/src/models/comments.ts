@@ -14,6 +14,19 @@ export const commentCommandResultSchema = z.strictObject({
 export type CommentCommandResult = z.output<typeof commentCommandResultSchema>;
 
 /**
+ * What an edit or a delete answers when it conflicts with a change that can still be disputed and
+ * is recorded as an objection of the card's case (code DISPUTE_RECORDED): the comment and its
+ * unchanged version, the case and the objection.
+ */
+export const commentDisputeRecordedResultSchema = z.strictObject({
+  commentId: z.uuid(),
+  versionNo: z.number().int().positive(),
+  caseId: z.uuid(),
+  objectionId: z.uuid(),
+});
+export type CommentDisputeRecordedResult = z.output<typeof commentDisputeRecordedResultSchema>;
+
+/**
  * One item of `GET /cards/:cardId/comments`, in creation order (ERD Q-08). `body` is the current
  * version's text and null once the comment is deleted; `editedAt` is when the current version was
  * written, null for a comment never edited. Earlier versions are read through the version page.

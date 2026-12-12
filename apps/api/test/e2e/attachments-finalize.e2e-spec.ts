@@ -24,6 +24,7 @@ import {
   insertBoard,
   insertCardChange,
   insertUploadAttempt,
+  objectionOf,
 } from '../support/fixtures';
 import {
   api,
@@ -35,6 +36,7 @@ import {
   expectFields,
   expectLimited,
   expectNoSecretLogged,
+  expectRecorded,
   fixtureClient,
   INFO,
   logged,
@@ -591,16 +593,15 @@ describe('the attempt', () => {
       cardId,
       after,
     );
-    // From a base before its own finalization, the stale rule answers first: that change wrote
-    // this file.
+    // From a base before its own finalization, the classification answers first: that change
+    // wrote this file, so the command is recorded against it (System Design §4.8.2 step 4). The
+    // attempt is not unusable for the objection, which proposes the finalization.
     const behind = finalizeBody(attemptId, 0);
-    await expectStoredRefusal(
-      await finalize(s.assignee.token, cardId, behind),
-      behind,
-      'STALE_REFRESH',
-      cardId,
-      after,
-    );
+    const recorded = expectRecorded(await finalize(s.assignee.token, cardId, behind));
+    expect(await objectionOf(fixtureClient(), recorded.objectionId)).toMatchObject({
+      kind: 'CONFLICT_PROPOSAL',
+      targetType: 'ATTACHMENT_ADDED',
+    });
     expect(await keysUnder(`attachments/cards/${cardId}/`)).toEqual([finalKey(cardId, attemptId)]);
   });
 
@@ -965,7 +966,9 @@ describe('step 3 of System Design §4.8.2: the write set is the new file', () =>
     expect(change).toEqual({ base: 0, resulting: 2 });
   });
 
-  it('a finalization based before a submit answers STALE_REFRESH: files were allowed at its base', async () => {
+  // Step 4: valid at its base (files allowed) and invalid now only because of the submission that
+  // locked them, so the submission is the change it conflicts with. The attempt stays stored.
+  it('a finalization based before a submit is recorded against the submission', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     const attemptId = await storedAttempt(s.assignee.userId, cardId);
@@ -973,14 +976,16 @@ describe('step 3 of System Design §4.8.2: the write set is the new file', () =>
     const base = (await cardState(cardId)).version;
     await walk(s, cardId, ['submit']);
     const before = await cardState(cardId);
-    const body = finalizeBody(attemptId, base);
-    await expectStoredRefusal(
-      await finalize(s.assignee.token, cardId, body),
-      body,
-      'STALE_REFRESH',
-      cardId,
-      before,
+    const data = expectRecorded(
+      await finalize(s.assignee.token, cardId, finalizeBody(attemptId, base)),
     );
+    expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
+      kind: 'CONFLICT_PROPOSAL',
+      targetType: 'SUBMITTED',
+      proposed: { command: 'attachment.finalize', uploadAttemptId: attemptId },
+    });
+    // An open case is summary-visible: the board revision advances once (System Design §4.8.3).
+    expect(await cardState(cardId)).toEqual({ ...before, boardRevision: before.boardRevision + 1 });
   });
 
   it('a version the card never had answers STALE_REFRESH', async () => {

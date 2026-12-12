@@ -6,7 +6,7 @@ import { Prisma } from '../../generated/prisma/client';
 import { effectiveMembers } from '../cards/card-policy';
 import type { ConflictFound } from '../cards/card-staleness';
 import { recordNotifications } from '../notifications/notification-writer';
-import type { Outcome } from '../operations/receipts';
+import type { Outcome, ResultRef } from '../operations/receipts';
 import type { PolicyDb, WorkspaceRef } from '../organizations/access';
 import { boardSignals, notifiedSignals } from '../realtime/realtime-publisher';
 
@@ -23,6 +23,42 @@ import { boardSignals, notifiedSignals } from '../realtime/realtime-publisher';
 //
 // The card and its board are already locked FOR UPDATE by the command's chain, so nobody else
 // opens a case for the card meanwhile; the partial unique index of ERD §5.2 is the backstop.
+//
+// A command whose chain holds the board FOR SHARE (comment edit and delete, upload finalization,
+// attachment removal) cannot take it FOR UPDATE later in the same transaction (System Design
+// §4.8.3). It runs through `withObjectionChain`, passes the `board` its attempt holds in
+// `ConflictInput`, and a conflict found under SHARE rolls the attempt back and runs it again with
+// the board FOR UPDATE, which classifies the command again from the start.
+
+/** The mode of the board lock an attempt of a command holds. */
+export type BoardLock = 'SHARE' | 'UPDATE';
+
+/**
+ * Thrown by `registerConflict` before it writes anything when its attempt holds the board FOR
+ * SHARE; `withObjectionChain` answers it with the second attempt. It is not an ApiException, so a
+ * command's refusal handling lets it pass and its transaction rolls back.
+ */
+export class NeedsObjectionChain extends Error {
+  override readonly name = 'NeedsObjectionChain';
+  constructor() {
+    super('The command must be recorded as an objection under the board FOR UPDATE.');
+  }
+}
+
+/**
+ * Runs `attempt` with the board FOR SHARE, the lock of the command's normal chain, and once more
+ * with the board FOR UPDATE when the first attempt found a conflict to record. The first attempt's
+ * transaction is gone by then, receipt included, so the second registers one receipt and one
+ * objection, from changes read again (a change committed between them is classified in the second).
+ */
+export async function withObjectionChain<T>(attempt: (board: BoardLock) => Promise<T>): Promise<T> {
+  try {
+    return await attempt('SHARE');
+  } catch (error: unknown) {
+    if (!(error instanceof NeedsObjectionChain)) throw error;
+    return attempt('UPDATE');
+  }
+}
 
 /** What a conflicting command hands the intake. */
 export interface ConflictInput {
@@ -37,6 +73,13 @@ export interface ConflictInput {
   /** The card's current version, which the command leaves unchanged. */
   readonly cardVersion: number;
   readonly found: ConflictFound;
+  /**
+   * The IDs the command's own answer names, which the recorded answer repeats: default the card
+   * and its version; a comment command names its comment and the version it leaves as it was.
+   */
+  readonly answer?: ResultRef;
+  /** The board lock the attempt holds; default FOR UPDATE, the chain of every card command. */
+  readonly board?: BoardLock;
 }
 
 /**
@@ -56,7 +99,8 @@ function proposalOf(command: string, body: ConflictInput['body']): string {
 /**
  * Registers the conflicting command as a `CONFLICT_PROPOSAL` objection against the target change,
  * in the card's open case or in a new `AUTOMATIC_CONFLICT` one, and returns the outcome to store:
- * DISPUTE_RECORDED with the card, its unchanged version, the case and the objection.
+ * DISPUTE_RECORDED with the command's own IDs (the card and its unchanged version), the case and
+ * the objection.
  *
  * Writes, in the command's transaction: the case (a new one advances `boardRevision`, since an
  * open case is summary-visible; joining one advances its `caseRevision`, which stales previews),
@@ -71,6 +115,7 @@ export async function registerConflict(
 ): Promise<Outcome> {
   const { tx, lockRows } = context;
   const { cardId, boardId, workspace, found } = input;
+  if (input.board === 'SHARE') throw new NeedsObjectionChain();
   const at = Prisma.sql`${found.registeredAt}::timestamptz`;
 
   const [open] = await tx.$queryRaw<{ id: string }[]>`
@@ -131,7 +176,11 @@ export async function registerConflict(
   ]);
   return {
     status: 'DISPUTE_RECORDED',
-    resultRef: { cardId, version: input.cardVersion, caseId, objectionId },
+    resultRef: {
+      ...(input.answer ?? { cardId, version: input.cardVersion }),
+      caseId,
+      objectionId,
+    },
   };
 }
 

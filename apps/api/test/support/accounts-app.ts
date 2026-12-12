@@ -12,6 +12,8 @@ import {
   type CurrentUser,
   currentUserSchema,
   type DisputeRecordedResult,
+  commentDisputeRecordedResultSchema,
+  type CommentDisputeRecordedResult,
   disputeRecordedResultSchema,
   type ErrorCode,
   errorEnvelopeSchema,
@@ -354,6 +356,14 @@ export function expectError(response: Response, code: ErrorCode, status: number)
 export function expectRecorded(response: Response): DisputeRecordedResult {
   expect(response.status).toBe(200);
   const parsed = recordedEnvelopeSchema(disputeRecordedResultSchema).parse(response.body);
+  expect(parsed).toMatchObject({ errors: null, code: 'DISPUTE_RECORDED', status: 200 });
+  return parsed.data;
+}
+
+/** As `expectRecorded`, for a comment edit or delete: the comment's IDs, the case and the objection. */
+export function expectCommentRecorded(response: Response): CommentDisputeRecordedResult {
+  expect(response.status).toBe(200);
+  const parsed = recordedEnvelopeSchema(commentDisputeRecordedResultSchema).parse(response.body);
   expect(parsed).toMatchObject({ errors: null, code: 'DISPUTE_RECORDED', status: 200 });
   return parsed.data;
 }

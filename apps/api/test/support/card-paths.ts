@@ -265,7 +265,7 @@ export const CARD_PATHS = {
     notifies: [],
   },
   // "Comment edit, delete": the card FOR UPDATE, which assigns the change sequence, then the
-  // comment row FOR UPDATE. The comment's own version decides STALE_REFRESH (D-22).
+  // comment row FOR UPDATE. The comment's own changes decide the classification (§4.8.2).
   'comment.edit': {
     locks: [...COMMENT_LOCKS('UPDATE'), COMMENT_ROW],
     advancesBoardRevision: false,
@@ -275,6 +275,7 @@ export const CARD_PATHS = {
       'WORKSPACE_NOT_ACTIVE',
       'BOARD_ARCHIVED',
       'STALE_REFRESH',
+      'STALE_FINAL',
       'COMMENT_UNCHANGED',
     ],
     notifies: [],
@@ -283,7 +284,7 @@ export const CARD_PATHS = {
     locks: [...COMMENT_LOCKS('UPDATE'), COMMENT_ROW],
     advancesBoardRevision: false,
     invalidates: ['card'],
-    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'STALE_REFRESH'],
+    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'STALE_REFRESH', 'STALE_FINAL'],
     notifies: [],
   },
   // FR-22, System Design §5.2: the upload attempt reads the card in a READ ONLY snapshot and locks
@@ -317,10 +318,97 @@ export const CARD_PATHS = {
       'ASSIGNMENT_ON_HOLD',
       'ATTACHMENTS_LOCKED',
       'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_UNDER_CASE',
       'UPLOAD_ATTEMPT_UNUSABLE',
       'ATTACHMENT_LIMIT_REACHED',
     ],
     notifies: [],
+  },
+  // System Design §4.8.2 step 4, §4.8.3 "Objection registration": a comment edit or delete that
+  // conflicts with a change that can still be disputed. It first runs with the board shared and
+  // finds the conflict; a shared lock cannot be raised, so it rolls back and runs again with the
+  // board FOR UPDATE (the objection chain), where it is classified again. Both runs carry the
+  // label of the command. The proposer is the comment's author, who made the target change too,
+  // so only the owners are told. Opening the case advances the revision; joining does not.
+  'comment.conflict.open': {
+    label: 'comment.edit',
+    locks: [...COMMENT_LOCKS('UPDATE'), COMMENT_ROW, ...CARD_WRITE_LOCKS, COMMENT_ROW],
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_REFRESH',
+      'STALE_FINAL',
+      'COMMENT_UNCHANGED',
+    ],
+    notifies: [{ event: 'CONFLICT_DETECTED', to: 'workspace owner' }],
+  },
+  'comment.conflict.join': {
+    label: 'comment.edit',
+    locks: [
+      ...COMMENT_LOCKS('UPDATE'),
+      COMMENT_ROW,
+      ...CARD_WRITE_LOCKS,
+      COMMENT_ROW,
+      { level: 'entity', table: 'dispute_cases', mode: 'UPDATE' },
+    ],
+    advancesBoardRevision: false,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_REFRESH',
+      'STALE_FINAL',
+      'COMMENT_UNCHANGED',
+    ],
+    notifies: [{ event: 'CONFLICT_DETECTED', to: 'workspace owner' }],
+  },
+  // The same two runs for a file removal; the file is changed by the assignee and the removal is
+  // the owner's, so the assignee is warned. A card under a case freezes file commands, never
+  // comments (FR-23).
+  'attachment.conflict.open': {
+    label: 'attachment.remove',
+    locks: [...COMMENT_LOCKS('UPDATE'), ...CARD_WRITE_LOCKS],
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'ASSIGNMENT_ON_HOLD',
+      'ATTACHMENTS_LOCKED',
+      'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_UNDER_CASE',
+      'ATTACHMENT_NOT_ACTIVE',
+    ],
+    notifies: [{ event: 'CONFLICT_WARNING', to: 'target actor' }],
+  },
+  'attachment.conflict.join': {
+    label: 'attachment.remove',
+    locks: [
+      ...COMMENT_LOCKS('UPDATE'),
+      ...CARD_WRITE_LOCKS,
+      { level: 'entity', table: 'dispute_cases', mode: 'UPDATE' },
+    ],
+    advancesBoardRevision: false,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'ASSIGNMENT_ON_HOLD',
+      'ATTACHMENTS_LOCKED',
+      'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_UNDER_CASE',
+      'ATTACHMENT_NOT_ACTIVE',
+    ],
+    notifies: [{ event: 'CONFLICT_WARNING', to: 'target actor' }],
   },
   // FR-22: the chain of "Upload finalization" (System Design §4.8.3), because a removal is a card
   // change of the same kind: the board FOR SHARE, the card FOR UPDATE, which takes the change
@@ -336,6 +424,8 @@ export const CARD_PATHS = {
       'ASSIGNMENT_ON_HOLD',
       'ATTACHMENTS_LOCKED',
       'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_UNDER_CASE',
       'ATTACHMENT_NOT_ACTIVE',
     ],
     notifies: [],

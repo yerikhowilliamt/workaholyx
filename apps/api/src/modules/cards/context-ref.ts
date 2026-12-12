@@ -49,6 +49,7 @@ export type ObservedContext = CardContext | CommentContext;
  * command that reaches the staleness check has had its token checked.
  */
 export interface VerifiedContext {
+  /** The version the command named and the token confirms: the card's, or for a comment token the comment's. */
   readonly version: number;
   readonly lastChangeSequence: bigint;
 }
@@ -158,7 +159,7 @@ export function checkContext(
       : claims.m === expected.commentId && claims.n === expected.version);
   if (claims === null || !sameBase) throw new ApiException('CONTEXT_INVALID', FIELD);
   if (claims.t + lifetimeSeconds * 1000 <= nowMs) throw new ApiException('CONTEXT_EXPIRED', FIELD);
-  return { version: claims.v, lastChangeSequence: BigInt(claims.s) };
+  return { version: expected.version, lastChangeSequence: BigInt(claims.s) };
 }
 
 /**

@@ -434,6 +434,97 @@ function commentCommand(send: (actor: Actor, commentId: string) => PromiseLike<R
   };
 }
 
+/**
+ * A comment of the assignee that its author then edits, and a way to send an edit based on the
+ * first version: it overlaps that edit, so it is recorded as an objection.
+ */
+async function commentConflictScene() {
+  const scene = await cardScene();
+  const cardId = await scene.create();
+  const created = await expectStatus(
+    as(scene.assignee.token)
+      .post(`/cards/${cardId}/comments`)
+      .send({ operationId: uuidv7(), body: recordSecret(`Comment ${uuidv7()}`) }),
+    200,
+  );
+  const commentId = String(dataOf(created).commentId);
+  const held = await commentContextRef(fixtureClient(), scene.assignee.userId, commentId, {
+    version: 1,
+  });
+  await expectStatus(
+    as(scene.assignee.token)
+      .patch(`/comments/${commentId}`)
+      .send({
+        operationId: uuidv7(),
+        expectedVersionNo: 1,
+        contextRef: held,
+        body: recordSecret(`Comment ${uuidv7()}`),
+      }),
+    200,
+  );
+  const conflict = () =>
+    expectStatus(
+      as(scene.assignee.token)
+        .patch(`/comments/${commentId}`)
+        .send({
+          operationId: uuidv7(),
+          expectedVersionNo: 1,
+          contextRef: held,
+          body: recordSecret(`Comment ${uuidv7()}`),
+        }),
+      200,
+    );
+  return { ...scene, conflict };
+}
+
+/**
+ * A file the assignee added and then removed, and a way for the owner to send a removal based on
+ * the version before that removal: it overlaps the removal, which the assignee made.
+ */
+async function attachmentConflictScene() {
+  const scene = await cardScene();
+  const cardId = await scene.create();
+  const upload = await expectStatus(
+    as(scene.assignee.token)
+      .post(`/cards/${cardId}/upload-attempts`)
+      .query({ filename: recordSecret(`notes-${uuidv7()}.txt`) })
+      .set('Content-Type', 'application/octet-stream')
+      .send(Buffer.from('Lock path notes\n')),
+    200,
+  );
+  const { uploadAttemptId } = (upload.body as { data: { uploadAttemptId: string } }).data;
+  await expectStatus(
+    as(scene.assignee.token)
+      .post(`/cards/${cardId}/attachments`)
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 0,
+        contextRef: await refFor(scene.assignee, cardId, 0),
+        uploadAttemptId,
+      }),
+    200,
+  );
+  const held = await refFor(scene.owner, cardId, 1);
+  await expectStatus(
+    as(scene.assignee.token)
+      .post(`/attachments/${uploadAttemptId}/remove`)
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 1,
+        contextRef: await refFor(scene.assignee, cardId, 1),
+      }),
+    200,
+  );
+  const conflict = () =>
+    expectStatus(
+      as(scene.owner.token)
+        .post(`/attachments/${uploadAttemptId}/remove`)
+        .send({ operationId: uuidv7(), expectedVersion: 1, contextRef: held }),
+      200,
+    );
+  return { ...scene, conflict };
+}
+
 // ---------------------------------------------------------------------------------------------
 // One runner per row.
 
@@ -825,6 +916,24 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
         }),
       }),
   ),
+  'comment.conflict.open': async () => {
+    const scene = await commentConflictScene();
+    return { boardId: scene.boardId, act: () => scene.conflict() };
+  },
+  'comment.conflict.join': async () => {
+    const scene = await commentConflictScene();
+    await scene.conflict();
+    return { boardId: scene.boardId, act: () => scene.conflict() };
+  },
+  'attachment.conflict.open': async () => {
+    const scene = await attachmentConflictScene();
+    return { boardId: scene.boardId, act: () => scene.conflict() };
+  },
+  'attachment.conflict.join': async () => {
+    const scene = await attachmentConflictScene();
+    await scene.conflict();
+    return { boardId: scene.boardId, act: () => scene.conflict() };
+  },
   'attachment.upload': async () => {
     const scene = await cardScene();
     const cardId = await scene.create();
@@ -983,6 +1092,10 @@ const ROUTES: Record<PathKey, string> = {
   'attachment.upload': 'POST /cards/:cardId/upload-attempts',
   'attachment.finalize': 'POST /cards/:cardId/attachments',
   'attachment.remove': 'POST /attachments/:attachmentId/remove',
+  'comment.conflict.open': 'PATCH /comments/:commentId',
+  'comment.conflict.join': 'PATCH /comments/:commentId',
+  'attachment.conflict.open': 'POST /attachments/:attachmentId/remove',
+  'attachment.conflict.join': 'POST /attachments/:attachmentId/remove',
 };
 
 type ModuleEntry = { readonly module?: unknown; readonly imports?: unknown[] } | undefined;
@@ -1067,9 +1180,11 @@ describe('the path table', () => {
   });
 
   it.each(KEYS)('%s: its row takes the hierarchy top down (ADR-0002)', (key) => {
-    const tracker = new LockOrderTracker();
-    // One fresh ID per request: the order of levels and modes is what the row states.
+    // One fresh ID per request: the order of levels and modes is what the row states. A row that
+    // lists a rerun starts its second transaction at the organization again.
+    let tracker = new LockOrderTracker();
     for (const lock of PATHS[key].locks) {
+      if (lock.level === 'organization') tracker = new LockOrderTracker();
       expect(() => tracker.admit({ ...lock, ids: [uuidv7()] })).not.toThrow();
     }
   });
