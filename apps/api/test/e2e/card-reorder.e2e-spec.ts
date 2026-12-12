@@ -16,7 +16,7 @@ import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { waitUntilBlocked } from '../support/barrier';
 import { CARD_PATHS, type PathLock } from '../support/card-paths';
-import { insertBoard } from '../support/fixtures';
+import { cardContextRef, insertBoard } from '../support/fixtures';
 import {
   account,
   api,
@@ -104,7 +104,11 @@ async function newCards(s: Setup, count: number): Promise<string[]> {
 const start = async (s: Setup, cardId: string): Promise<void> => {
   const response = await as(s.assignee.token)
     .post(`/cards/${cardId}/start`)
-    .send({ operationId: uuidv7(), expectedVersion: 0 });
+    .send({
+      operationId: uuidv7(),
+      expectedVersion: 0,
+      contextRef: await cardContextRef(fixtureClient(), s.assignee.userId, cardId, { version: 0 }),
+    });
   expect(response.status).toBe(200);
 };
 

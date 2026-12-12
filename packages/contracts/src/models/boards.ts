@@ -64,6 +64,8 @@ export const boardCardSchema = z.strictObject({
   columnPosition: z.number().int(),
   revisionRequested: z.boolean(),
   version: z.number().int().nonnegative(),
+  /** The signed observed context the card's commands carry (System Design §4.8.2). */
+  contextRef: z.string().min(1),
   createdAt: timestampSchema,
   assignee: cardPersonSchema,
   reviewer: cardPersonSchema.nullable(),

@@ -22,6 +22,7 @@ import {
   replacementReason,
 } from './card-policy';
 import { assignmentsAtBase, refuseStale, statusAtBase } from './card-staleness';
+import { verifyCardContext } from './context-ref';
 
 // The replacement of FR-20, in the command order of card-commands.service.ts. Inside the receipt:
 // the owner's authority, the workspace and the board (step 1 of System Design §4.8.2); the stale
@@ -77,7 +78,13 @@ export class CardAssignmentsService {
           await requireWorkspaceOwner(tx, scope.workspace, userId);
           if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
           if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
-          const later = await refuseStale(tx, cardId, card.version, input.expectedVersion, [role]);
+          const later = await refuseStale(
+            tx,
+            cardId,
+            card.version,
+            await verifyCardContext(tx, this.config, userId, cardId, input),
+            [role],
+          );
           // Judged on the current state, and when refused there, on the state at the base: the
           // status and the assignments the later changes replaced. Valid at the base and invalid
           // now only because of a later change is step 4 of System Design §4.8.2 (STALE_REFRESH

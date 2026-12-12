@@ -4,7 +4,9 @@
 // what the schema needs; anything else a test cares about is an override or its own SQL.
 import { randomBytes } from 'node:crypto';
 import type { Client } from 'pg';
+import { parseEnvironment } from '../../src/common/config/config.module';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
+import { signContext } from '../../src/modules/cards/context-ref';
 
 type Queryable = Pick<Client, 'query'>;
 
@@ -1463,4 +1465,84 @@ export async function insertCardSubtree(client: Queryable): Promise<CardSubtreeF
     await client.query('ROLLBACK');
     throw error;
   }
+}
+
+export interface ContextRefOptions {
+  /**
+   * The card version the token says the actor saw; default the card's current version. A token
+   * for an older version carries the change sequence the card had at that version, as a client
+   * that read it then would hold.
+   */
+  readonly version?: number;
+  /** When the token was issued; default the database's `now()`. Set back to make it old. */
+  readonly issuedAt?: Date;
+}
+
+/** The one row a query must return. */
+function firstRow<T>(rows: readonly T[]): T {
+  const row = rows[0];
+  if (row === undefined) throw new Error('The query returned no row.');
+  return row;
+}
+
+const keyRing = () => parseEnvironment(process.env).emailedTokenKeys;
+
+/** A card token as the card detail would issue it to `actorId`, signed with the environment's key ring. */
+export async function cardContextRef(
+  client: Queryable,
+  actorId: string,
+  cardId: string,
+  options: ContextRefOptions = {},
+): Promise<string> {
+  const current = await client.query<{ version: string }>(
+    'SELECT version::text FROM cards WHERE id = $1',
+    [cardId],
+  );
+  const version = options.version ?? Number(current.rows[0]?.version ?? 0);
+  const seen = await client.query<{ now: Date; seq: string }>(
+    `SELECT now() AS now,
+            COALESCE((SELECT max(sequence) FROM card_changes
+                       WHERE card_id = $1 AND resulting_card_version <= $2), 0)::text AS seq`,
+    [cardId, version],
+  );
+  return signContext(keyRing(), {
+    kind: 'CARD',
+    actorId,
+    cardId,
+    version,
+    lastChangeSequence: BigInt(seen.rows[0]?.seq ?? '0'),
+    issuedAt: options.issuedAt ?? firstRow(seen.rows).now,
+  });
+}
+
+/**
+ * A comment token as the comment page would issue it to `actorId`. `version` is the comment's
+ * version number (default its current one); the card's version and sequence are its current ones.
+ */
+export async function commentContextRef(
+  client: Queryable,
+  actorId: string,
+  commentId: string,
+  options: ContextRefOptions = {},
+): Promise<string> {
+  const comment = await client.query<{ cardId: string; versionNo: number }>(
+    'SELECT card_id AS "cardId", current_version_no AS "versionNo" FROM comments WHERE id = $1',
+    [commentId],
+  );
+  const cardId = comment.rows[0]?.cardId ?? commentId;
+  const seen = await client.query<{ now: Date; version: string; seq: string }>(
+    `SELECT now() AS now, (SELECT version FROM cards WHERE id = $1)::text AS version,
+            COALESCE((SELECT max(sequence) FROM card_changes WHERE card_id = $1), 0)::text AS seq`,
+    [cardId],
+  );
+  return signContext(keyRing(), {
+    kind: 'COMMENT',
+    actorId,
+    cardId,
+    version: Number(seen.rows[0]?.version ?? 0),
+    lastChangeSequence: BigInt(seen.rows[0]?.seq ?? '0'),
+    issuedAt: options.issuedAt ?? firstRow(seen.rows).now,
+    commentId,
+    commentVersionNo: options.version ?? comment.rows[0]?.versionNo ?? 1,
+  });
 }

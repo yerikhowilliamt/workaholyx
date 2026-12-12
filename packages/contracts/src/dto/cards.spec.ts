@@ -134,6 +134,7 @@ const detail = {
   revisionRequested: false,
   columnPosition: 0,
   version: 0,
+  contextRef: 'v1.payload.mac',
   firstStartedAt: null,
   effectiveCompletedAt: null,
   createdAt: '2026-12-04T10:00:00.000Z',
@@ -152,7 +153,7 @@ const detail = {
 };
 
 describe('transition request bodies (FR-16 to FR-19, System Design §4.8.2)', () => {
-  const base = { operationId: OPERATION, expectedVersion: 3 };
+  const base = { operationId: OPERATION, expectedVersion: 3, contextRef: 'v1.payload.mac' };
   const TEXTS = [
     ['submission', cardSubmissionRequestSchema, 'workSummary', TEXT_LIMITS.workSummary],
     ['revision', cardRevisionRequestSchema, 'reason', TEXT_LIMITS.revisionReason],
@@ -180,7 +181,17 @@ describe('transition request bodies (FR-16 to FR-19, System Design §4.8.2)', ()
   );
 
   it('refuses a body without an operation ID', () => {
-    expect(cardTransitionRequestSchema.safeParse({ expectedVersion: 3 }).success).toBe(false);
+    expect(
+      cardTransitionRequestSchema.safeParse({ expectedVersion: 3, contextRef: 'v1.payload.mac' })
+        .success,
+    ).toBe(false);
+  });
+
+  it.each([undefined, '', 'x'.repeat(513), 3, null])('refuses the context %p', (contextRef) => {
+    expect(cardTransitionRequestSchema.safeParse({ ...base, contextRef }).success).toBe(false);
+    expect(
+      cardSubmissionRequestSchema.safeParse({ ...base, workSummary: 'x', contextRef }).success,
+    ).toBe(false);
   });
 
   it.each(TEXTS)('the %s body trims its text and refuses an unknown field', (_, schema, key) => {
@@ -204,7 +215,7 @@ describe('transition request bodies (FR-16 to FR-19, System Design §4.8.2)', ()
 });
 
 describe('cardMetadataEditRequestSchema (FR-15, System Design §6.2)', () => {
-  const base = { operationId: OPERATION, expectedVersion: 2 };
+  const base = { operationId: OPERATION, expectedVersion: 2, contextRef: 'v1.payload.mac' };
 
   it.each([
     { title: 'New title' },
@@ -352,7 +363,7 @@ describe('card response models', () => {
 
   it('the card detail accepts its listed fields and refuses an unknown one', () => {
     expect(cardDetailSchema.safeParse(detail).success).toBe(true);
-    expect(cardDetailSchema.safeParse({ ...detail, contextRef: 'x' }).success).toBe(false);
+    expect(cardDetailSchema.safeParse({ ...detail, unknownField: 'x' }).success).toBe(false);
   });
 
   it('a file of the detail is refused with an unknown format or field', () => {
@@ -453,7 +464,13 @@ describe('card history (FR-24)', () => {
 });
 
 describe('cardReplaceAssignmentRequestSchema (FR-20)', () => {
-  const base = { operationId: OPERATION, expectedVersion: 1, role: 'REVIEWER', newUserId: USER };
+  const base = {
+    operationId: OPERATION,
+    expectedVersion: 1,
+    contextRef: 'v1.payload.mac',
+    role: 'REVIEWER',
+    newUserId: USER,
+  };
 
   it('accepts either role and lower-cases the new user ID', () => {
     expect(cardReplaceAssignmentRequestSchema.parse(base)).toEqual(base);

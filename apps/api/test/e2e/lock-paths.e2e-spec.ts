@@ -25,7 +25,13 @@ import { RealtimeRevocation } from '../../src/modules/realtime/revocation';
 import { WorkerModule } from '../../src/worker.module';
 import { appGet } from '../support/accounts-app';
 import { type CardPath, type PathKey, PATHS } from '../support/card-paths';
-import { insertBoard, insertCard, insertNotification } from '../support/fixtures';
+import {
+  cardContextRef,
+  commentContextRef,
+  insertBoard,
+  insertCard,
+  insertNotification,
+} from '../support/fixtures';
 import { fakeSubject } from '../support/google-id-tokens';
 import {
   accept,
@@ -290,17 +296,31 @@ async function cardScene(reviewRequired = true) {
 
 type CardScene = Awaited<ReturnType<typeof cardScene>>;
 
-const command = (
-  token: string,
+interface Actor {
+  token: string;
+  userId: string;
+}
+
+/** A card token for the sender at the version the body is based on, as the API requires. */
+const refFor = (actor: Actor, cardId: string, version: number) =>
+  cardContextRef(fixtureClient(), actor.userId, cardId, { version });
+
+const command = async (
+  actor: Actor,
   cardId: string,
   name: string,
   expectedVersion: number,
   body: Record<string, unknown> = {},
 ) =>
   expectStatus(
-    as(token)
+    as(actor.token)
       .post(`/cards/${cardId}/${name}`)
-      .send({ operationId: uuidv7(), expectedVersion, ...body }),
+      .send({
+        operationId: uuidv7(),
+        expectedVersion,
+        contextRef: await refFor(actor, cardId, expectedVersion),
+        ...body,
+      }),
     200,
   );
 
@@ -314,9 +334,9 @@ async function cardAt(
   const cardId = await scene.create();
   let version = 0;
   for (const step of steps) {
-    const token = step === 'begin-review' ? scene.reviewer.token : scene.assignee.token;
+    const actor = step === 'begin-review' ? scene.reviewer : scene.assignee;
     const body = step === 'submit' ? SUMMARY() : {};
-    version = Number(dataOf(await command(token, cardId, step, version, body)).version);
+    version = Number(dataOf(await command(actor, cardId, step, version, body)).version);
   }
   return cardId;
 }
@@ -331,10 +351,10 @@ function cardCommand(
   return async (): Promise<Prepared> => {
     const scene = await cardScene(reviewRequired);
     const cardId = await cardAt(scene, steps);
-    const token = scene[actor].token;
+    const sender = scene[actor];
     return {
       boardId: scene.boardId,
-      act: () => command(token, cardId, name, steps.length, body()),
+      act: () => command(sender, cardId, name, steps.length, body()),
     };
   };
 }
@@ -368,7 +388,7 @@ function jobRunner(): JobRunner {
 }
 
 /** A comment of the assignee at version 1; `send` edits or deletes it as its author. */
-function commentCommand(send: (token: string, commentId: string) => PromiseLike<Response>) {
+function commentCommand(send: (actor: Actor, commentId: string) => PromiseLike<Response>) {
   return async (): Promise<Prepared> => {
     const scene = await cardScene();
     const cardId = await scene.create();
@@ -381,7 +401,7 @@ function commentCommand(send: (token: string, commentId: string) => PromiseLike<
     const commentId = String(dataOf(created).commentId);
     return {
       boardId: scene.boardId,
-      act: () => expectStatus(send(scene.assignee.token, commentId), 200),
+      act: () => expectStatus(send(scene.assignee, commentId), 200),
     };
   };
 }
@@ -674,11 +694,16 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
     const cardId = await scene.create();
     return {
       boardId: scene.boardId,
-      act: () =>
+      act: async () =>
         expectStatus(
           as(scene.owner.token)
             .patch(`/cards/${cardId}`)
-            .send({ operationId: uuidv7(), expectedVersion: 0, priority: 'HIGH' }),
+            .send({
+              operationId: uuidv7(),
+              expectedVersion: 0,
+              contextRef: await refFor(scene.owner, cardId, 0),
+              priority: 'HIGH',
+            }),
           200,
         ),
     };
@@ -699,7 +724,7 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
     return {
       boardId: scene.boardId,
       act: () =>
-        command(scene.owner.token, cardId, 'replace-assignment', 0, {
+        command(scene.owner, cardId, 'replace-assignment', 0, {
           role: 'ASSIGNEE',
           newUserId: next.userId,
         }),
@@ -740,19 +765,28 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
         ),
     };
   },
-  'comment.edit': commentCommand((token, commentId) =>
-    as(token)
+  'comment.edit': commentCommand(async (actor, commentId) =>
+    as(actor.token)
       .patch(`/comments/${commentId}`)
       .send({
         operationId: uuidv7(),
         expectedVersionNo: 1,
+        contextRef: await commentContextRef(fixtureClient(), actor.userId, commentId, {
+          version: 1,
+        }),
         body: recordSecret(`Comment ${uuidv7()}`),
       }),
   ),
-  'comment.delete': commentCommand((token, commentId) =>
-    as(token)
+  'comment.delete': commentCommand(async (actor, commentId) =>
+    as(actor.token)
       .post(`/comments/${commentId}/delete`)
-      .send({ operationId: uuidv7(), expectedVersionNo: 1 }),
+      .send({
+        operationId: uuidv7(),
+        expectedVersionNo: 1,
+        contextRef: await commentContextRef(fixtureClient(), actor.userId, commentId, {
+          version: 1,
+        }),
+      }),
   ),
   'attachment.upload': async () => {
     const scene = await cardScene();
@@ -784,11 +818,16 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
     const { uploadAttemptId } = (upload.body as { data: { uploadAttemptId: string } }).data;
     return {
       boardId: scene.boardId,
-      act: () =>
+      act: async () =>
         expectStatus(
           as(scene.assignee.token)
             .post(`/cards/${cardId}/attachments`)
-            .send({ operationId: uuidv7(), expectedVersion: 0, uploadAttemptId }),
+            .send({
+              operationId: uuidv7(),
+              expectedVersion: 0,
+              contextRef: await refFor(scene.assignee, cardId, 0),
+              uploadAttemptId,
+            }),
           200,
         ),
     };
@@ -808,16 +847,25 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
     await expectStatus(
       as(scene.assignee.token)
         .post(`/cards/${cardId}/attachments`)
-        .send({ operationId: uuidv7(), expectedVersion: 0, uploadAttemptId }),
+        .send({
+          operationId: uuidv7(),
+          expectedVersion: 0,
+          contextRef: await refFor(scene.assignee, cardId, 0),
+          uploadAttemptId,
+        }),
       200,
     );
     return {
       boardId: scene.boardId,
-      act: () =>
+      act: async () =>
         expectStatus(
           as(scene.assignee.token)
             .post(`/attachments/${uploadAttemptId}/remove`)
-            .send({ operationId: uuidv7(), expectedVersion: 1 }),
+            .send({
+              operationId: uuidv7(),
+              expectedVersion: 1,
+              contextRef: await refFor(scene.assignee, cardId, 1),
+            }),
           200,
         ),
     };

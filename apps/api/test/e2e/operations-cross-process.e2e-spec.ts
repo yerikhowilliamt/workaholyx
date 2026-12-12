@@ -35,6 +35,7 @@ import {
 } from '../support/api-process';
 import { waitUntilBlocked } from '../support/barrier';
 import {
+  cardContextRef,
   insertBoard,
   insertCard,
   insertWorkspace,
@@ -294,7 +295,11 @@ describe('a lost response (V-04)', () => {
     await api()
       .post(`/cards/${cardId}/start`)
       .set('Cookie', cookie(user.token))
-      .send({ operationId, expectedVersion: 0 });
+      .send({
+        operationId,
+        expectedVersion: 0,
+        contextRef: await cardContextRef(client, user.userId, cardId, { version: 0 }),
+      });
     const rows = await receiptsOf(operationId);
     expect(rows).toEqual([
       expect.objectContaining({ command_type: 'card.start', status: 'APPLIED' }),
@@ -346,18 +351,28 @@ describe('a lost response (V-04)', () => {
       });
     const cardId = (created.body as { data: { cardId: string } }).data.cardId;
     expectResult(created, cardId, 0);
-    const send = (name: string, body: object) =>
+    const send = async (name: string, body: { expectedVersion: number }) =>
       api()
         .post(`/cards/${cardId}/${name}`)
         .set('Cookie', cookie(user.token))
-        .send({ operationId: uuidv7(), ...body });
+        .send({
+          operationId: uuidv7(),
+          contextRef: await cardContextRef(client, user.userId, cardId, {
+            version: body.expectedVersion,
+          }),
+          ...body,
+        });
     expectResult(await send('start', { expectedVersion: 0 }), cardId, 1);
     const operationId = uuidv7();
+    // The same token goes with the repeat below: a repeat is the same request byte for byte.
+    const submitBody = {
+      operationId,
+      expectedVersion: 1,
+      contextRef: await cardContextRef(client, user.userId, cardId, { version: 1 }),
+      workSummary: 'Done',
+    };
     // The response is discarded; only the committed rows say what happened.
-    await api()
-      .post(`/cards/${cardId}/submit`)
-      .set('Cookie', cookie(user.token))
-      .send({ operationId, expectedVersion: 1, workSummary: 'Done' });
+    await api().post(`/cards/${cardId}/submit`).set('Cookie', cookie(user.token)).send(submitBody);
     const submitted = async () => {
       const { rows } = await client.query<{ recipient: string; actor: string }>(
         `SELECT recipient_user_id AS recipient, actor_user_id AS actor FROM notifications
@@ -381,7 +396,7 @@ describe('a lost response (V-04)', () => {
     const again = await request(apiProcess().url)
       .post(`/cards/${cardId}/submit`)
       .set('Cookie', cookie(user.token))
-      .send({ operationId, expectedVersion: 1, workSummary: 'Done' });
+      .send(submitBody);
     expectResult(again, cardId, 2);
     expect(await versionOf(cardId)).toBe(2);
     expect(await submitted()).toEqual([{ recipient: reviewerUserId, actor: user.userId }]);

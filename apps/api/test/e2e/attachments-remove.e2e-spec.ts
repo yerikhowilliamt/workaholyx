@@ -16,7 +16,12 @@ import {
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { CARD_PATHS } from '../support/card-paths';
-import { insertAttachment, insertBoard, insertCardChange } from '../support/fixtures';
+import {
+  cardContextRef,
+  insertAttachment,
+  insertBoard,
+  insertCardChange,
+} from '../support/fixtures';
 import {
   api,
   appGet,
@@ -37,6 +42,7 @@ import {
   setupGovernanceApp,
   testDb,
   uniqueBoardName,
+  verifierOf,
   WARN,
   WORKSPACE_ACTOR_STATES,
   type WorkspaceActor,
@@ -137,10 +143,37 @@ async function storedFile(actor: WorkspaceActor, cardId: string): Promise<File> 
   return { attachmentId: uploadEnvelope.parse(uploaded.body).data.uploadAttemptId, bytes, name };
 }
 
-const finalizeAt = (actor: WorkspaceActor, cardId: string, file: File, expectedVersion: number) =>
+/**
+ * A card token for the user behind the session `token`, based on `version` (default the current
+ * one): the server refuses a token issued to another user or for another version than the body's.
+ */
+async function refFor(token: string, cardId: string, version?: number): Promise<string> {
+  const { rows } = await fixtureClient().query<{ userId: string }>(
+    'SELECT user_id AS "userId" FROM sessions WHERE token_verifier = $1',
+    [verifierOf(token)],
+  );
+  return cardContextRef(
+    fixtureClient(),
+    rows[0]?.userId ?? '',
+    cardId,
+    version === undefined || version < 0 ? {} : { version },
+  );
+}
+
+const finalizeAt = async (
+  actor: WorkspaceActor,
+  cardId: string,
+  file: File,
+  expectedVersion: number,
+) =>
   as(actor.token)
     .post(`/cards/${cardId}/attachments`)
-    .send({ operationId: uuidv7(), expectedVersion, uploadAttemptId: file.attachmentId });
+    .send({
+      operationId: uuidv7(),
+      expectedVersion,
+      contextRef: await refFor(actor.token, cardId, expectedVersion),
+      uploadAttemptId: file.attachmentId,
+    });
 
 /** Uploads and finalizes a file as `actor` at the card's current version. */
 async function addFile(actor: WorkspaceActor, cardId: string): Promise<File> {
@@ -152,8 +185,33 @@ async function addFile(actor: WorkspaceActor, cardId: string): Promise<File> {
 
 const removeBody = (expectedVersion: number) => ({ operationId: uuidv7(), expectedVersion });
 
-const remove = (token: string, attachmentId: string, body: object) =>
-  as(token).post(`/attachments/${attachmentId}/remove`).send(body);
+// A retry of a command must carry the token of its first send, as a client resending the same
+// request does: a fresh token is a different request body, which the receipt refuses.
+const sentRefs = new Map<string, string>();
+
+/** The file's card; an unknown or malformed file ID has none, and its token names no card. */
+async function cardOfFile(attachmentId: string): Promise<string> {
+  const { rows } = await fixtureClient().query<{ cardId: string }>(
+    'SELECT card_id AS "cardId" FROM attachments WHERE id::text = $1',
+    [attachmentId],
+  );
+  return rows[0]?.cardId ?? uuidv7();
+}
+
+const remove = async (
+  token: string,
+  attachmentId: string,
+  body: { operationId?: string; expectedVersion?: number; [field: string]: unknown },
+) => {
+  const key = `${token}:${body.operationId ?? ''}`;
+  const contextRef =
+    sentRefs.get(key) ??
+    (await refFor(token, await cardOfFile(attachmentId), body.expectedVersion));
+  sentRefs.set(key, contextRef);
+  return as(token)
+    .post(`/attachments/${attachmentId}/remove`)
+    .send({ ...body, contextRef });
+};
 
 function expectApplied(response: Response): { cardId: string; version: number } {
   // The body of a refusal is part of the failure message.
@@ -227,7 +285,12 @@ async function walk(s: Setup, cardId: string, steps: readonly Step[]): Promise<v
           : {};
     const response = await as((reviewing ? s.reviewer : s.assignee).token)
       .post(`/cards/${cardId}/${step}`)
-      .send({ operationId: uuidv7(), expectedVersion: version, ...extra });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: version,
+        contextRef: await refFor((reviewing ? s.reviewer : s.assignee).token, cardId, version),
+        ...extra,
+      });
     expect(response.status).toBe(200);
   }
 }
@@ -238,6 +301,7 @@ const cancel = async (s: Setup, cardId: string) => {
     .send({
       operationId: uuidv7(),
       expectedVersion: (await cardState(cardId)).version,
+      contextRef: await refFor(s.owner.token, cardId),
       reason: recordSecret(`R ${uuidv7()}`),
     });
   expect(response.status).toBe(200);
@@ -445,8 +509,11 @@ describe('every caller of the authorization matrix (FR-10, FR-22)', () => {
     const { version } = await cardState(cardId);
     expectError(await remove(s.owner.token, uuidv7(), removeBody(version)), 'NOT_FOUND', 404);
     const unverified = await account();
+    const contextRef = await refFor(s.owner.token, cardId, version);
     const send = (agent: ReturnType<typeof api>) =>
-      agent.post(`/attachments/${file.attachmentId}/remove`).send(removeBody(version));
+      agent
+        .post(`/attachments/${file.attachmentId}/remove`)
+        .send({ ...removeBody(version), contextRef });
     expectError(await send(api()), 'UNAUTHENTICATED', 401);
     expectError(
       await send(api()).set('Cookie', cookie(unverified.token)),
@@ -745,7 +812,12 @@ describe('step 3 of System Design §4.8.2: the write set is the removed file', (
     const base = (await cardState(cardId)).version;
     const edit = await as(s.owner.token)
       .patch(`/cards/${cardId}`)
-      .send({ operationId: uuidv7(), expectedVersion: base, title: recordSecret(`T ${uuidv7()}`) });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: base,
+        contextRef: await refFor(s.owner.token, cardId, base),
+        title: recordSecret(`T ${uuidv7()}`),
+      });
     expect(edit.status).toBe(200);
     expect(
       expectApplied(await remove(s.assignee.token, file.attachmentId, removeBody(base))),

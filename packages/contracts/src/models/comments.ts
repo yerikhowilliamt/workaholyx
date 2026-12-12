@@ -23,6 +23,8 @@ export const commentItemSchema = z.strictObject({
   author: cardPersonSchema,
   createdAt: timestampSchema,
   versionNo: z.number().int().positive(),
+  /** The signed observed context of the comment's edit and delete (System Design §4.8.2). */
+  contextRef: z.string().min(1),
   edited: z.boolean(),
   editedAt: timestampSchema.nullable(),
   deletedAt: timestampSchema.nullable(),

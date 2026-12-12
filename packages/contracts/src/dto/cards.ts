@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { assignmentRoleSchema, cardPrioritySchema } from '../models/boards.js';
 import { limitedText, TEXT_LIMITS } from '../text.js';
-import { operationIdSchema } from './operations.js';
+import { contextRefSchema, operationIdSchema } from './operations.js';
 import { idParamSchema } from './organizations.js';
 
 // The column allows null; blank text says nothing, so it is stored null.
@@ -52,6 +52,7 @@ const expectedVersionSchema = z.number().int().nonnegative();
 export const cardTransitionRequestSchema = z.strictObject({
   operationId: operationIdSchema,
   expectedVersion: expectedVersionSchema,
+  contextRef: contextRefSchema,
 });
 export type CardTransitionRequest = z.output<typeof cardTransitionRequestSchema>;
 

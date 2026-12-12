@@ -30,6 +30,7 @@ import {
   requireNotHeld,
 } from './card-policy';
 import { COMMAND_WRITE_SETS, refuseStale } from './card-staleness';
+import { verifyCardContext } from './context-ref';
 
 // The workflow transitions of FR-16 (System Design §5.1), in the command order of
 // card-commands.service.ts. Inside the receipt the checks run as step 1 then steps 2 and 3 of
@@ -156,7 +157,7 @@ export class CardWorkflowService {
         tx,
         cardId,
         card.version,
-        input.expectedVersion,
+        await verifyCardContext(tx, this.config, userId, cardId, input),
         COMMAND_WRITE_SETS[command],
       );
       if (card.status !== step.from) throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');
@@ -180,7 +181,7 @@ export class CardWorkflowService {
         tx,
         cardId,
         card.version,
-        input.expectedVersion,
+        await verifyCardContext(tx, this.config, userId, cardId, input),
         COMMAND_WRITE_SETS['card.cancel'],
       );
       if (!UNFINISHED.includes(card.status)) throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');

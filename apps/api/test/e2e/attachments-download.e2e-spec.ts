@@ -17,7 +17,7 @@ import {
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { StorageService } from '../../src/common/storage/storage.service';
-import { insertBoard } from '../support/fixtures';
+import { cardContextRef, insertBoard } from '../support/fixtures';
 import {
   account,
   api,
@@ -116,11 +116,14 @@ async function addFile(s: Setup, name = `file-${uuidv7()}.txt`): Promise<File> {
     .send(bytes);
   expect(uploaded.status).toBe(200);
   const attachmentId = uploadEnvelope.parse(uploaded.body).data.uploadAttemptId;
+  const version = await cardVersion(cardId);
   const finalized = await as(s.assignee.token)
     .post(`/cards/${cardId}/attachments`)
     .send({
       operationId: uuidv7(),
-      expectedVersion: await cardVersion(cardId),
+      expectedVersion: version,
+      // The server refuses a token issued to another user than the sender.
+      contextRef: await cardContextRef(fixtureClient(), s.assignee.userId, cardId, { version }),
       uploadAttemptId: attachmentId,
     });
   expect(finalized.status).toBe(200);
@@ -128,9 +131,14 @@ async function addFile(s: Setup, name = `file-${uuidv7()}.txt`): Promise<File> {
 }
 
 async function removeFile(s: Setup, file: File): Promise<void> {
+  const version = await cardVersion(file.cardId);
   const removed = await as(s.owner.token)
     .post(`/attachments/${file.attachmentId}/remove`)
-    .send({ operationId: uuidv7(), expectedVersion: await cardVersion(file.cardId) });
+    .send({
+      operationId: uuidv7(),
+      expectedVersion: version,
+      contextRef: await cardContextRef(fixtureClient(), s.owner.userId, file.cardId, { version }),
+    });
   expect(removed.status).toBe(200);
 }
 

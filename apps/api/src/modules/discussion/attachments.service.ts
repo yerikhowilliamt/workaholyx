@@ -18,6 +18,7 @@ import { anchorChanges, enqueueAnchorJob } from '../cards/card-changes';
 import { CardCommandsService, refusalOf } from '../cards/card-commands.service';
 import { findCardScope } from '../cards/card-policy';
 import { attachmentElement, refuseStale, statusAtBase } from '../cards/card-staleness';
+import { verifyCardContext, type VerifiedContext } from '../cards/context-ref';
 import { executeOnce, type Intent, type Outcome, payloadHash } from '../operations/receipts';
 import { clockAfterLocks, type PolicyDb, requireWorkspaceMember } from '../organizations/access';
 import {
@@ -128,16 +129,15 @@ export class AttachmentsService {
         const card = await readAttachableCard(tx, cardId);
         const changeIds: string[] = [];
         const outcome = await executeOnce(tx, intent, async (): Promise<Outcome> => {
-          const stale = () =>
-            refuseStale(tx, cardId, card.version, input.expectedVersion, [
-              attachmentElement(attachmentId),
-            ]);
           const refusal = await refusalOf(async () => {
             await requireCommenter(tx, scope.workspace.id, card, userId);
+            const observed = await verifyCardContext(tx, this.config, userId, cardId, input);
             await requireAttachable(tx, scope.workspace.id, card).catch(
-              lockedAtBase(tx, cardId, card, input.expectedVersion),
+              lockedAtBase(tx, cardId, card, observed),
             );
-            await stale();
+            await refuseStale(tx, cardId, card.version, observed, [
+              attachmentElement(attachmentId),
+            ]);
             const now = await attemptOf(tx, attachmentId, userId);
             if (now === undefined || !usable(now, cardId) || copied === null) {
               throw new ApiException('UPLOAD_ATTEMPT_UNUSABLE');
@@ -228,12 +228,11 @@ export class AttachmentsService {
       const outcome = await executeOnce(tx, intent, async (): Promise<Outcome> => {
         const refusal = await refusalOf(async () => {
           await requireRemover(tx, scope.workspace.id, card, file.uploaderUserId, userId);
+          const observed = await verifyCardContext(tx, this.config, userId, cardId, input);
           await requireAttachable(tx, scope.workspace.id, card).catch(
-            lockedAtBase(tx, cardId, card, input.expectedVersion),
+            lockedAtBase(tx, cardId, card, observed),
           );
-          await refuseStale(tx, cardId, card.version, input.expectedVersion, [
-            attachmentElement(attachmentId),
-          ]);
+          await refuseStale(tx, cardId, card.version, observed, [attachmentElement(attachmentId)]);
           if (file.state !== 'ACTIVE') throw new ApiException('ATTACHMENT_NOT_ACTIVE');
         });
         if (refusal !== null) return refusal;
@@ -343,11 +342,11 @@ function lockedAtBase(
   tx: Prisma.TransactionClient,
   cardId: string,
   card: AttachableCard,
-  expectedVersion: number,
+  observed: VerifiedContext,
 ): (error: unknown) => Promise<never> {
   return async (error) => {
     if (!(error instanceof ApiException) || error.code !== 'ATTACHMENTS_LOCKED') throw error;
-    const later = await refuseStale(tx, cardId, card.version, expectedVersion, []);
+    const later = await refuseStale(tx, cardId, card.version, observed, []);
     throw new ApiException(
       takesFiles(statusAtBase(card.status, later)) ? 'STALE_REFRESH' : 'ATTACHMENTS_LOCKED',
     );

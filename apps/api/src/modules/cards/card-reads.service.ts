@@ -6,11 +6,13 @@ import type {
   CardPriority,
   CardStatus,
 } from '@workaholyx/contracts';
+import { AppConfig } from '../../common/config/config.module';
 import { PrismaService } from '../../common/database/prisma.service';
 import { ApiException } from '../../common/http/exception.filter';
 import { requireWorkspaceMember, type WorkspaceRef } from '../organizations/access';
 import { inReadOnlySnapshot } from '../workspaces/board-summary.service';
 import { effectiveMembers, heldRolesOf } from './card-policy';
+import { signContext } from './context-ref';
 
 interface CardDetailRow {
   readonly id: string;
@@ -28,6 +30,8 @@ interface CardDetailRow {
   readonly revisionRequested: boolean;
   readonly columnPosition: number;
   readonly version: bigint;
+  readonly lastChangeSequence: bigint;
+  readonly issuedAt: Date;
   readonly firstStartedAt: Date | null;
   readonly effectiveCompletedAt: Date | null;
   readonly createdAt: Date;
@@ -37,7 +41,10 @@ interface CardDetailRow {
 
 @Injectable()
 export class CardReadsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly config: AppConfig,
+  ) {}
 
   /**
    * The card for a reader of its workspace (FR-10), in one snapshot with no lock, as the board
@@ -56,7 +63,10 @@ export class CardReadsService {
                c.due_at AS "dueAt", a.id AS "assigneeId", a.name AS "assigneeName",
                r.id AS "reviewerId", r.name AS "reviewerName",
                c.revision_requested AS "revisionRequested", c.column_position AS "columnPosition",
-               c.version, c.first_started_at AS "firstStartedAt",
+               c.version, now() AS "issuedAt",
+               COALESCE((SELECT max(ch.sequence) FROM card_changes ch WHERE ch.card_id = c.id), 0)
+                 AS "lastChangeSequence",
+               c.first_started_at AS "firstStartedAt",
                c.effective_completed_at AS "effectiveCompletedAt",
                created.persisted_at AS "createdAt", b.status::text AS "boardStatus",
                w.review_required AS "reviewRequired"
@@ -99,6 +109,14 @@ export class CardReadsService {
         revisionRequested: row.revisionRequested,
         columnPosition: row.columnPosition,
         version: Number(row.version),
+        contextRef: signContext(this.config.env.emailedTokenKeys, {
+          kind: 'CARD',
+          actorId: userId,
+          cardId,
+          version: Number(row.version),
+          lastChangeSequence: row.lastChangeSequence,
+          issuedAt: row.issuedAt,
+        }),
         firstStartedAt: row.firstStartedAt?.toISOString() ?? null,
         effectiveCompletedAt: row.effectiveCompletedAt?.toISOString() ?? null,
         createdAt: row.createdAt.toISOString(),

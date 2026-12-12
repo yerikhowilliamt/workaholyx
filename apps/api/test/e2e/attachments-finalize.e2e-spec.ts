@@ -19,6 +19,7 @@ import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { StorageService } from '../../src/common/storage/storage.service';
 import { CARD_PATHS } from '../support/card-paths';
 import {
+  cardContextRef,
   insertAttachment,
   insertBoard,
   insertCardChange,
@@ -45,6 +46,7 @@ import {
   testDb,
   uniqueBoardName,
   useTransactionHooks,
+  verifierOf,
   WARN,
   WORKSPACE_ACTOR_STATES,
   type WorkspaceActor,
@@ -152,8 +154,39 @@ const finalizeBody = (uploadAttemptId: string, expectedVersion = 0) => ({
   uploadAttemptId,
 });
 
-const finalize = (token: string, cardId: string, body: object) =>
-  as(token).post(`/cards/${cardId}/attachments`).send(body);
+/**
+ * A card token for the user behind the session `token`, based on `version` (default the current
+ * one): the server refuses a token issued to another user or for another version than the body's.
+ */
+async function refFor(token: string, cardId: string, version?: number): Promise<string> {
+  const { rows } = await fixtureClient().query<{ userId: string }>(
+    'SELECT user_id AS "userId" FROM sessions WHERE token_verifier = $1',
+    [verifierOf(token)],
+  );
+  return cardContextRef(
+    fixtureClient(),
+    rows[0]?.userId ?? '',
+    cardId,
+    version === undefined || version < 0 ? {} : { version },
+  );
+}
+
+// A retry of a command must carry the token of its first send, as a client resending the same
+// request does: a fresh token is a different request body, which the receipt refuses.
+const sentRefs = new Map<string, string>();
+
+const finalize = async (
+  token: string,
+  cardId: string,
+  body: { operationId?: string; expectedVersion?: number; [field: string]: unknown },
+) => {
+  const key = `${token}:${body.operationId ?? ''}`;
+  const contextRef = sentRefs.get(key) ?? (await refFor(token, cardId, body.expectedVersion));
+  sentRefs.set(key, contextRef);
+  return as(token)
+    .post(`/cards/${cardId}/attachments`)
+    .send({ ...body, contextRef });
+};
 
 function expectApplied(response: Response): {
   cardId: string;
@@ -247,7 +280,12 @@ async function walk(
           : {};
     const response = await as((reviewing ? s.reviewer : s.assignee).token)
       .post(`/cards/${cardId}/${step}`)
-      .send({ operationId: uuidv7(), expectedVersion: version, ...extra });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: version,
+        contextRef: await refFor((reviewing ? s.reviewer : s.assignee).token, cardId, version),
+        ...extra,
+      });
     expect(response.status).toBe(200);
   }
 }
@@ -469,8 +507,9 @@ describe('every caller of the authorization matrix (FR-10, FR-22)', () => {
       404,
     );
     const unverified = await account();
+    const contextRef = await refFor(s.assignee.token, cardId);
     const send = (agent: ReturnType<typeof api>) =>
-      agent.post(`/cards/${cardId}/attachments`).send(finalizeBody(attemptId));
+      agent.post(`/cards/${cardId}/attachments`).send({ ...finalizeBody(attemptId), contextRef });
     expectError(await send(api()), 'UNAUTHENTICATED', 401);
     expectError(
       await send(api()).set('Cookie', cookie(unverified.token)),
@@ -649,6 +688,7 @@ describe('the card', () => {
           .send({
             operationId: uuidv7(),
             expectedVersion: 0,
+            contextRef: await refFor(s.owner.token, cardId, 0),
             reason: recordSecret(`R ${uuidv7()}`),
           });
         expect(cancel.status).toBe(200);
@@ -798,7 +838,12 @@ describe('the order of the checks', () => {
   const cancel = async (s: Setup, cardId: string) => {
     const response = await as(s.owner.token)
       .post(`/cards/${cardId}/cancel`)
-      .send({ operationId: uuidv7(), expectedVersion: 0, reason: recordSecret(`R ${uuidv7()}`) });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 0,
+        contextRef: await refFor(s.owner.token, cardId, 0),
+        reason: recordSecret(`R ${uuidv7()}`),
+      });
     expect(response.status).toBe(200);
   };
   const expired = { expiresAt: new Date(Date.now() - 1000) };
@@ -904,7 +949,12 @@ describe('step 3 of System Design §4.8.2: the write set is the new file', () =>
     const attemptId = await storedAttempt(s.assignee.userId, cardId);
     const edit = await as(s.owner.token)
       .patch(`/cards/${cardId}`)
-      .send({ operationId: uuidv7(), expectedVersion: 0, title: recordSecret(`T ${uuidv7()}`) });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 0,
+        contextRef: await refFor(s.owner.token, cardId, 0),
+        title: recordSecret(`T ${uuidv7()}`),
+      });
     expect(edit.status).toBe(200);
     expect(
       expectApplied(await finalize(s.assignee.token, cardId, finalizeBody(attemptId, 0))),

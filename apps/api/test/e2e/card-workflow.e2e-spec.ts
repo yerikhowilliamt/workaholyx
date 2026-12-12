@@ -16,6 +16,7 @@ import { uuidv7 } from '../../src/common/ids/uuidv7';
 import type { TransitionCommand } from '../../src/modules/cards/card-workflow.service';
 import { CARD_PATHS, type PathLock } from '../support/card-paths';
 import {
+  cardContextRef,
   insertBoard,
   insertCardChange,
   insertCardFieldChange,
@@ -40,6 +41,7 @@ import {
   testDb,
   uniqueBoardName,
   useTransactionHooks,
+  verifierOf,
   WARN,
   WORKSPACE_ACTOR_STATES,
   type WorkspaceActor,
@@ -224,8 +226,41 @@ const bodyFor = (
   ...fields,
 });
 
-const send = (token: string, cardId: string, command: TransitionCommand, body: object) =>
-  as(token).post(`/cards/${cardId}/${ROUTE[command]}`).send(body);
+const contextRefs = new Map<string, string>();
+
+/**
+ * `body` with the card token its sender would hold: the session's own user, at the version the
+ * body is based on (the server refuses a token for another version). A client that repeats an
+ * operation resends the same body, token included, so the token is made once per operation, user
+ * and version. A card ID that is not a UUID gets a token for a random card, so a malformed-path
+ * test still answers only the path's field.
+ */
+async function withContext(token: string, cardId: string, body: object): Promise<object> {
+  const { rows } = await fixtureClient().query<{ id: string }>(
+    'SELECT user_id AS id FROM sessions WHERE token_verifier = $1',
+    [verifierOf(token)],
+  );
+  const actorId = rows[0]?.id ?? uuidv7();
+  const { operationId, expectedVersion } = body as {
+    operationId?: unknown;
+    expectedVersion?: unknown;
+  };
+  const version =
+    typeof expectedVersion === 'number' && Number.isInteger(expectedVersion) && expectedVersion >= 0
+      ? expectedVersion
+      : undefined;
+  const key = `${String(operationId)}|${actorId}|${cardId}|${String(version)}`;
+  const target = /^[0-9a-f-]{36}$/.test(cardId) ? cardId : uuidv7();
+  const contextRef =
+    contextRefs.get(key) ?? (await cardContextRef(fixtureClient(), actorId, target, { version }));
+  contextRefs.set(key, contextRef);
+  return { contextRef, ...body };
+}
+
+const send = async (token: string, cardId: string, command: TransitionCommand, body: object) =>
+  as(token)
+    .post(`/cards/${cardId}/${ROUTE[command]}`)
+    .send(await withContext(token, cardId, body));
 
 const holder = (s: Setup, command: TransitionCommand): WorkspaceActor =>
   STEP[command].role === 'ASSIGNEE' ? s.assignee : s.reviewer;

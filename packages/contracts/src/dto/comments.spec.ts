@@ -14,7 +14,7 @@ const COMMENT = '0190a5f2-7c3b-7d4e-8f00-000000000002';
 
 describe('the comment bodies (FR-23, System Design §6.2)', () => {
   const create = { operationId: OPERATION, body: 'A comment' };
-  const edit = { ...create, expectedVersionNo: 1 };
+  const edit = { ...create, expectedVersionNo: 1, contextRef: 'v1.payload.mac' };
 
   it.each([
     ['create', createCommentRequestSchema, create],
@@ -40,7 +40,7 @@ describe('the comment bodies (FR-23, System Design §6.2)', () => {
   });
 
   it('edit and delete need a comment version from 1 on; create takes none', () => {
-    const remove = { operationId: OPERATION, expectedVersionNo: 3 };
+    const remove = { operationId: OPERATION, expectedVersionNo: 3, contextRef: 'v1.payload.mac' };
     expect(deleteCommentRequestSchema.parse(remove)).toEqual(remove);
     for (const expectedVersionNo of [0, -1, 1.5, '1', undefined]) {
       expect(deleteCommentRequestSchema.safeParse({ ...remove, expectedVersionNo }).success).toBe(
@@ -58,7 +58,10 @@ describe('the comment bodies (FR-23, System Design §6.2)', () => {
 
   it('every command needs an operation ID', () => {
     expect(createCommentRequestSchema.safeParse({ body: 'x' }).success).toBe(false);
-    expect(deleteCommentRequestSchema.safeParse({ expectedVersionNo: 1 }).success).toBe(false);
+    expect(
+      deleteCommentRequestSchema.safeParse({ expectedVersionNo: 1, contextRef: 'v1.payload.mac' })
+        .success,
+    ).toBe(false);
   });
 });
 
@@ -68,6 +71,7 @@ describe('the comment answers', () => {
     author: { id: OPERATION, name: 'Person' },
     createdAt: '2026-12-06T03:00:00.000Z',
     versionNo: 2,
+    contextRef: 'v1.payload.mac',
     edited: true,
     editedAt: '2026-12-06T04:00:00.000Z',
     deletedAt: null,

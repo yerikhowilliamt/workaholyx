@@ -12,7 +12,7 @@ import {
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { CARD_PATHS, type PathLock } from '../support/card-paths';
-import { insertBoard } from '../support/fixtures';
+import { cardContextRef, insertBoard } from '../support/fixtures';
 import {
   account,
   api,
@@ -32,6 +32,7 @@ import {
   testDb,
   uniqueBoardName,
   useTransactionHooks,
+  verifierOf,
   WARN,
   WORKSPACE_ACTOR_STATES,
   type WorkspaceActor,
@@ -109,8 +110,39 @@ const cancelBody = (expectedVersion: number, fields: object = {}): Record<string
   ...fields,
 });
 
-const cancel = (token: string, cardId: string, body: object) =>
-  as(token).post(`/cards/${cardId}/cancel`).send(body);
+const contextRefs = new Map<string, string>();
+
+/**
+ * `body` with the card token its sender would hold: the session's own user, at the version the
+ * body is based on (the server refuses a token for another version). A client that repeats an
+ * operation resends the same body, token included, so the token is made once per operation, user
+ * and version.
+ */
+async function withContext(token: string, cardId: string, body: object): Promise<object> {
+  const { rows } = await fixtureClient().query<{ id: string }>(
+    'SELECT user_id AS id FROM sessions WHERE token_verifier = $1',
+    [verifierOf(token)],
+  );
+  const actorId = rows[0]?.id ?? uuidv7();
+  const { operationId, expectedVersion } = body as {
+    operationId?: unknown;
+    expectedVersion?: unknown;
+  };
+  const version =
+    typeof expectedVersion === 'number' && Number.isInteger(expectedVersion) && expectedVersion >= 0
+      ? expectedVersion
+      : undefined;
+  const key = `${String(operationId)}|${actorId}|${cardId}|${String(version)}`;
+  const contextRef =
+    contextRefs.get(key) ?? (await cardContextRef(fixtureClient(), actorId, cardId, { version }));
+  contextRefs.set(key, contextRef);
+  return { contextRef, ...body };
+}
+
+const cancel = async (token: string, cardId: string, body: object) =>
+  as(token)
+    .post(`/cards/${cardId}/cancel`)
+    .send(await withContext(token, cardId, body));
 
 /** Takes FR-16 steps in order, each by the holder of its assignment, at the current version. */
 async function walk(s: Setup, cardId: string, steps: readonly Step[], assignee = s.assignee) {
@@ -123,10 +155,17 @@ async function walk(s: Setup, cardId: string, steps: readonly Step[], assignee =
         : step === 'request-revision'
           ? { reason: recordSecret(`Revision ${uuidv7()}`) }
           : {};
+    const actor = reviewStep ? s.reviewer : assignee;
     expectResult(
-      await as((reviewStep ? s.reviewer : assignee).token)
+      await as(actor.token)
         .post(`/cards/${cardId}/${step}`)
-        .send({ operationId: uuidv7(), expectedVersion: version, ...text }),
+        .send(
+          await withContext(actor.token, cardId, {
+            operationId: uuidv7(),
+            expectedVersion: version,
+            ...text,
+          }),
+        ),
     );
   }
 }
@@ -417,7 +456,13 @@ describe('a cancellation based on an older version (System Design §4.8.2)', () 
     expectResult(
       await as(s.owner.token)
         .patch(`/cards/${cardId}`)
-        .send({ operationId: uuidv7(), expectedVersion: 0, priority: 'HIGH' }),
+        .send(
+          await withContext(s.owner.token, cardId, {
+            operationId: uuidv7(),
+            expectedVersion: 0,
+            priority: 'HIGH',
+          }),
+        ),
     );
     expectResult(await cancel(s.owner.token, cardId, cancelBody(0)));
     expect((await changesOf(cardId)).at(-1)).toMatchObject({

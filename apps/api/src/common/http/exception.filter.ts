@@ -40,6 +40,8 @@ const MESSAGES = {
   ASSIGNMENT_INVALID: 'Assignment not allowed for this card',
   CARD_TRANSITION_NOT_ALLOWED: "Not allowed from the card's current status",
   STALE_REFRESH: 'The card changed since it was read; refresh it',
+  CONTEXT_INVALID: 'The observed context is not valid; read the card again',
+  CONTEXT_EXPIRED: 'The observed context is too old; read the card again',
   CARD_FIELDS_LOCKED: "The card's fields cannot be edited in its current status",
   CARD_UNCHANGED: 'The edit changes no field of the card',
   ASSIGNMENT_ON_HOLD: 'An assignment of the card is on hold',

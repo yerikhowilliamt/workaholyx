@@ -16,6 +16,7 @@ import { PrismaClient } from '../../src/generated/prisma/client';
 import { CardHistoryService } from '../../src/modules/cards/card-history.service';
 import { waitUntilBlocked } from '../support/barrier';
 import {
+  cardContextRef,
   insertBoard,
   insertCard,
   insertCardAssignmentChange,
@@ -37,6 +38,7 @@ import {
   setupGovernanceApp,
   testDb,
   uniqueBoardName,
+  verifierOf,
   WORKSPACE_ACTOR_STATES,
   type WorkspaceActorState,
   workspaceActorIn,
@@ -102,7 +104,20 @@ async function step(
     path === ''
       ? as(token).patch(`/cards/${card.cardId}`)
       : as(token).post(`/cards/${card.cardId}/${path}`);
-  const response = await send.send({ operationId: uuidv7(), expectedVersion: version, ...body });
+  // The token names the session's own user, at the version the command is based on.
+  const { rows } = await fixtureClient().query<{ id: string }>(
+    'SELECT user_id AS id FROM sessions WHERE token_verifier = $1',
+    [verifierOf(token)],
+  );
+  const contextRef = await cardContextRef(fixtureClient(), rows[0]?.id ?? uuidv7(), card.cardId, {
+    version,
+  });
+  const response = await send.send({
+    operationId: uuidv7(),
+    expectedVersion: version,
+    contextRef,
+    ...body,
+  });
   expect(response.status).toBe(200);
   return (response.body as { data: { version: number } }).data.version;
 }

@@ -20,6 +20,7 @@ import {
   UploadAttemptsService,
 } from '../../src/modules/discussion/upload-attempts.service';
 import {
+  cardContextRef,
   insertAttachment,
   insertBoard,
   insertCardChange,
@@ -337,7 +338,13 @@ async function walk(
     const extra = step === 'submit' ? { workSummary: recordSecret(`Summary ${uuidv7()}`) } : {};
     const response = await as(actor.token)
       .post(`/cards/${cardId}/${step}`)
-      .send({ operationId: uuidv7(), expectedVersion: version, ...extra });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: version,
+        // The server refuses a token issued to another user than the sender.
+        contextRef: await cardContextRef(fixtureClient(), actor.userId, cardId, { version }),
+        ...extra,
+      });
     expect(response.status).toBe(200);
   }
 }
@@ -1076,6 +1083,9 @@ describe('the card, before the body is read', () => {
           .send({
             operationId: uuidv7(),
             expectedVersion: 0,
+            contextRef: await cardContextRef(fixtureClient(), s.owner.userId, cardId, {
+              version: 0,
+            }),
             reason: recordSecret(`R ${uuidv7()}`),
           });
         expect(cancel.status).toBe(200);

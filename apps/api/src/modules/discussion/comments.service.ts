@@ -19,6 +19,7 @@ import type { Prisma } from '../../generated/prisma/client';
 import { anchorChanges, enqueueAnchorJob } from '../cards/card-changes';
 import { CardCommandsService, refusalOf } from '../cards/card-commands.service';
 import { findCardScope } from '../cards/card-policy';
+import { signContext, verifyCommentContext } from '../cards/context-ref';
 import { executeOnce, type Intent, type Outcome, payloadHash } from '../operations/receipts';
 import { clockAfterLocks, type PolicyDb, requireWorkspaceMember } from '../organizations/access';
 import { type Page, toPage } from '../organizations/organizations.service';
@@ -229,6 +230,7 @@ export class CommentsService {
           const refusal = await refusalOf(async () => {
             await requireAuthor(tx, scope.workspace.id, card, comment.authorUserId, userId);
             requireWritable(card);
+            await verifyCommentContext(tx, this.config, userId, scope.cardId, commentId, input);
             if (
               comment.deletedAt !== null ||
               input.expectedVersionNo !== comment.currentVersionNo
@@ -277,6 +279,16 @@ export class CommentsService {
     return inReadOnlySnapshot(this.prisma, async (tx) => {
       await requireWorkspaceMember(tx, (await findCardScope(tx, cardId)).workspace, userId);
       await requireCursor(tx, query, 'comment', cardId);
+      // The card's version and last change sequence in the page's snapshot, and the snapshot's
+      // transaction time as issue time: a token looks older than the view, never younger.
+      const [seen] = await tx.$queryRaw<
+        { version: bigint; lastChangeSequence: bigint; issuedAt: Date }[]
+      >`
+        SELECT c.version, now() AS "issuedAt",
+               COALESCE((SELECT max(ch.sequence) FROM card_changes ch WHERE ch.card_id = c.id), 0)
+                 AS "lastChangeSequence"
+          FROM cards c WHERE c.id = ${cardId}::uuid`;
+      if (seen === undefined) throw new Error('The card of a readable page was not read back.');
       // The cursor's own (created_at, id) is read in SQL: a JavaScript Date would drop the
       // microseconds and repeat or skip comments created in the same millisecond.
       const rows = await tx.$queryRaw<CommentRow[]>`
@@ -292,7 +304,24 @@ export class CommentsService {
                                             WHERE id = ${query.cursor ?? null}::uuid))
          ORDER BY c.created_at, c.id
          LIMIT ${query.limit + 1}`;
-      return toPage(rows, query.limit, (row) => row.id, toCommentItem);
+      return toPage(
+        rows,
+        query.limit,
+        (row) => row.id,
+        (row) =>
+          toCommentItem(row, (versionNo) =>
+            signContext(this.config.env.emailedTokenKeys, {
+              kind: 'COMMENT',
+              actorId: userId,
+              cardId,
+              version: Number(seen.version),
+              lastChangeSequence: seen.lastChangeSequence,
+              issuedAt: seen.issuedAt,
+              commentId: row.id,
+              commentVersionNo: versionNo,
+            }),
+          ),
+      );
     });
   }
 
@@ -366,13 +395,14 @@ async function requireCursor(
   }
 }
 
-function toCommentItem(row: CommentRow): CommentItem {
+function toCommentItem(row: CommentRow, contextRef: (versionNo: number) => string): CommentItem {
   const edited = row.versionNo > 1;
   return {
     id: row.id,
     author: row.author,
     createdAt: row.createdAt.toISOString(),
     versionNo: row.versionNo,
+    contextRef: contextRef(row.versionNo),
     edited,
     editedAt: edited ? row.versionCreatedAt.toISOString() : null,
     deletedAt: row.deletedAt?.toISOString() ?? null,

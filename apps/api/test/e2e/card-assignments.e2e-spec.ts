@@ -19,7 +19,7 @@ import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { waitUntilBlocked } from '../support/barrier';
 import { CARD_PATHS, type PathLock } from '../support/card-paths';
-import { insertBoard, insertWorkspaceMembership } from '../support/fixtures';
+import { cardContextRef, insertBoard, insertWorkspaceMembership } from '../support/fixtures';
 import {
   account,
   api,
@@ -40,6 +40,7 @@ import {
   testDb,
   uniqueBoardName,
   useTransactionHooks,
+  verifierOf,
   WARN,
   WORKSPACE_ACTOR_STATES,
   type WorkspaceActor,
@@ -140,8 +141,39 @@ const stepBody = (step: Step, expectedVersion: number) => ({
   ...textOf(step),
 });
 
-const send = (token: string, cardId: string, step: Step, body: object) =>
-  as(token).post(`/cards/${cardId}/${step}`).send(body);
+const contextRefs = new Map<string, string>();
+
+/**
+ * `body` with the card token its sender would hold: the session's own user, at the version the
+ * body is based on (the server refuses a token for another version). A client that repeats an
+ * operation resends the same body, token included, so the token is made once per operation, user
+ * and version.
+ */
+async function withContext(token: string, cardId: string, body: object): Promise<object> {
+  const { rows } = await fixtureClient().query<{ id: string }>(
+    'SELECT user_id AS id FROM sessions WHERE token_verifier = $1',
+    [verifierOf(token)],
+  );
+  const actorId = rows[0]?.id ?? uuidv7();
+  const { operationId, expectedVersion } = body as {
+    operationId?: unknown;
+    expectedVersion?: unknown;
+  };
+  const version =
+    typeof expectedVersion === 'number' && Number.isInteger(expectedVersion) && expectedVersion >= 0
+      ? expectedVersion
+      : undefined;
+  const key = `${String(operationId)}|${actorId}|${cardId}|${String(version)}`;
+  const contextRef =
+    contextRefs.get(key) ?? (await cardContextRef(fixtureClient(), actorId, cardId, { version }));
+  contextRefs.set(key, contextRef);
+  return { contextRef, ...body };
+}
+
+const send = async (token: string, cardId: string, step: Step, body: object) =>
+  as(token)
+    .post(`/cards/${cardId}/${step}`)
+    .send(await withContext(token, cardId, body));
 
 /** Takes FR-16 steps in order, each by the given holder of its assignment, at the current version. */
 async function walk(
@@ -169,13 +201,21 @@ const replaceBody = (
   newUserId: string,
 ): ReplaceBody => ({ operationId: uuidv7(), expectedVersion, role, newUserId });
 
-const replace = (token: string, cardId: string, body: object) =>
-  as(token).post(`/cards/${cardId}/replace-assignment`).send(body);
+const replace = async (token: string, cardId: string, body: object) =>
+  as(token)
+    .post(`/cards/${cardId}/replace-assignment`)
+    .send(await withContext(token, cardId, body));
 
-const edit = (token: string, cardId: string, expectedVersion: number) =>
+const edit = async (token: string, cardId: string, expectedVersion: number) =>
   as(token)
     .patch(`/cards/${cardId}`)
-    .send({ operationId: uuidv7(), expectedVersion, priority: 'HIGH' });
+    .send(
+      await withContext(token, cardId, {
+        operationId: uuidv7(),
+        expectedVersion,
+        priority: 'HIGH',
+      }),
+    );
 
 // ---------------------------------------------------------------------------------------------
 // Membership changes, as the governance routes leave them.
@@ -542,7 +582,9 @@ describe('the hold of an invalid assignment (FR-20, AC-10, AC-30)', () => {
     const before = await stateOf(s, cardId);
     const body = { operationId: uuidv7(), expectedVersion: 0, priority: 'HIGH' };
     await expectRefused(
-      await as(s.owner.token).patch(`/cards/${cardId}`).send(body),
+      await as(s.owner.token)
+        .patch(`/cards/${cardId}`)
+        .send(await withContext(s.owner.token, cardId, body)),
       body.operationId,
       'ASSIGNMENT_ON_HOLD',
     );
@@ -601,7 +643,9 @@ describe('the hold of an invalid assignment (FR-20, AC-10, AC-30)', () => {
     const before = await stateOf(s, cardId);
     const body = { operationId: uuidv7(), expectedVersion: 0, title: recordSecret('New title') };
     await expectRefused(
-      await as(s.owner.token).patch(`/cards/${cardId}`).send(body),
+      await as(s.owner.token)
+        .patch(`/cards/${cardId}`)
+        .send(await withContext(s.owner.token, cardId, body)),
       body.operationId,
       'ASSIGNMENT_ON_HOLD',
     );
@@ -616,7 +660,13 @@ describe('the hold of an invalid assignment (FR-20, AC-10, AC-30)', () => {
     expectResult(
       await as(s.owner.token)
         .post(`/cards/${cardId}/cancel`)
-        .send({ operationId: uuidv7(), expectedVersion: 1, reason: recordSecret('Reason') }),
+        .send(
+          await withContext(s.owner.token, cardId, {
+            operationId: uuidv7(),
+            expectedVersion: 1,
+            reason: recordSecret('Reason'),
+          }),
+        ),
     );
     expect((await cardRow(cardId)).status).toBe('CANCELLED');
     // A finished card holds nothing (FR-21: it does not change when a member leaves).
@@ -692,7 +742,10 @@ describe('the hold read under the command locks (System Design §4.8.2)', () => 
         holder.query('UPDATE workspace_memberships SET reviewer_eligible = false WHERE id = $1', [
           s.reviewer.workspaceEpisodeId,
         ]),
-      () => as(s.owner.token).patch(`/cards/${cardId}`).send(body),
+      async () =>
+        as(s.owner.token)
+          .patch(`/cards/${cardId}`)
+          .send(await withContext(s.owner.token, cardId, body)),
     );
     await expectRefused(response, body.operationId, 'ASSIGNMENT_ON_HOLD');
     expect((await cardRow(cardId)).version).toBe(0);
@@ -1053,7 +1106,13 @@ describe('replacement of a held assignment (FR-20)', () => {
     expectResult(
       await as(s.owner.token)
         .post(`/cards/${cardId}/cancel`)
-        .send({ operationId: uuidv7(), expectedVersion: 0, reason: recordSecret('Reason') }),
+        .send(
+          await withContext(s.owner.token, cardId, {
+            operationId: uuidv7(),
+            expectedVersion: 0,
+            reason: recordSecret('Reason'),
+          }),
+        ),
     );
     const stale = replaceBody(0, 'ASSIGNEE', s.owner.userId);
     await expectRefused(
@@ -1378,7 +1437,13 @@ describe('a replacement based on an older version (System Design §4.8.2)', () =
     expectResult(
       await as(s.owner.token)
         .post(`/cards/${cardId}/cancel`)
-        .send({ operationId: uuidv7(), expectedVersion: 0, reason: recordSecret('Reason') }),
+        .send(
+          await withContext(s.owner.token, cardId, {
+            operationId: uuidv7(),
+            expectedVersion: 0,
+            reason: recordSecret('Reason'),
+          }),
+        ),
     );
     const outsider = await workspaceActorIn(s.workspaceId, s.organizationId, 'organization member');
     const body = replaceBody(0, 'ASSIGNEE', outsider.userId);

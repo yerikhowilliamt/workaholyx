@@ -23,7 +23,12 @@ import {
   StorageUnavailable,
 } from '../../src/common/storage/storage.service';
 import { UploadAttemptsService } from '../../src/modules/discussion/upload-attempts.service';
-import { insertAttachment, insertBoard, insertUploadAttempt } from '../support/fixtures';
+import {
+  cardContextRef,
+  insertAttachment,
+  insertBoard,
+  insertUploadAttempt,
+} from '../support/fixtures';
 import {
   appGet,
   as,
@@ -421,11 +426,13 @@ describe('the finalization', () => {
       });
       stub.mode = mode;
       const operationId = uuidv7();
+      // Made before the clock starts: the time limit under test covers the route only.
+      const contextRef = await cardContextRef(fixtureClient(), userId, cardId, { version: 0 });
       const mark = logMark();
       const started = Date.now();
       const response = await as(token)
         .post(`/cards/${cardId}/attachments`)
-        .send({ operationId, expectedVersion: 0, uploadAttemptId });
+        .send({ operationId, expectedVersion: 0, contextRef, uploadAttemptId });
       expect(Date.now() - started).toBeLessThan(limit + ROUTE_SLACK_MS);
       expectError(response, 'STORAGE_UNAVAILABLE', 503);
       expect(JSON.stringify(response.body)).not.toContain('stub provider message');
@@ -460,7 +467,12 @@ describe('the finalization', () => {
     const mark = logMark();
     const response = await as(token)
       .post(`/cards/${cardId}/attachments`)
-      .send({ operationId: uuidv7(), expectedVersion: 0, uploadAttemptId });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 0,
+        contextRef: await cardContextRef(fixtureClient(), userId, cardId, { version: 0 }),
+        uploadAttemptId,
+      });
     expect(response.status).toBe(200);
     expect(stub.requests).toEqual(['PUT', 'HEAD', 'DELETE']);
     expect(await stateOf(cardId, uploadAttemptId)).toEqual({

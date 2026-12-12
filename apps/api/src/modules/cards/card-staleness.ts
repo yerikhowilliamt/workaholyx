@@ -1,15 +1,16 @@
 // Steps 2 and 3 of conflict classification (System Design §4.8.2, ADR-0003). A command names the
-// card version it was based on. At that version it runs normally. Behind it, the changes recorded
-// since are read; when none of them wrote an element the command writes, the command runs on the
-// current state. Any overlap, and an expected version above the card's, answers STALE_REFRESH:
-// steps 4 and 5 (a dispute, or STALE_FINAL) need the observed context and the case, which do not
-// exist yet.
+// card version it was based on and carries the observed context it was read in. At that version it
+// runs normally. Behind it, the changes recorded after the context's last change sequence are
+// read; when none of them wrote an element the command writes, the command runs on the current
+// state. Any overlap, and an expected version above the card's, answers STALE_REFRESH: steps 4 and
+// 5 (a dispute, or STALE_FINAL) need the case, which does not exist yet.
 //
-// The later changes are read by `resulting_card_version`, which every change of the card write set
-// advances; comment changes, which do not, write no element of it.
+// The later changes are read by `sequence`, the order of the card's changes; comment changes, which
+// do not advance the card version, write no element of the card write set.
 import type { AssignmentRole, CardStatus } from '@workaholyx/contracts';
 import { ApiException } from '../../common/http/exception.filter';
 import type { PolicyDb } from '../organizations/access';
+import type { VerifiedContext } from './context-ref';
 
 export const METADATA = ['TITLE', 'DESCRIPTION', 'DUE_AT', 'PRIORITY'] as const;
 
@@ -146,17 +147,19 @@ export function assignmentsAtBase<
 }
 
 /**
- * 409 STALE_REFRESH when the command based on `expectedVersion` overlaps a change recorded since,
- * or names a version the card never had. Read under the card's row lock. Returns the changes
- * recorded since, oldest first (none at the current version).
+ * 409 STALE_REFRESH when the command based on the version of its verified `context` overlaps a
+ * change recorded after the context's last change sequence, or names a version the card never had.
+ * Read under the card's row lock. Returns the changes recorded since, oldest first (none at the
+ * current version).
  */
 export async function refuseStale(
   db: PolicyDb,
   cardId: string,
   currentVersion: number,
-  expectedVersion: number,
+  context: VerifiedContext,
   writes: readonly WriteElement[],
 ): Promise<readonly LaterChange[]> {
+  const expectedVersion = context.version;
   if (expectedVersion === currentVersion) return [];
   const later =
     expectedVersion > currentVersion
@@ -176,7 +179,7 @@ export async function refuseStale(
                    WHERE a.added_change_id = ch.id OR a.removed_change_id = ch.id) AS "attachmentId"
             FROM card_changes ch
            WHERE ch.card_id = ${cardId}::uuid
-             AND ch.resulting_card_version > ${expectedVersion}
+             AND ch.sequence > ${context.lastChangeSequence}
            ORDER BY ch.sequence`;
   if (isStale(expectedVersion, currentVersion, later, writes)) {
     throw new ApiException('STALE_REFRESH');

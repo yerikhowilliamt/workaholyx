@@ -167,6 +167,7 @@ describe('boardSummarySchema', () => {
     columnPosition: 1,
     revisionRequested: false,
     version: 0,
+    contextRef: 'v1.payload.mac',
     createdAt: TIME,
     assignee: person,
     reviewer: null,

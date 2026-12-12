@@ -15,6 +15,7 @@ import { anchorChanges, type FieldValue, recordMetadataChange } from './card-cha
 import { CardCommandsService, refusalOf } from './card-commands.service';
 import { findCardScope, lockCard, requireNotHeld } from './card-policy';
 import { refuseStale, statusAtBase } from './card-staleness';
+import { verifyCardContext } from './context-ref';
 
 // The metadata edit of FR-15, in the command order of card-commands.service.ts. Inside the
 // receipt: the owner's authority, the workspace and the board (step 1 of System Design §4.8.2);
@@ -77,7 +78,7 @@ export class CardMetadataService {
             tx,
             cardId,
             card.version,
-            input.expectedVersion,
+            await verifyCardContext(tx, this.config, userId, cardId, input),
             sentFields(input).map(({ field }) => field),
           );
           if (!EDITABLE.includes(card.status)) {

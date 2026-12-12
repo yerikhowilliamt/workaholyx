@@ -8,10 +8,12 @@ import {
   type CardStatus,
   cardStatusSchema,
 } from '@workaholyx/contracts';
+import { AppConfig } from '../../common/config/config.module';
 import { PrismaService } from '../../common/database/prisma.service';
 import { ApiException } from '../../common/http/exception.filter';
 import { Prisma, type PrismaClient } from '../../generated/prisma/client';
 import { effectiveMembers, type EffectiveMember, heldRolesOf } from '../cards/card-policy';
+import { signContext } from '../cards/context-ref';
 import { requireWorkspaceMember } from '../organizations/access';
 import { type BoardRow, toBoard } from './boards.service';
 
@@ -53,6 +55,8 @@ interface CardRow {
   readonly columnPosition: number;
   readonly revisionRequested: boolean;
   readonly version: bigint;
+  readonly lastChangeSequence: bigint;
+  readonly issuedAt: Date;
   readonly createdAt: Date;
   readonly assigneeId: string;
   readonly assigneeName: string;
@@ -66,6 +70,7 @@ function toCard(
   row: CardRow,
   members: ReadonlyMap<string, EffectiveMember>,
   reviewRequired: boolean,
+  contextRef: string,
 ): BoardCard {
   return {
     id: row.id,
@@ -76,6 +81,7 @@ function toCard(
     columnPosition: row.columnPosition,
     revisionRequested: row.revisionRequested,
     version: Number(row.version),
+    contextRef,
     createdAt: row.createdAt.toISOString(),
     assignee: { id: row.assigneeId, name: row.assigneeName },
     reviewer:
@@ -92,7 +98,10 @@ function toCard(
 
 @Injectable()
 export class BoardSummaryService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly config: AppConfig,
+  ) {}
 
   /**
    * The board summary snapshot for a reader of the board's workspace (FR-10, FR-13, FR-39): the
@@ -134,7 +143,9 @@ export class BoardSummaryService {
       const cards = await tx.$queryRaw<CardRow[]>`
         SELECT c.id, c.title, c.status::text AS status, c.priority::text AS priority,
                c.due_at AS "dueAt", c.column_position AS "columnPosition",
-               c.revision_requested AS "revisionRequested", c.version,
+               c.revision_requested AS "revisionRequested", c.version, now() AS "issuedAt",
+               COALESCE((SELECT max(ch.sequence) FROM card_changes ch WHERE ch.card_id = c.id), 0)
+                 AS "lastChangeSequence",
                created.persisted_at AS "createdAt",
                a.id AS "assigneeId", a.name AS "assigneeName",
                r.id AS "reviewerId", r.name AS "reviewerName"
@@ -154,7 +165,21 @@ export class BoardSummaryService {
       for (const card of cards) {
         columns
           .find((column) => column.status === card.status)
-          ?.cards.push(toCard(card, members, head.reviewRequired));
+          ?.cards.push(
+            toCard(
+              card,
+              members,
+              head.reviewRequired,
+              signContext(this.config.env.emailedTokenKeys, {
+                kind: 'CARD',
+                actorId: userId,
+                cardId: card.id,
+                version: Number(card.version),
+                lastChangeSequence: card.lastChangeSequence,
+                issuedAt: card.issuedAt,
+              }),
+            ),
+          );
       }
       return {
         board: toBoard(head),
