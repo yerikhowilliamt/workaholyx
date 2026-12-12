@@ -31,6 +31,7 @@ import {
   requireRemover,
   takesFiles,
 } from './discussion-policy';
+import { cardSignal } from '../realtime/realtime-publisher';
 
 // Upload finalization (FR-22, System Design §5.2, §4.8.3), in the command order of
 // card-commands.service.ts with one step before it. The file's ID is its upload attempt's, so its
@@ -169,6 +170,7 @@ export class AttachmentsService {
             UPDATE upload_attempts SET status = 'FINALIZED' WHERE id = ${attachmentId}::uuid`;
           await tx.$executeRaw`
             UPDATE cards SET version = ${version}, updated_at = ${at} WHERE id = ${cardId}::uuid`;
+          this.commands.signalAfterCommit(context, [cardSignal(cardId)]);
           return { status: 'APPLIED', resultRef: { cardId, version, attachmentId } };
         });
         if (outcome.status === 'APPLIED') target.attachmentId = attachmentId;
@@ -252,6 +254,7 @@ export class AttachmentsService {
            WHERE id = ${attachmentId}::uuid`;
         await tx.$executeRaw`
           UPDATE cards SET version = ${version}, updated_at = ${at} WHERE id = ${cardId}::uuid`;
+        this.commands.signalAfterCommit(context, [cardSignal(cardId)]);
         return { status: 'APPLIED', resultRef: { cardId, version } };
       });
       await anchorChanges(

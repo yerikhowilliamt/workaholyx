@@ -9,6 +9,7 @@ import {
   requireWorkspaceOwner,
 } from '../organizations/access';
 import { recordNotifications } from '../notifications/notification-writer';
+import { boardSignals, notifiedSignals } from '../realtime/realtime-publisher';
 import { anchorChanges, recordReplacementChange } from './card-changes';
 import { CardCommandsService, refusalOf } from './card-commands.service';
 import {
@@ -126,7 +127,7 @@ export class CardAssignmentsService {
         });
         changeIds.push(changeId);
         // Only the new holder is told, not the replaced one (FR-25).
-        await recordNotifications(tx, {
+        const told = await recordNotifications(tx, {
           eventType: 'ASSIGNED',
           cardId,
           cardChangeId: changeId,
@@ -146,6 +147,10 @@ export class CardAssignmentsService {
            WHERE id = ${cardId}::uuid`;
         await tx.$executeRaw`
           UPDATE boards SET board_revision = board_revision + 1 WHERE id = ${scope.boardId}::uuid`;
+        this.commands.signalAfterCommit(context, [
+          ...(await boardSignals(tx, scope.boardId, cardId)),
+          ...(await notifiedSignals(tx, scope.workspace, told)),
+        ]);
         return { status: 'APPLIED', resultRef: { cardId, version } };
       });
       await anchorChanges(

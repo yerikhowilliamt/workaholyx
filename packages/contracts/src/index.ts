@@ -19,4 +19,5 @@ export * from './models/comments.js';
 export * from './dto/attachments.js';
 export * from './models/attachments.js';
 export * from './models/notifications.js';
+export * from './realtime.js';
 export * from './sort.js';

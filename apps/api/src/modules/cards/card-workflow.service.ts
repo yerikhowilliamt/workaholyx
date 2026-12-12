@@ -18,6 +18,7 @@ import {
 } from '../organizations/access';
 import type { NotificationEvent } from '../../generated/prisma/client';
 import { recordNotifications } from '../notifications/notification-writer';
+import { boardSignals, notifiedSignals } from '../realtime/realtime-publisher';
 import { anchorChanges, recordTransitionChange, type TransitionChange } from './card-changes';
 import { CardCommandsService, refusalOf } from './card-commands.service';
 import { closeGap, endOfColumn } from './card-placement';
@@ -238,19 +239,20 @@ export class CardWorkflowService {
           at,
         });
         changeIds.push(changeId);
-        const told = NOTIFIED[step.changeType];
-        if (told !== undefined) {
-          await recordNotifications(tx, {
-            eventType: told.eventType,
-            cardId,
-            cardChangeId: changeId,
-            actorUserId: userId,
-            recipientUserIds: told.to.map((role) =>
-              role === 'ASSIGNEE' ? card.assigneeUserId : card.reviewerUserId,
-            ),
-            at,
-          });
-        }
+        const rule = NOTIFIED[step.changeType];
+        const told =
+          rule === undefined
+            ? []
+            : await recordNotifications(tx, {
+                eventType: rule.eventType,
+                cardId,
+                cardChangeId: changeId,
+                actorUserId: userId,
+                recipientUserIds: rule.to.map((role) =>
+                  role === 'ASSIGNEE' ? card.assigneeUserId : card.reviewerUserId,
+                ),
+                at,
+              });
         const done = step.to === 'DONE';
         const outcomeSet = done || step.to === 'CANCELLED';
         // The completion time is provisional until the anchor: a DONE card must hold one.
@@ -269,6 +271,10 @@ export class CardWorkflowService {
         await closeGap(tx, scope.boardId, card.status, card.columnPosition);
         await tx.$executeRaw`
           UPDATE boards SET board_revision = board_revision + 1 WHERE id = ${scope.boardId}::uuid`;
+        this.commands.signalAfterCommit(context, [
+          ...(await boardSignals(tx, scope.boardId, cardId)),
+          ...(await notifiedSignals(tx, scope.workspace, told)),
+        ]);
         return { status: 'APPLIED', resultRef: { cardId, version } };
       });
       await anchorChanges(

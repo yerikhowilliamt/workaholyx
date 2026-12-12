@@ -20,7 +20,10 @@ import request, { type Response } from 'supertest';
 import { z } from 'zod';
 import { AppModule } from '../../src/app.module';
 import { AppConfig, parseEnvironment } from '../../src/common/config/config.module';
-import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
+import {
+  CONFIGURED_VALUES,
+  type ConfiguredValues,
+} from '../../src/common/config/configured-values';
 import { type TransactionHooks, setTransactionHooks } from '../../src/common/database/transaction';
 import { configureApp } from '../../src/common/http/configure-app';
 import { HttpExceptionFilter } from '../../src/common/http/exception.filter';
@@ -134,6 +137,7 @@ export function setupAccountsApp({
   imports = [],
   env = () => ({}),
   providers = [],
+  values = CONFIGURED_VALUES,
 }: {
   google?: boolean;
   imports?: readonly Type[];
@@ -141,6 +145,8 @@ export function setupAccountsApp({
   env?: () => Record<string, string>;
   /** Providers replaced by a value, such as shorter storage time limits. */
   providers?: readonly { provide: unknown; useValue: unknown }[];
+  /** The System Design §6.2 values, such as a short reauthorization interval. */
+  values?: ConfiguredValues;
 } = {}): void {
   beforeAll(async () => {
     db = await connectTestDatabase(`e2e_${workerKey()}`);
@@ -153,9 +159,11 @@ export function setupAccountsApp({
         DATABASE_URL: db.url,
         PUBLIC_ORIGIN,
         GOOGLE_CLIENT_ID: google ? GOOGLE_CLIENT_ID : undefined,
+        // One process: the specs that need Redis start API processes of their own.
+        REDIS_URL: undefined,
         ...env(),
       }),
-      CONFIGURED_VALUES,
+      values,
     );
     let builder = Test.createTestingModule({ imports: [AppModule, ...imports] });
     for (const { provide, useValue } of providers) {
@@ -222,6 +230,9 @@ export function setupAccountsApp({
 }
 
 export const testDb = (): TestDatabase => db;
+
+/** Closes the application now, for a test about shutdown; the spec's afterAll closes it again. */
+export const closeApp = (): Promise<void> => app.close();
 
 /** A barrier restored after the test. */
 export function useBarrier(): Barrier {

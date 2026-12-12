@@ -38,6 +38,8 @@ import {
   type WorkspaceMemberRow,
 } from '../organizations/memberships.service';
 import { type Page, toPage } from '../organizations/organizations.service';
+import { RealtimePublisher, scopeSignal } from '../realtime/realtime-publisher';
+import { RealtimeRevocation } from '../realtime/revocation';
 
 // Workspaces (PRD FR-06, FR-10, FR-11, FR-12, FR-38). Each write logs one line with a fixed
 // event, an outcome code and IDs: never a name, a description or a label.
@@ -186,7 +188,16 @@ export class WorkspacesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly logger: ApiLogger,
+    private readonly publisher: RealtimePublisher,
+    private readonly revocation: RealtimeRevocation,
   ) {}
+
+  /** After COMMIT: the workspace's own data changed, so its readers refetch it. */
+  private signalWorkspace({ afterCommit }: TransactionContext, workspaceId: string): void {
+    afterCommit(() => {
+      this.publisher.publish([scopeSignal('workspace', workspaceId)]);
+    });
+  }
 
   /**
    * Creates a PENDING_ACTIVATION workspace with review disabled and its six labels, for an active
@@ -205,7 +216,7 @@ export class WorkspacesService {
     try {
       row = await runInTransaction(
         this.prisma,
-        async ({ tx, lockRows }) => {
+        async ({ tx, lockRows, afterCommit }) => {
           await lockRows('organization', 'organizations', [organizationId], 'SHARE');
           await requireOrganizationOwner(tx, organizationId, userId);
           const at = await clockAfterLocks(tx);
@@ -230,6 +241,10 @@ export class WorkspacesService {
             1,
           );
           if (created === undefined) throw new Error('The created workspace was not read back.');
+          // The organization's workspace list gained a row.
+          afterCommit(() => {
+            this.publisher.publish([scopeSignal('organization', organizationId)]);
+          });
           return created;
         },
         { label: 'workspace.create' },
@@ -327,13 +342,15 @@ export class WorkspacesService {
         const timezone = input.timezone ?? current.timezone;
         const reviewRequired = input.reviewRequired ?? current.reviewRequired;
         const at = await clockAfterLocks(tx);
-        await tx.$executeRaw`
+        const changed = await tx.$executeRaw`
         UPDATE workspaces
            SET name = ${name}, description = ${description}, timezone = ${timezone},
                review_required = ${reviewRequired}, updated_at = ${at}
          WHERE id = ${current.id}::uuid
            AND (name, description, timezone, review_required) IS DISTINCT FROM
                (${name}::text, ${description}::text, ${timezone}::text, ${reviewRequired}::boolean)`;
+        // A request that changes no value writes nothing and signals nothing.
+        if (changed > 0) this.signalWorkspace(context, current.id);
         return readBack(tx, userId, current.id);
       },
     );
@@ -361,11 +378,12 @@ export class WorkspacesService {
       const values = Object.entries(input.labels).map(
         ([status, label]) => Prisma.sql`(${status}::card_status, ${label})`,
       );
-      await tx.$executeRaw`
+      const changed = await tx.$executeRaw`
         UPDATE workspace_status_labels l SET display_name = v.label
           FROM (VALUES ${Prisma.join(values)}) AS v(status, label)
          WHERE l.workspace_id = ${current.id}::uuid AND l.status = v.status
            AND l.display_name IS DISTINCT FROM v.label`;
+      if (changed > 0) this.signalWorkspace(context, current.id);
       return labels;
     });
   }
@@ -439,6 +457,12 @@ export class WorkspacesService {
         eligible ? 'REVIEWER_GRANTED' : 'REVIEWER_REVOKED',
         at,
       );
+      // The target's rooms are checked again (a harmless recheck for a grant or a revoke).
+      const signals = [scopeSignal('workspace', workspace.id)];
+      context.afterCommit(async () => {
+        await this.revocation.revoke(subject.userId);
+        this.publisher.publish(signals);
+      });
       return toWorkspaceMember(await memberRow(tx, membershipId));
     });
   }

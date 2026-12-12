@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { RealtimeModule } from '../realtime/realtime.module';
 import {
   InvitationAcceptanceController,
   InvitationsController,
@@ -12,6 +13,7 @@ import { OrganizationsService } from './organizations.service';
 
 /** Organizations, memberships and invitations (System Design §4.1, organization and membership). */
 @Module({
+  imports: [RealtimeModule],
   controllers: [
     OrganizationsController,
     InvitationsController,

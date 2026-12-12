@@ -502,7 +502,11 @@ describe('scheduling', () => {
   const INTERVAL_MS = 1000;
   const READY: ReadinessReport = {
     status: 'ready',
-    checks: { database: { status: 'up' }, storage: { status: 'up' } },
+    checks: {
+      database: { status: 'up' },
+      storage: { status: 'up' },
+      realtime: { status: 'not_configured' },
+    },
   };
 
   interface Deferred {
@@ -639,7 +643,11 @@ describe('scheduling', () => {
   it('refreshes the file at every interval, while ready and while degraded', async () => {
     const DEGRADED: ReadinessReport = {
       status: 'degraded',
-      checks: { database: { status: 'up' }, storage: { status: 'down', reason: 'UNAVAILABLE' } },
+      checks: {
+        database: { status: 'up' },
+        storage: { status: 'down', reason: 'UNAVAILABLE' },
+        realtime: { status: 'not_configured' },
+      },
     };
     const readiness = jest
       .fn<Promise<ReadinessReport>, []>()

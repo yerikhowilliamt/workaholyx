@@ -16,6 +16,9 @@
 //     if (started !== undefined) expect(await started.stop()).toBe(0);
 //   }, BUILD_AND_START_TIMEOUT_MS);
 //   await request(child.url).post(`/operations/${id}/reconcile`).set('Cookie', cookie(token));
+//
+// `env` adds or removes variables of the child (a `REDIS_URL` for the cross-process specs of
+// realtime); `kill()` ends it without a chance to clean up, as a crash does.
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
@@ -55,6 +58,10 @@ export interface ApiProcess {
   readonly url: string;
   /** Sends SIGTERM and resolves with the exit code once the process has ended. */
   stop(): Promise<number | null>;
+  /** Sends SIGKILL and resolves once the process has ended. */
+  kill(): Promise<void>;
+  /** Everything the process has written to stdout and stderr so far. */
+  output(): string;
 }
 
 async function freePort(): Promise<number> {
@@ -72,7 +79,10 @@ async function freePort(): Promise<number> {
  * `/health/ready` answers 200. Throws, with the process's output, if it exits first or is not
  * ready within 30 s.
  */
-export async function startApiProcess(databaseUrl: string): Promise<ApiProcess> {
+export async function startApiProcess(
+  databaseUrl: string,
+  env: Record<string, string | undefined> = {},
+): Promise<ApiProcess> {
   const database = new URL(databaseUrl);
   database.searchParams.set('application_name', API_PROCESS_APPLICATION_NAME);
   const port = await freePort();
@@ -88,6 +98,8 @@ export async function startApiProcess(databaseUrl: string): Promise<ApiProcess> 
       PORT: String(port),
       PUBLIC_ORIGIN,
       GOOGLE_CLIENT_ID: undefined,
+      REDIS_URL: undefined,
+      ...env,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -115,6 +127,11 @@ export async function startApiProcess(databaseUrl: string): Promise<ApiProcess> 
 
   return {
     url,
+    output: () => output.join(''),
+    async kill() {
+      if (child.exitCode === null) child.kill('SIGKILL');
+      await exited;
+    },
     async stop() {
       if (child.exitCode === null) child.kill('SIGTERM');
       await exited;

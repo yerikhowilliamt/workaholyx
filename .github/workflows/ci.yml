@@ -97,8 +97,8 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
 
-      - name: Start PostgreSQL, MinIO and Mailpit
-        run: docker compose up -d --wait postgres minio mailpit
+      - name: Start PostgreSQL, MinIO, Mailpit and Redis
+        run: docker compose up -d --wait postgres minio mailpit redis
 
       # Creates the attachments bucket, as it does locally; exits 0 when done.
       - name: Create the attachments bucket
@@ -112,7 +112,7 @@ jobs:
         if: failure()
         run: |
           docker compose ps -a
-          docker compose logs --no-color --tail 100 postgres minio minio-init mailpit
+          docker compose logs --no-color --tail 100 postgres minio minio-init mailpit redis
 
   # Builds the API image and the migrate image for both architectures, one build per platform because
   # a multi-platform image cannot be loaded into the local daemon. The tags come from the commit SHA.
