@@ -443,6 +443,7 @@ describe('GET /boards/:boardId', () => {
         reviewer: { id: reviewer.userId, name: names[1] },
         // Neither user is a member of the workspace (FR-20).
         heldRoles: ['ASSIGNEE', 'REVIEWER'],
+        openCase: null,
       },
     ]);
     expect(summary.columns[0]?.cards).toEqual([

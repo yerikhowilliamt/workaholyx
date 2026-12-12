@@ -18,6 +18,7 @@ import {
   api,
   as,
   expectError,
+  expectRecorded,
   expectFields,
   expectLimited,
   expectNoSecretLogged,
@@ -438,16 +439,39 @@ describe('every caller of the authorization matrix', () => {
   });
 });
 
+interface Recordable {
+  revision: number;
+  changes: { finality: string }[];
+}
+
+/**
+ * The state after a conflict was recorded: the card as it was, the board's revision advanced once
+ * (an open case is summary-visible) and the newest change, the one it conflicted with, under case.
+ */
+function afterRecorded(before: Recordable): Recordable {
+  return {
+    ...before,
+    revision: before.revision + 1,
+    changes: before.changes.map((change, index, all) =>
+      index === all.length - 1 ? { ...change, finality: 'UNDER_CASE' } : change,
+    ),
+  };
+}
+
+// An overlap with a change that can still be disputed is recorded, not refreshed (step 4).
 describe('a cancellation based on an older version (System Design §4.8.2)', () => {
-  it('refreshes after a status change since its base, and stores it', async () => {
+  it('records a cancellation based before a status change as an objection, and stores it', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     await walk(s, cardId, ['start']);
-    const before = await stateOf(s, cardId);
+    const before = (await stateOf(s, cardId)) as Recordable;
     const body = cancelBody(0);
-    expectError(await cancel(s.owner.token, cardId, body), 'STALE_REFRESH', 409);
-    expect(await receiptOf(body.operationId)).toMatchObject({ outcomeCode: 'STALE_REFRESH' });
-    expect(await stateOf(s, cardId)).toEqual(before);
+    expectRecorded(await cancel(s.owner.token, cardId, body));
+    expect(await receiptOf(body.operationId)).toMatchObject({
+      status: 'DISPUTE_RECORDED',
+      outcomeCode: 'DISPUTE_RECORDED',
+    });
+    expect(await stateOf(s, cardId)).toEqual(afterRecorded(before));
   });
 
   it('applies after a metadata edit since its base: the edit wrote no status', async () => {
@@ -486,16 +510,16 @@ describe('a cancellation based on an older version (System Design §4.8.2)', () 
   });
 
   // Valid at its base (in progress) and invalid now (done) only because of the completion: a
-  // refresh, not the refusal of a finished card (System Design §4.8.2).
-  it('refreshes a cancellation based before the card was completed', async () => {
+  // conflict with it, recorded as an objection, not the refusal of a finished card (§4.8.2).
+  it('records a cancellation based before the card was completed', async () => {
     const s = await setup(false);
     const cardId = await newCard(s);
     await walk(s, cardId, ['start', 'complete']);
-    const before = await stateOf(s, cardId);
+    const before = (await stateOf(s, cardId)) as Recordable;
     const body = cancelBody(1);
-    expectError(await cancel(s.owner.token, cardId, body), 'STALE_REFRESH', 409);
-    expect(await receiptOf(body.operationId)).toMatchObject({ outcomeCode: 'STALE_REFRESH' });
-    expect(await stateOf(s, cardId)).toEqual(before);
+    expectRecorded(await cancel(s.owner.token, cardId, body));
+    expect(await receiptOf(body.operationId)).toMatchObject({ status: 'DISPUTE_RECORDED' });
+    expect(await stateOf(s, cardId)).toEqual(afterRecorded(before));
   });
 });
 

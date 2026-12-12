@@ -1,14 +1,21 @@
 // The write sets of System Design §4.8.2 and the stale rule of steps 2 and 3, without a database.
 import type { CardStatus } from '@workaholyx/contracts';
+import { ApiException } from '../../common/http/exception.filter';
 import {
   assignmentsAtBase,
   attachmentElement,
+  causalChanges,
   COMMAND_WRITE_SETS,
+  ConflictFound,
   isStale,
   type LaterChange,
+  settleConflict,
   statusAtBase,
   writeSetOf,
 } from './card-staleness';
+
+const CHANGE_ID = '01936f0e-6a4b-7c3d-8e9f-0a1b2c3d4e61';
+const ACTOR_ID = '01936f0e-6a4b-7c3d-8e9f-0a1b2c3d4e62';
 
 const change = (
   changeType: string,
@@ -16,7 +23,18 @@ const change = (
   roles: string[] = [],
   fromStatus: CardStatus | null = null,
   attachmentId: string | null = null,
-): LaterChange => ({ changeType, fromStatus, fields, roles, replaced: [], attachmentId });
+): LaterChange => ({
+  id: CHANGE_ID,
+  actorUserId: ACTOR_ID,
+  finality: 'OPEN',
+  windowOpen: true,
+  changeType,
+  fromStatus,
+  fields,
+  roles,
+  replaced: [],
+  attachmentId,
+});
 const FILE_A = '01936f0e-6a4b-7c3d-8e9f-0a1b2c3d4e5f';
 const FILE_B = '01936f0e-6a4b-7c3d-8e9f-0a1b2c3d4e60';
 const fileChange = (changeType: string, attachmentId: string) =>
@@ -203,5 +221,77 @@ describe('assignmentsAtBase: the assignments a stale replacement was based on (F
       reviewerUserId: 'r1',
       status: 'TO_DO',
     });
+  });
+});
+
+// Steps 4 and 5 of System Design §4.8.2 over the changes a command conflicts with.
+describe('settleConflict: the target of step 4 and the answer of step 5', () => {
+  const AT = '2026-12-12 10:00:00.123456+00';
+  const withState = (
+    id: string,
+    finality: string,
+    windowOpen = true,
+    changeType = 'APPROVED',
+  ): LaterChange => ({ ...change(changeType), id, finality, windowOpen });
+  const outcome = (candidates: LaterChange[]): unknown => {
+    try {
+      return settleConflict(candidates, AT);
+    } catch (error: unknown) {
+      return error;
+    }
+  };
+
+  it('targets the earliest change that can still be disputed, and keeps the time', () => {
+    const found = outcome([
+      withState('settled', 'FINAL', false),
+      withState('first', 'OPEN'),
+      withState('second', 'UNDER_CASE'),
+    ]);
+    expect(found).toBeInstanceOf(ConflictFound);
+    expect((found as ConflictFound).target.id).toBe('first');
+    expect((found as ConflictFound).registeredAt).toBe(AT);
+  });
+
+  it.each(['FINAL', 'RESOLVED', 'SUPERSEDED'])(
+    'a %s change is settled: STALE_FINAL',
+    (finality) => {
+      expect(outcome([withState('s', finality)])).toEqual(new ApiException('STALE_FINAL'));
+    },
+  );
+
+  it('an open change whose window has closed is settled: STALE_FINAL', () => {
+    expect(outcome([withState('s', 'OPEN', false)])).toEqual(new ApiException('STALE_FINAL'));
+  });
+
+  it('a resolution cannot be disputed: STALE_REFRESH', () => {
+    expect(outcome([withState('s', 'NOT_APPLICABLE', true, 'RESOLUTION_APPLIED')])).toEqual(
+      new ApiException('STALE_REFRESH'),
+    );
+  });
+
+  it('with none disputable the earliest candidate decides the answer', () => {
+    const settled = withState('a', 'FINAL', false);
+    const resolution = withState('b', 'NOT_APPLICABLE', true, 'RESOLUTION_APPLIED');
+    expect(outcome([settled, resolution])).toEqual(new ApiException('STALE_FINAL'));
+    expect(outcome([resolution, settled])).toEqual(new ApiException('STALE_REFRESH'));
+  });
+});
+
+describe('causalChanges: what a command valid at its base can have become invalid because of', () => {
+  const moved = { ...change('STARTED', [], [], 'TO_DO'), id: 'moved' };
+  const replaced = {
+    ...change('ASSIGNMENT_REPLACED', [], ['REVIEWER']),
+    id: 'replaced',
+    replaced: [{ role: 'REVIEWER' as const, previousUserId: ACTOR_ID }],
+  };
+  const edit = { ...change('METADATA_EDITED', ['TITLE']), id: 'edit' };
+
+  it('a status move counts for every command', () => {
+    expect(causalChanges([edit, moved, replaced]).map((c) => c.id)).toEqual(['moved']);
+  });
+
+  it('a replacement counts only for a command on an assignment, whichever role it replaced', () => {
+    expect(causalChanges([moved, replaced], true).map((c) => c.id)).toEqual(['moved', 'replaced']);
+    expect(causalChanges([moved, replaced]).map((c) => c.id)).toEqual(['moved']);
   });
 });

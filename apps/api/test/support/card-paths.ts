@@ -30,8 +30,11 @@ export interface PathNotification {
     | 'REVISION_REQUESTED'
     | 'APPROVED'
     | 'CARD_INFO_CHANGED'
-    | 'CARD_CANCELLED';
-  readonly to: 'assignee' | 'reviewer';
+    | 'CARD_CANCELLED'
+    | 'CONFLICT_WARNING'
+    | 'CONFLICT_DETECTED';
+  /** `target actor` is the person whose change the conflict is against; `workspace owner` is any active owner. */
+  readonly to: 'assignee' | 'reviewer' | 'target actor' | 'workspace owner';
 }
 
 export interface CardPath {
@@ -103,6 +106,8 @@ const TRANSITION: CardPath = {
     'BOARD_ARCHIVED',
     'ASSIGNMENT_ON_HOLD',
     'STALE_REFRESH',
+    'STALE_FINAL',
+    'CARD_UNDER_CASE',
     'CARD_TRANSITION_NOT_ALLOWED',
   ],
   notifies: [],
@@ -154,6 +159,8 @@ export const CARD_PATHS = {
       'WORKSPACE_NOT_ACTIVE',
       'BOARD_ARCHIVED',
       'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_UNDER_CASE',
       'CARD_TRANSITION_NOT_ALLOWED',
     ],
     notifies: [
@@ -173,6 +180,8 @@ export const CARD_PATHS = {
       'BOARD_ARCHIVED',
       'ASSIGNMENT_ON_HOLD',
       'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_UNDER_CASE',
       'CARD_FIELDS_LOCKED',
       'CARD_UNCHANGED',
     ],
@@ -192,6 +201,8 @@ export const CARD_PATHS = {
       'WORKSPACE_NOT_ACTIVE',
       'BOARD_ARCHIVED',
       'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_UNDER_CASE',
       'REPLACEMENT_NOT_ALLOWED',
       'ASSIGNMENT_INVALID',
     ],
@@ -207,8 +218,41 @@ export const CARD_PATHS = {
     locks: CARD_WRITE_LOCKS,
     advancesBoardRevision: true,
     invalidates: ['board', 'card'],
-    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'ORDER_STALE'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'CARD_UNDER_CASE',
+      'ORDER_STALE',
+    ],
     notifies: [],
+  },
+  // System Design §4.8.2 step 4, §4.8.3 "Objection registration": a command that conflicts with a
+  // change that can still be disputed is recorded in its own transaction, under its own label (a
+  // cancellation here), with the chain of a card write. The card lock keeps a second opener out;
+  // opening the case advances the revision, because an open case is summary-visible.
+  'card.conflict.open': {
+    label: 'card.cancel',
+    locks: CARD_WRITE_LOCKS,
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED'],
+    notifies: [
+      { event: 'CONFLICT_WARNING', to: 'target actor' },
+      { event: 'CONFLICT_DETECTED', to: 'workspace owner' },
+    ],
+  },
+  // Joining the open case adds its row lock after the card's and leaves the revision as it is.
+  'card.conflict.join': {
+    label: 'card.cancel',
+    locks: [...CARD_WRITE_LOCKS, { level: 'entity', table: 'dispute_cases', mode: 'UPDATE' }],
+    advancesBoardRevision: false,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED'],
+    notifies: [
+      { event: 'CONFLICT_WARNING', to: 'target actor' },
+      { event: 'CONFLICT_DETECTED', to: 'workspace owner' },
+    ],
   },
   // FR-23 (System Design §4.8.3 "Comment create"): every level FOR SHARE, the card included, so
   // new comments on one card do not wait for each other. It records no change and is not

@@ -4,6 +4,7 @@ import {
   boardStatusSchema,
   cardPersonSchema,
   cardPrioritySchema,
+  openCaseSchema,
 } from './boards.js';
 import { attachmentContentTypeSchema } from './attachments.js';
 import { cardStatusSchema } from './workspaces.js';
@@ -16,6 +17,19 @@ export const cardCommandResultSchema = z.strictObject({
   version: z.number().int().nonnegative(),
 });
 export type CardCommandResult = z.output<typeof cardCommandResultSchema>;
+
+/**
+ * What a command answers with code `DISPUTE_RECORDED` (System Design §4.8.2 step 4): it conflicted
+ * with a change that can still be disputed, so it became an objection of the card's case. `version`
+ * is the card's current version, unchanged by the command.
+ */
+export const disputeRecordedResultSchema = z.strictObject({
+  cardId: z.uuid(),
+  version: z.number().int().nonnegative(),
+  caseId: z.uuid(),
+  objectionId: z.uuid(),
+});
+export type DisputeRecordedResult = z.output<typeof disputeRecordedResultSchema>;
 
 /** What a move answers: the board revision after it, since a move gives the card no version. */
 export const cardMoveResultSchema = z.strictObject({
@@ -67,6 +81,8 @@ export const cardDetailSchema = z.strictObject({
   effectiveCompletedAt: timestampSchema.nullable(),
   createdAt: timestampSchema,
   heldRoles: z.array(assignmentRoleSchema),
+  /** The card's open case, or null: its commands are frozen while one is open (FR-37). */
+  openCase: openCaseSchema.nullable(),
   boardStatus: boardStatusSchema,
   /** The active files, oldest first; retained files are reached through the history. */
   attachments: z.array(cardAttachmentSchema),

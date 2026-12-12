@@ -13,6 +13,12 @@ import { cursorMetaSchema } from './pagination.js';
  */
 export const SUCCESS_CODE = 'OK';
 
+/**
+ * The code of a command that was recorded as an objection instead of applied: an outcome in
+ * `data`, not an error (System Design §4.8.2 step 4).
+ */
+export const RECORDED_CODE = 'DISPUTE_RECORDED';
+
 const successStatusSchema = z.number().int().min(200).max(299);
 const errorStatusSchema = z.number().int().min(400).max(599);
 
@@ -37,6 +43,16 @@ export function paginatedEnvelopeSchema<T extends z.ZodType>(item: T) {
   });
 }
 
+/** Envelope of a command recorded as a dispute objection: a 2xx whose `code` says so. */
+export function recordedEnvelopeSchema<T extends z.ZodType>(data: T) {
+  return z.strictObject({
+    data,
+    errors: z.null(),
+    code: z.literal(RECORDED_CODE),
+    status: successStatusSchema,
+  });
+}
+
 /** Envelope of a failed response. */
 export const errorEnvelopeSchema = z.strictObject({
   data: z.null(),
@@ -48,6 +64,18 @@ export const errorEnvelopeSchema = z.strictObject({
 /** Any response of a non-paginated endpoint: success with `data`, or an error. */
 export function envelopeSchema<T extends z.ZodType>(data: T) {
   return z.union([successEnvelopeSchema(data), errorEnvelopeSchema]);
+}
+
+/** A command's response: applied, recorded as a dispute objection, or refused. */
+export function commandEnvelopeSchema<T extends z.ZodType, R extends z.ZodType>(
+  data: T,
+  recorded: R,
+) {
+  return z.union([
+    successEnvelopeSchema(data),
+    recordedEnvelopeSchema(recorded),
+    errorEnvelopeSchema,
+  ]);
 }
 
 export type SuccessEnvelope<T> = z.infer<ReturnType<typeof successEnvelopeSchema<z.ZodType<T>>>>;

@@ -1,7 +1,8 @@
 import { Injectable } from '@nestjs/common';
-import type { CardCommandResult, CardMetadataEditRequest, CardStatus } from '@workaholyx/contracts';
+import type { CardMetadataEditRequest, CardStatus } from '@workaholyx/contracts';
 import { AppConfig } from '../../common/config/config.module';
 import { ApiException } from '../../common/http/exception.filter';
+import { registerConflict, requireAdmitted } from '../disputes/case-intake';
 import { executeOnce, type Intent, payloadHash } from '../operations/receipts';
 import {
   clockAfterLocks,
@@ -12,9 +13,9 @@ import {
 import { recordNotifications } from '../notifications/notification-writer';
 import { boardSignals, notifiedSignals } from '../realtime/realtime-publisher';
 import { anchorChanges, type FieldValue, recordMetadataChange } from './card-changes';
-import { CardCommandsService, refusalOf } from './card-commands.service';
+import { type CardCommandAnswer, CardCommandsService, outcomeOf } from './card-commands.service';
 import { findCardScope, lockCard, requireNotHeld } from './card-policy';
-import { refuseStale, statusAtBase } from './card-staleness';
+import { causalChanges, classifyStale, settleConflict, statusAtBase } from './card-staleness';
 import { verifyCardContext } from './context-ref';
 
 // The metadata edit of FR-15, in the command order of card-commands.service.ts. Inside the
@@ -49,7 +50,7 @@ export class CardMetadataService {
    * already locked at the base answers CARD_FIELDS_LOCKED. A card with an assignment on hold
    * answers ASSIGNMENT_ON_HOLD.
    */
-  edit(userId: string, cardId: string, input: CardMetadataEditRequest): Promise<CardCommandResult> {
+  edit(userId: string, cardId: string, input: CardMetadataEditRequest): Promise<CardCommandAnswer> {
     const intent: Intent = {
       operationId: input.operationId,
       actorUserId: userId,
@@ -60,7 +61,7 @@ export class CardMetadataService {
       cardId,
     };
     const target = { operationId: input.operationId, cardId };
-    return this.commands.run('card.edit-metadata', userId, target, async (context) => {
+    return this.commands.runRecordable('card.edit-metadata', userId, target, async (context) => {
       const { tx } = context;
       const scope = await findCardScope(tx, cardId);
       const card = await lockCard(context, scope);
@@ -69,25 +70,52 @@ export class CardMetadataService {
       const changeIds: string[] = [];
       const outcome = await executeOnce(tx, intent, async () => {
         let fields: FieldValue[] = [];
-        const refusal = await refusalOf(async () => {
-          await requireWorkspaceOwner(tx, scope.workspace, userId);
-          if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
-          if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
-          await requireNotHeld(tx, scope.workspace.id, card);
-          const later = await refuseStale(
-            tx,
-            cardId,
-            card.version,
-            await verifyCardContext(tx, this.config, userId, cardId, input),
-            sentFields(input).map(({ field }) => field),
-          );
-          if (!EDITABLE.includes(card.status)) {
-            const lockedSince = EDITABLE.includes(statusAtBase(card.status, later));
-            throw new ApiException(lockedSince ? 'STALE_REFRESH' : 'CARD_FIELDS_LOCKED');
-          }
-          fields = changedFields(await metadataOf(tx, cardId), input);
-          if (fields.length === 0) throw new ApiException('CARD_UNCHANGED');
-        });
+        const refusal = await outcomeOf(
+          async () => {
+            await requireWorkspaceOwner(tx, scope.workspace, userId);
+            if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
+            if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
+            await requireNotHeld(tx, scope.workspace.id, card);
+            const { later, registeredAt } = await classifyStale(
+              tx,
+              cardId,
+              card.version,
+              await verifyCardContext(tx, this.config, userId, cardId, input),
+              sentFields(input).map(({ field }) => field),
+            );
+            // Valid at its base and invalid now only because a later change locked the fields:
+            // step 4 against that change (System Design §4.8.2).
+            const locked = !EDITABLE.includes(card.status);
+            if (
+              locked &&
+              registeredAt !== null &&
+              EDITABLE.includes(statusAtBase(card.status, later))
+            ) {
+              settleConflict(causalChanges(later), registeredAt);
+            }
+            await requireAdmitted(tx, cardId);
+            if (locked) throw new ApiException('CARD_FIELDS_LOCKED');
+            fields = changedFields(await metadataOf(tx, cardId), input);
+            if (fields.length === 0) throw new ApiException('CARD_UNCHANGED');
+          },
+          (found) =>
+            registerConflict(
+              context,
+              (signals) => {
+                this.commands.signalAfterCommit(context, signals);
+              },
+              {
+                cardId,
+                boardId: scope.boardId,
+                workspace: scope.workspace,
+                actorUserId: userId,
+                command: 'card.edit-metadata',
+                body: input,
+                cardVersion: card.version,
+                found,
+              },
+            ),
+        );
         if (refusal !== null) return refusal;
 
         const at = await clockAfterLocks(tx);

@@ -25,6 +25,7 @@ import {
   api,
   as,
   expectError,
+  expectRecorded,
   expectLimited,
   expectNoSecretLogged,
   fixtureClient,
@@ -451,6 +452,15 @@ async function expectRefused(
     status: 'REJECTED',
     outcomeCode: code,
     resultRef: field === undefined ? null : { field },
+  });
+}
+
+/** A replacement that conflicted with a change since its base: recorded as an objection (§4.8.2 step 4). */
+async function expectConflictRecorded(response: Response, operationId: unknown): Promise<void> {
+  expectRecorded(response);
+  expect(await receiptOf(operationId)).toMatchObject({
+    status: 'DISPUTE_RECORDED',
+    outcomeCode: 'DISPUTE_RECORDED',
   });
 }
 
@@ -1099,7 +1109,7 @@ describe('replacement of a held assignment (FR-20)', () => {
     );
   });
 
-  it('refreshes a replacement based before a held card was cancelled', async () => {
+  it('records a replacement based before a held card was cancelled', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     await invalidate(s.assignee, 'removed');
@@ -1114,18 +1124,15 @@ describe('replacement of a held assignment (FR-20)', () => {
           }),
         ),
     );
-    const stale = replaceBody(0, 'ASSIGNEE', s.owner.userId);
-    await expectRefused(
-      await replace(s.owner.token, cardId, stale),
-      stale.operationId,
-      'STALE_REFRESH',
-    );
+    // Judged on the current card first: the recorded conflict below freezes it.
     const current = replaceBody(1, 'ASSIGNEE', s.owner.userId);
     await expectRefused(
       await replace(s.owner.token, cardId, current),
       current.operationId,
       'REPLACEMENT_NOT_ALLOWED',
     );
+    const stale = replaceBody(0, 'ASSIGNEE', s.owner.userId);
+    await expectConflictRecorded(await replace(s.owner.token, cardId, stale), stale.operationId);
   });
 
   describe('a new user who breaks the creation rules (FR-14, FR-17)', () => {
@@ -1297,21 +1304,17 @@ describe('a replacement based on an older version (System Design §4.8.2)', () =
     expect((await changesOf(cardId)).at(-1)).toMatchObject({ base: 0, result: 3 });
   });
 
-  it('refreshes after a replacement of the same role since its base', async () => {
+  it('records a replacement based before a replacement of the same role', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     await invalidate(s.reviewer, 'removed');
     const first = await memberOf(s);
     expectResult(await replace(s.owner.token, cardId, replaceBody(0, 'REVIEWER', first.userId)));
     await invalidate(first, 'removed');
-    const before = await stateOf(s, cardId);
+    const before = (await stateOf(s, cardId)) as { revision: number };
     const body = replaceBody(0, 'REVIEWER', (await memberOf(s)).userId);
-    await expectRefused(
-      await replace(s.owner.token, cardId, body),
-      body.operationId,
-      'STALE_REFRESH',
-    );
-    expect(await stateOf(s, cardId)).toEqual(before);
+    await expectConflictRecorded(await replace(s.owner.token, cardId, body), body.operationId);
+    expect(await stateOf(s, cardId)).toEqual({ ...before, revision: before.revision + 1 });
   });
 
   it('applies after a replacement of the other role since its base', async () => {
@@ -1360,21 +1363,15 @@ describe('a replacement based on an older version (System Design §4.8.2)', () =
   });
 
   // Step 4: a replacement valid at its base and refused now only because of a change since then.
-  it('refreshes a replacement whose new user is invalid only because of a replacement since its base', async () => {
+  it('records a replacement whose new user is invalid only because of a replacement since its base', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     await invalidate(s.assignee, 'left');
     await invalidate(s.reviewer, 'left');
     const person = await memberOf(s);
     expectResult(await replace(s.owner.token, cardId, replaceBody(0, 'ASSIGNEE', person.userId)));
-    const before = await stateOf(s, cardId);
-    // At the base the assignee was the person who left, so the same person reviewing was valid.
-    const stale = replaceBody(0, 'REVIEWER', person.userId);
-    await expectRefused(
-      await replace(s.owner.token, cardId, stale),
-      stale.operationId,
-      'STALE_REFRESH',
-    );
+    const before = (await stateOf(s, cardId)) as { revision: number };
+    // Judged on the current card first: the recorded conflict below freezes it.
     const current = replaceBody(1, 'REVIEWER', person.userId);
     await expectRefused(
       await replace(s.owner.token, cardId, current),
@@ -1383,9 +1380,13 @@ describe('a replacement based on an older version (System Design §4.8.2)', () =
       'body.newUserId',
     );
     expect(await stateOf(s, cardId)).toEqual(before);
+    // At the base the assignee was the person who left, so the same person reviewing was valid.
+    const stale = replaceBody(0, 'REVIEWER', person.userId);
+    await expectConflictRecorded(await replace(s.owner.token, cardId, stale), stale.operationId);
+    expect(await stateOf(s, cardId)).toEqual({ ...before, revision: before.revision + 1 });
   });
 
-  it('refreshes a replacement of a role held at its base and valid only because of a replacement since', async () => {
+  it('records a replacement of a role held at its base and valid only because of a replacement since', async () => {
     const s = await setup();
     const person = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace owner');
     await makeEligible(person);
@@ -1398,18 +1399,15 @@ describe('a replacement based on an older version (System Design §4.8.2)', () =
     expectResult(
       await replace(s.owner.token, cardId, replaceBody(0, 'REVIEWER', s.reviewer.userId)),
     );
-    const stale = replaceBody(0, 'ASSIGNEE', (await memberOf(s)).userId);
-    await expectRefused(
-      await replace(s.owner.token, cardId, stale),
-      stale.operationId,
-      'STALE_REFRESH',
-    );
+    // Judged on the current card first: the recorded conflict below freezes it.
     const current = replaceBody(1, 'ASSIGNEE', (await memberOf(s)).userId);
     await expectRefused(
       await replace(s.owner.token, cardId, current),
       current.operationId,
       'REPLACEMENT_NOT_ALLOWED',
     );
+    const stale = replaceBody(0, 'ASSIGNEE', (await memberOf(s)).userId);
+    await expectConflictRecorded(await replace(s.owner.token, cardId, stale), stale.operationId);
   });
 
   it('refuses a stale replacement already invalid at its base with its own code', async () => {

@@ -5,6 +5,7 @@ import type {
   CardDetail,
   CardPriority,
   CardStatus,
+  OpenCase,
 } from '@workaholyx/contracts';
 import { AppConfig } from '../../common/config/config.module';
 import { PrismaService } from '../../common/database/prisma.service';
@@ -32,6 +33,7 @@ interface CardDetailRow {
   readonly version: bigint;
   readonly lastChangeSequence: bigint;
   readonly issuedAt: Date;
+  readonly openCase: OpenCase | null;
   readonly firstStartedAt: Date | null;
   readonly effectiveCompletedAt: Date | null;
   readonly createdAt: Date;
@@ -66,6 +68,8 @@ export class CardReadsService {
                c.version, now() AS "issuedAt",
                COALESCE((SELECT max(ch.sequence) FROM card_changes ch WHERE ch.card_id = c.id), 0)
                  AS "lastChangeSequence",
+               (SELECT jsonb_build_object('caseId', d.id, 'origin', d.origin)
+                  FROM dispute_cases d WHERE d.card_id = c.id AND d.status = 'OPEN') AS "openCase",
                c.first_started_at AS "firstStartedAt",
                c.effective_completed_at AS "effectiveCompletedAt",
                created.persisted_at AS "createdAt", b.status::text AS "boardStatus",
@@ -125,6 +129,7 @@ export class CardReadsService {
           assigneeUserId: row.assigneeId,
           reviewerUserId: row.reviewerId,
         }),
+        openCase: row.openCase,
         boardStatus: row.boardStatus,
         attachments: files.map((file) => ({ ...file, uploadedAt: file.uploadedAt.toISOString() })),
       };

@@ -495,6 +495,40 @@ export async function insertCardChange(
   return id;
 }
 
+export interface ChangeWindow {
+  readonly disputeClosesAt?: Date;
+  readonly anchorVerified?: boolean;
+  readonly finality?: ChangeFinality;
+}
+
+/**
+ * Moves a change's dispute window or settles it, for a test of what a command does at the edge of
+ * the window (System Design §4.4) or after the change is final. `FINAL` needs a verified anchor,
+ * which the fixture sets too unless the test says otherwise.
+ */
+export async function setChangeWindow(
+  client: Queryable,
+  changeId: string,
+  window: ChangeWindow,
+): Promise<void> {
+  const final = window.finality === 'FINAL';
+  await client.query(
+    `UPDATE card_changes
+        SET dispute_closes_at = COALESCE($2, dispute_closes_at),
+            anchor_verified = COALESCE($3, anchor_verified),
+            finality = COALESCE($4::change_finality, finality),
+            finalized_at = CASE WHEN $4::change_finality IN ('FINAL', 'RESOLVED') THEN now()
+                                ELSE finalized_at END
+      WHERE id = $1`,
+    [
+      changeId,
+      window.disputeClosesAt ?? null,
+      window.anchorVerified ?? (final ? true : null),
+      window.finality ?? null,
+    ],
+  );
+}
+
 export interface CardOverrides {
   /** When absent, a board is inserted with `insertBoard`. */
   boardId?: string;

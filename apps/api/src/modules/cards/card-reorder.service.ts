@@ -10,6 +10,7 @@ import { requireWorkspaceMember, requireWorkspaceOwner } from '../organizations/
 import { CardCommandsService, refusalOf } from './card-commands.service';
 import { resolveMove } from './card-placement';
 import { findCardScope } from './card-policy';
+import { requireAdmitted } from '../disputes/case-intake';
 import { boardSignals } from '../realtime/realtime-publisher';
 
 // The shared reorder of FR-39 (System Design §4.6, §6.2, D-17), in the command order of
@@ -18,8 +19,8 @@ import { boardSignals } from '../realtime/realtime-publisher';
 // Under the board lock no card of the board changes status or is created, so the column read
 // there is the column that gets locked. A move is not disputable: an order read at another board
 // revision is refused, never merged. It writes no card change and no card version. The assignment
-// hold does not stop it, since FR-12 holds status changes and a move never changes a status. The
-// refusals of an open case and a pending deletion are not here yet.
+// hold does not stop it, since FR-12 holds status changes and a move never changes a status. An
+// open case refuses it (FR-39); the refusal of a pending deletion is not here yet.
 
 @Injectable()
 export class CardReorderService {
@@ -79,6 +80,7 @@ export class CardReorderService {
             await requireWorkspaceOwner(tx, scope.workspace, userId);
             if (state.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
             if (state.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
+            await requireAdmitted(tx, cardId);
           });
           if (refusal !== null) return refusal;
           const order =

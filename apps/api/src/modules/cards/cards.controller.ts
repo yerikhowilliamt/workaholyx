@@ -29,7 +29,7 @@ import type { Page } from '../organizations/organizations.service';
 import { CurrentUser } from '../identity/session.guard';
 import type { FoundSession } from '../identity/sessions';
 import { CardAssignmentsService } from './card-assignments.service';
-import { CardCommandsService } from './card-commands.service';
+import { type CardCommandAnswer, CardCommandsService } from './card-commands.service';
 import { CardHistoryService } from './card-history.service';
 import { CardMetadataService } from './card-metadata.service';
 import { CardReadsService } from './card-reads.service';
@@ -82,7 +82,7 @@ export class CardsController {
     @CurrentUser() session: FoundSession,
     @Param('cardId', { schema: idParamSchema }) cardId: string,
     @Body({ schema: cardTransitionRequestSchema }) input: CardTransitionRequest,
-  ): Promise<CardCommandResult> {
+  ): Promise<CardCommandAnswer> {
     return this.workflow.transition('card.start', session.userId, cardId, input);
   }
 
@@ -93,7 +93,7 @@ export class CardsController {
     @CurrentUser() session: FoundSession,
     @Param('cardId', { schema: idParamSchema }) cardId: string,
     @Body({ schema: cardSubmissionRequestSchema }) input: CardSubmissionRequest,
-  ): Promise<CardCommandResult> {
+  ): Promise<CardCommandAnswer> {
     return this.workflow.transition('card.submit', session.userId, cardId, input);
   }
 
@@ -104,7 +104,7 @@ export class CardsController {
     @CurrentUser() session: FoundSession,
     @Param('cardId', { schema: idParamSchema }) cardId: string,
     @Body({ schema: cardSubmissionRequestSchema }) input: CardSubmissionRequest,
-  ): Promise<CardCommandResult> {
+  ): Promise<CardCommandAnswer> {
     return this.workflow.transition('card.complete', session.userId, cardId, input);
   }
 
@@ -115,7 +115,7 @@ export class CardsController {
     @CurrentUser() session: FoundSession,
     @Param('cardId', { schema: idParamSchema }) cardId: string,
     @Body({ schema: cardTransitionRequestSchema }) input: CardTransitionRequest,
-  ): Promise<CardCommandResult> {
+  ): Promise<CardCommandAnswer> {
     return this.workflow.transition('card.begin-review', session.userId, cardId, input);
   }
 
@@ -126,7 +126,7 @@ export class CardsController {
     @CurrentUser() session: FoundSession,
     @Param('cardId', { schema: idParamSchema }) cardId: string,
     @Body({ schema: cardRevisionRequestSchema }) input: CardRevisionRequest,
-  ): Promise<CardCommandResult> {
+  ): Promise<CardCommandAnswer> {
     return this.workflow.transition('card.request-revision', session.userId, cardId, input);
   }
 
@@ -137,7 +137,7 @@ export class CardsController {
     @CurrentUser() session: FoundSession,
     @Param('cardId', { schema: idParamSchema }) cardId: string,
     @Body({ schema: cardTransitionRequestSchema }) input: CardTransitionRequest,
-  ): Promise<CardCommandResult> {
+  ): Promise<CardCommandAnswer> {
     return this.workflow.transition('card.approve', session.userId, cardId, input);
   }
 
@@ -148,7 +148,7 @@ export class CardsController {
     @CurrentUser() session: FoundSession,
     @Param('cardId', { schema: idParamSchema }) cardId: string,
     @Body({ schema: cardCancelRequestSchema }) input: CardCancelRequest,
-  ): Promise<CardCommandResult> {
+  ): Promise<CardCommandAnswer> {
     return this.workflow.cancel(session.userId, cardId, input);
   }
 
@@ -158,7 +158,7 @@ export class CardsController {
     @CurrentUser() session: FoundSession,
     @Param('cardId', { schema: idParamSchema }) cardId: string,
     @Body({ schema: cardMetadataEditRequestSchema }) input: CardMetadataEditRequest,
-  ): Promise<CardCommandResult> {
+  ): Promise<CardCommandAnswer> {
     return this.metadata.edit(session.userId, cardId, input);
   }
 
@@ -169,7 +169,7 @@ export class CardsController {
     @CurrentUser() session: FoundSession,
     @Param('cardId', { schema: idParamSchema }) cardId: string,
     @Body({ schema: cardReplaceAssignmentRequestSchema }) input: CardReplaceAssignmentRequest,
-  ): Promise<CardCommandResult> {
+  ): Promise<CardCommandAnswer> {
     return this.assignments.replace(session.userId, cardId, input);
   }
 

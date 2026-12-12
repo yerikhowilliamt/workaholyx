@@ -11,8 +11,11 @@ import { Test } from '@nestjs/testing';
 import {
   type CurrentUser,
   currentUserSchema,
+  type DisputeRecordedResult,
+  disputeRecordedResultSchema,
   type ErrorCode,
   errorEnvelopeSchema,
+  recordedEnvelopeSchema,
   successEnvelopeSchema,
 } from '@workaholyx/contracts';
 import type { JWTVerifyGetKey } from 'jose';
@@ -342,6 +345,17 @@ export function expectError(response: Response, code: ErrorCode, status: number)
   const body = errorEnvelopeSchema.parse(response.body);
   expect(body).toMatchObject({ data: null, code, status });
   expect(response.get('Set-Cookie')).toBeUndefined();
+}
+
+/**
+ * A command that conflicted with a change that can still be disputed and became an objection:
+ * 200 with code DISPUTE_RECORDED (System Design §4.8.2 step 4). Returns the IDs it answers.
+ */
+export function expectRecorded(response: Response): DisputeRecordedResult {
+  expect(response.status).toBe(200);
+  const parsed = recordedEnvelopeSchema(disputeRecordedResultSchema).parse(response.body);
+  expect(parsed).toMatchObject({ errors: null, code: 'DISPUTE_RECORDED', status: 200 });
+  return parsed.data;
 }
 
 export function expectFields(response: Response, fields: string[]): void {

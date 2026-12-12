@@ -296,6 +296,34 @@ async function cardScene(reviewRequired = true) {
 
 type CardScene = Awaited<ReturnType<typeof cardScene>>;
 
+/**
+ * A started card and a way for an owner to cancel it from version 0, which conflicts with the
+ * start: the assignee, who made the change, is the target actor, and a second owner is told.
+ */
+async function conflictScene() {
+  const scene = await cardScene();
+  const otherOwner = await workspaceActorIn(
+    scene.workspaceId,
+    scene.organizationId,
+    'workspace owner',
+  );
+  const cardId = await scene.create();
+  await command(scene.assignee, cardId, 'start', 0);
+  const conflict = async (actor: Actor) =>
+    expectStatus(
+      as(actor.token)
+        .post(`/cards/${cardId}/cancel`)
+        .send({
+          operationId: uuidv7(),
+          expectedVersion: 0,
+          contextRef: await refFor(actor, cardId, 0),
+          reason: recordSecret(`Reason ${uuidv7()}`),
+        }),
+      200,
+    );
+  return { ...scene, otherOwner, cardId, conflict };
+}
+
 interface Actor {
   token: string;
   userId: string;
@@ -751,6 +779,15 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
         ),
     };
   },
+  'card.conflict.open': async () => {
+    const scene = await conflictScene();
+    return { boardId: scene.boardId, act: () => scene.conflict(scene.owner) };
+  },
+  'card.conflict.join': async () => {
+    const scene = await conflictScene();
+    await scene.conflict(scene.owner);
+    return { boardId: scene.boardId, act: () => scene.conflict(scene.otherOwner) };
+  },
   'comment.create': async () => {
     const scene = await cardScene();
     const cardId = await scene.create();
@@ -938,6 +975,8 @@ const ROUTES: Record<PathKey, string> = {
   'card.edit-metadata': 'PATCH /cards/:cardId',
   'card.replace-assignment': 'POST /cards/:cardId/replace-assignment',
   'card.move': 'POST /cards/:cardId/move',
+  'card.conflict.open': 'POST /cards/:cardId/cancel',
+  'card.conflict.join': 'POST /cards/:cardId/cancel',
   'comment.create': 'POST /cards/:cardId/comments',
   'comment.edit': 'PATCH /comments/:commentId',
   'comment.delete': 'POST /comments/:commentId/delete',
@@ -1101,10 +1140,18 @@ async function expectNotified(notifies: CardPath['notifies'], started: Date): Pr
     { event: string; to: string | null; actor: string; assignee: string; reviewer: string | null }[]
   >`
     SELECT n.event_type::text AS event,
-           CASE WHEN n.recipient_user_id = c.assignee_user_id THEN 'assignee'
-                WHEN n.recipient_user_id = c.reviewer_user_id THEN 'reviewer' END AS "to",
+           CASE WHEN n.recipient_user_id = ch.actor_user_id
+                     AND n.event_type IN ('CONFLICT_WARNING', 'CONFLICT_DETECTED') THEN 'target actor'
+                WHEN n.recipient_user_id = c.assignee_user_id THEN 'assignee'
+                WHEN n.recipient_user_id = c.reviewer_user_id THEN 'reviewer'
+                WHEN EXISTS (
+                  SELECT 1 FROM workspace_memberships m JOIN boards b ON b.workspace_id = m.workspace_id
+                   WHERE b.id = c.board_id AND m.user_id = n.recipient_user_id
+                     AND m.role = 'OWNER' AND m.status = 'ACTIVE') THEN 'workspace owner'
+           END AS "to",
            n.actor_user_id AS actor, c.assignee_user_id AS assignee, c.reviewer_user_id AS reviewer
       FROM notifications n JOIN cards c ON c.id = n.card_id
+      LEFT JOIN card_changes ch ON ch.id = n.card_change_id
      WHERE n.created_at > ${started}`;
   const first = written[0];
   if (first === undefined) {
@@ -1112,7 +1159,10 @@ async function expectNotified(notifies: CardPath['notifies'], started: Date): Pr
     return;
   }
   const holder = { assignee: first.assignee, reviewer: first.reviewer };
-  const expected = notifies.filter(({ to }) => holder[to] !== first.actor);
+  // The owner and target-actor roles are never the actor by how the query labels them.
+  const expected = notifies.filter(
+    ({ to }) => !(to === 'assignee' || to === 'reviewer') || holder[to] !== first.actor,
+  );
   const label = (event: string, to: string | null) => `${event}:${to ?? 'nobody'}`;
   expect(written.map(({ event, to }) => label(event, to)).sort()).toEqual(
     expected.map(({ event, to }) => label(event, to)).sort(),

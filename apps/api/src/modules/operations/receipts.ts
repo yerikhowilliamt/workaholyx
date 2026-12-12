@@ -41,9 +41,12 @@ export type ResultRef = Readonly<Record<string, string | number>>;
 /**
  * An outcome a command stores and answers again for a duplicate. A refusal about one input names
  * its path (`body.reviewerUserId`), so a duplicate answers the same `errors[].field`.
+ * DISPUTE_RECORDED is a command that conflicted and became an objection (System Design §4.8.2
+ * step 4): its `resultRef` holds the card, its version, the case and the objection.
  */
 export type Outcome =
   | { readonly status: 'APPLIED'; readonly resultRef: ResultRef }
+  | { readonly status: 'DISPUTE_RECORDED'; readonly resultRef: ResultRef }
   | { readonly status: 'REJECTED'; readonly code: ErrorCode; readonly field?: string };
 
 /** What executeOnce answers: an outcome, or the tombstone a reconciliation left for the ID. */
@@ -61,6 +64,7 @@ export interface Intent {
 }
 
 const APPLIED_CODE = 'OK';
+const RECORDED_CODE = 'DISPUTE_RECORDED';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // A request field's path, never a value: the stored refusal holds no input text.
 const FIELD_PATH = /^body\.[a-zA-Z]{1,40}$/;
@@ -200,6 +204,9 @@ function storedOutcome(row: StoredRow): Outcome {
   if (row.status === 'APPLIED' && row.outcomeCode === APPLIED_CODE && row.resultRef !== null) {
     return { status: 'APPLIED', resultRef: row.resultRef };
   }
+  if (row.status === RECORDED_CODE && row.outcomeCode === RECORDED_CODE && row.resultRef !== null) {
+    return { status: 'DISPUTE_RECORDED', resultRef: row.resultRef };
+  }
   if (row.status === 'REJECTED' && row.outcomeCode !== null) {
     const code = errorCodeSchema.parse(row.outcomeCode);
     const field = row.resultRef?.field;
@@ -211,7 +218,7 @@ function storedOutcome(row: StoredRow): Outcome {
 }
 
 /**
- * What the receipt's `result_ref` stores: an applied outcome's IDs (lowercase UUIDs) and
+ * What the receipt's `result_ref` stores: an applied or recorded outcome's IDs (lowercase UUIDs) and
  * versions (non-negative integers), or a refusal's field path. Anything else is a bug of the
  * command and throws, so no text reaches a receipt (System Design §4.8.4).
  */
@@ -235,7 +242,12 @@ async function completeReceipt(
   operationId: string,
   outcome: Outcome,
 ): Promise<void> {
-  const code = outcome.status === 'APPLIED' ? APPLIED_CODE : outcome.code;
+  const code =
+    outcome.status === 'APPLIED'
+      ? APPLIED_CODE
+      : outcome.status === 'DISPUTE_RECORDED'
+        ? RECORDED_CODE
+        : outcome.code;
   const resultRef = storedResultRef(outcome);
   const updated = await tx.$executeRaw`
     UPDATE operation_receipts
@@ -246,9 +258,9 @@ async function completeReceipt(
 }
 
 /**
- * The answer of a command, after COMMIT: the result reference of an applied outcome, or the
- * error envelope of a rejected one, the first time and for every duplicate alike; for a fenced ID,
- * OPERATION_NOT_APPLIED.
+ * The answer of a command, after COMMIT: the result reference of an applied or recorded outcome
+ * (the caller tells them apart by the outcome's status), or the error envelope of a rejected one,
+ * the first time and for every duplicate alike; for a fenced ID, OPERATION_NOT_APPLIED.
  */
 export function answerOutcome(outcome: StoredOutcome): ResultRef {
   if (outcome.status === 'REJECTED') throw new ApiException(outcome.code, outcome.field ?? null);
@@ -313,11 +325,17 @@ export async function reconcileReceipt(
 }
 
 /**
- * An applied receipt's `resultRef` if its card exists and the actor may read its workspace; else
- * null. A refusal's field path is not a result.
+ * An applied or recorded receipt's `resultRef` if its card exists and the actor may read its
+ * workspace; else null. A refusal's field path is not a result.
  */
 async function visibleResultRef(db: PolicyDb, row: ReceiptRow): Promise<ResultRef | null> {
-  if (row.status !== 'APPLIED' || row.resultRef === null || row.cardId === null) return null;
+  if (
+    (row.status !== 'APPLIED' && row.status !== RECORDED_CODE) ||
+    row.resultRef === null ||
+    row.cardId === null
+  ) {
+    return null;
+  }
   const [workspace] = await db.$queryRaw<WorkspaceRef[]>`
     SELECT w.id, w.organization_id AS "organizationId", w.name, w.status::text AS status
       FROM cards c JOIN workspaces w ON w.id = c.workspace_id

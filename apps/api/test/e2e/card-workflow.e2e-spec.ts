@@ -30,6 +30,7 @@ import {
   expectFields,
   expectLimited,
   expectNoSecretLogged,
+  expectRecorded,
   fixtureClient,
   INFO,
   logged,
@@ -42,7 +43,6 @@ import {
   uniqueBoardName,
   useTransactionHooks,
   verifierOf,
-  WARN,
   WORKSPACE_ACTOR_STATES,
   type WorkspaceActor,
   type WorkspaceActorState,
@@ -785,22 +785,27 @@ describe('the shared order of the columns', () => {
   });
 });
 
-describe('a command based on an older version (System Design §4.8.2 steps 2 and 3)', () => {
-  it('refuses a second step from the same base with STALE_REFRESH and stores it', async () => {
+// Steps 4 and 5 (System Design §4.8.2): a command that overlaps a change recorded after its context
+// is no longer refused with STALE_REFRESH; it is recorded as an objection (DISPUTE_RECORDED).
+describe('a command based on an older version (System Design §4.8.2 steps 2 to 4)', () => {
+  it('records a second step from the same base as an objection and stores it', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     expectResult(await send(s.assignee.token, cardId, 'card.start', bodyFor('card.start', 0)));
     const again = bodyFor('card.start', 0);
-    const before = await stateOf(s, cardId);
-    expectError(await send(s.assignee.token, cardId, 'card.start', again), 'STALE_REFRESH', 409);
+    const before = (await stateOf(s, cardId)) as { revision: number; card: unknown };
+    const recorded = expectRecorded(await send(s.assignee.token, cardId, 'card.start', again));
+    expect(recorded).toMatchObject({ cardId, version: 1 });
     expect(await receiptOf(again.operationId)).toMatchObject({
-      status: 'REJECTED',
-      outcomeCode: 'STALE_REFRESH',
+      status: 'DISPUTE_RECORDED',
+      outcomeCode: 'DISPUTE_RECORDED',
     });
-    expect(await stateOf(s, cardId)).toEqual(before);
+    // Nothing of the card changed; only the open case moved the board's revision.
+    const after = (await stateOf(s, cardId)) as { revision: number; card: unknown };
+    expect(after).toEqual({ ...before, revision: before.revision + 1 });
   });
 
-  it('approve against a request for revision from the same base: the later one refreshes', async () => {
+  it('approve against a request for revision from the same base (V-03): the later one is recorded', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     await walk(s, cardId, REVIEW_PATH.IN_REVIEW);
@@ -809,11 +814,7 @@ describe('a command based on an older version (System Design §4.8.2 steps 2 and
       await send(s.reviewer.token, cardId, 'card.approve', bodyFor('card.approve', base)),
     );
     const revision = bodyFor('card.request-revision', base);
-    expectError(
-      await send(s.reviewer.token, cardId, 'card.request-revision', revision),
-      'STALE_REFRESH',
-      409,
-    );
+    expectRecorded(await send(s.reviewer.token, cardId, 'card.request-revision', revision));
     expect((await cardRow(cardId)).status).toBe('DONE');
   });
 
@@ -831,22 +832,25 @@ describe('a command based on an older version (System Design §4.8.2 steps 2 and
     // A later command is judged against the versions a change resulted in, not its base: the
     // start (base 0, result 2) wrote the status after version 1.
     const stale = bodyFor('card.submit', 1);
-    expectError(await send(s.assignee.token, cardId, 'card.submit', stale), 'STALE_REFRESH', 409);
+    expectRecorded(await send(s.assignee.token, cardId, 'card.submit', stale));
     expect((await cardRow(cardId)).status).toBe('IN_PROGRESS');
   });
 
   it.each(['TITLE', 'PRIORITY'] as const)(
-    'refuses a submission based before an edit of %s: a submission locks the metadata',
+    'records a submission based before an edit of %s: a submission locks the metadata',
     async (field) => {
       const s = await setup();
       const cardId = await newCard(s);
       await walk(s, cardId, ['card.start']);
       await metadataEdit(s, cardId, field);
       const stale = bodyFor('card.submit', 1);
-      expectError(await send(s.assignee.token, cardId, 'card.submit', stale), 'STALE_REFRESH', 409);
+      expectRecorded(await send(s.assignee.token, cardId, 'card.submit', stale));
       expect((await cardRow(cardId)).status).toBe('IN_PROGRESS');
-      // Based on the edit, it applies.
-      expectResult(await send(s.assignee.token, cardId, 'card.submit', bodyFor('card.submit', 2)));
+      // Based on the edit, it applies (a card of its own: the case above froze this one).
+      const other = await newCard(s);
+      await walk(s, other, ['card.start']);
+      await metadataEdit(s, other, field);
+      expectResult(await send(s.assignee.token, other, 'card.submit', bodyFor('card.submit', 2)));
     },
   );
 
@@ -1145,7 +1149,7 @@ it('logs IDs and codes only, and stores no text in a receipt or a job', async ()
   const applied = bodyFor('card.submit', 1);
   expectResult(await send(s.assignee.token, cardId, 'card.submit', applied));
   const refused = bodyFor('card.submit', 1);
-  expectError(await send(s.assignee.token, cardId, 'card.submit', refused), 'STALE_REFRESH', 409);
+  expectRecorded(await send(s.assignee.token, cardId, 'card.submit', refused));
   const lines = logged('card.command', mark);
   expect(lines).toMatchObject([
     {
@@ -1158,9 +1162,10 @@ it('logs IDs and codes only, and stores no text in a receipt or a job', async ()
       userId: s.assignee.userId,
     },
     {
-      level: WARN,
-      status: 'REJECTED',
-      code: 'STALE_REFRESH',
+      level: INFO,
+      command: 'card.submit',
+      status: 'DISPUTE_RECORDED',
+      code: 'DISPUTE_RECORDED',
       cardId,
       operationId: refused.operationId,
     },

@@ -40,6 +40,8 @@ const MESSAGES = {
   ASSIGNMENT_INVALID: 'Assignment not allowed for this card',
   CARD_TRANSITION_NOT_ALLOWED: "Not allowed from the card's current status",
   STALE_REFRESH: 'The card changed since it was read; refresh it',
+  STALE_FINAL: 'The change this command conflicts with is already settled; refresh the card',
+  CARD_UNDER_CASE: 'The card has an open dispute case and cannot be changed',
   CONTEXT_INVALID: 'The observed context is not valid; read the card again',
   CONTEXT_EXPIRED: 'The observed context is too old; read the card again',
   CARD_FIELDS_LOCKED: "The card's fields cannot be edited in its current status",

@@ -19,6 +19,13 @@ export interface NotificationInput {
   readonly recipientUserIds: readonly (string | null)[];
   /** The command's write time, read after its last lock; becomes `createdAt` (page order). */
   readonly at: Prisma.Sql;
+  /** The case a case event (`CONFLICT_*`, `MANUAL_DISPUTE_SUBMITTED`, `DISPUTE_RESOLVED`) is about. */
+  readonly disputeCaseId?: string;
+  /**
+   * What the dedupe key is built from instead of the change: the objection of a conflict event,
+   * the case of a decision (`<eventType>:<dedupeSource>`).
+   */
+  readonly dedupeSource?: string;
 }
 
 /**
@@ -34,9 +41,9 @@ export interface NotificationInput {
  *
  * Returns the people it wrote a notification for, so the command can signal their badges.
  *
- * Limit: it writes the events of a card change only, so an actor and a change are required and the
- * dedupe key is built from the change. A case event (no actor or no change, a `disputeCaseId`,
- * other recipients) needs this contract extended, with its path-table roles, before it is written.
+ * A case event passes its `disputeCaseId` and a `dedupeSource` (its objection or its case), so one
+ * objection tells a person once. Limit: an actor and a change are still required; an event with
+ * neither (a system release of a handler) needs this contract extended first.
  */
 export async function recordNotifications(
   tx: Prisma.TransactionClient,
@@ -48,11 +55,11 @@ export async function recordNotifications(
   for (const recipient of recipients) {
     await tx.$executeRaw`
       INSERT INTO notifications (id, recipient_user_id, actor_user_id, event_type, card_id,
-                                 card_change_id, dedupe_key, created_at)
+                                 card_change_id, dispute_case_id, dedupe_key, created_at)
       VALUES (${uuidv7()}::uuid, ${recipient}::uuid, ${input.actorUserId}::uuid,
               ${input.eventType}::notification_event, ${input.cardId}::uuid,
-              ${input.cardChangeId}::uuid, ${`${input.eventType}:${input.cardChangeId}`},
-              ${input.at})`;
+              ${input.cardChangeId}::uuid, ${input.disputeCaseId ?? null}::uuid,
+              ${`${input.eventType}:${input.dedupeSource ?? input.cardChangeId}`}, ${input.at})`;
   }
   return [...recipients] as string[];
 }

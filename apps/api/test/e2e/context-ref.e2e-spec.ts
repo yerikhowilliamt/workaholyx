@@ -24,6 +24,7 @@ import {
   expectError,
   expectFields,
   expectNoSecretLogged,
+  expectRecorded,
   fixtureClient,
   ownedWorkspace,
   recordSecret,
@@ -743,7 +744,7 @@ describe("step 3 reads the changes after the token's change sequence", () => {
     return { cardId, createdSequence };
   }
 
-  it('applies a stale command whose element no later change wrote, and refuses one that overlaps', async () => {
+  it('applies a stale command whose element no later change wrote, and records one that overlaps (§4.8.2 step 4)', async () => {
     const s = await setup();
     const { cardId } = await editedTwice(s);
     const send = async (version: number, fields: object) =>
@@ -759,7 +760,7 @@ describe("step 3 reads the changes after the token's change sequence", () => {
     // From version 1 the later change is the priority edit: a title edit is disjoint from it.
     expect((await send(1, { title: recordSecret(`Title ${uuidv7()}`) })).status).toBe(200);
     // From version 2 the later change is that title edit: another title edit overlaps it.
-    expectError(await send(2, { title: recordSecret(`Title ${uuidv7()}`) }), 'STALE_REFRESH', 409);
+    expectRecorded(await send(2, { title: recordSecret(`Title ${uuidv7()}`) }));
   });
 
   it("counts the changes after the token's sequence, not after its version", async () => {
@@ -781,13 +782,8 @@ describe("step 3 reads the changes after the token's change sequence", () => {
       title: recordSecret(`Title ${uuidv7()}`),
     });
 
-    // Version 1 with the sequence before the title edit: the title edit is a later change too.
-    expectError(
-      await as(s.owner.token).patch(`/cards/${cardId}`).send(body(createdSequence)),
-      'STALE_REFRESH',
-      409,
-    );
-    // Version 1 with its own sequence: only the priority edit is later, which is disjoint.
+    // Version 1 with its own sequence: only the priority edit is later, which is disjoint. This
+    // runs first: the conflict below opens a case, and an open case freezes the card.
     const honest = await cardContextRef(db(), s.owner.userId, cardId, { version: 1 });
     expect(claimsOf(honest).s).not.toBe(createdSequence);
     expect(
@@ -797,6 +793,9 @@ describe("step 3 reads the changes after the token's change sequence", () => {
           .send(body(claimsOf(honest).s))
       ).status,
     ).toBe(200);
+    // Version 1 with the sequence before the title edit: the title edit is a later change too,
+    // so the command conflicts with it and is recorded.
+    expectRecorded(await as(s.owner.token).patch(`/cards/${cardId}`).send(body(createdSequence)));
   });
 });
 

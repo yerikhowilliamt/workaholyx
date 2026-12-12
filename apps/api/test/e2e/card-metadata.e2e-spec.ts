@@ -21,6 +21,7 @@ import {
   api,
   as,
   expectError,
+  expectRecorded,
   expectFields,
   expectLimited,
   expectNoSecretLogged,
@@ -561,8 +562,9 @@ describe('the field lock (FR-15, AC-12)', () => {
   });
 });
 
+// An overlap with a change that can still be disputed is recorded, not refreshed (step 4).
 describe('an edit based on an older version (System Design §4.8.2)', () => {
-  it('a title edit applies after a priority edit and refreshes after a title edit', async () => {
+  it('a title edit applies after a priority edit and is recorded after a title edit', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     expectResult(await edit(s.owner.token, cardId, editBody(0, { priority: 'HIGH' })));
@@ -570,33 +572,31 @@ describe('an edit based on an older version (System Design §4.8.2)', () => {
     expect((await changesOf(cardId)).at(-1)).toMatchObject({ base: 0, result: 2 });
     expect(await cardRow(cardId)).toMatchObject({ title: 'From base 0', priority: 'HIGH' });
 
-    const before = await stateOf(s, cardId);
+    const before = (await stateOf(s, cardId)) as { revision: number };
     const body = editBody(1, { title: 'Overlaps' });
-    expectError(await edit(s.owner.token, cardId, body), 'STALE_REFRESH', 409);
-    expect(await receiptOf(body.operationId)).toMatchObject({ outcomeCode: 'STALE_REFRESH' });
-    expect(await stateOf(s, cardId)).toEqual(before);
+    expectRecorded(await edit(s.owner.token, cardId, body));
+    expect(await receiptOf(body.operationId)).toMatchObject({ outcomeCode: 'DISPUTE_RECORDED' });
+    expect(await stateOf(s, cardId)).toEqual({ ...before, revision: before.revision + 1 });
   });
 
-  it('refreshes a field it names even when it sends that field unchanged', async () => {
+  it('records a field it names even when it sends that field unchanged', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     expectResult(await edit(s.owner.token, cardId, editBody(0, { title: 'Other' })));
-    expectError(
+    expectRecorded(
       await edit(s.owner.token, cardId, editBody(0, { title: 'Other', priority: 'HIGH' })),
-      'STALE_REFRESH',
-      409,
     );
   });
 
-  it('an edit based before a submission refreshes: the submission locked the fields', async () => {
+  it('an edit based before a submission is recorded: the submission locked the fields', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     await walk(s, cardId, ['start', 'submit']);
-    const before = await stateOf(s, cardId);
+    const before = (await stateOf(s, cardId)) as { revision: number };
     const body = editBody(1, { title: 'Too late' });
-    expectError(await edit(s.owner.token, cardId, body), 'STALE_REFRESH', 409);
-    expect(await receiptOf(body.operationId)).toMatchObject({ outcomeCode: 'STALE_REFRESH' });
-    expect(await stateOf(s, cardId)).toEqual(before);
+    expectRecorded(await edit(s.owner.token, cardId, body));
+    expect(await receiptOf(body.operationId)).toMatchObject({ outcomeCode: 'DISPUTE_RECORDED' });
+    expect(await stateOf(s, cardId)).toEqual({ ...before, revision: before.revision + 1 });
   });
 
   // The submission's change writes the status only, so once a revision request unlocks the fields
@@ -693,12 +693,12 @@ describe('an edit based on an older version (System Design §4.8.2)', () => {
     );
   });
 
-  it('a submission based before a title edit refreshes: it locks what the edit wrote', async () => {
+  it('a submission based before a title edit is recorded: it locks what the edit wrote', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     await walk(s, cardId, ['start']);
     expectResult(await edit(s.owner.token, cardId, editBody(1, { title: 'Edited' })));
-    expectError(
+    expectRecorded(
       await as(s.assignee.token)
         .post(`/cards/${cardId}/submit`)
         .send(
@@ -708,8 +708,6 @@ describe('an edit based on an older version (System Design §4.8.2)', () => {
             workSummary: recordSecret(`Work ${uuidv7()}`),
           }),
         ),
-      'STALE_REFRESH',
-      409,
     );
     expect((await cardRow(cardId)).status).toBe('IN_PROGRESS');
   });
@@ -745,15 +743,11 @@ describe('an edit based on an older version (System Design §4.8.2)', () => {
     );
   });
 
-  it('checks the version before the change: an unchanged edit that overlaps refreshes', async () => {
+  it('checks the version before the change: an unchanged edit that overlaps is recorded', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     expectResult(await edit(s.owner.token, cardId, editBody(0, { title: 'Other' })));
-    expectError(
-      await edit(s.owner.token, cardId, editBody(0, { title: 'Other' })),
-      'STALE_REFRESH',
-      409,
-    );
+    expectRecorded(await edit(s.owner.token, cardId, editBody(0, { title: 'Other' })));
   });
 });
 

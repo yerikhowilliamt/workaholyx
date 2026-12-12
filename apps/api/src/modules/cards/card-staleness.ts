@@ -1,9 +1,14 @@
-// Steps 2 and 3 of conflict classification (System Design §4.8.2, ADR-0003). A command names the
-// card version it was based on and carries the observed context it was read in. At that version it
-// runs normally. Behind it, the changes recorded after the context's last change sequence are
-// read; when none of them wrote an element the command writes, the command runs on the current
-// state. Any overlap, and an expected version above the card's, answers STALE_REFRESH: steps 4 and
-// 5 (a dispute, or STALE_FINAL) need the case, which does not exist yet.
+// Conflict classification (System Design §4.8.2, ADR-0003). A command names the card version it
+// was based on and carries the observed context it was read in. At that version it runs normally
+// (step 2). Behind it, the changes recorded after the context's last change sequence are read;
+// when none of them wrote an element the command writes, the command runs on the current state
+// (step 3). An overlap with a change that can still be disputed is a conflict (step 4: the caller
+// records it, `classifyStale` throws ConflictFound); an overlap with a settled change answers
+// STALE_FINAL and with one that cannot be disputed STALE_REFRESH (step 5). A command whose
+// expected version is above the card's answers STALE_REFRESH.
+//
+// `refuseStale` is the older form, for the discussion paths that do not record a conflict yet:
+// any overlap is STALE_REFRESH.
 //
 // The later changes are read by `sequence`, the order of the card's changes; comment changes, which
 // do not advance the card version, write no element of the card write set.
@@ -36,6 +41,16 @@ const EVERY_ELEMENT: readonly WriteElement[] = [
 
 /** A change recorded after the command's base version, with its field and assignment rows. */
 export interface LaterChange {
+  readonly id: string;
+  /** The person whose command it was: the one a conflict warns. */
+  readonly actorUserId: string;
+  readonly finality: string;
+  /**
+   * Whether a dispute against it is still timely at the read's `registeredAt` (System Design
+   * §4.4): the anchor is not verified yet (it counts as open, §4.8.1), or the registration time is
+   * before `dispute_closes_at`. Decided by the database, at its microsecond.
+   */
+  readonly windowOpen: boolean;
   readonly changeType: string;
   /** The card's status before the change, for a change that moved it; else null. */
   readonly fromStatus: CardStatus | null;
@@ -98,6 +113,60 @@ export const COMMAND_WRITE_SETS = {
   'card.cancel': ['STATUS'],
 } as const satisfies Record<string, readonly WriteElement[]>;
 
+/**
+ * Step 4 applies: the command conflicts with `target`, a change that can still be disputed, at
+ * `registeredAt` (the database's `clock_timestamp()` as text, sampled once after the locks). The
+ * caller records the command as an objection of the card's case (`registerConflict`).
+ */
+export class ConflictFound extends Error {
+  override readonly name = 'ConflictFound';
+  constructor(
+    readonly target: LaterChange,
+    readonly registeredAt: string,
+  ) {
+    super('The command conflicts with a change that can still be disputed.');
+  }
+}
+
+/** The finalities of a change a conflicting command may still be recorded against. */
+const DISPUTABLE: readonly string[] = ['OPEN', 'UNDER_CASE'];
+
+/**
+ * Steps 4 and 5 over `candidates`, the changes the command conflicts with, oldest first: the
+ * earliest that is disputable (not a resolution, finality OPEN or UNDER_CASE, window open at
+ * `registeredAt`) is the target (ConflictFound). With none, the earliest candidate decides: a
+ * resolution cannot be disputed (STALE_REFRESH), any other is settled (STALE_FINAL).
+ */
+export function settleConflict(candidates: readonly LaterChange[], registeredAt: string): never {
+  const target = candidates.find(
+    (change) =>
+      change.changeType !== 'RESOLUTION_APPLIED' &&
+      DISPUTABLE.includes(change.finality) &&
+      change.windowOpen,
+  );
+  if (target !== undefined) throw new ConflictFound(target, registeredAt);
+  const first = candidates[0];
+  throw new ApiException(
+    first === undefined || first.changeType === 'RESOLUTION_APPLIED'
+      ? 'STALE_REFRESH'
+      : 'STALE_FINAL',
+  );
+}
+
+/**
+ * The changes after the base a command that was valid at its base can have become invalid because
+ * of (System Design §4.8.2 step 4, "invalid now only because of s"): those that moved the card's
+ * status and, for a command on an assignment, those that replaced either holder: one person may
+ * hold both roles only as an owner, so a replacement of the other role can invalidate it too.
+ */
+export const causalChanges = (
+  later: readonly LaterChange[],
+  assignments = false,
+): readonly LaterChange[] =>
+  later.filter(
+    (change) => change.fromStatus !== null || (assignments && change.replaced.length > 0),
+  );
+
 /** Whether a command based on `expectedVersion` must refresh instead of running now. */
 export function isStale(
   expectedVersion: number,
@@ -146,6 +215,78 @@ export function assignmentsAtBase<
   };
 }
 
+/** The changes recorded after the context's last change sequence, oldest first. */
+async function laterChanges(
+  db: PolicyDb,
+  cardId: string,
+  context: VerifiedContext,
+  registeredAt: string,
+): Promise<LaterChange[]> {
+  return db.$queryRaw<LaterChange[]>`
+    SELECT ch.id, ch.actor_user_id AS "actorUserId", ch.finality::text AS finality,
+           COALESCE(NOT ch.anchor_verified OR ${registeredAt}::timestamptz < ch.dispute_closes_at,
+                    false) AS "windowOpen",
+           ch.change_type::text AS "changeType", ch.from_status::text AS "fromStatus",
+           ARRAY(SELECT f.field::text FROM card_field_changes f
+                  WHERE f.change_id = ch.id) AS fields,
+           ARRAY(SELECT a.role::text FROM card_assignment_changes a
+                  WHERE a.change_id = ch.id) AS roles,
+           COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                              'role', a.role, 'previousUserId', a.previous_user_id))
+                       FROM card_assignment_changes a
+                      WHERE a.change_id = ch.id AND a.previous_user_id IS NOT NULL),
+                    '[]'::jsonb) AS replaced,
+           (SELECT a.id FROM attachments a
+             WHERE a.added_change_id = ch.id OR a.removed_change_id = ch.id) AS "attachmentId"
+      FROM card_changes ch
+     WHERE ch.card_id = ${cardId}::uuid
+       AND ch.sequence > ${context.lastChangeSequence}
+     ORDER BY ch.sequence`;
+}
+
+/** The database clock as text, at full precision: what the objection stores as `registered_at`. */
+async function registrationTime(db: PolicyDb): Promise<string> {
+  const [row] = await db.$queryRaw<{ at: string }[]>`SELECT clock_timestamp()::text AS at`;
+  if (row === undefined) throw new Error('clock_timestamp() returned no row.');
+  return row.at;
+}
+
+/** What `classifyStale` answers when the command runs: the later changes and the read's time. */
+export interface Classified {
+  readonly later: readonly LaterChange[];
+  /**
+   * The time the window was judged at; the one a conflict found afterwards (the status or an
+   * assignment that changed since the base) is registered at. Null when nothing was read.
+   */
+  readonly registeredAt: string | null;
+}
+
+/**
+ * Steps 2 to 5 for the command based on the version of its verified `context`, read under the
+ * card's row lock. Returns the changes recorded since, oldest first (none at the current version)
+ * when the command runs. Throws ConflictFound for a conflict with a change that can still be
+ * disputed (step 4), STALE_FINAL or STALE_REFRESH for step 5, and STALE_REFRESH for a version
+ * the card never had.
+ */
+export async function classifyStale(
+  db: PolicyDb,
+  cardId: string,
+  currentVersion: number,
+  context: VerifiedContext,
+  writes: readonly WriteElement[],
+): Promise<Classified> {
+  const expectedVersion = context.version;
+  if (expectedVersion === currentVersion) return { later: [], registeredAt: null };
+  if (expectedVersion > currentVersion) throw new ApiException('STALE_REFRESH');
+  const registeredAt = await registrationTime(db);
+  const later = await laterChanges(db, cardId, context, registeredAt);
+  const overlapping = later.filter((change) =>
+    writeSetOf(change).some((element) => writes.some((written) => overlaps(element, written))),
+  );
+  if (overlapping.length > 0) settleConflict(overlapping, registeredAt);
+  return { later, registeredAt };
+}
+
 /**
  * 409 STALE_REFRESH when the command based on the version of its verified `context` overlaps a
  * change recorded after the context's last change sequence, or names a version the card never had.
@@ -164,23 +305,7 @@ export async function refuseStale(
   const later =
     expectedVersion > currentVersion
       ? []
-      : await db.$queryRaw<LaterChange[]>`
-          SELECT ch.change_type::text AS "changeType", ch.from_status::text AS "fromStatus",
-                 ARRAY(SELECT f.field::text FROM card_field_changes f
-                        WHERE f.change_id = ch.id) AS fields,
-                 ARRAY(SELECT a.role::text FROM card_assignment_changes a
-                        WHERE a.change_id = ch.id) AS roles,
-                 COALESCE((SELECT jsonb_agg(jsonb_build_object(
-                                    'role', a.role, 'previousUserId', a.previous_user_id))
-                             FROM card_assignment_changes a
-                            WHERE a.change_id = ch.id AND a.previous_user_id IS NOT NULL),
-                          '[]'::jsonb) AS replaced,
-                 (SELECT a.id FROM attachments a
-                   WHERE a.added_change_id = ch.id OR a.removed_change_id = ch.id) AS "attachmentId"
-            FROM card_changes ch
-           WHERE ch.card_id = ${cardId}::uuid
-             AND ch.sequence > ${context.lastChangeSequence}
-           ORDER BY ch.sequence`;
+      : await laterChanges(db, cardId, context, await registrationTime(db));
   if (isStale(expectedVersion, currentVersion, later, writes)) {
     throw new ApiException('STALE_REFRESH');
   }

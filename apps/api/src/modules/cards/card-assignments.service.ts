@@ -1,7 +1,8 @@
 import { Injectable } from '@nestjs/common';
-import type { CardCommandResult, CardReplaceAssignmentRequest } from '@workaholyx/contracts';
+import type { CardReplaceAssignmentRequest } from '@workaholyx/contracts';
 import { AppConfig } from '../../common/config/config.module';
 import { ApiException } from '../../common/http/exception.filter';
+import { registerConflict, requireAdmitted } from '../disputes/case-intake';
 import { executeOnce, type Intent, payloadHash } from '../operations/receipts';
 import {
   clockAfterLocks,
@@ -11,7 +12,7 @@ import {
 import { recordNotifications } from '../notifications/notification-writer';
 import { boardSignals, notifiedSignals } from '../realtime/realtime-publisher';
 import { anchorChanges, recordReplacementChange } from './card-changes';
-import { CardCommandsService, refusalOf } from './card-commands.service';
+import { type CardCommandAnswer, CardCommandsService, outcomeOf } from './card-commands.service';
 import {
   effectiveMembers,
   findCardScope,
@@ -21,7 +22,13 @@ import {
   lockCard,
   replacementReason,
 } from './card-policy';
-import { assignmentsAtBase, refuseStale, statusAtBase } from './card-staleness';
+import {
+  assignmentsAtBase,
+  causalChanges,
+  classifyStale,
+  settleConflict,
+  statusAtBase,
+} from './card-staleness';
 import { verifyCardContext } from './context-ref';
 
 // The replacement of FR-20, in the command order of card-commands.service.ts. Inside the receipt:
@@ -52,7 +59,7 @@ export class CardAssignmentsService {
     userId: string,
     cardId: string,
     input: CardReplaceAssignmentRequest,
-  ): Promise<CardCommandResult> {
+  ): Promise<CardCommandAnswer> {
     const intent: Intent = {
       operationId: input.operationId,
       actorUserId: userId,
@@ -63,87 +70,118 @@ export class CardAssignmentsService {
       cardId,
     };
     const target = { operationId: input.operationId, cardId };
-    return this.commands.run('card.replace-assignment', userId, target, async (context) => {
-      const { tx } = context;
-      const scope = await findCardScope(tx, cardId);
-      const card = await lockCard(context, scope);
-      await requireWorkspaceMember(tx, scope.workspace, userId);
+    return this.commands.runRecordable(
+      'card.replace-assignment',
+      userId,
+      target,
+      async (context) => {
+        const { tx } = context;
+        const scope = await findCardScope(tx, cardId);
+        const card = await lockCard(context, scope);
+        await requireWorkspaceMember(tx, scope.workspace, userId);
 
-      const changeIds: string[] = [];
-      const outcome = await executeOnce(tx, intent, async () => {
-        const { role, newUserId } = input;
-        const previousUserId = role === 'ASSIGNEE' ? card.assigneeUserId : card.reviewerUserId;
-        const members = await effectiveMembers(tx, scope.workspace.id);
-        const refusal = await refusalOf(async () => {
-          await requireWorkspaceOwner(tx, scope.workspace, userId);
-          if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
-          if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
-          const later = await refuseStale(
-            tx,
-            cardId,
-            card.version,
-            await verifyCardContext(tx, this.config, userId, cardId, input),
-            [role],
+        const changeIds: string[] = [];
+        const outcome = await executeOnce(tx, intent, async () => {
+          const { role, newUserId } = input;
+          const previousUserId = role === 'ASSIGNEE' ? card.assigneeUserId : card.reviewerUserId;
+          const members = await effectiveMembers(tx, scope.workspace.id);
+          const refusal = await outcomeOf(
+            async () => {
+              await requireWorkspaceOwner(tx, scope.workspace, userId);
+              if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
+              if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
+              const { later, registeredAt } = await classifyStale(
+                tx,
+                cardId,
+                card.version,
+                await verifyCardContext(tx, this.config, userId, cardId, input),
+                [role],
+              );
+              // Judged on the current state, and when refused there, on the state at the base: the
+              // status and the assignments the later changes replaced. Valid at the base and invalid
+              // now only because of a later change is step 4 of System Design §4.8.2 (a conflict with
+              // that change); invalid at the base already answers its own refusal.
+              const refusalOn = (state: LockedCard): ApiException | null => {
+                if (!heldRolesOf(members, card.reviewRequired, state).includes(role)) {
+                  return new ApiException('REPLACEMENT_NOT_ALLOWED');
+                }
+                const next =
+                  role === 'ASSIGNEE'
+                    ? { ...state, assigneeUserId: newUserId }
+                    : { ...state, reviewerUserId: newUserId };
+                return invalidRoles(members, card.reviewRequired, next).includes(role)
+                  ? new ApiException('ASSIGNMENT_INVALID', 'body.newUserId')
+                  : null;
+              };
+              const refusedNow = refusalOn(card);
+              if (refusedNow === null) {
+                await requireAdmitted(tx, cardId);
+                return;
+              }
+              const refusedAtBase = refusalOn({
+                ...assignmentsAtBase(card, later),
+                status: statusAtBase(card.status, later),
+              });
+              if (refusedAtBase === null && registeredAt !== null) {
+                settleConflict(causalChanges(later, true), registeredAt);
+              }
+              await requireAdmitted(tx, cardId);
+              throw refusedAtBase ?? refusedNow;
+            },
+            (found) =>
+              registerConflict(
+                context,
+                (signals) => {
+                  this.commands.signalAfterCommit(context, signals);
+                },
+                {
+                  cardId,
+                  boardId: scope.boardId,
+                  workspace: scope.workspace,
+                  actorUserId: userId,
+                  command: 'card.replace-assignment',
+                  body: input,
+                  cardVersion: card.version,
+                  found,
+                },
+              ),
           );
-          // Judged on the current state, and when refused there, on the state at the base: the
-          // status and the assignments the later changes replaced. Valid at the base and invalid
-          // now only because of a later change is step 4 of System Design §4.8.2 (STALE_REFRESH
-          // until disputes exist); invalid at the base already answers its own refusal.
-          const refusalOn = (state: LockedCard): ApiException | null => {
-            if (!heldRolesOf(members, card.reviewRequired, state).includes(role)) {
-              return new ApiException('REPLACEMENT_NOT_ALLOWED');
-            }
-            const next =
-              role === 'ASSIGNEE'
-                ? { ...state, assigneeUserId: newUserId }
-                : { ...state, reviewerUserId: newUserId };
-            return invalidRoles(members, card.reviewRequired, next).includes(role)
-              ? new ApiException('ASSIGNMENT_INVALID', 'body.newUserId')
-              : null;
-          };
-          if (refusalOn(card) === null) return;
-          const atBase = {
-            ...assignmentsAtBase(card, later),
-            status: statusAtBase(card.status, later),
-          };
-          throw refusalOn(atBase) ?? new ApiException('STALE_REFRESH');
-        });
-        if (refusal !== null) return refusal;
-        if (previousUserId === null) throw new Error('A held assignment names its holder.');
+          if (refusal !== null) return refusal;
+          if (previousUserId === null) throw new Error('A held assignment names its holder.');
 
-        const reason = await replacementReason(
-          tx,
-          scope.workspace.id,
-          members,
-          card.reviewRequired,
-          role,
-          previousUserId,
-        );
-        const at = await clockAfterLocks(tx);
-        const version = card.version + 1;
-        const changeId = await recordReplacementChange(tx, {
-          cardId,
-          actorUserId: userId,
-          role,
-          previousUserId,
-          newUserId,
-          reason,
-          baseVersion: input.expectedVersion,
-          resultingVersion: version,
-          at,
-        });
-        changeIds.push(changeId);
-        // Only the new holder is told, not the replaced one (FR-25).
-        const told = await recordNotifications(tx, {
-          eventType: 'ASSIGNED',
-          cardId,
-          cardChangeId: changeId,
-          actorUserId: userId,
-          recipientUserIds: [newUserId],
-          at,
-        });
-        const assignee = role === 'ASSIGNEE';
-        await tx.$executeRaw`
+          const reason = await replacementReason(
+            tx,
+            scope.workspace.id,
+            members,
+            card.reviewRequired,
+            role,
+            previousUserId,
+          );
+          const at = await clockAfterLocks(tx);
+          const version = card.version + 1;
+          const changeId = await recordReplacementChange(tx, {
+            cardId,
+            actorUserId: userId,
+            role,
+            previousUserId,
+            newUserId,
+            reason,
+            baseVersion: input.expectedVersion,
+            resultingVersion: version,
+            at,
+          });
+          changeIds.push(changeId);
+          // Only the new holder is told, not the replaced one (FR-25).
+          const told = await recordNotifications(tx, {
+            eventType: 'ASSIGNED',
+            cardId,
+            cardChangeId: changeId,
+            actorUserId: userId,
+            recipientUserIds: [newUserId],
+            at,
+          });
+          const assignee = role === 'ASSIGNEE';
+          await tx.$executeRaw`
           UPDATE cards
              SET assignee_user_id = CASE WHEN ${assignee} THEN ${newUserId}::uuid
                                          ELSE assignee_user_id END,
@@ -152,21 +190,22 @@ export class CardAssignmentsService {
                  version = ${version},
                  updated_at = ${at}
            WHERE id = ${cardId}::uuid`;
-        await tx.$executeRaw`
+          await tx.$executeRaw`
           UPDATE boards SET board_revision = board_revision + 1 WHERE id = ${scope.boardId}::uuid`;
-        this.commands.signalAfterCommit(context, [
-          ...(await boardSignals(tx, scope.boardId, cardId)),
-          ...(await notifiedSignals(tx, scope.workspace, told)),
-        ]);
-        return { status: 'APPLIED', resultRef: { cardId, version } };
-      });
-      await anchorChanges(
-        tx,
-        input.operationId,
-        changeIds,
-        this.config.values.windowAnchorGraceSeconds,
-      );
-      return outcome;
-    });
+          this.commands.signalAfterCommit(context, [
+            ...(await boardSignals(tx, scope.boardId, cardId)),
+            ...(await notifiedSignals(tx, scope.workspace, told)),
+          ]);
+          return { status: 'APPLIED', resultRef: { cardId, version } };
+        });
+        await anchorChanges(
+          tx,
+          input.operationId,
+          changeIds,
+          this.config.values.windowAnchorGraceSeconds,
+        );
+        return outcome;
+      },
+    );
   }
 }

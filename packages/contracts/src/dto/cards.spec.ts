@@ -11,7 +11,10 @@ import {
   cardRevisionRequestSchema,
   cardSubmissionRequestSchema,
   cardTransitionRequestSchema,
+  commandEnvelopeSchema,
   createCardRequestSchema,
+  disputeRecordedResultSchema,
+  openCaseSchema,
   pageQuerySchema,
   TEXT_LIMITS,
 } from '../index.js';
@@ -139,6 +142,7 @@ const detail = {
   effectiveCompletedAt: null,
   createdAt: '2026-12-04T10:00:00.000Z',
   heldRoles: [],
+  openCase: null,
   boardStatus: 'ACTIVE',
   attachments: [
     {
@@ -354,6 +358,39 @@ describe('card response models', () => {
     expect(cardCommandResultSchema.safeParse({ cardId: USER, version: 0, x: 1 }).success).toBe(
       false,
     );
+  });
+
+  it('the recorded result holds the card, its version, the case and the objection', () => {
+    const recorded = { cardId: USER, version: 3, caseId: OPERATION, objectionId: OPERATION };
+    expect(disputeRecordedResultSchema.safeParse(recorded).success).toBe(true);
+    expect(disputeRecordedResultSchema.safeParse({ ...recorded, x: 1 }).success).toBe(false);
+    expect(disputeRecordedResultSchema.safeParse({ cardId: USER, version: 3 }).success).toBe(false);
+  });
+
+  it('an open case names its case and its origin, and nothing else', () => {
+    expect(openCaseSchema.safeParse({ caseId: OPERATION, origin: 'MANUAL' }).success).toBe(true);
+    expect(
+      openCaseSchema.safeParse({ caseId: OPERATION, origin: 'AUTOMATIC_CONFLICT' }).success,
+    ).toBe(true);
+    expect(openCaseSchema.safeParse({ caseId: OPERATION, origin: 'OTHER' }).success).toBe(false);
+    expect(openCaseSchema.safeParse({ caseId: OPERATION, origin: 'MANUAL', x: 1 }).success).toBe(
+      false,
+    );
+  });
+
+  it('a command envelope is a result, a recorded dispute, or an error; code and data go together', () => {
+    const envelope = commandEnvelopeSchema(cardCommandResultSchema, disputeRecordedResultSchema);
+    const applied = { data: { cardId: USER, version: 1 }, errors: null, code: 'OK', status: 200 };
+    const recorded = {
+      data: { cardId: USER, version: 1, caseId: OPERATION, objectionId: OPERATION },
+      errors: null,
+      code: 'DISPUTE_RECORDED',
+      status: 200,
+    };
+    expect(envelope.safeParse(applied).success).toBe(true);
+    expect(envelope.safeParse(recorded).success).toBe(true);
+    expect(envelope.safeParse({ ...recorded, code: 'OK' }).success).toBe(false);
+    expect(envelope.safeParse({ ...applied, code: 'DISPUTE_RECORDED' }).success).toBe(false);
   });
 
   it('the move result accepts only its listed fields', () => {

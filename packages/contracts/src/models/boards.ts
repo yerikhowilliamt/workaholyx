@@ -42,6 +42,14 @@ export type BoardSortMode = z.output<typeof boardSortModeSchema>;
 export const assignmentRoleSchema = z.enum(['ASSIGNEE', 'REVIEWER']);
 export type AssignmentRole = z.output<typeof assignmentRoleSchema>;
 
+/** ERD §2.8 DisputeOrigin: how a case opened. */
+export const disputeOriginSchema = z.enum(['AUTOMATIC_CONFLICT', 'MANUAL']);
+export type DisputeOrigin = z.output<typeof disputeOriginSchema>;
+
+/** The open case of a card (at most one, ERD §5.2); the card's commands are frozen while it lasts. */
+export const openCaseSchema = z.strictObject({ caseId: z.uuid(), origin: disputeOriginSchema });
+export type OpenCase = z.output<typeof openCaseSchema>;
+
 /** A user a card names: the assignee or the reviewer. */
 export const cardPersonSchema = z.strictObject({ id: z.uuid(), name: z.string().min(1) });
 export type CardPerson = z.output<typeof cardPersonSchema>;
@@ -71,6 +79,8 @@ export const boardCardSchema = z.strictObject({
   reviewer: cardPersonSchema.nullable(),
   /** The assignments on hold (FR-20), derived from the memberships when the summary is read. */
   heldRoles: z.array(assignmentRoleSchema),
+  /** The card's open case, or null (System Design §4.5). */
+  openCase: openCaseSchema.nullable(),
 });
 export type BoardCard = z.output<typeof boardCardSchema>;
 

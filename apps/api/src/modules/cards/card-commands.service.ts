@@ -3,13 +3,16 @@ import {
   type CardCommandResult,
   cardCommandResultSchema,
   type CreateCardRequest,
+  type DisputeRecordedResult,
+  disputeRecordedResultSchema,
   type InvalidateSignal,
 } from '@workaholyx/contracts';
-import type { z } from 'zod';
+import { z } from 'zod';
 import { AppConfig } from '../../common/config/config.module';
 import { PrismaService } from '../../common/database/prisma.service';
 import { runInTransaction, type TransactionContext } from '../../common/database/transaction';
 import { ApiException } from '../../common/http/exception.filter';
+import { type Recorded, recorded } from '../../common/http/envelope.interceptor';
 import { uuidv7 } from '../../common/ids/uuidv7';
 import { ApiLogger } from '../../common/logging/logger.module';
 import {
@@ -30,6 +33,7 @@ import { recordNotifications } from '../notifications/notification-writer';
 import { boardSignals, notifiedSignals, RealtimePublisher } from '../realtime/realtime-publisher';
 import { anchorChanges, recordCreatedChange } from './card-changes';
 import { findBoardScope, requireValidAssignments } from './card-policy';
+import { ConflictFound } from './card-staleness';
 
 // Card commands (System Design §4.3, §4.8). Every command runs in this order:
 //
@@ -43,6 +47,9 @@ import { findBoardScope, requireValidAssignments } from './card-policy';
 //
 // One `card.command` line per command, after COMMIT: IDs, the stored status and the code only,
 // never a title, a description, a summary, a reason or a comment body.
+
+/** What a card command answers: its result, or a `Recorded` dispute objection (code DISPUTE_RECORDED). */
+export type CardCommandAnswer = CardCommandResult | Recorded<DisputeRecordedResult>;
 
 export type CardCommand =
   | 'card.create'
@@ -85,6 +92,28 @@ export async function refusalOf(checks: () => Promise<void>): Promise<Outcome | 
       ? { status: 'REJECTED', code: error.code }
       : { status: 'REJECTED', code: error.code, field: error.field };
   }
+}
+
+/**
+ * As `refusalOf`, for a command that may conflict: a ConflictFound that `checks` throws becomes
+ * the outcome `record` writes (the recorded objection, in the same transaction); a refusal
+ * becomes its stored REJECTED outcome. Null when `checks` passed.
+ */
+export async function outcomeOf(
+  checks: () => Promise<void>,
+  record: (found: ConflictFound) => Promise<Outcome>,
+): Promise<Outcome | null> {
+  const caught: { found: ConflictFound | null } = { found: null };
+  const refusal = await refusalOf(async () => {
+    try {
+      await checks();
+    } catch (error: unknown) {
+      if (!(error instanceof ConflictFound)) throw error;
+      caught.found = error;
+    }
+  });
+  if (refusal !== null) return refusal;
+  return caught.found === null ? null : record(caught.found);
 }
 
 @Injectable()
@@ -228,6 +257,27 @@ export class CardCommandsService {
     return this.runWith(command, userId, target, work, cardCommandResultSchema);
   }
 
+  /**
+   * As `run`, for a command that may conflict with a change of the card (System Design §4.8.2
+   * step 4): its answer is `{ cardId, version }` when applied, and a `Recorded` answer (code
+   * `DISPUTE_RECORDED`, status 200) when it became an objection.
+   */
+  async runRecordable(
+    command: CardCommand,
+    userId: string,
+    target: CommandTarget,
+    work: (context: TransactionContext) => Promise<StoredOutcome>,
+  ): Promise<CardCommandAnswer> {
+    const answer = await this.runWith(
+      command,
+      userId,
+      target,
+      work,
+      z.union([cardCommandResultSchema, disputeRecordedResultSchema]),
+    );
+    return 'caseId' in answer ? recorded(answer) : answer;
+  }
+
   /** As `run`, for a command whose answer is not `{ cardId, version }`. */
   async runWith<T>(
     command: CardCommand,
@@ -247,10 +297,15 @@ export class CardCommandsService {
     const code =
       outcome.status === 'APPLIED'
         ? 'OK'
-        : outcome.status === 'REJECTED'
-          ? outcome.code
-          : 'OPERATION_NOT_APPLIED';
-    const applied = outcome.status === 'APPLIED' ? outcome.resultRef.cardId : undefined;
+        : outcome.status === 'DISPUTE_RECORDED'
+          ? 'DISPUTE_RECORDED'
+          : outcome.status === 'REJECTED'
+            ? outcome.code
+            : 'OPERATION_NOT_APPLIED';
+    const applied =
+      outcome.status === 'APPLIED' || outcome.status === 'DISPUTE_RECORDED'
+        ? outcome.resultRef.cardId
+        : undefined;
     const cardId = typeof applied === 'string' ? applied : target.cardId;
     this.log(command, userId, { ...target, cardId }, outcome.status, code);
     return answer.parse(answerOutcome(outcome));
@@ -273,7 +328,7 @@ export class CardCommandsService {
     code: string,
   ): void {
     this.logger.write(
-      status === 'APPLIED' ? 'info' : 'warn',
+      status === 'APPLIED' || status === 'DISPUTE_RECORDED' ? 'info' : 'warn',
       { event: 'card.command', command, status, code, userId, ...target },
       'Card command',
     );
