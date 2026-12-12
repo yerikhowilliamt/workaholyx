@@ -152,26 +152,30 @@ export class AttachmentsService {
                 await requireCommenter(tx, scope.workspace.id, card, userId);
                 await requireFilesOpen(tx, scope.workspace.id, card);
                 const observed = await verifyCardContext(tx, this.config, userId, cardId, input);
+                const now = await attemptOf(tx, attachmentId, userId);
+                const unusable = now === undefined || !usable(now, cardId) || copied === null;
+                const maxFiles = this.config.values.attachments.maxActiveFilesPerCard;
                 const { refusalAtBase } = await classifyStale(
                   tx,
                   cardId,
                   card.version,
                   observed,
                   [attachmentElement(attachmentId)],
-                  filesJudgement(
-                    card,
-                    fullAtBase(card, this.config.values.attachments.maxActiveFilesPerCard),
-                  ),
+                  filesJudgement(card, (later) => {
+                    // A change of this very file (its finalization) is a conflict, not these.
+                    if (later.some((change) => change.attachmentId === attachmentId)) return null;
+                    if (unusable) return new ApiException('UPLOAD_ATTEMPT_UNUSABLE');
+                    return card.activeAttachments >= maxFiles
+                      ? new ApiException('ATTACHMENT_LIMIT_REACHED')
+                      : null;
+                  }),
                 );
                 await requireAdmitted(tx, cardId);
                 if (refusalAtBase !== null) throw refusalAtBase;
                 if (!takesFiles(card.status)) throw new ApiException('ATTACHMENTS_LOCKED');
-                const now = await attemptOf(tx, attachmentId, userId);
-                if (now === undefined || !usable(now, cardId) || copied === null) {
-                  throw new ApiException('UPLOAD_ATTEMPT_UNUSABLE');
-                }
+                if (unusable) throw new ApiException('UPLOAD_ATTEMPT_UNUSABLE');
                 // The free slot is checked last, after the attempt.
-                requireFreeSlot(card, this.config.values.attachments.maxActiveFilesPerCard);
+                requireFreeSlot(card, maxFiles);
               },
               (found) =>
                 registerConflict(
@@ -414,7 +418,8 @@ async function lockedFile(tx: Prisma.TransactionClient, attachmentId: string): P
  * What a file command says about itself to `classifyStale` (System Design §4.8.2 steps 1, 4 and
  * 5): a refusal that holds at its base and still holds now is its own refusal, never a conflict.
  * Files locked at both is ATTACHMENTS_LOCKED; otherwise `own` is the command's rule on the card
- * or the file (a full card, a file that is not active). Files allowed at its base and locked by a
+ * or the file (a full card, an attempt that cannot be used, a file that is not active), which
+ * holds whatever the base was when it still holds now (the cap is step 1, FR-29). Files allowed at its base and locked by a
  * status change since make that change the one it conflicts with. Both read the status the card
  * had at the command's base.
  */
@@ -431,29 +436,18 @@ function filesJudgement(
   };
 }
 
-/** The card was full at its base and is full now: the cap is a validation failure, never a conflict (FR-29). */
-function fullAtBase(card: AttachableCard, maxActiveFiles: number) {
-  return (later: readonly LaterChange[]): ApiException | null => {
-    const added = later.filter((change) => change.changeType === 'ATTACHMENT_ADDED').length;
-    const removed = later.filter((change) => change.changeType === 'ATTACHMENT_REMOVED').length;
-    const atBase = card.activeAttachments - added + removed;
-    return card.activeAttachments >= maxActiveFiles && atBase >= maxActiveFiles
-      ? new ApiException('ATTACHMENT_LIMIT_REACHED')
-      : null;
-  };
-}
-
 /**
- * The file was not active at its base and is not now: a removal of it is refused on its own. A
- * file added since its base was not active then but is now, so that is a conflict, not this.
+ * The file is not active now and was not at its base: a removal of it is refused on its own. A
+ * file added since its base was not active then; one removed since was, so that removal is a
+ * conflict with the file's own change, and a file active now is one as well.
  */
 function inactiveAtBase(file: LockedFile, attachmentId: string) {
   return (later: readonly LaterChange[]): ApiException | null => {
     if (file.state === 'ACTIVE') return null;
     const mine = later.filter((change) => change.attachmentId === attachmentId);
-    return mine.some((change) => change.changeType === 'ATTACHMENT_REMOVED')
-      ? null
-      : new ApiException('ATTACHMENT_NOT_ACTIVE');
+    const addedSince = mine.some((change) => change.changeType === 'ATTACHMENT_ADDED');
+    const removedSince = mine.some((change) => change.changeType === 'ATTACHMENT_REMOVED');
+    return addedSince || !removedSince ? new ApiException('ATTACHMENT_NOT_ACTIVE') : null;
   };
 }
 
