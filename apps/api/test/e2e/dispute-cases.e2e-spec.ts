@@ -38,6 +38,7 @@ import {
   insertDisputeCase,
   insertDisputeEvidence,
   insertDisputeObjection,
+  setChangeWindow,
 } from '../support/fixtures';
 
 jest.setTimeout(30_000);
@@ -318,6 +319,72 @@ describe('what a case shows (FR-37)', () => {
     expect(JSON.stringify(response.body)).not.toContain(contextRef);
   });
 
+  it('reads a case that the manual dispute intake wrote: strict contract, the evidence, no signed context', async () => {
+    const s = await setup();
+    const { cardId } = await insertCard(fixtureClient(), {
+      boardId: s.boardId,
+      workspaceId: s.workspaceId,
+      assigneeUserId: s.assignee.userId,
+      reviewerUserId: s.reviewer.userId,
+      createdByUserId: s.owner.userId,
+    });
+    expect(
+      (
+        await as(s.assignee.token)
+          .post(`/cards/${cardId}/start`)
+          .send({
+            operationId: uuidv7(),
+            expectedVersion: 0,
+            contextRef: await cardContextRef(fixtureClient(), s.assignee.userId, cardId, {
+              version: 0,
+            }),
+          })
+      ).status,
+    ).toBe(200);
+    const [started] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+      SELECT id FROM card_changes WHERE card_id = ${cardId}::uuid AND change_type = 'STARTED'`;
+    if (started === undefined) throw new Error('The card has no start change.');
+    await setChangeWindow(fixtureClient(), started.id, {
+      disputeClosesAt: new Date(Date.now() + 3_600_000),
+      anchorVerified: true,
+    });
+    const reason = recordSecret(`Reason ${uuidv7()}`);
+    const disputed = await as(s.assignee.token)
+      .post(`/cards/${cardId}/disputes`)
+      .send({
+        operationId: uuidv7(),
+        targetChangeId: started.id,
+        reason,
+        expectedOutcome: recordSecret(`Outcome ${uuidv7()}`),
+        evidence: [{ cardChangeId: started.id }],
+      });
+    expect(disputed.status).toBe(200);
+    const [row] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+      SELECT id FROM dispute_cases WHERE card_id = ${cardId}::uuid`;
+    if (row === undefined) throw new Error('The intake wrote no case.');
+
+    const response = await get(s.otherOwner, row.id);
+    expect(response.status).toBe(200);
+    const shown = disputeCaseSchema.parse((response.body as { data: unknown }).data);
+    expect(shown).toMatchObject({
+      id: row.id,
+      cardId,
+      origin: 'MANUAL',
+      status: 'OPEN',
+      handler: null,
+    });
+    expect(shown.objections).toHaveLength(1);
+    expect(shown.objections[0]).toMatchObject({
+      kind: 'MANUAL_OBJECTION',
+      reason,
+      submittedBy: { id: s.assignee.userId },
+      targetChange: { id: started.id, changeType: 'STARTED' },
+      evidence: [{ cardChangeId: started.id }],
+    });
+    // A signed context belongs to its author and is not part of the answer.
+    expect(JSON.stringify(response.body).toLowerCase()).not.toContain('contextref');
+  });
+
   it('reads a closed case', async () => {
     const s = await setup();
     const { caseId } = await caseOf(s, { status: 'CLOSED', handler: s.owner });
@@ -504,6 +571,30 @@ describe('transfer (FR-37)', () => {
       async (s: Setup) =>
         (await workspaceActorIn(s.workspaceId, s.organizationId, 'deactivated in workspace'))
           .userId,
+    ],
+    [
+      'an owner whose organization episode is deactivated, though the workspace one is active',
+      async (s: Setup) => {
+        const target = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace owner');
+        await fixtureClient().query(
+          `UPDATE organization_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+            WHERE id = $1`,
+          [target.episodeId],
+        );
+        return target.userId;
+      },
+    ],
+    [
+      'an owner whose workspace episode ended',
+      async (s: Setup) => {
+        const target = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace owner');
+        await fixtureClient().query(
+          `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'LEFT', ended_at = now()
+            WHERE id = $1`,
+          [target.workspaceEpisodeId],
+        );
+        return target.userId;
+      },
     ],
     [
       'an owner of another workspace only',
