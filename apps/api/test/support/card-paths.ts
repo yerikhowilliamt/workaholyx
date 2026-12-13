@@ -83,6 +83,11 @@ const CARD_WRITE_LOCKS = [
   { level: 'card', table: 'cards', mode: 'UPDATE' },
 ] as const satisfies readonly PathLock[];
 
+const WINDOW_JOB_LOCKS = [
+  { level: 'board', table: 'boards', mode: 'UPDATE' },
+  { level: 'card', table: 'cards', mode: 'UPDATE' },
+] as const satisfies readonly PathLock[];
+
 const CASE_ROW_UPDATE = {
   level: 'entity',
   table: 'dispute_cases',
@@ -336,6 +341,23 @@ export const CARD_PATHS = {
   // FR-23 (System Design §4.8.3 "Comment create"): every level FOR SHARE, the card included, so
   // new comments on one card do not wait for each other. It records no change and is not
   // summary-visible. The hold of an invalid assignment does not stop a comment (FR-20).
+  // B10.6: the worker's two window jobs take the command's chain below the workspace (System
+  // Design §4.8.3 "Finalizer, anchor verification"); the worker sends no realtime signal, and
+  // the board revision moves only when the finalized change is the card's outcome.
+  'job.VERIFY_CHANGE_ANCHOR': {
+    locks: WINDOW_JOB_LOCKS,
+    advancesBoardRevision: false,
+    invalidates: [],
+    checks: [],
+    notifies: [],
+  },
+  'job.FINALIZE_CHANGE_WINDOW': {
+    locks: WINDOW_JOB_LOCKS,
+    advancesBoardRevision: true,
+    invalidates: [],
+    checks: [],
+    notifies: [],
+  },
   'comment.create': {
     locks: COMMENT_LOCKS('SHARE'),
     advancesBoardRevision: false,

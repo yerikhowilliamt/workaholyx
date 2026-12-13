@@ -11,11 +11,15 @@ import { AppConfig } from '../../common/config/config.module';
 import { PrismaService } from '../../common/database/prisma.service';
 import { ApiException } from '../../common/http/exception.filter';
 import { requireWorkspaceMember, type WorkspaceRef } from '../organizations/access';
-import { inReadOnlySnapshot } from '../workspaces/board-summary.service';
+import {
+  inReadOnlySnapshot,
+  toOutcome,
+  type OutcomeColumns,
+} from '../workspaces/board-summary.service';
 import { effectiveMembers, heldRolesOf } from './card-policy';
 import { signContext } from './context-ref';
 
-interface CardDetailRow {
+interface CardDetailRow extends OutcomeColumns {
   readonly id: string;
   readonly boardId: string;
   readonly workspace: WorkspaceRef;
@@ -70,6 +74,9 @@ export class CardReadsService {
                  AS "lastChangeSequence",
                (SELECT jsonb_build_object('caseId', d.id, 'origin', d.origin)
                   FROM dispute_cases d WHERE d.card_id = c.id AND d.status = 'OPEN') AS "openCase",
+               oc.id AS "outcomeChangeId", oc.finality::text AS "outcomeFinality",
+               oc.change_type::text AS "outcomeChangeType",
+               oc.dispute_closes_at AS "outcomeClosesAt",
                c.first_started_at AS "firstStartedAt",
                c.effective_completed_at AS "effectiveCompletedAt",
                created.persisted_at AS "createdAt", b.status::text AS "boardStatus",
@@ -78,6 +85,8 @@ export class CardReadsService {
           JOIN boards b ON b.id = c.board_id
           JOIN workspaces w ON w.id = c.workspace_id
           JOIN card_changes created ON created.card_id = c.id AND created.change_type = 'CREATED'
+          LEFT JOIN card_changes oc ON oc.id = c.outcome_change_id
+                                   AND c.status IN ('DONE', 'CANCELLED')
           JOIN users a ON a.id = c.assignee_user_id
           LEFT JOIN users r ON r.id = c.reviewer_user_id
          WHERE c.id = ${cardId}::uuid`;
@@ -130,6 +139,7 @@ export class CardReadsService {
           reviewerUserId: row.reviewerId,
         }),
         openCase: row.openCase,
+        outcome: toOutcome(row),
         boardStatus: row.boardStatus,
         attachments: files.map((file) => ({ ...file, uploadedAt: file.uploadedAt.toISOString() })),
       };

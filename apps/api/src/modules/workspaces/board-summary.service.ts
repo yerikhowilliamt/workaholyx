@@ -4,6 +4,7 @@ import {
   type BoardColumn,
   type BoardSortMode,
   type BoardSummary,
+  type CardOutcome,
   type CardPriority,
   type CardStatus,
   cardStatusSchema,
@@ -47,7 +48,31 @@ interface SummaryHeadRow extends BoardRow {
   readonly sortMode: BoardSortMode | null;
 }
 
-interface CardRow {
+/** The columns of the card's outcome change, read next to the card. */
+export interface OutcomeColumns {
+  readonly outcomeChangeId: string | null;
+  readonly outcomeFinality: CardOutcome['finality'] | null;
+  readonly outcomeChangeType: string | null;
+  readonly outcomeClosesAt: Date | null;
+}
+
+/**
+ * The card's `outcome` (design.md 5.1): null when the card has no outcome change, as a card that is
+ * not `DONE` or `CANCELLED`. A resolution has no window, so its `finalAt` is null (FR-30).
+ */
+export function toOutcome(row: OutcomeColumns): CardOutcome | null {
+  if (row.outcomeChangeId === null || row.outcomeFinality === null) return null;
+  return {
+    changeId: row.outcomeChangeId,
+    finality: row.outcomeFinality,
+    finalAt:
+      row.outcomeChangeType === 'RESOLUTION_APPLIED'
+        ? null
+        : (row.outcomeClosesAt?.toISOString() ?? null),
+  };
+}
+
+interface CardRow extends OutcomeColumns {
   readonly id: string;
   readonly title: string;
   readonly status: CardStatus;
@@ -96,6 +121,7 @@ function toCard(
       reviewerUserId: row.reviewerId,
     }),
     openCase: row.openCase,
+    outcome: toOutcome(row),
   };
 }
 
@@ -152,10 +178,15 @@ export class BoardSummaryService {
                (SELECT jsonb_build_object('caseId', d.id, 'origin', d.origin)
                   FROM dispute_cases d WHERE d.card_id = c.id AND d.status = 'OPEN') AS "openCase",
                created.persisted_at AS "createdAt",
+               oc.id AS "outcomeChangeId", oc.finality::text AS "outcomeFinality",
+               oc.change_type::text AS "outcomeChangeType",
+               oc.dispute_closes_at AS "outcomeClosesAt",
                a.id AS "assigneeId", a.name AS "assigneeName",
                r.id AS "reviewerId", r.name AS "reviewerName"
           FROM cards c
           JOIN card_changes created ON created.card_id = c.id AND created.change_type = 'CREATED'
+          LEFT JOIN card_changes oc ON oc.id = c.outcome_change_id
+                                   AND c.status IN ('DONE', 'CANCELLED')
           JOIN users a ON a.id = c.assignee_user_id
           LEFT JOIN users r ON r.id = c.reviewer_user_id
          WHERE c.board_id = ${boardId}::uuid

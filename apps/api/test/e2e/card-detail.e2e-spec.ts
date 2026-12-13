@@ -102,6 +102,7 @@ describe('GET /cards/:cardId', () => {
       createdAt: created?.at.toISOString(),
       heldRoles: [],
       openCase: null,
+      outcome: null,
       boardStatus: 'ACTIVE',
       attachments: [],
     });

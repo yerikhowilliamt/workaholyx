@@ -19,6 +19,8 @@ export interface EnqueueJobInput {
   readonly idempotencyKey: string;
   /** How many times the job may run before it is DEAD: an integer from 1 to 2 147 483 647. */
   readonly maxAttempts: number;
+  /** When the job is due; absent: at once (the database's now()). */
+  readonly runAfter?: Date;
 }
 
 export interface EnqueuedJob {
@@ -50,7 +52,7 @@ function assertValid(input: EnqueueJobInput): void {
   // Checked as unknown values: callers that bypass the types must not reach the table either.
   const payload: unknown = input.payload;
   const idempotencyKey: unknown = input.idempotencyKey;
-  const { maxAttempts } = input;
+  const { maxAttempts, runAfter } = input;
   // Not an array, a URL, a Date or a class instance: what is stored is what is checked here.
   if (!isPlainObject(payload)) {
     throw new TypeError('A job payload must be a plain object of identifiers.');
@@ -72,6 +74,9 @@ function assertValid(input: EnqueueJobInput): void {
       `A job idempotency key must be a string of 1 to ${String(MAX_IDEMPOTENCY_KEY_LENGTH)} characters.`,
     );
   }
+  if (runAfter !== undefined && Number.isNaN(runAfter.getTime())) {
+    throw new RangeError('A job runAfter must be a valid date.');
+  }
   // Above the column's range PostgreSQL would reject the INSERT and abort the caller's
   // transaction.
   if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > MAX_ATTEMPTS_LIMIT) {
@@ -82,7 +87,7 @@ function assertValid(input: EnqueueJobInput): void {
 }
 
 /**
- * Inserts a PENDING job that is due at once (runAfter = now()) in the caller's transaction. A
+ * Inserts a PENDING job that is due at `runAfter`, or at once (now()), in the caller's transaction. A
  * second call with the same idempotency key keeps the existing job and returns its ID with
  * `created: false`; its type and payload are not compared. Invalid input throws before any SQL.
  */
@@ -95,7 +100,8 @@ export async function enqueueJob(
   const inserted = await tx.$queryRaw<{ id: string }[]>`
     INSERT INTO jobs (id, type, payload, status, idempotency_key, run_after, max_attempts)
     VALUES (${id}::uuid, ${input.type}::job_type, ${JSON.stringify(input.payload)}::jsonb,
-            'PENDING', ${input.idempotencyKey}, now(), ${input.maxAttempts}::integer)
+            'PENDING', ${input.idempotencyKey}, COALESCE(${input.runAfter ?? null}::timestamptz, now()),
+            ${input.maxAttempts}::integer)
     ON CONFLICT (idempotency_key) DO NOTHING
     RETURNING id`;
   if (inserted.length > 0) return { id, created: true };
@@ -127,5 +133,39 @@ export function invitationEmailJob(invitationId: string): EnqueueJobInput {
     payload: { invitationId },
     idempotencyKey: `send-email:invitation:${invitationId}`,
     maxAttempts: SEND_EMAIL_MAX_ATTEMPTS,
+  };
+}
+
+/** How often FINALIZE_CHANGE_WINDOW and CLEAN_RETAINED_FILE may run before they are DEAD. */
+export const CHANGE_JOB_MAX_ATTEMPTS = 8;
+
+/**
+ * The job that closes the dispute window of the change `changeId` (System Design 4.8.1), due at the
+ * verified deadline. The key carries the deadline: a finalizer that finds its change not yet due
+ * schedules the next run while its own job still holds the key of the earlier deadline. The job
+ * is due one millisecond late, because the deadline is a microsecond instant and a JavaScript date
+ * holds milliseconds.
+ */
+export function finalizeChangeWindowJob(
+  changeId: string,
+  cardId: string,
+  closesAt: Date,
+): EnqueueJobInput {
+  return {
+    type: 'FINALIZE_CHANGE_WINDOW',
+    payload: { changeId, cardId },
+    idempotencyKey: `FINALIZE_CHANGE_WINDOW:${changeId}:${String(closesAt.getTime())}`,
+    maxAttempts: CHANGE_JOB_MAX_ATTEMPTS,
+    runAfter: new Date(closesAt.getTime() + 1),
+  };
+}
+
+/** The job that cleans the retained file `attachmentId`; its handler is B11's, so it waits. */
+export function cleanRetainedFileJob(attachmentId: string, cardId: string): EnqueueJobInput {
+  return {
+    type: 'CLEAN_RETAINED_FILE',
+    payload: { attachmentId, cardId },
+    idempotencyKey: `CLEAN_RETAINED_FILE:${attachmentId}`,
+    maxAttempts: CHANGE_JOB_MAX_ATTEMPTS,
   };
 }

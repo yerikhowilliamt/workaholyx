@@ -50,6 +50,28 @@ export type DisputeOrigin = z.output<typeof disputeOriginSchema>;
 export const openCaseSchema = z.strictObject({ caseId: z.uuid(), origin: disputeOriginSchema });
 export type OpenCase = z.output<typeof openCaseSchema>;
 
+/** ERD §2.8 ChangeFinality: where a challenged change stands. */
+export const changeFinalitySchema = z.enum([
+  'OPEN',
+  'UNDER_CASE',
+  'FINAL',
+  'RESOLVED',
+  'SUPERSEDED',
+  'NOT_APPLICABLE',
+]);
+
+/**
+ * The outcome of a `DONE` or `CANCELLED` card (design.md §5.1): the change that set it and where it
+ * stands. `finalAt` is when the window closes, so a client can show "final in 6 days"; null for
+ * a resolution, which has no window (FR-30).
+ */
+export const cardOutcomeSchema = z.strictObject({
+  changeId: z.uuid(),
+  finality: changeFinalitySchema,
+  finalAt: timestampSchema.nullable(),
+});
+export type CardOutcome = z.output<typeof cardOutcomeSchema>;
+
 /** A user a card names: the assignee or the reviewer. */
 export const cardPersonSchema = z.strictObject({ id: z.uuid(), name: z.string().min(1) });
 export type CardPerson = z.output<typeof cardPersonSchema>;
@@ -81,6 +103,8 @@ export const boardCardSchema = z.strictObject({
   heldRoles: z.array(assignmentRoleSchema),
   /** The card's open case, or null (System Design §4.5). */
   openCase: openCaseSchema.nullable(),
+  /** The outcome of a finished card, or null (System Design §4.8.1). */
+  outcome: cardOutcomeSchema.nullable(),
 });
 export type BoardCard = z.output<typeof boardCardSchema>;
 

@@ -143,6 +143,7 @@ const detail = {
   createdAt: '2026-12-04T10:00:00.000Z',
   heldRoles: [],
   openCase: null,
+  outcome: null,
   boardStatus: 'ACTIVE',
   attachments: [
     {
@@ -434,11 +435,14 @@ describe('card history (FR-24)', () => {
     attachment: null,
     persistedAt: '2026-12-05T03:00:00.000Z',
     disputeClosesAt: '2026-12-12T03:01:00.000Z',
+    finality: 'OPEN',
   };
 
   it('an item accepts its listed fields and refuses an unknown one, also in a row', () => {
     expect(cardHistoryItemSchema.safeParse(item).success).toBe(true);
-    expect(cardHistoryItemSchema.safeParse({ ...item, finality: 'OPEN' }).success).toBe(false);
+    expect(cardHistoryItemSchema.safeParse({ ...item, x: 1 }).success).toBe(false);
+    // `finality` is a listed field since B10.6, so an item without it is refused.
+    expect(cardHistoryItemSchema.safeParse({ ...item, finality: undefined }).success).toBe(false);
     const field = { ...item.fields[0], x: 1 };
     expect(cardHistoryItemSchema.safeParse({ ...item, fields: [field] }).success).toBe(false);
     const row = { ...item.assignments[0], x: 1 };

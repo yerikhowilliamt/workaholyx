@@ -1,0 +1,95 @@
+import { runInTransaction } from '../../common/database/transaction';
+import type { PrismaClient } from '../../generated/prisma/client';
+import { cleanRetainedFileJob, enqueueJob, finalizeChangeWindowJob } from './job-queue';
+import type { JobHandler } from './job-runner';
+import { parseChangePayload } from './verify-change-anchor.handler';
+
+// The FINALIZE_CHANGE_WINDOW job (System Design 4.4, 4.8.1, 5.4.3). It takes the command's lock
+// chain below the workspace (board, then card, FOR UPDATE), so it waits for a registration in
+// flight and then judges the change as that registration left it: an objection that committed
+// first has made the change UNDER_CASE, and it is not closed behind it.
+
+export const FINALIZE_CODE = Object.freeze({
+  /** dead: the payload is not exactly { changeId: <UUID>, cardId: <UUID> }. */
+  PAYLOAD_INVALID: 'FINALIZE_PAYLOAD_INVALID',
+  /** retry: the change is not due and its next run could not be scheduled. */
+  NOT_DUE: 'FINALIZE_NOT_DUE',
+});
+
+interface ChangeRow {
+  readonly changeType: string;
+  readonly finality: string;
+  readonly anchorVerified: boolean;
+  readonly closesAt: Date | null;
+  readonly due: boolean;
+  readonly isOutcome: boolean;
+  readonly boardId: string;
+}
+
+/**
+ * Finalizes one change. Only an `OPEN` change with a verified anchor and a window that has closed
+ * becomes `FINAL`; anything else is a success with no effect (a case or a decision settles it
+ * elsewhere, and an unverified anchor is finalized by the job its verification enqueues). A
+ * change not yet due is scheduled again for its deadline. The board revision advances only when
+ * the change is the card's outcome, the one finality the summary shows. A removed file whose
+ * removal becomes final on a card with no open case gets its cleanup job, which waits for a
+ * handler.
+ */
+export function createFinalizeChangeWindowHandler(deps: {
+  readonly prisma: PrismaClient;
+}): JobHandler {
+  return async ({ payload }) => {
+    const ids = parseChangePayload(payload);
+    if (ids === undefined) return { outcome: 'dead', code: FINALIZE_CODE.PAYLOAD_INVALID };
+    const [card] = await deps.prisma.$queryRaw<{ boardId: string }[]>`
+      SELECT board_id AS "boardId" FROM cards WHERE id = ${ids.cardId}::uuid`;
+    if (card === undefined) return { outcome: 'succeeded' };
+
+    return runInTransaction(
+      deps.prisma,
+      async ({ tx, lockRows }) => {
+        await lockRows('board', 'boards', [card.boardId], 'UPDATE');
+        await lockRows('card', 'cards', [ids.cardId], 'UPDATE');
+        // The clock is read after the locks: a wait for a registration must not make the
+        // judgement older than the registration it waited for.
+        const [change] = await tx.$queryRaw<ChangeRow[]>`
+          SELECT ch.change_type::text AS "changeType", ch.finality::text AS finality,
+                 ch.anchor_verified AS "anchorVerified", ch.dispute_closes_at AS "closesAt",
+                 ch.dispute_closes_at <= clock_timestamp() AS due,
+                 COALESCE(c.outcome_change_id = ch.id, false) AS "isOutcome", c.board_id AS "boardId"
+            FROM card_changes ch JOIN cards c ON c.id = ch.card_id
+           WHERE ch.id = ${ids.changeId}::uuid AND ch.card_id = ${ids.cardId}::uuid`;
+        if (change?.finality !== 'OPEN' || !change.anchorVerified || change.closesAt === null) {
+          return { outcome: 'succeeded' } as const;
+        }
+        if (!change.due) {
+          const next = await enqueueJob(
+            tx,
+            finalizeChangeWindowJob(ids.changeId, ids.cardId, change.closesAt),
+          );
+          return next.created
+            ? ({ outcome: 'succeeded' } as const)
+            : ({ outcome: 'retry', code: FINALIZE_CODE.NOT_DUE } as const);
+        }
+        await tx.$executeRaw`
+          UPDATE card_changes SET finality = 'FINAL', finalized_at = clock_timestamp()
+           WHERE id = ${ids.changeId}::uuid AND finality = 'OPEN'`;
+        if (change.isOutcome) {
+          await tx.$executeRaw`
+            UPDATE boards SET board_revision = board_revision + 1
+             WHERE id = ${change.boardId}::uuid`;
+        }
+        if (change.changeType === 'ATTACHMENT_REMOVED') {
+          const [file] = await tx.$queryRaw<{ id: string }[]>`
+            SELECT a.id FROM attachments a
+             WHERE a.removed_change_id = ${ids.changeId}::uuid AND a.state = 'REMOVED'
+               AND NOT EXISTS (SELECT 1 FROM dispute_cases d
+                                WHERE d.card_id = a.card_id AND d.status = 'OPEN')`;
+          if (file !== undefined) await enqueueJob(tx, cleanRetainedFileJob(file.id, ids.cardId));
+        }
+        return { outcome: 'succeeded' } as const;
+      },
+      { label: 'job.FINALIZE_CHANGE_WINDOW' },
+    );
+  };
+}

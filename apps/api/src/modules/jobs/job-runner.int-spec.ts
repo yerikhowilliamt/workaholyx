@@ -1536,7 +1536,7 @@ describe('JobRunner in the worker module', () => {
     expect(await job(id)).toMatchObject({ status: 'SUCCEEDED', attempts: 1, completed: true });
   });
 
-  it('registers no handler without SMTP_URL: email is off and a SEND_EMAIL job stays PENDING', async () => {
+  it('registers no SEND_EMAIL handler without SMTP_URL: email is off and a SEND_EMAIL job stays PENDING', async () => {
     const id = await addJob();
     // An optional variable written empty counts as absent.
     const { module, log, delays } = await startWorker(undefined, { SMTP_URL: '', MAIL_FROM: '' });
@@ -1546,7 +1546,10 @@ describe('JobRunner in the worker module', () => {
     await delays.requested(IDLE, 2);
 
     expect(log.events('email.disabled')).toMatchObject([{ level: 40 }]);
-    expect(log.events('job.runner_started')).toMatchObject([{ types: [] }]);
+    // The window handlers need no SMTP (System Design 4.8.1: the anchor job is a post-commit job).
+    expect(log.events('job.runner_started')).toMatchObject([
+      { types: ['VERIFY_CHANGE_ANCHOR', 'FINALIZE_CHANGE_WINDOW'] },
+    ]);
     expect(await job(id)).toMatchObject(UNTOUCHED);
     await expect(module.close()).resolves.toBeUndefined();
   });
@@ -1562,7 +1565,9 @@ describe('JobRunner in the worker module', () => {
     await delays.requested(IDLE);
 
     expect(log.events('email.disabled')).toEqual([]);
-    expect(log.events('job.runner_started')).toMatchObject([{ types: ['SEND_EMAIL'] }]);
+    expect(log.events('job.runner_started')).toMatchObject([
+      { types: ['VERIFY_CHANGE_ANCHOR', 'FINALIZE_CHANGE_WINDOW', 'SEND_EMAIL'] },
+    ]);
     await expect(module.close()).resolves.toBeUndefined();
   });
 

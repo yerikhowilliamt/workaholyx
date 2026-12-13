@@ -9,14 +9,14 @@
 //   await anchorChanges(tx, intent.operationId, changeIds, graceSeconds);  // the last statement
 //
 // Every change gets its VERIFY_CHANGE_ANCHOR job in the same transaction. Its handler belongs to
-// the dispute module; until it exists the jobs stay PENDING.
+// the job runner (verify-change-anchor.handler.ts).
 import type { AssignmentRole, CardStatus } from '@workaholyx/contracts';
 import { uuidv7 } from '../../common/ids/uuidv7';
 import type { Prisma, ReplacementReason } from '../../generated/prisma/client';
 import { enqueueJob } from '../jobs/job-queue';
 
 /** The seven-day dispute window as exactly 168 elapsed hours (System Design §4.4). */
-const DISPUTE_WINDOW_HOURS = 168;
+export const DISPUTE_WINDOW_HOURS = 168;
 
 /** How often anchor verification may run before it is DEAD, as SEND_EMAIL. */
 export const VERIFY_CHANGE_ANCHOR_MAX_ATTEMPTS = 8;

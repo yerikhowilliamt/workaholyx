@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { disputeEvidenceItemSchema } from '../dto/disputes.js';
 import { cardChangeTypeSchema } from './cards.js';
-import { cardPersonSchema, disputeOriginSchema } from './boards.js';
+import { cardPersonSchema, changeFinalitySchema, disputeOriginSchema } from './boards.js';
 
 const timestampSchema = z.iso.datetime({ precision: 3 });
 
@@ -23,16 +23,6 @@ export const handlerReleaseReasonSchema = z.enum([
   'HANDLER_LEFT',
   'HANDLER_REMOVED',
   'HANDLER_DEACTIVATED',
-]);
-
-/** ERD §2.8 ChangeFinality: where a challenged change stands. */
-export const changeFinalitySchema = z.enum([
-  'OPEN',
-  'UNDER_CASE',
-  'FINAL',
-  'RESOLVED',
-  'SUPERSEDED',
-  'NOT_APPLICABLE',
 ]);
 
 /** The change an objection challenges. */

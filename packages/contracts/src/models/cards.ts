@@ -4,6 +4,8 @@ import {
   boardStatusSchema,
   cardPersonSchema,
   cardPrioritySchema,
+  cardOutcomeSchema,
+  changeFinalitySchema,
   openCaseSchema,
 } from './boards.js';
 import { attachmentContentTypeSchema } from './attachments.js';
@@ -83,6 +85,8 @@ export const cardDetailSchema = z.strictObject({
   heldRoles: z.array(assignmentRoleSchema),
   /** The card's open case, or null: its commands are frozen while one is open (FR-37). */
   openCase: openCaseSchema.nullable(),
+  /** The outcome of a finished card, or null (System Design §4.8.1). */
+  outcome: cardOutcomeSchema.nullable(),
   boardStatus: boardStatusSchema,
   /** The active files, oldest first; retained files are reached through the history. */
   attachments: z.array(cardAttachmentSchema),
@@ -126,8 +130,8 @@ export type ReplacementReason = z.output<typeof replacementReasonSchema>;
  * `assignments` the initial assignments and the replacements. `comment` names the comment of a
  * COMMENT_EDITED or COMMENT_DELETED change and the version an edit created (null for a delete); its
  * text is read through the version page, so a page of history stays small. `attachment` names the
- * file of an ATTACHMENT_ADDED or ATTACHMENT_REMOVED change, with its state now. Finality is not
- * shown yet.
+ * file of an ATTACHMENT_ADDED or ATTACHMENT_REMOVED change, with its state now. `finality` is where
+ * the change stands, and `disputeClosesAt` when its window closes.
  */
 export const cardHistoryItemSchema = z.strictObject({
   id: z.uuid(),
@@ -167,5 +171,6 @@ export const cardHistoryItemSchema = z.strictObject({
     .nullable(),
   persistedAt: timestampSchema,
   disputeClosesAt: timestampSchema.nullable(),
+  finality: changeFinalitySchema,
 });
 export type CardHistoryItem = z.output<typeof cardHistoryItemSchema>;

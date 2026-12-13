@@ -200,6 +200,7 @@ describe('GET /cards/:cardId/changes', () => {
       assignments: [],
       comment: null,
       attachment: null,
+      finality: 'OPEN',
     };
     const moved = (from: string, to: string) => ({ fromStatus: from, toStatus: to });
     // toEqual ignores the keys set to undefined: the times and IDs are compared with the rows below.

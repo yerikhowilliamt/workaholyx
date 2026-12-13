@@ -444,6 +444,7 @@ describe('GET /boards/:boardId', () => {
         // Neither user is a member of the workspace (FR-20).
         heldRoles: ['ASSIGNEE', 'REVIEWER'],
         openCase: null,
+        outcome: null,
       },
     ]);
     expect(summary.columns[0]?.cards).toEqual([

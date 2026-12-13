@@ -18,8 +18,15 @@ import {
   createJsonLogger,
   WORKER_SERVICE,
 } from '../../src/common/logging/logger.module';
-import { JOB_HANDLERS, JOB_RUNNER_DEFAULTS, JobRunner } from '../../src/modules/jobs/job-runner';
+import {
+  type ClaimedJob,
+  JOB_HANDLERS,
+  JOB_RUNNER_DEFAULTS,
+  JobRunner,
+} from '../../src/modules/jobs/job-runner';
+import { createFinalizeChangeWindowHandler } from '../../src/modules/jobs/finalize-change-window.handler';
 import { createSendEmailHandler } from '../../src/modules/jobs/send-email.handler';
+import { createVerifyChangeAnchorHandler } from '../../src/modules/jobs/verify-change-anchor.handler';
 import { RealtimePublisher } from '../../src/modules/realtime/realtime-publisher';
 import { RealtimeRevocation } from '../../src/modules/realtime/revocation';
 import { WorkerModule } from '../../src/worker.module';
@@ -443,6 +450,22 @@ function cardCommand(
 // ---------------------------------------------------------------------------------------------
 // Jobs.
 
+function windowJob(
+  type: 'VERIFY_CHANGE_ANCHOR' | 'FINALIZE_CHANGE_WINDOW',
+  changeId: string,
+  cardId: string,
+): ClaimedJob {
+  return { id: uuidv7(), type, payload: { changeId, cardId }, attempts: 1, maxAttempts: 8 };
+}
+
+/** The `CREATED` change of a card: the first change of its history. */
+async function createdChangeOf(cardId: string): Promise<string> {
+  const [row] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+    SELECT id FROM card_changes WHERE card_id = ${cardId}::uuid AND change_type = 'CREATED'`;
+  if (row === undefined) throw new Error('The card has no creation change.');
+  return row.id;
+}
+
 function jobRunner(): JobRunner {
   const environment = parseEnvironment(process.env);
   if (environment.email === undefined) throw new Error('SMTP_URL and MAIL_FROM must be set.');
@@ -842,6 +865,55 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
       },
     };
   },
+  'job.VERIFY_CHANGE_ANCHOR': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    const changeId = await createdChangeOf(cardId);
+    return {
+      boardId: scene.boardId,
+      act: async () => {
+        const handler = createVerifyChangeAnchorHandler({ prisma: testDb().prisma });
+        expect(await handler(windowJob('VERIFY_CHANGE_ANCHOR', changeId, cardId))).toEqual({
+          outcome: 'succeeded',
+        });
+      },
+    };
+  },
+  'job.FINALIZE_CHANGE_WINDOW': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    // The cancellation is the card's outcome change: finalizing it moves the board revision.
+    await expectStatus(
+      as(scene.owner.token)
+        .post(`/cards/${cardId}/cancel`)
+        .send({
+          operationId: uuidv7(),
+          expectedVersion: 0,
+          contextRef: await refFor(scene.owner, cardId, 0),
+          reason: recordSecret(`Reason ${uuidv7()}`),
+        }),
+      200,
+    );
+    const [outcome] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+      SELECT id FROM card_changes WHERE card_id = ${cardId}::uuid AND change_type = 'CANCELLED'`;
+    if (outcome === undefined) throw new Error('The card has no cancellation.');
+    await fixtureClient().query(
+      `UPDATE card_changes
+          SET persisted_at = now() - interval '169 hours',
+              dispute_closes_at = now() - interval '1 hour', anchor_verified = true
+        WHERE id = $1`,
+      [outcome.id],
+    );
+    return {
+      boardId: scene.boardId,
+      act: async () => {
+        const handler = createFinalizeChangeWindowHandler({ prisma: testDb().prisma });
+        expect(await handler(windowJob('FINALIZE_CHANGE_WINDOW', outcome.id, cardId))).toEqual({
+          outcome: 'succeeded',
+        });
+      },
+    };
+  },
   'operation.reconcile': async () => {
     const { token } = await verifiedAccount();
     return { act: () => expectStatus(as(token).post(`/operations/${uuidv7()}/reconcile`), 200) };
@@ -1214,6 +1286,8 @@ const ROUTES: Record<PathKey, string> = {
   'auth.google (existing account)': 'POST /auth/google',
   'jobs.claim': 'job claim',
   'job.SEND_EMAIL': 'job SEND_EMAIL',
+  'job.VERIFY_CHANGE_ANCHOR': 'job VERIFY_CHANGE_ANCHOR',
+  'job.FINALIZE_CHANGE_WINDOW': 'job FINALIZE_CHANGE_WINDOW',
   'operation.reconcile': 'POST /operations/:operationId/reconcile',
   'notification.read': 'POST /notifications/:notificationId/read',
   'card.create': 'POST /boards/:boardId/cards',

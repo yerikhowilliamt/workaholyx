@@ -77,7 +77,8 @@ export class CardHistoryService {
                                             'contentType', file.content_type,
                                             'state', file.state)
                     END AS attachment,
-               ch.persisted_at AS "persistedAt", ch.dispute_closes_at AS "disputeClosesAt"
+               ch.persisted_at AS "persistedAt", ch.dispute_closes_at AS "disputeClosesAt",
+               ch.finality::text AS finality
           FROM card_changes ch
           JOIN users actor ON actor.id = ch.actor_user_id
           LEFT JOIN comment_versions cv ON cv.id = ch.comment_version_id

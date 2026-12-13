@@ -173,6 +173,7 @@ describe('boardSummarySchema', () => {
     reviewer: null,
     heldRoles: [],
     openCase: null,
+    outcome: null,
   };
   const summary = {
     board: {
