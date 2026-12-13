@@ -13,13 +13,15 @@ import { ApiException } from '../../common/http/exception.filter';
 import { requireWorkspaceMember, type WorkspaceRef } from '../organizations/access';
 import {
   inReadOnlySnapshot,
+  toDeletion,
   toOutcome,
+  type DeletionColumns,
   type OutcomeColumns,
 } from '../workspaces/board-summary.service';
 import { effectiveMembers, heldRolesOf } from './card-policy';
 import { signContext } from './context-ref';
 
-interface CardDetailRow extends OutcomeColumns {
+interface CardDetailRow extends OutcomeColumns, DeletionColumns {
   readonly id: string;
   readonly boardId: string;
   readonly workspace: WorkspaceRef;
@@ -77,6 +79,7 @@ export class CardReadsService {
                oc.id AS "outcomeChangeId", oc.finality::text AS "outcomeFinality",
                oc.change_type::text AS "outcomeChangeType",
                oc.dispute_closes_at AS "outcomeClosesAt",
+               dr.status::text AS "deletionStatus", dc.dispute_closes_at AS "deletionClosesAt",
                c.first_started_at AS "firstStartedAt",
                c.effective_completed_at AS "effectiveCompletedAt",
                created.persisted_at AS "createdAt", b.status::text AS "boardStatus",
@@ -87,6 +90,9 @@ export class CardReadsService {
           JOIN card_changes created ON created.card_id = c.id AND created.change_type = 'CREATED'
           LEFT JOIN card_changes oc ON oc.id = c.outcome_change_id
                                    AND c.status IN ('DONE', 'CANCELLED')
+          LEFT JOIN card_deletion_requests dr ON dr.card_id = c.id
+                                             AND dr.status IN ('PENDING', 'PURGE_AUTHORIZED')
+          LEFT JOIN card_changes dc ON dc.id = dr.change_id
           JOIN users a ON a.id = c.assignee_user_id
           LEFT JOIN users r ON r.id = c.reviewer_user_id
          WHERE c.id = ${cardId}::uuid`;
@@ -140,6 +146,7 @@ export class CardReadsService {
         }),
         openCase: row.openCase,
         outcome: toOutcome(row),
+        deletion: toDeletion(row),
         boardStatus: row.boardStatus,
         attachments: files.map((file) => ({ ...file, uploadedAt: file.uploadedAt.toISOString() })),
       };

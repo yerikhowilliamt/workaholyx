@@ -914,6 +914,30 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
       },
     };
   },
+  'job.FINALIZE_CHANGE_WINDOW (purge authorization)': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    await command(scene.owner, cardId, 'request-deletion', 0, {});
+    const [request] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+      SELECT change_id AS id FROM card_deletion_requests WHERE card_id = ${cardId}::uuid`;
+    if (request === undefined) throw new Error('The card has no deletion request.');
+    await fixtureClient().query(
+      `UPDATE card_changes
+          SET persisted_at = now() - interval '169 hours',
+              dispute_closes_at = now() - interval '1 hour', anchor_verified = true
+        WHERE id = $1`,
+      [request.id],
+    );
+    return {
+      boardId: scene.boardId,
+      act: async () => {
+        const handler = createFinalizeChangeWindowHandler({ prisma: testDb().prisma });
+        expect(await handler(windowJob('FINALIZE_CHANGE_WINDOW', request.id, cardId))).toEqual({
+          outcome: 'succeeded',
+        });
+      },
+    };
+  },
   'operation.reconcile': async () => {
     const { token } = await verifiedAccount();
     return { act: () => expectStatus(as(token).post(`/operations/${uuidv7()}/reconcile`), 200) };
@@ -955,6 +979,7 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
   'card.cancel': cardCommand('cancel', [], 'owner', () => ({
     reason: recordSecret(`Reason ${uuidv7()}`),
   })),
+  'card.request-deletion': cardCommand('request-deletion', [], 'owner'),
   'card.edit-metadata': async () => {
     const scene = await cardScene();
     const cardId = await scene.create();
@@ -1288,6 +1313,7 @@ const ROUTES: Record<PathKey, string> = {
   'job.SEND_EMAIL': 'job SEND_EMAIL',
   'job.VERIFY_CHANGE_ANCHOR': 'job VERIFY_CHANGE_ANCHOR',
   'job.FINALIZE_CHANGE_WINDOW': 'job FINALIZE_CHANGE_WINDOW',
+  'job.FINALIZE_CHANGE_WINDOW (purge authorization)': 'job FINALIZE_CHANGE_WINDOW',
   'operation.reconcile': 'POST /operations/:operationId/reconcile',
   'notification.read': 'POST /notifications/:notificationId/read',
   'card.create': 'POST /boards/:boardId/cards',
@@ -1298,6 +1324,7 @@ const ROUTES: Record<PathKey, string> = {
   'card.request-revision': 'POST /cards/:cardId/request-revision',
   'card.approve': 'POST /cards/:cardId/approve',
   'card.cancel': 'POST /cards/:cardId/cancel',
+  'card.request-deletion': 'POST /cards/:cardId/request-deletion',
   'card.edit-metadata': 'PATCH /cards/:cardId',
   'card.replace-assignment': 'POST /cards/:cardId/replace-assignment',
   'card.move': 'POST /cards/:cardId/move',

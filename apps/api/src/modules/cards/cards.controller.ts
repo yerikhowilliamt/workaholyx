@@ -10,6 +10,8 @@ import {
   type CardMoveRequest,
   cardMoveRequestSchema,
   type CardMoveResult,
+  type CardRequestDeletionRequest,
+  cardRequestDeletionRequestSchema,
   type CardReplaceAssignmentRequest,
   cardReplaceAssignmentRequestSchema,
   type CardRevisionRequest,
@@ -30,6 +32,7 @@ import { CurrentUser } from '../identity/session.guard';
 import type { FoundSession } from '../identity/sessions';
 import { CardAssignmentsService } from './card-assignments.service';
 import { type CardCommandAnswer, CardCommandsService } from './card-commands.service';
+import { CardDeletionService } from './card-deletion.service';
 import { CardHistoryService } from './card-history.service';
 import { CardMetadataService } from './card-metadata.service';
 import { CardReadsService } from './card-reads.service';
@@ -62,6 +65,7 @@ export class CardsController {
     private readonly assignments: CardAssignmentsService,
     private readonly reorder: CardReorderService,
     private readonly history: CardHistoryService,
+    private readonly deletion: CardDeletionService,
   ) {}
 
   @Post('boards/:boardId/cards')
@@ -150,6 +154,17 @@ export class CardsController {
     @Body({ schema: cardCancelRequestSchema }) input: CardCancelRequest,
   ): Promise<CardCommandAnswer> {
     return this.workflow.cancel(session.userId, cardId, input);
+  }
+
+  @Post('cards/:cardId/request-deletion')
+  @HttpCode(200)
+  @RateLimit(CARD_WRITE_LIMIT)
+  requestDeletion(
+    @CurrentUser() session: FoundSession,
+    @Param('cardId', { schema: idParamSchema }) cardId: string,
+    @Body({ schema: cardRequestDeletionRequestSchema }) input: CardRequestDeletionRequest,
+  ): Promise<CardCommandAnswer> {
+    return this.deletion.request(session.userId, cardId, input);
   }
 
   @Patch('cards/:cardId')

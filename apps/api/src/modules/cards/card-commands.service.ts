@@ -60,6 +60,7 @@ export type CardCommand =
   | 'card.request-revision'
   | 'card.approve'
   | 'card.cancel'
+  | 'card.request-deletion'
   | 'card.edit-metadata'
   | 'card.replace-assignment'
   | 'card.move'

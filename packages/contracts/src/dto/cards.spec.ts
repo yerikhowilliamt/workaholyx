@@ -10,6 +10,7 @@ import {
   cardReplaceAssignmentRequestSchema,
   cardRevisionRequestSchema,
   cardSubmissionRequestSchema,
+  cardRequestDeletionRequestSchema,
   cardTransitionRequestSchema,
   commandEnvelopeSchema,
   createCardRequestSchema,
@@ -144,6 +145,7 @@ const detail = {
   heldRoles: [],
   openCase: null,
   outcome: null,
+  deletion: null,
   boardStatus: 'ACTIVE',
   attachments: [
     {
@@ -174,6 +176,15 @@ describe('transition request bodies (FR-16 to FR-19, System Design §4.8.2)', ()
     expect(cardTransitionRequestSchema.safeParse({ ...base, workSummary: 'x' }).success).toBe(
       false,
     );
+  });
+
+  it('accepts the deletion request with the operation ID, the version and the context, and nothing else', () => {
+    expect(cardRequestDeletionRequestSchema.parse(base)).toEqual(base);
+    expect(cardRequestDeletionRequestSchema.safeParse({ ...base, reason: 'x' }).success).toBe(
+      false,
+    );
+    const without = { operationId: base.operationId, expectedVersion: base.expectedVersion };
+    expect(cardRequestDeletionRequestSchema.safeParse(without).success).toBe(false);
   });
 
   it.each([undefined, -1, 1.5, '3', null, Number.MAX_SAFE_INTEGER + 1])(

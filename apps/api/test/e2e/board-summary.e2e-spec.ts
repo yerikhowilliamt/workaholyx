@@ -445,6 +445,7 @@ describe('GET /boards/:boardId', () => {
         heldRoles: ['ASSIGNEE', 'REVIEWER'],
         openCase: null,
         outcome: null,
+        deletion: null,
       },
     ]);
     expect(summary.columns[0]?.cards).toEqual([

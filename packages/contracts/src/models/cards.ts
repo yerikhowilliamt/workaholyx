@@ -7,6 +7,7 @@ import {
   cardOutcomeSchema,
   changeFinalitySchema,
   openCaseSchema,
+  cardDeletionSchema,
 } from './boards.js';
 import { attachmentContentTypeSchema } from './attachments.js';
 import { cardStatusSchema } from './workspaces.js';
@@ -87,6 +88,8 @@ export const cardDetailSchema = z.strictObject({
   openCase: openCaseSchema.nullable(),
   /** The outcome of a finished card, or null (System Design §4.8.1). */
   outcome: cardOutcomeSchema.nullable(),
+  /** The card's active deletion request, or null (FR-33). */
+  deletion: cardDeletionSchema.nullable(),
   boardStatus: boardStatusSchema,
   /** The active files, oldest first; retained files are reached through the history. */
   attachments: z.array(cardAttachmentSchema),

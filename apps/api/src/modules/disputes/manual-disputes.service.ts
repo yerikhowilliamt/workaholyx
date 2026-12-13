@@ -11,7 +11,7 @@ import { CardCommandsService, refusalOf } from '../cards/card-commands.service';
 import { findCardScope, lockCard, requireAssigned } from '../cards/card-policy';
 import { executeOnce, type Intent, payloadHash } from '../operations/receipts';
 import { type PolicyDb, requireWorkspaceMember } from '../organizations/access';
-import { registerManualDispute } from './case-intake';
+import { registerManualDispute, requireNotBeingDeleted } from './case-intake';
 
 // A manual dispute (FR-36, System Design §4.4, §4.5), in the command order of
 // card-commands.service.ts with the chain of a card write: organization and workspace FOR SHARE,
@@ -150,6 +150,7 @@ export class ManualDisputesService {
             );
             if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
             if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
+            await requireNotBeingDeleted(tx, cardId);
             await requireDisputableTarget(tx, cardId, input.targetChangeId, registeredAt);
             await requireEvidenceOfCard(tx, cardId, input.evidence);
           });

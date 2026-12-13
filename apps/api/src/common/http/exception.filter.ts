@@ -42,6 +42,10 @@ const MESSAGES = {
   STALE_REFRESH: 'The card changed since it was read; refresh it',
   STALE_FINAL: 'The change this command conflicts with is already settled; refresh the card',
   CARD_UNDER_CASE: 'The card has an open dispute case and cannot be changed',
+  DELETION_NOT_ALLOWED:
+    'The card cannot be deleted: only a never-started To Do card without an active request can',
+  CARD_DELETION_PENDING: 'The card has a pending deletion request and cannot be changed',
+  CARD_BEING_DELETED: 'The card is being permanently deleted and cannot be changed',
   DISPUTE_TARGET_INVALID: 'This change cannot be disputed',
   EVIDENCE_INVALID: 'The evidence does not belong to this card',
   CASE_ALREADY_CLAIMED: 'The case already has a handler',

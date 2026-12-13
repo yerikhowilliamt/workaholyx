@@ -103,6 +103,7 @@ describe('GET /cards/:cardId', () => {
       heldRoles: [],
       openCase: null,
       outcome: null,
+      deletion: null,
       boardStatus: 'ACTIVE',
       attachments: [],
     });

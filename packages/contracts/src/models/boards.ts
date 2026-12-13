@@ -72,6 +72,17 @@ export const cardOutcomeSchema = z.strictObject({
 });
 export type CardOutcome = z.output<typeof cardOutcomeSchema>;
 
+/**
+ * The card's active deletion request (FR-33, design.md §5.1): `PENDING` while it waits out its
+ * window, `PURGE_AUTHORIZED` once the irreversible cleanup is authorized (System Design §5.4.2
+ * step 1). `earliestDeletionAt` is the end of the request's window.
+ */
+export const cardDeletionSchema = z.strictObject({
+  state: z.enum(['PENDING', 'PURGE_AUTHORIZED']),
+  earliestDeletionAt: timestampSchema,
+});
+export type CardDeletion = z.output<typeof cardDeletionSchema>;
+
 /** A user a card names: the assignee or the reviewer. */
 export const cardPersonSchema = z.strictObject({ id: z.uuid(), name: z.string().min(1) });
 export type CardPerson = z.output<typeof cardPersonSchema>;
@@ -105,6 +116,8 @@ export const boardCardSchema = z.strictObject({
   openCase: openCaseSchema.nullable(),
   /** The outcome of a finished card, or null (System Design §4.8.1). */
   outcome: cardOutcomeSchema.nullable(),
+  /** The card's active deletion request, or null (FR-33). */
+  deletion: cardDeletionSchema.nullable(),
 });
 export type BoardCard = z.output<typeof boardCardSchema>;
 

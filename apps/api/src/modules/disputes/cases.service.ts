@@ -14,6 +14,7 @@ import { uuidv7 } from '../../common/ids/uuidv7';
 import { CardCommandsService, refusalOf } from '../cards/card-commands.service';
 import { type CardScope, effectiveMembers, findCardScope } from '../cards/card-policy';
 import { executeOnce, type Intent, payloadHash } from '../operations/receipts';
+import { requireNotBeingDeleted } from './case-intake';
 import {
   clockAfterLocks,
   type PolicyDb,
@@ -285,6 +286,7 @@ export class CasesService {
         return executeOnce(tx, intent, async () => {
           const refusal = await refusalOf(async () => {
             await requireWorkspaceOwner(tx, scope.workspace, userId);
+            await requireNotBeingDeleted(tx, scope.cardId);
             if (found.status !== 'OPEN') throw new ApiException('CASE_CLOSED');
             await check(found, context, scope.workspace);
           });

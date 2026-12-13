@@ -169,3 +169,17 @@ export function cleanRetainedFileJob(attachmentId: string, cardId: string): Enqu
     maxAttempts: CHANGE_JOB_MAX_ATTEMPTS,
   };
 }
+
+/**
+ * The job that purges the card `cardId` (System Design 5.4.2), enqueued by the purge authorization
+ * and waiting for its handler, which is B11's. The payload holds the ID only: a job never carries
+ * the card's contents.
+ */
+export function purgeCardJob(cardId: string): EnqueueJobInput {
+  return {
+    type: 'PURGE_CARD',
+    payload: { cardId },
+    idempotencyKey: `PURGE_CARD:${cardId}`,
+    maxAttempts: CHANGE_JOB_MAX_ATTEMPTS,
+  };
+}

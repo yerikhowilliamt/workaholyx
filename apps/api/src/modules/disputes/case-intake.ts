@@ -160,6 +160,7 @@ export async function registerConflict(
 ): Promise<Outcome> {
   const { tx } = context;
   const { cardId, boardId, workspace, found } = input;
+  await requireNotBeingDeleted(tx, cardId);
   if (input.board === 'SHARE') throw new NeedsObjectionChain();
   const at = Prisma.sql`${found.registeredAt}::timestamptz`;
 
@@ -294,34 +295,74 @@ export async function registerManualDispute(
   };
 }
 
+/** The card's active deletion request (FR-33): none, or the state it is in. */
+async function deletionStateOf(
+  db: PolicyDb,
+  cardId: string,
+): Promise<'PENDING' | 'PURGE_AUTHORIZED' | null> {
+  const [row] = await db.$queryRaw<{ status: 'PENDING' | 'PURGE_AUTHORIZED' }[]>`
+    SELECT status::text AS status FROM card_deletion_requests
+     WHERE card_id = ${cardId}::uuid AND status IN ('PENDING', 'PURGE_AUTHORIZED')`;
+  return row?.status ?? null;
+}
+
+/**
+ * 409 CARD_BEING_DELETED once the card's purge is authorized (System Design §5.4.2 step 1): the
+ * gate no command, comment or objection passes. The check of the paths that stay open while a
+ * request is only pending (comments, manual disputes, the recording of a conflict, claim and
+ * transfer). The card's row lock is held, which the authorization takes too, so the answer cannot
+ * change before the command ends.
+ */
+export async function requireNotBeingDeleted(db: PolicyDb, cardId: string): Promise<void> {
+  if ((await deletionStateOf(db, cardId)) === 'PURGE_AUTHORIZED') {
+    throw new ApiException('CARD_BEING_DELETED');
+  }
+}
+
+/**
+ * The hold of a pending deletion (AC-39), after the purge authorization has been refused:
+ * 409 CARD_DELETION_PENDING for a command that changes the card.
+ */
+async function requireNoDeletionHold(db: PolicyDb, cardId: string): Promise<void> {
+  if ((await deletionStateOf(db, cardId)) === 'PENDING') {
+    throw new ApiException('CARD_DELETION_PENDING');
+  }
+}
+
 /**
  * The admission check of a card: one function, called by every command that changes it, so a
- * later rule (a pending deletion, a purge authorization) joins here and not in each caller. Today:
- * 409 CARD_UNDER_CASE while the card has an open case. The card's row lock is held, so the answer
- * cannot change before the command ends.
+ * later rule joins here and not in each caller. In this order: 409 CARD_BEING_DELETED once the
+ * purge is authorized, 409 CARD_UNDER_CASE while the card has an open case, 409
+ * CARD_DELETION_PENDING while its deletion request waits. The card's row lock is held, so the
+ * answer cannot change before the command ends.
  */
 export async function requireAdmitted(db: PolicyDb, cardId: string): Promise<void> {
+  await requireNotBeingDeleted(db, cardId);
   const open = await db.$queryRaw<{ id: string }[]>`
     SELECT id FROM dispute_cases WHERE card_id = ${cardId}::uuid AND status = 'OPEN'`;
   if (open.length > 0) throw new ApiException('CARD_UNDER_CASE');
+  await requireNoDeletionHold(db, cardId);
 }
 
 /**
  * The admission check of the one command a case allows, the handler's repair of an invalid
  * assignment (FR-37, AC-38): with no open case it admits (null); with one it admits only the case's
  * handler and returns the case ID, so the repair is recorded against it; anyone else answers 403
- * NOT_CASE_HANDLER, also while nobody handles the case. The card's row lock is held, as for
- * `requireAdmitted`.
+ * NOT_CASE_HANDLER, also while nobody handles the case. A repair is a change to the card, so a
+ * pending deletion holds it and a purge authorization refuses it, as for `requireAdmitted`. The
+ * card's row lock is held, as for `requireAdmitted`.
  */
 export async function requireAdmittedOrHandlerRepair(
   db: PolicyDb,
   cardId: string,
   userId: string,
 ): Promise<string | null> {
+  await requireNotBeingDeleted(db, cardId);
   const [open] = await db.$queryRaw<{ id: string; handlerUserId: string | null }[]>`
     SELECT id, handler_user_id AS "handlerUserId" FROM dispute_cases
      WHERE card_id = ${cardId}::uuid AND status = 'OPEN'`;
-  if (open === undefined) return null;
-  if (open.handlerUserId !== userId) throw new ApiException('NOT_CASE_HANDLER');
-  return open.id;
+  if (open !== undefined && open.handlerUserId !== userId)
+    throw new ApiException('NOT_CASE_HANDLER');
+  await requireNoDeletionHold(db, cardId);
+  return open?.id ?? null;
 }

@@ -153,9 +153,10 @@ it('runs the same number of queries for a board of 1 card and one of 50', async 
       expect(cardIds(summary)).toHaveLength(size);
       counts.push(queries);
     }
-    // SET TRANSACTION, the board, the Organization Owner check, the cards, the effective members
-    // (the holds of every card), COMMIT; Prisma does not report the BEGIN.
-    expect(counts).toEqual([6, 6]);
+    // SET TRANSACTION, the board, the Organization Owner check, the cards, the deletion requests of
+    // the board's cards, the effective members (the holds of every card), COMMIT; Prisma does not
+    // report the BEGIN.
+    expect(counts).toEqual([7, 7]);
   } finally {
     await counting.$disconnect();
   }

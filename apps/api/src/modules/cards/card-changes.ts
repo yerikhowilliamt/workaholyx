@@ -205,6 +205,44 @@ export async function recordReplacementChange(
   return changeId;
 }
 
+/** A deletion request (FR-33): the change that starts its window, and the request row it owns. */
+export interface DeletionRequestChange {
+  readonly cardId: string;
+  readonly actorUserId: string;
+  /** The command's `expectedVersion` (ERD §2.3). */
+  readonly baseVersion: number;
+  /** The card's current version plus one. */
+  readonly resultingVersion: number;
+  /** The write time, read after the last lock; replaced by the anchor. */
+  readonly at: Prisma.Sql;
+}
+
+/**
+ * Records a DELETION_REQUESTED change as the card's next change, with its `PENDING` request, and
+ * enqueues its anchor job. The change moves no status (it shares the status element for
+ * classification only), so it names no from and to status. The caller holds the card row FOR
+ * UPDATE. Returns the change ID.
+ */
+export async function recordDeletionRequestChange(
+  tx: Prisma.TransactionClient,
+  change: DeletionRequestChange,
+): Promise<string> {
+  const changeId = uuidv7();
+  await tx.$executeRaw`
+    INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id,
+                              base_card_version, resulting_card_version, persisted_at,
+                              dispute_closes_at, finality, created_at)
+    SELECT ${changeId}::uuid, ${change.cardId}::uuid, MAX(sequence) + 1, 'DELETION_REQUESTED',
+           ${change.actorUserId}::uuid, ${change.baseVersion}, ${change.resultingVersion},
+           ${change.at}, ${change.at}, 'OPEN', ${change.at}
+      FROM card_changes WHERE card_id = ${change.cardId}::uuid`;
+  await tx.$executeRaw`
+    INSERT INTO card_deletion_requests (id, card_id, change_id, status, created_at)
+    VALUES (${uuidv7()}::uuid, ${change.cardId}::uuid, ${changeId}::uuid, 'PENDING', ${change.at})`;
+  await enqueueAnchorJob(tx, changeId, change.cardId);
+  return changeId;
+}
+
 /** The change's VERIFY_CHANGE_ANCHOR job, in the caller's transaction; one per change. */
 export async function enqueueAnchorJob(
   tx: Prisma.TransactionClient,

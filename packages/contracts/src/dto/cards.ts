@@ -78,6 +78,15 @@ export const cardCancelRequestSchema = z.strictObject({
 export type CardCancelRequest = z.output<typeof cardCancelRequestSchema>;
 
 /**
+ * `POST /cards/:cardId/request-deletion` (FR-33): the status element's command shape; the
+ * confirmation the UI asks for is its own.
+ */
+export const cardRequestDeletionRequestSchema = z.strictObject({
+  ...cardTransitionRequestSchema.shape,
+});
+export type CardRequestDeletionRequest = z.output<typeof cardRequestDeletionRequestSchema>;
+
+/**
  * `PATCH /cards/:cardId` (FR-15): at least one of the four fields. `description` and `dueAt` take
  * null to clear them; the title cannot be cleared. A field sent with its current value is not a
  * change, which only the server can tell.

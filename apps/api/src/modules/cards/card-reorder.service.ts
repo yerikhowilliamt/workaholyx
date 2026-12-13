@@ -20,7 +20,8 @@ import { boardSignals } from '../realtime/realtime-publisher';
 // there is the column that gets locked. A move is not disputable: an order read at another board
 // revision is refused, never merged. It writes no card change and no card version. The assignment
 // hold does not stop it, since FR-12 holds status changes and a move never changes a status. An
-// open case refuses it (FR-39); the refusal of a pending deletion is not here yet.
+// open case refuses it (FR-39), and so do a pending deletion and a purge authorization (the
+// admission check).
 
 @Injectable()
 export class CardReorderService {

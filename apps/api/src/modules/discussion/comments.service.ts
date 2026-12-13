@@ -24,7 +24,11 @@ import { CardCommandsService, outcomeOf, refusalOf } from '../cards/card-command
 import { findCardScope } from '../cards/card-policy';
 import { classifyStale, commentElement } from '../cards/card-staleness';
 import { signContext, verifyCommentContext } from '../cards/context-ref';
-import { registerConflict, withObjectionChain } from '../disputes/case-intake';
+import {
+  registerConflict,
+  requireNotBeingDeleted,
+  withObjectionChain,
+} from '../disputes/case-intake';
 import { executeOnce, type Intent, type Outcome, payloadHash } from '../operations/receipts';
 import { clockAfterLocks, type PolicyDb, requireWorkspaceMember } from '../organizations/access';
 import { type Page, toPage } from '../organizations/organizations.service';
@@ -121,6 +125,7 @@ export class CommentsService {
           const refusal = await refusalOf(async () => {
             await requireCommenter(tx, scope.workspace.id, card, userId);
             requireWritable(card);
+            await requireNotBeingDeleted(tx, cardId);
           });
           if (refusal !== null) return refusal;
           const at = await clockAfterLocks(tx);
@@ -250,6 +255,7 @@ export class CommentsService {
               async () => {
                 await requireAuthor(tx, scope.workspace.id, card, comment.authorUserId, userId);
                 requireWritable(card);
+                await requireNotBeingDeleted(tx, scope.cardId);
                 const observed = await verifyCommentContext(
                   tx,
                   this.config,

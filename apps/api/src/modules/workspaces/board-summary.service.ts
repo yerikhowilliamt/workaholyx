@@ -4,6 +4,7 @@ import {
   type BoardColumn,
   type BoardSortMode,
   type BoardSummary,
+  type CardDeletion,
   type CardOutcome,
   type CardPriority,
   type CardStatus,
@@ -72,6 +73,21 @@ export function toOutcome(row: OutcomeColumns): CardOutcome | null {
   };
 }
 
+/** The columns of the card's active deletion request, read next to the card. */
+export interface DeletionColumns {
+  readonly deletionStatus: CardDeletion['state'] | null;
+  readonly deletionClosesAt: Date | null;
+}
+
+/**
+ * The card's `deletion` (FR-33): null with no active request. `earliestDeletionAt` is the end of
+ * the request change's window, the only place the time is kept (ERD §1).
+ */
+export function toDeletion(row: DeletionColumns): CardDeletion | null {
+  if (row.deletionStatus === null || row.deletionClosesAt === null) return null;
+  return { state: row.deletionStatus, earliestDeletionAt: row.deletionClosesAt.toISOString() };
+}
+
 interface CardRow extends OutcomeColumns {
   readonly id: string;
   readonly title: string;
@@ -98,6 +114,7 @@ function toCard(
   members: ReadonlyMap<string, EffectiveMember>,
   reviewRequired: boolean,
   contextRef: string,
+  deletion: CardDeletion | null,
 ): BoardCard {
   return {
     id: row.id,
@@ -122,6 +139,7 @@ function toCard(
     }),
     openCase: row.openCase,
     outcome: toOutcome(row),
+    deletion,
   };
 }
 
@@ -191,6 +209,16 @@ export class BoardSummaryService {
           LEFT JOIN users r ON r.id = c.reviewer_user_id
          WHERE c.board_id = ${boardId}::uuid
          ORDER BY c.column_position, c.id`;
+      // A query of its own, not columns of the card query: pg_stat_activity cuts a statement at
+      // 1024 bytes, and the integration test finds the card query there by its FROM clause.
+      const deletionRows = await tx.$queryRaw<(DeletionColumns & { cardId: string })[]>`
+        SELECT dr.card_id AS "cardId", dr.status::text AS "deletionStatus",
+               dc.dispute_closes_at AS "deletionClosesAt"
+          FROM card_deletion_requests dr
+          JOIN card_changes dc ON dc.id = dr.change_id
+          JOIN cards c ON c.id = dr.card_id
+         WHERE c.board_id = ${boardId}::uuid AND dr.status IN ('PENDING', 'PURGE_AUTHORIZED')`;
+      const deletions = new Map(deletionRows.map((row) => [row.cardId, toDeletion(row)]));
       // One query for the holds of every card (FR-20, Q-05): the workspace's effective members.
       const members = await effectiveMembers(tx, head.workspaceId);
       // A card in a review status cannot exist without review: the policy locks at the first
@@ -214,6 +242,7 @@ export class BoardSummaryService {
                 lastChangeSequence: card.lastChangeSequence,
                 issuedAt: card.issuedAt,
               }),
+              deletions.get(card.id) ?? null,
             ),
           );
       }
