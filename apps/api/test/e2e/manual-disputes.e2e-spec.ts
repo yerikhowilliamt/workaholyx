@@ -11,12 +11,14 @@ import {
   as,
   expectError,
   expectFields,
+  expectLimited,
   expectNoSecretLogged,
   expectRecorded,
   fixtureClient,
   logged,
   logMark,
   ownedWorkspace,
+  rateLimiter,
   recordSecret,
   setupGovernanceApp,
   testDb,
@@ -30,6 +32,7 @@ import {
   insertAttachment,
   insertBoard,
   insertCardChange,
+  insertCardDeletionRequest,
   insertComment,
   insertCommentChange,
   insertDisputeCase,
@@ -485,6 +488,102 @@ describe('the challenged change (FR-36, AC-40)', () => {
   });
 });
 
+describe('when two refusals apply, the earlier one in the order answers (authority, status, target, time, evidence)', () => {
+  const archive = (s: Setup) =>
+    fixtureClient().query(
+      `UPDATE boards SET status = 'ARCHIVED', archived_at = now(), archived_by_user_id = $2
+        WHERE id = $1`,
+      [s.boardId, s.owner.userId],
+    );
+  const unknownEvidence = () => ({ evidence: [{ attachmentId: uuidv7() }] });
+  const closed = { disputeClosesAt: past(), anchorVerified: true };
+
+  it('refuses the caller before the board status', async () => {
+    const s = await setup();
+    const { cardId, started } = await startedCard(s);
+    await archive(s);
+    expectError(await dispute(s.owner, cardId, disputeBody(started.id)), 'FORBIDDEN', 403);
+    expect(await casesOf(cardId)).toEqual([]);
+  });
+
+  it('refuses the workspace status before the board status', async () => {
+    const s = await setup();
+    const { cardId, started } = await startedCard(s);
+    await archive(s);
+    await fixtureClient().query(
+      `UPDATE workspaces SET status = 'PENDING_ACTIVATION', activated_at = NULL WHERE id = $1`,
+      [s.workspaceId],
+    );
+    expectError(
+      await dispute(s.assignee, cardId, disputeBody(started.id)),
+      'WORKSPACE_NOT_ACTIVE',
+      409,
+    );
+  });
+
+  it('refuses the board status before an unknown target', async () => {
+    const s = await setup();
+    const { cardId } = await startedCard(s);
+    await archive(s);
+    expectError(await dispute(s.assignee, cardId, disputeBody(uuidv7())), 'BOARD_ARCHIVED', 409);
+  });
+
+  it('refuses the board status before a late target and unusable evidence', async () => {
+    const s = await setup();
+    const { cardId, started } = await startedCard(s);
+    await setChangeWindow(fixtureClient(), started.id, closed);
+    await archive(s);
+    expectError(
+      await dispute(s.assignee, cardId, disputeBody(started.id, unknownEvidence())),
+      'BOARD_ARCHIVED',
+      409,
+    );
+  });
+
+  it('refuses a change that cannot be disputed before its closed window', async () => {
+    const s = await setup();
+    const { cardId } = await startedCard(s);
+    const { commentId } = await insertComment(fixtureClient(), {
+      cardId,
+      authorUserId: s.assignee.userId,
+    });
+    const changeId = await insertCommentChange(fixtureClient(), {
+      cardId,
+      commentId,
+      commentVersionId: null,
+      changeType: 'COMMENT_DELETED',
+      actorUserId: s.assignee.userId,
+    });
+    await setChangeWindow(fixtureClient(), changeId, closed);
+    expectError(
+      await dispute(s.assignee, cardId, disputeBody(changeId)),
+      'DISPUTE_TARGET_INVALID',
+      409,
+    );
+  });
+
+  it('refuses an unknown target before unusable evidence', async () => {
+    const s = await setup();
+    const { cardId } = await startedCard(s);
+    expectError(
+      await dispute(s.assignee, cardId, disputeBody(uuidv7(), unknownEvidence())),
+      'NOT_FOUND',
+      404,
+    );
+  });
+
+  it('refuses a late target before unusable evidence', async () => {
+    const s = await setup();
+    const { cardId, started } = await startedCard(s);
+    await setChangeWindow(fixtureClient(), started.id, closed);
+    expectError(
+      await dispute(s.assignee, cardId, disputeBody(started.id, unknownEvidence())),
+      'STALE_FINAL',
+      409,
+    );
+  });
+});
+
 describe('timeliness (System Design §4.4: before the close, or the anchor not verified yet)', () => {
   it.each([
     ['FINAL', { finality: 'FINAL' as const }],
@@ -604,6 +703,22 @@ describe('the texts and the evidence (FR-36, System Design §4.5)', () => {
       ]),
     );
     expect(await evidenceOf(answer.objectionId)).toHaveLength(4);
+  });
+
+  it('accepts an evidence ID written in capitals as the same item', async () => {
+    const s = await setup();
+    const { cardId, started } = await startedCard(s);
+    const { attachmentId } = await insertAttachment(fixtureClient(), { cardId });
+    const answer = expectRecorded(
+      await dispute(
+        s.assignee,
+        cardId,
+        disputeBody(started.id, { evidence: [{ attachmentId: attachmentId.toUpperCase() }] }),
+      ),
+    );
+    expect(await evidenceOf(answer.objectionId)).toEqual([
+      { commentVersionId: null, attachmentId, cardChangeId: null },
+    ]);
   });
 
   it('records a dispute with no evidence', async () => {
@@ -775,12 +890,50 @@ describe('what a manual dispute does (AC-23, AC-37)', () => {
     expect((await changesOf(cardId)).map((change) => change.closesAt)).toEqual(closesBefore);
   });
 
+  it('refuses a late objection on another change while the case is open', async () => {
+    const s = await setup();
+    const { cardId, started } = await startedCard(s);
+    await step(s.assignee, cardId, 'submit', { workSummary: recordSecret(`Done ${uuidv7()}`) });
+    const submitted = await changeOf(cardId, 'SUBMITTED');
+    expectRecorded(await dispute(s.assignee, cardId, disputeBody(started.id)));
+    await setChangeWindow(fixtureClient(), submitted.id, {
+      disputeClosesAt: past(),
+      anchorVerified: true,
+    });
+    expectError(await dispute(s.reviewer, cardId, disputeBody(submitted.id)), 'STALE_FINAL', 409);
+    expect(await objectionsOf(cardId)).toHaveLength(1);
+    expect(await casesOf(cardId)).toEqual([expect.objectContaining({ revision: 0 })]);
+  });
+
+  it('records a dispute against a pending deletion request', async () => {
+    const s = await setup();
+    const { cardId } = await startedCard(s);
+    const { changeId } = await insertCardDeletionRequest(fixtureClient(), { cardId });
+    await setChangeWindow(fixtureClient(), changeId, {
+      disputeClosesAt: future(),
+      anchorVerified: true,
+    });
+    expectRecorded(await dispute(s.assignee, cardId, disputeBody(changeId)));
+  });
+
   it('lets the same person file a second dispute against the same change', async () => {
     const s = await setup();
     const { cardId, started } = await startedCard(s);
     expectRecorded(await dispute(s.assignee, cardId, disputeBody(started.id)));
     expectRecorded(await dispute(s.assignee, cardId, disputeBody(started.id)));
     expect(await objectionsOf(cardId)).toHaveLength(2);
+  });
+  it('counts against card.write: a full limiter answers 429 and stores nothing', async () => {
+    const s = await setup();
+    const { cardId, started } = await startedCard(s);
+    // The assignee spent one request on starting the card.
+    for (let count = 0; count < 599; count += 1) {
+      rateLimiter().consume('card.write', s.assignee.userId, 600, 3600);
+    }
+    const body = disputeBody(started.id);
+    expectLimited(await dispute(s.assignee, cardId, body), 3600);
+    expect(await receiptOf(body.operationId)).toBeUndefined();
+    expect(await casesOf(cardId)).toEqual([]);
   });
 });
 

@@ -5,15 +5,19 @@ import { operationIdSchema } from './operations.js';
 /** The most items of evidence one manual dispute may cite: a guard against oversized bodies (System Design §4.5). */
 export const MAX_DISPUTE_EVIDENCE = 10;
 
+// Lowercased so an ID written in capitals is the same item as its lowercase form: the server
+// compares IDs as text, and a repeat is found by the same text.
+const evidenceId = z.uuid().transform((id) => id.toLowerCase());
+
 /**
  * One cited item (System Design §4.5, ERD §2.5 DisputeEvidence): exactly one of a retained comment
  * version, a file, or a change of the card. Whether it belongs to the card is checked by the
  * server under the card's lock.
  */
 export const disputeEvidenceItemSchema = z.union([
-  z.strictObject({ commentVersionId: z.uuid() }),
-  z.strictObject({ attachmentId: z.uuid() }),
-  z.strictObject({ cardChangeId: z.uuid() }),
+  z.strictObject({ commentVersionId: evidenceId }),
+  z.strictObject({ attachmentId: evidenceId }),
+  z.strictObject({ cardChangeId: evidenceId }),
 ]);
 export type DisputeEvidenceItem = z.output<typeof disputeEvidenceItemSchema>;
 

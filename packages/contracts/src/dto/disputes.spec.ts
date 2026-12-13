@@ -91,4 +91,18 @@ describe('the manual dispute body (FR-36, System Design §4.5, §6.2)', () => {
       }).success,
     ).toBe(true);
   });
+
+  it('reads an ID written in capitals as the lowercase item, and finds it as a repeat', () => {
+    const upper = id(5).toUpperCase();
+    const parsed = manualDisputeRequestSchema.safeParse({
+      ...valid,
+      evidence: [{ attachmentId: upper }],
+    });
+    expect(parsed.success && parsed.data.evidence).toEqual([{ attachmentId: id(5) }]);
+    const repeated = manualDisputeRequestSchema.safeParse({
+      ...valid,
+      evidence: [{ attachmentId: id(5) }, { attachmentId: upper }],
+    });
+    expect(repeated.success).toBe(false);
+  });
 });
