@@ -333,6 +333,12 @@ describe('the finalizer', () => {
     expect(await changeOf(changeId)).toMatchObject({ finality: 'OPEN' });
     const [job] = await jobsOf('FINALIZE_CHANGE_WINDOW');
     expect(job).toMatchObject({ status: 'PENDING', payload: { changeId, cardId } });
+    // The job waits for this change's own deadline, and its key carries that deadline.
+    const [row] = await testDb().prisma.$queryRaw<{ closesAt: Date }[]>`
+      SELECT dispute_closes_at AS "closesAt" FROM card_changes WHERE id = ${changeId}::uuid`;
+    const closesMs = row?.closesAt.getTime() ?? Number.NaN;
+    expect(job?.runAfter.getTime()).toBe(closesMs + 1);
+    expect(job?.key).toBe(`FINALIZE_CHANGE_WINDOW:${changeId}:${String(closesMs)}`);
     // The same deadline again finds its job: the answer is a retry, not a lost schedule.
     expect(await runFinalize(changeId, cardId)).toEqual({
       outcome: 'retry',
