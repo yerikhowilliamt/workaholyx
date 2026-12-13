@@ -417,15 +417,12 @@ describe('the finalizer', () => {
 
   async function removedFile() {
     const { cardId } = await insertCard(fixtureClient());
-    const removalId = await insertCardChange(fixtureClient(), {
-      cardId,
-      changeType: 'ATTACHMENT_REMOVED',
-    });
-    const { attachmentId } = await insertAttachment(fixtureClient(), {
+    const { attachmentId, removedChangeId } = await insertAttachment(fixtureClient(), {
       cardId,
       state: 'REMOVED',
-      removedChangeId: removalId,
+      withRemoval: true,
     });
+    const removalId = removedChangeId ?? '';
     await setWindow(removalId, `now() - interval '1 second'`, true);
     return { cardId, removalId, attachmentId };
   }

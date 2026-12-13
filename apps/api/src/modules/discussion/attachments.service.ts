@@ -204,6 +204,7 @@ export class AttachmentsService {
             const changeId = await recordAttachmentChange(tx, {
               changeType: 'ATTACHMENT_ADDED',
               cardId,
+              attachmentId,
               actorUserId: userId,
               baseVersion: input.expectedVersion,
               resultingVersion: version,
@@ -324,6 +325,7 @@ export class AttachmentsService {
           const changeId = await recordAttachmentChange(tx, {
             changeType: 'ATTACHMENT_REMOVED',
             cardId,
+            attachmentId,
             actorUserId: userId,
             baseVersion: input.expectedVersion,
             resultingVersion: version,
@@ -454,6 +456,8 @@ function inactiveAtBase(file: LockedFile, attachmentId: string) {
 interface AttachmentChange {
   readonly changeType: 'ATTACHMENT_ADDED' | 'ATTACHMENT_REMOVED';
   readonly cardId: string;
+  /** The file the change is about (ERD §2.3 `attachmentId`); its row may be inserted after the change. */
+  readonly attachmentId: string;
   readonly actorUserId: string;
   /** The command's `expectedVersion` (ERD §2.3). */
   readonly baseVersion: number;
@@ -464,8 +468,8 @@ interface AttachmentChange {
 }
 
 /**
- * Records an attachment change as the card's next change and enqueues its anchor job; the file
- * row names the change. The caller holds the card row FOR UPDATE. Returns the change ID.
+ * Records an attachment change as the card's next change and enqueues its anchor job; the change
+ * names its file, and the file row names the change. The caller holds the card row FOR UPDATE. Returns the change ID.
  */
 async function recordAttachmentChange(
   tx: Prisma.TransactionClient,
@@ -473,11 +477,11 @@ async function recordAttachmentChange(
 ): Promise<string> {
   const changeId = uuidv7();
   await tx.$executeRaw`
-    INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id,
+    INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, attachment_id,
                               base_card_version, resulting_card_version, persisted_at,
                               dispute_closes_at, finality, created_at)
     SELECT ${changeId}::uuid, ${change.cardId}::uuid, MAX(sequence) + 1,
-           ${change.changeType}::card_change_type, ${change.actorUserId}::uuid, ${change.baseVersion}, ${change.resultingVersion},
+           ${change.changeType}::card_change_type, ${change.actorUserId}::uuid, ${change.attachmentId}::uuid, ${change.baseVersion}, ${change.resultingVersion},
            ${change.at}, ${change.at}, 'OPEN', ${change.at}
       FROM card_changes WHERE card_id = ${change.cardId}::uuid`;
   await enqueueAnchorJob(tx, changeId, change.cardId);

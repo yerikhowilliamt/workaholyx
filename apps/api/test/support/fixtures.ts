@@ -426,6 +426,12 @@ export interface CardChangeOverrides {
   actorUserId?: string;
   fromStatus?: CardStatus | null;
   toStatus?: CardStatus | null;
+  /**
+   * The file an attachment change names, set exactly for `ATTACHMENT_ADDED` and
+   * `ATTACHMENT_REMOVED`. The file must exist by COMMIT, so a change of that kind is inserted with
+   * its file by `insertAttachment`, not here: this field is for a test that holds a transaction.
+   */
+  attachmentId?: string | null;
   /** Required exactly for `SUBMITTED` and `COMPLETED`; the fixture does not fill it in. */
   workSummary?: string | null;
   /** Required exactly for `REVISION_REQUESTED` and `CANCELLED`; the fixture does not fill it in. */
@@ -470,8 +476,9 @@ export async function insertCardChange(
   await client.query(
     `INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, from_status,
        to_status, work_summary, reason, base_card_version, resulting_card_version, persisted_at,
-       dispute_closes_at, anchor_verified, finality, finalized_at, superseded_by_change_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+       dispute_closes_at, anchor_verified, finality, finalized_at, superseded_by_change_id,
+       attachment_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
     [
       id,
       cardId,
@@ -490,6 +497,7 @@ export async function insertCardChange(
       overrides.finality ?? 'OPEN',
       overrides.finalizedAt ?? null,
       overrides.supersededByChangeId ?? null,
+      overrides.attachmentId ?? null,
     ],
   );
   return id;
@@ -845,10 +853,19 @@ export interface AttachmentOverrides {
   /** The default is `attachments/cards/{cardId}/{attachmentId}` (ERD §2.4). */
   objectKey?: string;
   state?: AttachmentState;
-  /** When absent, an `ATTACHMENT_ADDED` change is inserted for the card. */
+  /**
+   * When absent, an `ATTACHMENT_ADDED` change naming this file is inserted with it, in one
+   * statement: the change and the file point at each other, and a change naming a file that does
+   * not exist yet is refused at COMMIT. A change passed here must already name this file.
+   */
   addedChangeId?: string;
   /** Required exactly when `state` is not `ACTIVE`; the fixture does not fill it in. */
   removedChangeId?: string | null;
+  /**
+   * Inserts an `ATTACHMENT_REMOVED` change naming this file with it and sets `removedChangeId` to
+   * it, for a `REMOVED` or `PURGED` file; the change's ID is returned as `removedChangeId`.
+   */
+  withRemoval?: boolean;
   purgedAt?: Date | null;
 }
 
@@ -861,19 +878,42 @@ export async function insertAttachment(
   cardId: string;
   uploadAttemptId: string;
   addedChangeId: string;
+  removedChangeId: string | null;
 }> {
   const id = overrides.id ?? uuidv7();
   const cardId = overrides.cardId ?? (await insertCard(client)).cardId;
   const uploadAttemptId =
     overrides.uploadAttemptId ??
     (await insertUploadAttempt(client, { cardId, status: 'FINALIZED' })).uploadAttemptId;
-  const addedChangeId =
-    overrides.addedChangeId ??
-    (await insertCardChange(client, { cardId, changeType: 'ATTACHMENT_ADDED' }));
+  const addedChangeId = overrides.addedChangeId ?? uuidv7();
+  const removedChangeId = overrides.withRemoval ? uuidv7() : (overrides.removedChangeId ?? null);
+  const changes: { id: string; type: string }[] = [];
+  if (overrides.addedChangeId === undefined) {
+    changes.push({ id: addedChangeId, type: 'ATTACHMENT_ADDED' });
+  }
+  if (overrides.withRemoval && removedChangeId !== null) {
+    changes.push({ id: removedChangeId, type: 'ATTACHMENT_REMOVED' });
+  }
+  const next = await client.query<{ next: string }>(
+    'SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM card_changes WHERE card_id = $1',
+    [cardId],
+  );
+  const firstSequence = Number(next.rows[0]?.next ?? 1);
+  const actorUserId = changes.length > 0 ? await insertUser(client) : null;
+  // One statement: the changes name the file and the file names the changes, so each side is
+  // checked at the statement's own COMMIT, whether or not the caller holds a transaction.
   await client.query(
-    `INSERT INTO attachments (id, card_id, upload_attempt_id, original_filename, content_type,
-       size_bytes, object_key, state, added_change_id, removed_change_id, purged_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+    `WITH new_file AS (
+       INSERT INTO attachments (id, card_id, upload_attempt_id, original_filename, content_type,
+         size_bytes, object_key, state, added_change_id, removed_change_id, purged_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)),
+     new_changes AS (
+       INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, attachment_id,
+         base_card_version, resulting_card_version, persisted_at, dispute_closes_at, finality)
+       SELECT change.id, $2, $12::bigint + change.position, change.type::card_change_type, $15,
+              $1, 0, 0, now(), now() + interval '168 hours 60 seconds', 'OPEN'
+         FROM unnest($13::uuid[], $14::text[]) WITH ORDINALITY AS change(id, type, position))
+     SELECT 1`,
     [
       id,
       cardId,
@@ -884,11 +924,15 @@ export async function insertAttachment(
       overrides.objectKey ?? `attachments/cards/${cardId}/${id}`,
       overrides.state ?? 'ACTIVE',
       addedChangeId,
-      overrides.removedChangeId ?? null,
+      removedChangeId,
       overrides.purgedAt ?? null,
+      firstSequence - 1,
+      changes.map((change) => change.id),
+      changes.map((change) => change.type),
+      actorUserId,
     ],
   );
-  return { attachmentId: id, cardId, uploadAttemptId, addedChangeId };
+  return { attachmentId: id, cardId, uploadAttemptId, addedChangeId, removedChangeId };
 }
 
 export type DisputeOrigin = 'AUTOMATIC_CONFLICT' | 'MANUAL';

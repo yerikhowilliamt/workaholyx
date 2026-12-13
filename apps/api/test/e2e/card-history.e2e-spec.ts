@@ -17,6 +17,7 @@ import { CardHistoryService } from '../../src/modules/cards/card-history.service
 import { waitUntilBlocked } from '../support/barrier';
 import {
   cardContextRef,
+  insertAttachment,
   insertBoard,
   insertCard,
   insertCardAssignmentChange,
@@ -344,6 +345,37 @@ describe('GET /cards/:cardId/changes', () => {
     );
     expect(third.items.map((item) => item.changeType)).toEqual(['SUBMITTED']);
     expect(third.nextCursor).toBeNull();
+  });
+
+  it("names the file of a removal after a decision restored it: the link is the change's own, not the file's removal pointer", async () => {
+    const card = await createdCard();
+    const { attachmentId, addedChangeId, removedChangeId } = await insertAttachment(
+      fixtureClient(),
+      { cardId: card.cardId, state: 'REMOVED', withRemoval: true, originalFilename: 'plan.txt' },
+    );
+    // What a decision that restores the file does to the row (ERD §2.4): the removal pointer clears.
+    await fixtureClient().query(
+      "UPDATE attachments SET state = 'ACTIVE', removed_change_id = NULL WHERE id = $1",
+      [attachmentId],
+    );
+
+    const page = expectPage(await history(card.owner.token, card.cardId));
+
+    const file = {
+      id: attachmentId,
+      filename: 'plan.txt',
+      sizeBytes: 1024,
+      contentType: 'text/plain',
+      state: 'ACTIVE',
+    };
+    expect(
+      page.items
+        .filter((item) => item.attachment !== null)
+        .map((item) => ({ id: item.id, changeType: item.changeType, attachment: item.attachment })),
+    ).toEqual([
+      { id: addedChangeId, changeType: 'ATTACHMENT_ADDED', attachment: file },
+      { id: removedChangeId, changeType: 'ATTACHMENT_REMOVED', attachment: file },
+    ]);
   });
 
   it('refuses a cursor that is not a change of this card, and a malformed query, with its field path', async () => {

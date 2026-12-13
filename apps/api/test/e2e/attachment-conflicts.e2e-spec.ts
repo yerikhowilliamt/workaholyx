@@ -257,6 +257,29 @@ describe('step 3: the write set is the file itself', () => {
   });
 });
 
+describe('step 3: a removal names its file whatever happened to the file since', () => {
+  it('a removal of a file a decision has restored still stands for that file only: removing another file is not a conflict', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const first = await addFile(s.assignee, cardId);
+    const second = await addFile(s.assignee, cardId);
+    const base = await versionOf(cardId);
+    const held = await removeBody(s.owner, cardId, base);
+    await applyRemove(s.owner, cardId, first);
+    // What a decision that restores the file does to the row (ERD §2.4): the removal pointer clears.
+    await fixtureClient().query(
+      "UPDATE attachments SET state = 'ACTIVE', removed_change_id = NULL WHERE id = $1",
+      [first],
+    );
+
+    const response = await remove(s.owner, second, held);
+
+    expect(response.status).toBe(200);
+    expect((response.body as { code: string }).code).toBe('OK');
+    await expectNoCase(cardId);
+  });
+});
+
 describe('step 4: a conflict with a change that can still be disputed is recorded', () => {
   it('records a second removal of the same file from the same base, against the first removal', async () => {
     const s = await setup();

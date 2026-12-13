@@ -23,7 +23,6 @@ import {
   cardContextRef,
   insertAttachment,
   insertBoard,
-  insertCardChange,
   insertWorkspaceMembership,
 } from '../support/fixtures';
 import {
@@ -453,11 +452,7 @@ describe('a stored attempt (FR-22, System Design §5.2)', () => {
     const s = await setup();
     const cardId = await newCard(s);
     for (let index = 0; index < 4; index += 1) await insertAttachment(fixtureClient(), { cardId });
-    const removedChangeId = await insertCardChange(fixtureClient(), {
-      cardId,
-      changeType: 'ATTACHMENT_REMOVED',
-    });
-    await insertAttachment(fixtureClient(), { cardId, state: 'REMOVED', removedChangeId });
+    await insertAttachment(fixtureClient(), { cardId, state: 'REMOVED', withRemoval: true });
     expectStored(await upload(s.assignee.token, cardId, filename('txt'), notes()));
   });
 });

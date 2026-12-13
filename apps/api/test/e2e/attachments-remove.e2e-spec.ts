@@ -16,13 +16,7 @@ import {
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { CARD_PATHS } from '../support/card-paths';
-import {
-  cardContextRef,
-  insertAttachment,
-  insertBoard,
-  insertCardChange,
-  objectionOf,
-} from '../support/fixtures';
+import { cardContextRef, insertAttachment, insertBoard, objectionOf } from '../support/fixtures';
 import {
   api,
   appGet,
@@ -675,14 +669,10 @@ describe('a file that is not active', () => {
   it('a purged file answers ATTACHMENT_NOT_ACTIVE like a removed one', async () => {
     const s = await setup();
     const cardId = await newCard(s);
-    const removedChangeId = await insertCardChange(fixtureClient(), {
-      cardId,
-      changeType: 'ATTACHMENT_REMOVED',
-    });
     const { attachmentId } = await insertAttachment(fixtureClient(), {
       cardId,
       state: 'PURGED',
-      removedChangeId,
+      withRemoval: true,
       purgedAt: new Date(),
     });
     const before = await cardState(cardId);

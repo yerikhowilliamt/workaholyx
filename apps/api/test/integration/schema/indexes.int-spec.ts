@@ -5,7 +5,7 @@
 // for its key columns in order, uniqueness, access method, predicate text, expression and the full
 // `CREATE INDEX` text (which carries `DESC`, because `keys` does not). Then the whole database is
 // counted: the non-constraint indexes must be exactly the 29 unique indexes of B1.2 to B1.9 plus the
-// 44 below, with no other name and no missing one.
+// 45 below, with no other name and no missing one.
 //
 // "Non-constraint" means an index that no primary key, unique or exclusion constraint of its own table
 // owns. A foreign key also points at an index (`pg_constraint.conindid`), so that column alone does not
@@ -31,7 +31,7 @@ interface ExpectedIndex {
   serves: string;
 }
 
-/** ERD §5.4 Q-IDs that need an index of their own (21), then the 23 foreign-key indexes. */
+/** ERD §5.4 Q-IDs that need an index of their own (21), then the 24 foreign-key indexes. */
 const NEW_INDEXES: ExpectedIndex[] = [
   // Q-05
   {
@@ -193,6 +193,7 @@ const NEW_INDEXES: ExpectedIndex[] = [
   // Foreign-key indexes of the card subtree (ERD §5.4)
   fk('card_changes', 'comment_id'),
   fk('card_changes', 'decision_id'),
+  fk('card_changes', 'attachment_id'),
   fk('card_changes', 'superseded_by_change_id'),
   fk('card_assignment_changes', 'during_case_id'),
   fk('upload_attempts', 'card_id'),
@@ -283,7 +284,7 @@ const EXISTING_UNIQUE_INDEXES: { table: string; names: string[] }[] = [
 ];
 
 const EXISTING_COUNT = 29;
-const NEW_COUNT = 44;
+const NEW_COUNT = 45;
 
 let db: TestDatabase;
 let schema: SchemaSession;
@@ -328,7 +329,7 @@ async function freeIndexNames(): Promise<string[]> {
 }
 
 describe('the approved indexes (ERD §5.4 and ERD §5.4)', () => {
-  it('lists 44 new indexes with distinct names', () => {
+  it('lists 45 new indexes with distinct names', () => {
     expect(NEW_INDEXES).toHaveLength(NEW_COUNT);
     expect(new Set(NEW_INDEXES.map((index) => index.name)).size).toBe(NEW_COUNT);
   });
@@ -396,7 +397,7 @@ describe('the unique indexes that already exist', () => {
 });
 
 describe('no other index exists', () => {
-  it('holds exactly the 29 unique indexes and the 44 approved ones outside the constraints', async () => {
+  it('holds exactly the 29 unique indexes and the 45 approved ones outside the constraints', async () => {
     const expected = [
       ...EXISTING_UNIQUE_INDEXES.flatMap((entry) => entry.names),
       ...NEW_INDEXES.map((index) => index.name),
@@ -449,7 +450,7 @@ describe('the foreign-key index rule (ERD §5.4)', () => {
         if (!led) unindexed.push(`${table}.${constraint.name}`);
       }
     }
-    expect(cascadeKeys).toBe(34);
+    expect(cascadeKeys).toBe(35);
     expect(unindexed).toEqual([]);
   });
 });

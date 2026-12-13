@@ -777,7 +777,7 @@ describe('the migrated schema matches the ERD', () => {
     expect(diffUniques(catalog, ERD_MANIFEST)).toEqual([]);
   });
 
-  it('has the 83 foreign keys of ERD §3 with the delete action and deferrability of §5.1', () => {
+  it('has the 84 foreign keys of ERD §3 with the delete action and deferrability of §5.1', () => {
     expect(diffForeignKeys(catalog, ERD_MANIFEST)).toEqual([]);
   });
 
@@ -825,22 +825,22 @@ describe('the manifest itself', () => {
     }).toEqual({
       tables: 33,
       enums: 30,
-      foreignKeys: 83,
-      cascade: 34,
+      foreignKeys: 84,
+      cascade: 35,
       restrict: 49,
       cascadeAllDeferrable: true,
       restrictNoneDeferrable: true,
       uniques: 30,
-      checks: 60,
-      indexes: 44,
+      checks: 61,
+      indexes: 45,
       triggers: 3,
       functions: 2,
     });
   });
 
-  it('numbers the foreign keys 1 to 83 once each, as ERD §3 and §3.7 do', () => {
+  it('numbers the foreign keys 1 to 84 once each, as ERD §3 and §3.7 do', () => {
     expect(ERD_MANIFEST.foreignKeys.map((fk) => fk.number)).toEqual(
-      Array.from({ length: 83 }, (_, position) => position + 1),
+      Array.from({ length: 84 }, (_, position) => position + 1),
     );
   });
 
@@ -849,7 +849,7 @@ describe('the manifest itself', () => {
       .filter((index) => index.serves.includes('.'))
       .map((index) => index.serves)
       .sort();
-    expect(listed).toHaveLength(23);
+    expect(listed).toHaveLength(24);
     expect(listed).toEqual(requiredForeignKeyIndexes(ERD_MANIFEST));
   });
 

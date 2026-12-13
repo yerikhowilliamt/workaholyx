@@ -22,7 +22,6 @@ import {
   cardContextRef,
   insertAttachment,
   insertBoard,
-  insertCardChange,
   insertUploadAttempt,
   objectionOf,
 } from '../support/fixtures';
@@ -431,11 +430,11 @@ describe('a finalized file (FR-22, System Design §5.2)', () => {
     expectApplied(await finalize(s.assignee.token, cardId, finalizeBody(attemptId)));
     const { attachmentId, removedChangeId } = await (async () => {
       const [change] = await testDb().prisma.$queryRaw<{ id: string }[]>`
-        INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id,
+        INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, attachment_id,
                                   base_card_version, resulting_card_version, persisted_at,
                                   dispute_closes_at, finality)
         VALUES (${uuidv7()}::uuid, ${cardId}::uuid, 3, 'ATTACHMENT_REMOVED',
-                ${s.owner.userId}::uuid, 1, 2, now(), now(), 'OPEN')
+                ${s.owner.userId}::uuid, ${attemptId}::uuid, 1, 2, now(), now(), 'OPEN')
         RETURNING id`;
       return { attachmentId: attemptId, removedChangeId: change?.id ?? '' };
     })();
@@ -797,11 +796,7 @@ describe('the card', () => {
     const attemptId = await storedAttempt(s.assignee.userId, cardId);
     for (let index = 0; index < 4; index += 1) await insertAttachment(fixtureClient(), { cardId });
     for (let index = 0; index < 2; index += 1) {
-      const removedChangeId = await insertCardChange(fixtureClient(), {
-        cardId,
-        changeType: 'ATTACHMENT_REMOVED',
-      });
-      await insertAttachment(fixtureClient(), { cardId, state: 'REMOVED', removedChangeId });
+      await insertAttachment(fixtureClient(), { cardId, state: 'REMOVED', withRemoval: true });
     }
     expectApplied(await finalize(s.assignee.token, cardId, finalizeBody(attemptId)));
     expect(await cardState(cardId)).toMatchObject({ active: 5 });

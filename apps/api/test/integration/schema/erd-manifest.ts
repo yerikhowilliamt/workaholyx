@@ -348,6 +348,7 @@ const TABLES: ExpectedTable[] = [
     'changeType CardChangeType',
     'actorUserId uuid',
     'decisionId uuid?',
+    'attachmentId uuid?',
     'commentId uuid?',
     'commentVersionId uuid?',
     'fromStatus CardStatus?',
@@ -748,7 +749,7 @@ const UNIQUES: ExpectedUnique[] = [
 ];
 
 // ---------------------------------------------------------------------------------------------
-// ERD §3, §3.7 and §5.1: foreign keys (83: 34 CASCADE DEFERRABLE INITIALLY DEFERRED, 49 RESTRICT)
+// ERD §3, §3.7 and §5.1: foreign keys (84: 35 CASCADE DEFERRABLE INITIALLY DEFERRED, 49 RESTRICT)
 // ---------------------------------------------------------------------------------------------
 
 /**
@@ -886,10 +887,12 @@ const FOREIGN_KEYS: ExpectedForeignKey[] = [
   fk(81, 'operation_receipts', 'actorUserId', 'users'),
   fk(82, 'notifications', 'recipientUserId', 'users'),
   fk(83, 'notifications', 'actorUserId', 'users'),
+  // §3.4 item 84, added by ERD v1.5 after the user references
+  fk(84, 'card_changes', 'attachmentId', 'attachments', SUBTREE),
 ];
 
 // ---------------------------------------------------------------------------------------------
-// ERD §2 per-entity constraints and §1.1 text rules: CHECK constraints (60)
+// ERD §2 per-entity constraints and §1.1 text rules: CHECK constraints (61)
 // ---------------------------------------------------------------------------------------------
 
 /** ERD §1.1: required text is `btrim(col) <> ''`. */
@@ -1102,6 +1105,13 @@ const CHECKS: ExpectedCheck[] = [
     ["'RESOLUTION_APPLIED'", 'IS NOT NULL'],
     '§2.3 CardChange (decisionId set iff RESOLUTION_APPLIED)',
   ),
+  rule(
+    'card_changes_attachment_id_iff_attachment_change',
+    'card_changes',
+    'changeType,attachmentId',
+    ["'ATTACHMENT_ADDED'", "'ATTACHMENT_REMOVED'", 'IS NOT NULL'],
+    '§2.3 CardChange (attachmentId set iff ATTACHMENT_ADDED, ATTACHMENT_REMOVED)',
+  ),
   // §2.4 CommentVersion, Attachment
   nonblank('comment_versions', 'body', '§2.4 CommentVersion'),
   maxLength('comment_versions', 'body', 5000, '§2.4 CommentVersion'),
@@ -1203,7 +1213,7 @@ const CHECKS: ExpectedCheck[] = [
 ];
 
 // ---------------------------------------------------------------------------------------------
-// ERD §5.4: indexes that no primary key or unique provides (44)
+// ERD §5.4: indexes that no primary key or unique provides (45)
 // ---------------------------------------------------------------------------------------------
 
 function qIndex(
@@ -1341,9 +1351,10 @@ const INDEXES: ExpectedIndex[] = [
     'Q-18',
     { where: "status = 'ENDED'", desc: ['ended_at'] },
   ),
-  // The 23 foreign-key indexes (see fkIndex)
+  // The 24 foreign-key indexes (see fkIndex)
   fkIndex('card_changes', 'supersededByChangeId'),
   fkIndex('card_changes', 'decisionId'),
+  fkIndex('card_changes', 'attachmentId'),
   fkIndex('card_changes', 'commentId'),
   fkIndex('card_assignment_changes', 'duringCaseId'),
   fkIndex('upload_attempts', 'cardId'),

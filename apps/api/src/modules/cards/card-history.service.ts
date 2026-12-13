@@ -82,9 +82,7 @@ export class CardHistoryService {
           FROM card_changes ch
           JOIN users actor ON actor.id = ch.actor_user_id
           LEFT JOIN comment_versions cv ON cv.id = ch.comment_version_id
-          LEFT JOIN attachments file
-                 ON ch.change_type IN ('ATTACHMENT_ADDED', 'ATTACHMENT_REMOVED')
-                AND (file.added_change_id = ch.id OR file.removed_change_id = ch.id)
+          LEFT JOIN attachments file ON file.id = ch.attachment_id
          WHERE ch.card_id = ${cardId}::uuid AND ch.sequence > ${after}
          ORDER BY ch.sequence
          LIMIT ${query.limit + 1}`;

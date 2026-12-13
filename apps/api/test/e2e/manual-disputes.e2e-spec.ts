@@ -679,11 +679,10 @@ describe('the texts and the evidence (FR-36, System Design §4.5)', () => {
     const client = fixtureClient();
     const { versionId } = await insertComment(client, { cardId, authorUserId: s.assignee.userId });
     const { attachmentId } = await insertAttachment(client, { cardId });
-    const removal = await insertCardChange(client, { cardId, changeType: 'ATTACHMENT_REMOVED' });
     const { attachmentId: removedId } = await insertAttachment(client, {
       cardId,
       state: 'REMOVED',
-      removedChangeId: removal,
+      withRemoval: true,
     });
     const evidence = [
       { commentVersionId: versionId },
@@ -763,14 +762,10 @@ describe('the texts and the evidence (FR-36, System Design §4.5)', () => {
     it('a purged file of the card', async () => {
       const s = await setup();
       const { cardId, started } = await startedCard(s);
-      const removal = await insertCardChange(client(), {
-        cardId,
-        changeType: 'ATTACHMENT_REMOVED',
-      });
       const { attachmentId } = await insertAttachment(client(), {
         cardId,
         state: 'PURGED',
-        removedChangeId: removal,
+        withRemoval: true,
         purgedAt: new Date(),
       });
       expectError(

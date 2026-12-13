@@ -289,8 +289,7 @@ async function laterChanges(
                        FROM card_assignment_changes a
                       WHERE a.change_id = ch.id AND a.previous_user_id IS NOT NULL),
                     '[]'::jsonb) AS replaced,
-           (SELECT a.id FROM attachments a
-             WHERE a.added_change_id = ch.id OR a.removed_change_id = ch.id) AS "attachmentId",
+           ch.attachment_id AS "attachmentId",
            ch.comment_id AS "commentId"
       FROM card_changes ch
      WHERE ch.card_id = ${cardId}::uuid
