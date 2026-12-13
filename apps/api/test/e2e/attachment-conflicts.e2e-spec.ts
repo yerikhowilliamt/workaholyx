@@ -431,6 +431,89 @@ describe('step 4: a conflict with a change that can still be disputed is recorde
     await expectNoCase(cardId);
   });
 
+  // Three ways an attempt cannot be used, each after a submission locked the files since the base.
+  it.each([
+    [
+      'expired after its base',
+      async (s: Setup, cardId: string) => {
+        const attemptId = await storedAttempt(s.assignee, cardId);
+        return {
+          attemptId,
+          afterBase: () =>
+            fixtureClient().query(
+              `UPDATE upload_attempts SET expires_at = now() - interval '1 second' WHERE id = $1`,
+              [attemptId],
+            ),
+        };
+      },
+    ],
+    [
+      'of another card',
+      async (s: Setup) => ({
+        attemptId: await storedAttempt(s.assignee, await newCard(s)),
+        afterBase: () => Promise.resolve(),
+      }),
+    ],
+    [
+      'finalized before its base',
+      async (s: Setup, cardId: string) => ({
+        attemptId: await addFile(s.assignee, cardId),
+        afterBase: () => Promise.resolve(),
+      }),
+    ],
+  ])('an attempt %s answers UPLOAD_ATTEMPT_UNUSABLE and records nothing', async (_, make) => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const { attemptId, afterBase } = await make(s, cardId);
+    await step(s.assignee, cardId, 'start');
+    const held = await finalizeBody(s.assignee, cardId, attemptId, await versionOf(cardId));
+    await afterBase();
+    await step(s.assignee, cardId, 'submit', { workSummary: recordSecret(`Summary ${uuidv7()}`) });
+
+    expectError(await finalize(s.assignee, cardId, held), 'UPLOAD_ATTEMPT_UNUSABLE', 409);
+
+    await expectNoCase(cardId);
+  });
+
+  // Files locked at its base and now: the status answers even when its own rule refuses too.
+  it('a removal of a file that is not active, with the files locked at its base and now, answers ATTACHMENTS_LOCKED', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const file = await addFile(s.assignee, cardId);
+    await applyRemove(s.owner, cardId, file);
+    await step(s.assignee, cardId, 'start');
+    await step(s.assignee, cardId, 'submit', { workSummary: recordSecret(`Summary ${uuidv7()}`) });
+    const held = await removeBody(s.owner, cardId, await versionOf(cardId));
+    await step(s.reviewer, cardId, 'begin-review');
+
+    expectError(await remove(s.owner, file, held), 'ATTACHMENTS_LOCKED', 409);
+
+    await expectNoCase(cardId);
+  });
+
+  // A card full at its base and emptied since is not full now, so the cap does not refuse it: what
+  // is left is the submission that locked the files.
+  it('a finalization on a card full at its base and emptied since is recorded against the submission', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const inserted: string[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      inserted.push((await insertAttachment(fixtureClient(), { cardId })).attachmentId);
+    }
+    const attemptId = await storedAttempt(s.assignee, cardId);
+    const held = await finalizeBody(s.assignee, cardId, attemptId, await versionOf(cardId));
+    await applyRemove(s.owner, cardId, inserted[0] ?? '');
+    await step(s.assignee, cardId, 'start');
+    await step(s.assignee, cardId, 'submit', { workSummary: recordSecret(`Summary ${uuidv7()}`) });
+    const submitted = await lastOf(cardId, 'SUBMITTED');
+
+    const data = expectRecorded(await finalize(s.assignee, cardId, held));
+
+    expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
+      targetId: submitted.id,
+    });
+  });
+
   it('a removal of a file that was not active at its base answers ATTACHMENT_NOT_ACTIVE and records nothing', async () => {
     const s = await setup();
     const cardId = await newCard(s);
@@ -607,6 +690,32 @@ describe('the freeze: file commands wait while a case is open', () => {
     await insertDisputeCase(fixtureClient(), { cardId: full });
     const capped = await finalizeBody(s.assignee, full, attemptId, await versionOf(full));
     expectError(await finalize(s.assignee, full, capped), 'CARD_UNDER_CASE', 409);
+  });
+
+  // A view older than the case: the refusal its own rule makes at that base waits behind the freeze.
+  it('answers CARD_UNDER_CASE before a refusal at its base when its view is older than the case', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    for (let index = 0; index < 5; index += 1) {
+      await insertAttachment(fixtureClient(), { cardId });
+    }
+    const attemptId = await storedAttempt(s.assignee, cardId);
+    await step(s.assignee, cardId, 'start');
+    const held = await finalizeBody(s.assignee, cardId, attemptId, await versionOf(cardId));
+    await step(s.assignee, cardId, 'submit', { workSummary: recordSecret(`Summary ${uuidv7()}`) });
+    await insertDisputeCase(fixtureClient(), { cardId });
+
+    expectError(await finalize(s.assignee, cardId, held), 'CARD_UNDER_CASE', 409);
+  });
+
+  it('answers CARD_UNDER_CASE to a finalization of an attempt that cannot be used, when a case is open', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const attemptId = await storedAttempt(s.assignee, cardId, new Date(Date.now() - 1000));
+    await insertDisputeCase(fixtureClient(), { cardId });
+    const sent = await finalizeBody(s.assignee, cardId, attemptId, await versionOf(cardId));
+
+    expectError(await finalize(s.assignee, cardId, sent), 'CARD_UNDER_CASE', 409);
   });
 
   it('answers FORBIDDEN, not CARD_UNDER_CASE, to a caller who may not act, when a case is open', async () => {
