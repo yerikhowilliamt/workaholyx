@@ -86,6 +86,10 @@ export class CardDeletionService {
                       ),
               },
             );
+            // The request is not an admitting path: a repeat once a request is active answers
+            // DELETION_NOT_ALLOWED, while a request based on an older version that conflicts with
+            // a change still open is recorded as an objection (registerConflict), which refuses
+            // it with CARD_BEING_DELETED once the purge is authorized.
             const [state] = await tx.$queryRaw<
               { openCase: boolean; started: boolean; activeRequest: boolean }[]
             >`

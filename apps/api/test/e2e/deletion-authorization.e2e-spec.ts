@@ -271,6 +271,29 @@ describe('after the authorization every admitting command is refused (System Des
     expect(objections?.n).toBe(0);
   });
 
+  it('answers CARD_BEING_DELETED before CARD_UNDER_CASE for an authorized card that has an open case', async () => {
+    const { card } = await requested();
+    await authorizePurge(card.cardId);
+    const { caseId } = await insertDisputeCase(fixtureClient(), {
+      cardId: card.cardId,
+      handlerUserId: s.owner.userId,
+    });
+
+    expectError(await HELD['edit-metadata'](s, card), 'CARD_BEING_DELETED', 409);
+    expectError(
+      await as(s.otherOwner.token).post(`/cases/${caseId}/claim`).send({ operationId: uuidv7() }),
+      'CARD_BEING_DELETED',
+      409,
+    );
+    expectError(
+      await as(s.owner.token)
+        .post(`/cases/${caseId}/transfer`)
+        .send({ operationId: uuidv7(), toUserId: s.otherOwner.userId }),
+      'CARD_BEING_DELETED',
+      409,
+    );
+  });
+
   it('refuses a claim and a transfer of a case that closed earlier', async () => {
     const card = await preparedCard(s);
     const { caseId } = await insertDisputeCase(fixtureClient(), {

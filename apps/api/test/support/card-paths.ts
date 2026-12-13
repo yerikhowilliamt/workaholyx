@@ -406,11 +406,12 @@ export const CARD_PATHS = {
     checks: [],
     notifies: [],
   },
-  // System Design §5.4.2 step 1: the finalizer of a deletion request's window authorizes the
-  // purge under the same chain, and the board's revision moves with the request's status.
+  // System Design §5.4.2 step 1, §4.8.3 "Purge authorization and final purge": the finalizer of a
+  // deletion request's window authorizes the purge under the whole chain, and the board's
+  // revision moves with the request's status.
   'job.FINALIZE_CHANGE_WINDOW (purge authorization)': {
     label: 'job.FINALIZE_CHANGE_WINDOW',
-    locks: WINDOW_JOB_LOCKS,
+    locks: CARD_WRITE_LOCKS,
     advancesBoardRevision: true,
     invalidates: [],
     checks: [],

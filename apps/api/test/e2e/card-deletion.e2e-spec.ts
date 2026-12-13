@@ -117,7 +117,7 @@ describe('which card may be asked for (FR-33)', () => {
     expectError(await requestDeletion(s, card.cardId), 'DELETION_NOT_ALLOWED', 409);
   });
 
-  it('refuses a card of an archived board, and of a workspace that is not active', async () => {
+  it('refuses a card of an archived board', async () => {
     const card = await preparedCard(s);
     await fixtureClient().query(
       `UPDATE boards SET status = 'ARCHIVED', archived_at = now(), archived_by_user_id = $2
@@ -130,6 +130,17 @@ describe('which card may be asked for (FR-33)', () => {
         WHERE id = $1`,
       [s.boardId],
     );
+    expect(await requestCount(card.cardId)).toBe(0);
+  });
+
+  it('refuses a card of a workspace that is not active', async () => {
+    const inactive = await deletionScene();
+    const card = await preparedCard(inactive);
+    await fixtureClient().query(
+      `UPDATE workspaces SET status = 'PENDING_ACTIVATION', activated_at = NULL WHERE id = $1`,
+      [inactive.workspaceId],
+    );
+    expectError(await requestDeletion(inactive, card.cardId), 'WORKSPACE_NOT_ACTIVE', 409);
     expect(await requestCount(card.cardId)).toBe(0);
   });
 

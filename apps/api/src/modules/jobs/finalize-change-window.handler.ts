@@ -72,13 +72,28 @@ export function createFinalizeChangeWindowHandler(deps: {
   return async ({ payload }) => {
     const ids = parseChangePayload(payload);
     if (ids === undefined) return { outcome: 'dead', code: FINALIZE_CODE.PAYLOAD_INVALID };
-    const [card] = await deps.prisma.$queryRaw<{ boardId: string }[]>`
-      SELECT board_id AS "boardId" FROM cards WHERE id = ${ids.cardId}::uuid`;
+    // Read before the locks to know which chain to take: the ancestors of a card and the type of
+    // a change never change.
+    const [card] = await deps.prisma.$queryRaw<
+      { boardId: string; workspaceId: string; organizationId: string; changeType: string | null }[]
+    >`
+      SELECT c.board_id AS "boardId", b.workspace_id AS "workspaceId",
+             w.organization_id AS "organizationId",
+             (SELECT ch.change_type::text FROM card_changes ch
+               WHERE ch.id = ${ids.changeId}::uuid AND ch.card_id = c.id) AS "changeType"
+        FROM cards c JOIN boards b ON b.id = c.board_id JOIN workspaces w ON w.id = b.workspace_id
+       WHERE c.id = ${ids.cardId}::uuid`;
     if (card === undefined) return { outcome: 'succeeded' };
 
     return runInTransaction(
       deps.prisma,
       async ({ tx, lockRows }) => {
+        if (card.changeType === 'DELETION_REQUESTED') {
+          // System Design 4.8.3 "Purge authorization and final purge": the whole chain, so the
+          // authorization waits for a governance change of the organization or the workspace.
+          await lockRows('organization', 'organizations', [card.organizationId], 'SHARE');
+          await lockRows('workspace', 'workspaces', [card.workspaceId], 'SHARE');
+        }
         await lockRows('board', 'boards', [card.boardId], 'UPDATE');
         await lockRows('card', 'cards', [ids.cardId], 'UPDATE');
         // The clock is read after the locks: a wait for a registration must not make the
