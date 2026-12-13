@@ -63,6 +63,7 @@ export type CardCommand =
   | 'card.edit-metadata'
   | 'card.replace-assignment'
   | 'card.move'
+  | 'card.dispute'
   | 'comment.create'
   | 'comment.edit'
   | 'comment.delete'

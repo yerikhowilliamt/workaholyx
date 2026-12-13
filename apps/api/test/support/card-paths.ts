@@ -32,7 +32,8 @@ export interface PathNotification {
     | 'CARD_INFO_CHANGED'
     | 'CARD_CANCELLED'
     | 'CONFLICT_WARNING'
-    | 'CONFLICT_DETECTED';
+    | 'CONFLICT_DETECTED'
+    | 'MANUAL_DISPUTE_SUBMITTED';
   /** `target actor` is the person whose change the conflict is against; `workspace owner` is any active owner. */
   readonly to: 'assignee' | 'reviewer' | 'target actor' | 'workspace owner';
 }
@@ -252,6 +253,33 @@ export const CARD_PATHS = {
     notifies: [
       { event: 'CONFLICT_WARNING', to: 'target actor' },
       { event: 'CONFLICT_DETECTED', to: 'workspace owner' },
+    ],
+  },
+  // FR-36, System Design §4.4: a manual dispute takes the chain of a card write and then registers
+  // at the card's gate. It is allowed while the card is under a case, so it has no CARD_UNDER_CASE
+  // check: it opens a MANUAL case or joins the open one. Every active owner is told but the
+  // submitter, who is an assignee or reviewer and may also be an owner.
+  'card.dispute': {
+    locks: CARD_WRITE_LOCKS,
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'STALE_FINAL'],
+    // The path's scene has two active owners: each is told once.
+    notifies: [
+      { event: 'MANUAL_DISPUTE_SUBMITTED', to: 'workspace owner' },
+      { event: 'MANUAL_DISPUTE_SUBMITTED', to: 'workspace owner' },
+    ],
+  },
+  'card.dispute (join)': {
+    label: 'card.dispute',
+    locks: [...CARD_WRITE_LOCKS, { level: 'entity', table: 'dispute_cases', mode: 'UPDATE' }],
+    advancesBoardRevision: false,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'STALE_FINAL'],
+    // The path's scene has two active owners: each is told once.
+    notifies: [
+      { event: 'MANUAL_DISPUTE_SUBMITTED', to: 'workspace owner' },
+      { event: 'MANUAL_DISPUTE_SUBMITTED', to: 'workspace owner' },
     ],
   },
   // FR-23 (System Design §4.8.3 "Comment create"): every level FOR SHARE, the card included, so

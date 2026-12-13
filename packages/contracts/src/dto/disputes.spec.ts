@@ -1,0 +1,94 @@
+import { MAX_DISPUTE_EVIDENCE, manualDisputeRequestSchema, TEXT_LIMITS } from '../index.js';
+
+const GRINNING_FACE = '\u{1F600}'; // one code point, two UTF-16 code units
+const id = (n: number) => `0190a5f2-7c3b-7d4e-8f00-${String(n).padStart(12, '0')}`;
+
+const valid = {
+  operationId: id(1),
+  targetChangeId: id(2),
+  reason: 'The approval was given before the last file was reviewed.',
+  expectedOutcome: 'Return the card to the reviewer.',
+  evidence: [{ commentVersionId: id(3) }, { attachmentId: id(4) }, { cardChangeId: id(5) }],
+};
+
+describe('the manual dispute body (FR-36, System Design §4.5, §6.2)', () => {
+  it('accepts the three kinds of evidence and trims the texts', () => {
+    expect(
+      manualDisputeRequestSchema.parse({ ...valid, reason: ' because \n', expectedOutcome: ' x ' }),
+    ).toEqual({ ...valid, reason: 'because', expectedOutcome: 'x' });
+  });
+
+  it('treats evidence as optional and defaults it to none', () => {
+    expect(manualDisputeRequestSchema.parse({ ...valid, evidence: undefined }).evidence).toEqual(
+      [],
+    );
+  });
+
+  it.each(['reason', 'expectedOutcome'] as const)('%s must not be blank', (field) => {
+    expect(manualDisputeRequestSchema.safeParse({ ...valid, [field]: ' \n\u0085 ' }).success).toBe(
+      false,
+    );
+    expect(manualDisputeRequestSchema.safeParse({ ...valid, [field]: undefined }).success).toBe(
+      false,
+    );
+  });
+
+  it.each([
+    ['reason', TEXT_LIMITS.disputeReason],
+    ['expectedOutcome', TEXT_LIMITS.expectedOutcome],
+  ] as const)('%s counts at most 5,000 code points, after trimming', (field, limit) => {
+    const text = GRINNING_FACE.repeat(limit);
+    expect(limit).toBe(5_000);
+    expect(manualDisputeRequestSchema.parse({ ...valid, [field]: ` ${text} ` })[field]).toBe(text);
+    const result = manualDisputeRequestSchema.safeParse({ ...valid, [field]: `${text}x` });
+    expect(result.success).toBe(false);
+    expect(result.error?.issues[0]?.path).toEqual([field]);
+  });
+
+  it('refuses an unknown field and a target that is not a UUID', () => {
+    expect(manualDisputeRequestSchema.safeParse({ ...valid, cardId: id(9) }).success).toBe(false);
+    expect(manualDisputeRequestSchema.safeParse({ ...valid, targetChangeId: 'x' }).success).toBe(
+      false,
+    );
+  });
+
+  it.each([
+    ['two keys', { commentVersionId: id(3), attachmentId: id(4) }],
+    ['no key', {}],
+    ['an unknown key', { commentId: id(3) }],
+    ['a value that is not a UUID', { attachmentId: 'file' }],
+  ])('refuses an evidence item with %s', (_, item) => {
+    const result = manualDisputeRequestSchema.safeParse({ ...valid, evidence: [item] });
+    expect(result.success).toBe(false);
+  });
+
+  it('allows at most 10 items', () => {
+    const items = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({ cardChangeId: id(100 + index) }));
+    expect(MAX_DISPUTE_EVIDENCE).toBe(10);
+    expect(manualDisputeRequestSchema.safeParse({ ...valid, evidence: items(10) }).success).toBe(
+      true,
+    );
+    expect(manualDisputeRequestSchema.safeParse({ ...valid, evidence: items(11) }).success).toBe(
+      false,
+    );
+  });
+
+  it('refuses a repeated item at the index of the repeat', () => {
+    const result = manualDisputeRequestSchema.safeParse({
+      ...valid,
+      evidence: [{ attachmentId: id(4) }, { cardChangeId: id(5) }, { attachmentId: id(4) }],
+    });
+    expect(result.success).toBe(false);
+    expect(result.error?.issues.map((issue) => issue.path)).toEqual([['evidence', 2]]);
+  });
+
+  it('does not treat the same ID under two kinds as a repeat', () => {
+    expect(
+      manualDisputeRequestSchema.safeParse({
+        ...valid,
+        evidence: [{ attachmentId: id(4) }, { cardChangeId: id(4) }],
+      }).success,
+    ).toBe(true);
+  });
+});

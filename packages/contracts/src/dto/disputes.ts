@@ -1,0 +1,47 @@
+import { z } from 'zod';
+import { limitedText, TEXT_LIMITS } from '../text.js';
+import { operationIdSchema } from './operations.js';
+
+/** The most items of evidence one manual dispute may cite: a guard against oversized bodies (System Design §4.5). */
+export const MAX_DISPUTE_EVIDENCE = 10;
+
+/**
+ * One cited item (System Design §4.5, ERD §2.5 DisputeEvidence): exactly one of a retained comment
+ * version, a file, or a change of the card. Whether it belongs to the card is checked by the
+ * server under the card's lock.
+ */
+export const disputeEvidenceItemSchema = z.union([
+  z.strictObject({ commentVersionId: z.uuid() }),
+  z.strictObject({ attachmentId: z.uuid() }),
+  z.strictObject({ cardChangeId: z.uuid() }),
+]);
+export type DisputeEvidenceItem = z.output<typeof disputeEvidenceItemSchema>;
+
+const evidenceKey = (item: DisputeEvidenceItem): string => Object.entries(item).flat().join(':');
+
+/**
+ * `POST /cards/:cardId/disputes` (FR-36): the change challenged, a nonblank reason and the
+ * expected corrective outcome, and the evidence, which may be empty. A repeated item is refused
+ * at its own index.
+ */
+export const manualDisputeRequestSchema = z.strictObject({
+  operationId: operationIdSchema,
+  targetChangeId: z.uuid(),
+  reason: limitedText(TEXT_LIMITS.disputeReason).min(1),
+  expectedOutcome: limitedText(TEXT_LIMITS.expectedOutcome).min(1),
+  evidence: z
+    .array(disputeEvidenceItemSchema)
+    .max(MAX_DISPUTE_EVIDENCE)
+    .default([])
+    .superRefine((items, ctx) => {
+      const seen = new Set<string>();
+      items.forEach((item, index) => {
+        const key = evidenceKey(item);
+        if (seen.has(key)) {
+          ctx.addIssue({ code: 'custom', path: [index], message: 'Evidence must not repeat' });
+        }
+        seen.add(key);
+      });
+    }),
+});
+export type ManualDisputeRequest = z.output<typeof manualDisputeRequestSchema>;

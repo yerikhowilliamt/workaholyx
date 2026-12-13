@@ -324,6 +324,31 @@ async function conflictScene() {
   return { ...scene, otherOwner, cardId, conflict };
 }
 
+/**
+ * The conflict scene's started card, disputed by its assignee against the start: the owner and a
+ * second owner are the active Workspace Owners, so both are told, and neither is the submitter.
+ */
+async function disputeScene() {
+  const scene = await conflictScene();
+  const [started] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+    SELECT id FROM card_changes
+     WHERE card_id = ${scene.cardId}::uuid AND change_type = 'STARTED'`;
+  if (started === undefined) throw new Error('The scene has no start change.');
+  const dispute = () =>
+    expectStatus(
+      as(scene.assignee.token)
+        .post(`/cards/${scene.cardId}/disputes`)
+        .send({
+          operationId: uuidv7(),
+          targetChangeId: started.id,
+          reason: recordSecret(`Reason ${uuidv7()}`),
+          expectedOutcome: recordSecret(`Outcome ${uuidv7()}`),
+        }),
+      200,
+    );
+  return { ...scene, dispute };
+}
+
 interface Actor {
   token: string;
   userId: string;
@@ -879,6 +904,15 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
     await scene.conflict(scene.owner);
     return { boardId: scene.boardId, act: () => scene.conflict(scene.otherOwner) };
   },
+  'card.dispute': async () => {
+    const scene = await disputeScene();
+    return { boardId: scene.boardId, act: () => scene.dispute() };
+  },
+  'card.dispute (join)': async () => {
+    const scene = await disputeScene();
+    await scene.conflict(scene.owner);
+    return { boardId: scene.boardId, act: () => scene.dispute() };
+  },
   'comment.create': async () => {
     const scene = await cardScene();
     const cardId = await scene.create();
@@ -1086,6 +1120,8 @@ const ROUTES: Record<PathKey, string> = {
   'card.move': 'POST /cards/:cardId/move',
   'card.conflict.open': 'POST /cards/:cardId/cancel',
   'card.conflict.join': 'POST /cards/:cardId/cancel',
+  'card.dispute': 'POST /cards/:cardId/disputes',
+  'card.dispute (join)': 'POST /cards/:cardId/disputes',
   'comment.create': 'POST /cards/:cardId/comments',
   'comment.edit': 'PATCH /comments/:commentId',
   'comment.delete': 'POST /comments/:commentId/delete',

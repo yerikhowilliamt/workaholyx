@@ -1,4 +1,4 @@
-import type { InvalidateSignal } from '@workaholyx/contracts';
+import type { DisputeEvidenceItem, InvalidateSignal } from '@workaholyx/contracts';
 import type { TransactionContext } from '../../common/database/transaction';
 import { ApiException } from '../../common/http/exception.filter';
 import { uuidv7 } from '../../common/ids/uuidv7';
@@ -20,6 +20,9 @@ import { boardSignals, notifiedSignals } from '../realtime/realtime-publisher';
 //       cardId, boardId, workspace, actorUserId: userId, command: 'card.approve',
 //       body: input, cardVersion: card.version, found,
 //     }));
+//
+// A manual dispute (FR-36) is not a conflict: `registerManualDispute` joins or opens the same case
+// with a `MANUAL_OBJECTION` that carries a reason and the evidence.
 //
 // The card and its board are already locked FOR UPDATE by the command's chain, so nobody else
 // opens a case for the card meanwhile; the partial unique index of ERD §5.2 is the backstop.
@@ -97,6 +100,48 @@ function proposalOf(command: string, body: ConflictInput['body']): string {
 }
 
 /**
+ * The card's open case, or a new one of `origin`: the one place that writes the rule of at most one
+ * open case per card (ERD §5.2, which backs it up). A new case advances `boardRevision`, since an
+ * open case is summary-visible; joining one advances its `caseRevision`, which stales previews. The
+ * card and its board are already locked FOR UPDATE by the caller's chain.
+ */
+async function openOrJoinCase(
+  { tx, lockRows }: TransactionContext,
+  input: {
+    readonly cardId: string;
+    readonly boardId: string;
+    readonly origin: 'AUTOMATIC_CONFLICT' | 'MANUAL';
+    readonly at: Prisma.Sql;
+  },
+): Promise<string> {
+  const { cardId, boardId, origin, at } = input;
+  const [open] = await tx.$queryRaw<{ id: string }[]>`
+    SELECT id FROM dispute_cases WHERE card_id = ${cardId}::uuid AND status = 'OPEN'`;
+  if (open !== undefined) {
+    await lockRows('entity', 'dispute_cases', [open.id], 'UPDATE');
+    await tx.$executeRaw`
+      UPDATE dispute_cases SET case_revision = case_revision + 1 WHERE id = ${open.id}::uuid`;
+    return open.id;
+  }
+  const caseId = uuidv7();
+  await tx.$executeRaw`
+    INSERT INTO dispute_cases (id, card_id, origin, status, created_at)
+    VALUES (${caseId}::uuid, ${cardId}::uuid, ${origin}::dispute_origin, 'OPEN', ${at})`;
+  await tx.$executeRaw`
+    UPDATE boards SET board_revision = board_revision + 1 WHERE id = ${boardId}::uuid`;
+  return caseId;
+}
+
+/**
+ * The workspace's active owners, the people every case notification of FR-25 goes to; the
+ * actor is left out by the writer.
+ */
+async function activeOwners(tx: TransactionContext['tx'], workspaceId: string): Promise<string[]> {
+  const members = await effectiveMembers(tx, workspaceId);
+  return [...members].filter(([, member]) => member.role === 'OWNER').map(([id]) => id);
+}
+
+/**
  * Registers the conflicting command as a `CONFLICT_PROPOSAL` objection against the target change,
  * in the card's open case or in a new `AUTOMATIC_CONFLICT` one, and returns the outcome to store:
  * DISPUTE_RECORDED with the command's own IDs (the card and its unchanged version), the case and
@@ -113,27 +158,17 @@ export async function registerConflict(
   signal: (signals: readonly InvalidateSignal[]) => void,
   input: ConflictInput,
 ): Promise<Outcome> {
-  const { tx, lockRows } = context;
+  const { tx } = context;
   const { cardId, boardId, workspace, found } = input;
   if (input.board === 'SHARE') throw new NeedsObjectionChain();
   const at = Prisma.sql`${found.registeredAt}::timestamptz`;
 
-  const [open] = await tx.$queryRaw<{ id: string }[]>`
-    SELECT id FROM dispute_cases WHERE card_id = ${cardId}::uuid AND status = 'OPEN'`;
-  let caseId: string;
-  if (open === undefined) {
-    caseId = uuidv7();
-    await tx.$executeRaw`
-      INSERT INTO dispute_cases (id, card_id, origin, status, created_at)
-      VALUES (${caseId}::uuid, ${cardId}::uuid, 'AUTOMATIC_CONFLICT', 'OPEN', ${at})`;
-    await tx.$executeRaw`
-      UPDATE boards SET board_revision = board_revision + 1 WHERE id = ${boardId}::uuid`;
-  } else {
-    caseId = open.id;
-    await lockRows('entity', 'dispute_cases', [caseId], 'UPDATE');
-    await tx.$executeRaw`
-      UPDATE dispute_cases SET case_revision = case_revision + 1 WHERE id = ${caseId}::uuid`;
-  }
+  const caseId = await openOrJoinCase(context, {
+    cardId,
+    boardId,
+    origin: 'AUTOMATIC_CONFLICT',
+    at,
+  });
 
   const objectionId = uuidv7();
   await tx.$executeRaw`
@@ -156,8 +191,7 @@ export async function registerConflict(
     dedupeSource: objectionId,
     at,
   };
-  const members = await effectiveMembers(tx, workspace.id);
-  const owners = [...members].filter(([, member]) => member.role === 'OWNER').map(([id]) => id);
+  const owners = await activeOwners(tx, workspace.id);
   const told = new Set([
     ...(await recordNotifications(tx, {
       ...event,
@@ -181,6 +215,82 @@ export async function registerConflict(
       caseId,
       objectionId,
     },
+  };
+}
+
+/** What a manual dispute hands the intake, after the service has judged it timely and valid. */
+export interface ManualDisputeInput {
+  readonly cardId: string;
+  readonly boardId: string;
+  readonly workspace: WorkspaceRef;
+  readonly actorUserId: string;
+  readonly targetChangeId: string;
+  /** The registration time, `clock_timestamp()` sampled once under the card's lock. */
+  readonly registeredAt: string;
+  readonly reason: string;
+  readonly expectedOutcome: string;
+  /** Already checked to belong to the card. */
+  readonly evidence: readonly DisputeEvidenceItem[];
+  /** The card's current version, which a dispute leaves unchanged. */
+  readonly cardVersion: number;
+}
+
+/**
+ * Registers a manual dispute (FR-36) as a `MANUAL_OBJECTION` against its target change, in the
+ * card's open case, whatever its origin, or in a new `MANUAL` one, with its evidence, and returns
+ * the outcome to store: DISPUTE_RECORDED with the card, its unchanged version, the case and the
+ * objection. The target's finality becomes `UNDER_CASE` (its own window is never extended, and
+ * another change's is never touched, AC-37). Notifies `MANUAL_DISPUTE_SUBMITTED` to every active
+ * Workspace Owner, never the submitter. Registers the signals for after COMMIT.
+ */
+export async function registerManualDispute(
+  context: TransactionContext,
+  signal: (signals: readonly InvalidateSignal[]) => void,
+  input: ManualDisputeInput,
+): Promise<Outcome> {
+  const { tx } = context;
+  const { cardId, boardId, workspace } = input;
+  const at = Prisma.sql`${input.registeredAt}::timestamptz`;
+
+  const caseId = await openOrJoinCase(context, { cardId, boardId, origin: 'MANUAL', at });
+
+  const objectionId = uuidv7();
+  await tx.$executeRaw`
+    INSERT INTO dispute_objections (id, case_id, kind, target_change_id, submitted_by_user_id,
+                                    registered_at, reason, expected_outcome, status, created_at)
+    VALUES (${objectionId}::uuid, ${caseId}::uuid, 'MANUAL_OBJECTION', ${input.targetChangeId}::uuid,
+            ${input.actorUserId}::uuid, ${at}, ${input.reason}, ${input.expectedOutcome},
+            'ACCEPTED', ${at})`;
+  for (const item of input.evidence) {
+    await tx.$executeRaw`
+      INSERT INTO dispute_evidence (id, objection_id, comment_version_id, attachment_id,
+                                    card_change_id, created_at)
+      VALUES (${uuidv7()}::uuid, ${objectionId}::uuid,
+              ${'commentVersionId' in item ? item.commentVersionId : null}::uuid,
+              ${'attachmentId' in item ? item.attachmentId : null}::uuid,
+              ${'cardChangeId' in item ? item.cardChangeId : null}::uuid, ${at})`;
+  }
+  await tx.$executeRaw`
+    UPDATE card_changes SET finality = 'UNDER_CASE'
+     WHERE id = ${input.targetChangeId}::uuid AND finality = 'OPEN'`;
+
+  const told = await recordNotifications(tx, {
+    eventType: 'MANUAL_DISPUTE_SUBMITTED',
+    cardId,
+    cardChangeId: null,
+    actorUserId: input.actorUserId,
+    disputeCaseId: caseId,
+    dedupeSource: objectionId,
+    recipientUserIds: await activeOwners(tx, workspace.id),
+    at,
+  });
+  signal([
+    ...(await boardSignals(tx, boardId, cardId)),
+    ...(await notifiedSignals(tx, workspace, told)),
+  ]);
+  return {
+    status: 'DISPUTE_RECORDED',
+    resultRef: { cardId, version: input.cardVersion, caseId, objectionId },
   };
 }
 
