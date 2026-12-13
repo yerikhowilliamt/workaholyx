@@ -310,7 +310,8 @@ describe('a finalized file (FR-22, System Design §5.2)', () => {
                a.object_key AS "objectKey", a.state::text AS state,
                ch.change_type::text AS "changeType", ch.actor_user_id AS actor,
                ch.base_card_version::integer AS base,
-               ch.resulting_card_version::integer AS resulting
+               ch.resulting_card_version::integer AS resulting,
+               ch.attachment_id = a.id AS "changeNamesFile"
           FROM attachments a JOIN card_changes ch ON ch.id = a.added_change_id
          WHERE a.card_id = ${cardId}::uuid`;
       expect(file).toEqual({
@@ -325,6 +326,7 @@ describe('a finalized file (FR-22, System Design §5.2)', () => {
         actor: s[who].userId,
         base: 0,
         resulting: 1,
+        changeNamesFile: true,
       });
       expect(await attemptStatus(attemptId)).toBe('FINALIZED');
       expect(await cardState(cardId)).toEqual({

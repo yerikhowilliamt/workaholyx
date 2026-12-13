@@ -278,6 +278,29 @@ describe('step 3: a removal names its file whatever happened to the file since',
     expect((response.body as { code: string }).code).toBe('OK');
     await expectNoCase(cardId);
   });
+
+  it('a stale removal of the restored file itself is still recorded against its removal', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    const file = await addFile(s.assignee, cardId);
+    const base = await versionOf(cardId);
+    const held = await removeBody(s.owner, cardId, base);
+    await applyRemove(s.owner, cardId, file);
+    const removal = await lastOf(cardId, 'ATTACHMENT_REMOVED');
+    // What a decision that restores the file does to the row (ERD §2.4): the removal pointer clears.
+    await fixtureClient().query(
+      "UPDATE attachments SET state = 'ACTIVE', removed_change_id = NULL WHERE id = $1",
+      [file],
+    );
+
+    const data = expectRecorded(await remove(s.owner, file, held));
+
+    expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
+      kind: 'CONFLICT_PROPOSAL',
+      targetId: removal.id,
+      targetType: 'ATTACHMENT_REMOVED',
+    });
+  });
 });
 
 describe('step 4: a conflict with a change that can still be disputed is recorded', () => {

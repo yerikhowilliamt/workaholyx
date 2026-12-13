@@ -317,7 +317,8 @@ describe('a removed file (FR-22, System Design §5.4.3)', () => {
     const [row] = await testDb().prisma.$queryRaw<Record<string, unknown>[]>`
       SELECT a.state::text AS state, ch.change_type::text AS "changeType",
              ch.actor_user_id AS actor, ch.base_card_version::integer AS base,
-             ch.resulting_card_version::integer AS resulting, a.removed_change_id = ch.id AS named
+             ch.resulting_card_version::integer AS resulting, a.removed_change_id = ch.id AS named,
+             ch.attachment_id = a.id AS "changeNamesFile"
         FROM attachments a JOIN card_changes ch ON ch.id = a.removed_change_id
        WHERE a.id = ${file.attachmentId}::uuid`;
     expect(row).toEqual({
@@ -327,6 +328,7 @@ describe('a removed file (FR-22, System Design §5.4.3)', () => {
       base: before.version,
       resulting: before.version + 1,
       named: true,
+      changeNamesFile: true,
     });
     expect(await cardState(cardId)).toEqual({
       version: before.version + 1,

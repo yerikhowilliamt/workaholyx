@@ -1,14 +1,11 @@
-// B10.8 backfill (ERD §2.3 `CardChange.attachmentId`): the hand-written part of the migration
-// `card_change_attachment`, run against rows in the shape that existed before it, where no
-// attachment change named its file.
+// B10.8 migration (ERD §2.3 `CardChange.attachmentId`): the whole of `migration.sql`, Part 1 and
+// Part 2, run against rows in the shape that existed before it, where the column did not exist.
 //
-// The database is a clone of the migrated template under its own key, so dropping and re-adding
-// the check here touches no other test file. The rows are written with the fixtures, then put back
-// into the old shape (check dropped, `attachment_id` cleared), and Part 2 of `migration.sql` runs
-// as written: it is read from the file, so a change to the migration changes this test.
-// Part 1 (the column, index and foreign key) is Prisma's output and is proven by the catalog
-// specs (`erd-schema`, `indexes`); old migrations are not replayed one by one because the fixtures
-// write the current schema.
+// The database is a clone of the migrated template under its own key, so dropping the column here
+// touches no other test file. The rows are written with the fixtures, then put back into the old
+// shape by dropping the column (its index and foreign key go with it), and the migration file runs
+// as written: it is read from disk, so a change to the migration changes this test. Old
+// migrations are not replayed one by one because the fixtures write the current schema.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { insertAttachment, insertCard, insertCardChange } from '../../support/fixtures';
@@ -17,14 +14,11 @@ import { connectTestDatabase, type TestDatabase } from '../database';
 
 jest.setTimeout(30_000);
 
-const CHECK = 'card_changes_attachment_id_iff_attachment_change';
 const MIGRATION = join(
   __dirname,
   '../../../prisma/migrations/20261213123800_card_change_attachment/migration.sql',
 );
-
 const sql = readFileSync(MIGRATION, 'utf8');
-const PART_2 = sql.slice(sql.indexOf('-- Part 2: raw SQL'));
 
 let db: TestDatabase;
 let schema: SchemaSession;
@@ -41,17 +35,18 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await db.reset();
-  await schema.client.query(`ALTER TABLE card_changes DROP CONSTRAINT IF EXISTS ${CHECK}`);
 });
 
 afterEach(async () => {
-  // A test that left the check out must not leave it out for the next one.
-  await schema.client.query(`ALTER TABLE card_changes DROP CONSTRAINT IF EXISTS ${CHECK}`);
+  // The next test, and every later test file of this worker that shares the database, needs the
+  // migrated shape back whatever this test did.
+  await schema.client.query('ALTER TABLE card_changes DROP COLUMN IF EXISTS attachment_id');
+  await schema.client.query(sql);
 });
 
-/** Puts every attachment change back into the shape that existed before the column. */
-async function forget(): Promise<void> {
-  await schema.client.query('UPDATE card_changes SET attachment_id = NULL');
+/** Puts `card_changes` back into the shape that existed before the migration. */
+async function unmigrate(): Promise<void> {
+  await schema.client.query('ALTER TABLE card_changes DROP COLUMN attachment_id');
 }
 
 async function attachmentOf(changeId: string): Promise<string | null> {
@@ -62,7 +57,7 @@ async function attachmentOf(changeId: string): Promise<string | null> {
   return result.rows[0]?.attachment_id ?? null;
 }
 
-describe('the backfill of the card_change_attachment migration', () => {
+describe('the card_change_attachment migration on rows of the old shape', () => {
   it('names the file on every attachment change, added or removed, whatever the file state now', async () => {
     const { cardId } = await insertCard(schema.client);
     const active = await insertAttachment(schema.client, { cardId });
@@ -78,10 +73,9 @@ describe('the backfill of the card_change_attachment migration', () => {
       purgedAt: new Date(),
     });
     const other = await insertCardChange(schema.client, { cardId, changeType: 'STARTED' });
-    await forget();
-    expect(await attachmentOf(active.addedChangeId)).toBeNull();
+    await unmigrate();
 
-    await schema.client.query(PART_2);
+    await schema.client.query(sql);
 
     expect({
       activeAdded: await attachmentOf(active.addedChangeId),
@@ -100,37 +94,19 @@ describe('the backfill of the card_change_attachment migration', () => {
     });
   });
 
-  it('leaves the check in force: a change without a file is refused afterwards', async () => {
-    await insertAttachment(schema.client);
-    await forget();
-    await schema.client.query(PART_2);
+  it('leaves the foreign key deferrable and the index in place, and the old release can still insert an attachment change without a file', async () => {
+    await unmigrate();
+    await schema.client.query(sql);
 
-    await schema.expectViolation(
-      `INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id,
-         base_card_version, resulting_card_version, persisted_at, finality)
-       SELECT gen_random_uuid(), card_id, 99, 'ATTACHMENT_ADDED', actor_user_id, 0, 0, now(), 'OPEN'
-         FROM card_changes LIMIT 1`,
-      [],
-      { code: '23514', constraint: CHECK },
+    const [foreignKey] = (await schema.constraints('card_changes')).filter(
+      (constraint) => constraint.name === 'card_changes_attachment_id_fkey',
     );
-  });
-
-  it('fails, and changes nothing, when an attachment change has no file to name', async () => {
-    const { addedChangeId } = await insertAttachment(schema.client);
-    // A change of the attachment kind that no file points at: nothing for the backfill to find.
-    const orphan = await insertCardChange(schema.client, { changeType: 'STARTED' });
-    await schema.client.query(
-      "UPDATE card_changes SET change_type = 'ATTACHMENT_ADDED' WHERE id = $1",
-      [orphan],
-    );
-    await forget();
-
-    await expect(schema.client.query(PART_2)).rejects.toMatchObject({
-      code: '23514',
-      constraint: CHECK,
-    });
-
-    // Part 2 ran as one transaction, so the file the backfill did find is empty again.
-    expect(await attachmentOf(addedChangeId)).toBeNull();
+    expect(foreignKey).toMatchObject({ deleteAction: 'c', deferrable: true, deferred: true });
+    expect(
+      (await schema.indexes('card_changes')).some(
+        (index) => index.name === 'card_changes_attachment_id_idx',
+      ),
+    ).toBe(true);
+    await insertCardChange(schema.client, { changeType: 'ATTACHMENT_ADDED' });
   });
 });

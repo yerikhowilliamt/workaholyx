@@ -892,7 +892,7 @@ const FOREIGN_KEYS: ExpectedForeignKey[] = [
 ];
 
 // ---------------------------------------------------------------------------------------------
-// ERD §2 per-entity constraints and §1.1 text rules: CHECK constraints (61)
+// ERD §2 per-entity constraints and §1.1 text rules: CHECK constraints (60)
 // ---------------------------------------------------------------------------------------------
 
 /** ERD §1.1: required text is `btrim(col) <> ''`. */
@@ -1105,13 +1105,9 @@ const CHECKS: ExpectedCheck[] = [
     ["'RESOLUTION_APPLIED'", 'IS NOT NULL'],
     '§2.3 CardChange (decisionId set iff RESOLUTION_APPLIED)',
   ),
-  rule(
-    'card_changes_attachment_id_iff_attachment_change',
-    'card_changes',
-    'changeType,attachmentId',
-    ["'ATTACHMENT_ADDED'", "'ATTACHMENT_REMOVED'", 'IS NOT NULL'],
-    '§2.3 CardChange (attachmentId set iff ATTACHMENT_ADDED, ATTACHMENT_REMOVED)',
-  ),
+  // §2.3 CardChange: the check "attachmentId set iff ATTACHMENT_ADDED, ATTACHMENT_REMOVED" is not here on
+  // purpose. A later migration adds it, in the release after the one that writes the column (ERD v1.5 note);
+  // that migration adds its entry back.
   // §2.4 CommentVersion, Attachment
   nonblank('comment_versions', 'body', '§2.4 CommentVersion'),
   maxLength('comment_versions', 'body', 5000, '§2.4 CommentVersion'),

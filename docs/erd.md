@@ -22,7 +22,7 @@ Version 1.3 moves the baseline to System Design v1.4. System Design v1.3 and v1.
 
 Version 1.4 moves the baseline to System Design v1.5, which lets a stored refusal name the request field it is about (System Design §4.8.4). Section 2.7 now states what `resultRef` holds for a `REJECTED` receipt. The data model is unchanged.
 
-Version 1.5 adds `CardChange.attachmentId` (set iff the change is `ATTACHMENT_ADDED` or `ATTACHMENT_REMOVED`), its foreign key to `Attachment` and relationship 84. A removal change could name its file only through `Attachment.removedChangeId`, which a decision clears when it restores the file, so after a restore the history and the staleness check could no longer name the file of the removal. The change now names its file itself, and `Attachment.addedChangeId` and `removedChangeId` are unchanged. The migration backfills every existing attachment change.
+Version 1.5 adds `CardChange.attachmentId` (set iff the change is `ATTACHMENT_ADDED` or `ATTACHMENT_REMOVED`), its foreign key to `Attachment` and relationship 84. A removal change could name its file only through `Attachment.removedChangeId`, which a decision clears when it restores the file, so after a restore the history and the staleness check could no longer name the file of the removal. The change now names its file itself, and `Attachment.addedChangeId` and `removedChangeId` are unchanged. The migration backfills every existing attachment change. The CHECK below is added by a later migration, shipped in the release after the one that carries the code writing the column, because a deploy applies a migration before it replaces the running API and the previous release inserts attachment changes without `attachmentId` (System Design 6.1, expand → migrate → contract).
 
 ## 1. Scope
 
@@ -345,7 +345,7 @@ Constraints:
 - CHECK `finality <> 'FINAL' OR anchorVerified`. `RESOLVED` needs no verified anchor, because a decision does not depend on the window's end.
 - CHECK `changeType NOT IN ('COMMENT_EDITED','COMMENT_DELETED') OR commentId IS NOT NULL`.
 - CHECK `changeType <> 'COMMENT_EDITED' OR commentVersionId IS NOT NULL`.
-- CHECK `(changeType IN ('ATTACHMENT_ADDED','ATTACHMENT_REMOVED')) = (attachmentId IS NOT NULL)`.
+- CHECK `(changeType IN ('ATTACHMENT_ADDED','ATTACHMENT_REMOVED')) = (attachmentId IS NOT NULL)`, added after the column (see the version 1.5 note).
 
 The cluster runs with `track_commit_timestamp = on`.
 
@@ -1159,7 +1159,7 @@ erDiagram
 ### 5.1 Foreign key behavior
 
 - Users, organizations, workspaces and boards are never physically deleted in the MVP. Every FK to them is `ON DELETE RESTRICT`.
-- The **card subtree** is purged as a unit by permanent deletion. Every FK from `CardChange`, `CardFieldChange`, `CardAssignmentChange`, `Comment`, `CommentVersion`, `UploadAttempt`, `Attachment`, `DisputeCase`, `DisputeHandlerEvent`, `DisputeObjection`, `DisputeEvidence`, `DisputeDecision`, `DisputeObjectionOutcome`, `CardDeletionRequest` and `Notification` to `Card` or to another member of the subtree is `ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED`, so the cycles (`Card.outcomeChangeId`, `CardChange.decisionId`, `CardChange.supersededByChangeId`) are deleted in one transaction regardless of order.
+- The **card subtree** is purged as a unit by permanent deletion. Every FK from `CardChange`, `CardFieldChange`, `CardAssignmentChange`, `Comment`, `CommentVersion`, `UploadAttempt`, `Attachment`, `DisputeCase`, `DisputeHandlerEvent`, `DisputeObjection`, `DisputeEvidence`, `DisputeDecision`, `DisputeObjectionOutcome`, `CardDeletionRequest` and `Notification` to `Card` or to another member of the subtree is `ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED`, so the cycles (`Card.outcomeChangeId`, `CardChange.decisionId`, `CardChange.supersededByChangeId`, and `CardChange.attachmentId` with `Attachment.addedChangeId` and `Attachment.removedChangeId`) are deleted in one transaction regardless of order.
 - `OperationReceipt.cardId`, `OperationReceipt.targetId`, `CardDeletionRecord.cardId` and job payloads have no FK. The purge deletes receipts and jobs by `cardId` explicitly (System Design 5.4.2 step 5).
 
 ### 5.2 Unique and check constraints requiring raw SQL

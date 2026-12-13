@@ -427,9 +427,9 @@ export interface CardChangeOverrides {
   fromStatus?: CardStatus | null;
   toStatus?: CardStatus | null;
   /**
-   * The file an attachment change names, set exactly for `ATTACHMENT_ADDED` and
-   * `ATTACHMENT_REMOVED`. The file must exist by COMMIT, so a change of that kind is inserted with
-   * its file by `insertAttachment`, not here: this field is for a test that holds a transaction.
+   * The file an attachment change names. The file must exist by COMMIT, so a change of that kind
+   * is inserted with its file by `insertAttachment`, not here: this field is for a test that holds
+   * a transaction.
    */
   attachmentId?: string | null;
   /** Required exactly for `SUBMITTED` and `COMPLETED`; the fixture does not fill it in. */
