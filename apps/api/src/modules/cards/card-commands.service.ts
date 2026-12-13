@@ -64,6 +64,8 @@ export type CardCommand =
   | 'card.replace-assignment'
   | 'card.move'
   | 'card.dispute'
+  | 'case.claim'
+  | 'case.transfer'
   | 'comment.create'
   | 'comment.edit'
   | 'comment.delete'

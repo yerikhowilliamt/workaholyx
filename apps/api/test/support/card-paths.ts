@@ -83,6 +83,21 @@ const CARD_WRITE_LOCKS = [
   { level: 'card', table: 'cards', mode: 'UPDATE' },
 ] as const satisfies readonly PathLock[];
 
+const CASE_ROW_UPDATE = {
+  level: 'entity',
+  table: 'dispute_cases',
+  mode: 'UPDATE',
+} as const satisfies PathLock;
+
+/** Claim and transfer (System Design §4.8.3): the board stays shared, then the card and the case. */
+const CASE_HANDLER_LOCKS = [
+  { level: 'organization', table: 'organizations', mode: 'SHARE' },
+  { level: 'workspace', table: 'workspaces', mode: 'SHARE' },
+  { level: 'board', table: 'boards', mode: 'SHARE' },
+  { level: 'card', table: 'cards', mode: 'UPDATE' },
+  CASE_ROW_UPDATE,
+] as const satisfies readonly PathLock[];
+
 /**
  * The lock chain of a comment command and of a finalization: the board stays shared, comments and
  * files are not summary-visible.
@@ -281,6 +296,42 @@ export const CARD_PATHS = {
       { event: 'MANUAL_DISPUTE_SUBMITTED', to: 'workspace owner' },
       { event: 'MANUAL_DISPUTE_SUBMITTED', to: 'workspace owner' },
     ],
+  },
+  // FR-37 (System Design §4.8.3 "Claim, transfer, handler release"): the card FOR UPDATE under a shared board, then the
+  // case row, so the claim waits for a card write and for another claim. The board revision does
+  // not move: the summary shows no handler. Only the case's card is signalled.
+  'case.claim': {
+    locks: CASE_HANDLER_LOCKS,
+    advancesBoardRevision: false,
+    invalidates: ['card'],
+    checks: ['FORBIDDEN', 'CASE_CLOSED', 'CASE_ALREADY_CLAIMED'],
+    notifies: [],
+  },
+  'case.transfer': {
+    locks: CASE_HANDLER_LOCKS,
+    advancesBoardRevision: false,
+    invalidates: ['card'],
+    checks: ['FORBIDDEN', 'CASE_CLOSED', 'NOT_CASE_HANDLER', 'TRANSFER_TARGET_INVALID'],
+    notifies: [],
+  },
+  // FR-37: the handler of an open case replaces an invalid assignment. The case row is locked
+  // after the card and takes a revision; the status and the case stay as they were.
+  'card.replace-assignment (repair)': {
+    label: 'card.replace-assignment',
+    locks: [...CARD_WRITE_LOCKS, CASE_ROW_UPDATE],
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_REFRESH',
+      'STALE_FINAL',
+      'NOT_CASE_HANDLER',
+      'REPLACEMENT_NOT_ALLOWED',
+      'ASSIGNMENT_INVALID',
+    ],
+    notifies: [{ event: 'ASSIGNED', to: 'assignee' }],
   },
   // FR-23 (System Design §4.8.3 "Comment create"): every level FOR SHARE, the card included, so
   // new comments on one card do not wait for each other. It records no change and is not
@@ -567,10 +618,22 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
     label: 'membership.reactivate',
   },
   'membership.leave (organization)': { ...ORGANIZATION_MEMBERSHIP, label: 'membership.leave' },
+  // The release of a handler's open cases (FR-37) is one more lock, taken inside the same
+  // transaction after the episode is written.
+  'membership.remove (organization, handler)': {
+    ...ORGANIZATION_MEMBERSHIP,
+    label: 'membership.remove',
+    locks: [...ORGANIZATION_MEMBERSHIP.locks, CASE_ROW_UPDATE],
+  },
   'membership.remove (workspace)': { ...WORKSPACE_MEMBERSHIP, label: 'membership.remove' },
   'membership.deactivate (workspace)': { ...WORKSPACE_MEMBERSHIP, label: 'membership.deactivate' },
   'membership.reactivate (workspace)': { ...WORKSPACE_MEMBERSHIP, label: 'membership.reactivate' },
   'membership.leave (workspace)': { ...WORKSPACE_MEMBERSHIP, label: 'membership.leave' },
+  'membership.remove (workspace, handler)': {
+    ...WORKSPACE_MEMBERSHIP,
+    label: 'membership.remove',
+    locks: [...WORKSPACE_MEMBERSHIP.locks, CASE_ROW_UPDATE],
+  },
   // A new invitation locks no invitation row; a pending one for the same address, scope and role
   // is locked and returned as it is.
   'invitation.create (organization)': {

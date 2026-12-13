@@ -49,3 +49,17 @@ export const manualDisputeRequestSchema = z.strictObject({
     }),
 });
 export type ManualDisputeRequest = z.output<typeof manualDisputeRequestSchema>;
+
+/** `POST /cases/:caseId/claim` (FR-37): the owner claims the case for themself; the ID is the only input. */
+export const claimCaseRequestSchema = z.strictObject({ operationId: operationIdSchema });
+export type ClaimCaseRequest = z.output<typeof claimCaseRequestSchema>;
+
+/**
+ * `POST /cases/:caseId/transfer` (FR-37): the active Workspace Owner the current handler hands
+ * the case to. Whether that person is one is checked under the locks of the command.
+ */
+export const transferCaseRequestSchema = z.strictObject({
+  operationId: operationIdSchema,
+  toUserId: z.uuid(),
+});
+export type TransferCaseRequest = z.output<typeof transferCaseRequestSchema>;

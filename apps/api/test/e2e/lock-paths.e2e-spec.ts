@@ -30,6 +30,7 @@ import {
   commentContextRef,
   insertBoard,
   insertCard,
+  insertDisputeCase,
   insertNotification,
 } from '../support/fixtures';
 import { fakeSubject } from '../support/google-id-tokens';
@@ -151,6 +152,23 @@ async function workspaceOwnerScene() {
     'workspace owner',
   );
   return { ...scene, workspaceOwner };
+}
+
+/** The member scene plus a second Workspace Owner who handles an open case of a card of the board. */
+async function handlerScene() {
+  const scene = await workspaceOwnerScene();
+  const handler = await workspaceActorIn(
+    scene.workspaceId,
+    scene.organizationId,
+    'workspace owner',
+  );
+  const { cardId } = await insertCard(fixtureClient(), {
+    boardId: scene.boardId,
+    createdByUserId: scene.owner.userId,
+    assigneeUserId: scene.member.userId,
+  });
+  await insertDisputeCase(fixtureClient(), { cardId, handlerUserId: handler.userId });
+  return { ...scene, handler };
 }
 
 const organizationMember = (organizationId: string, membershipId: string | null, command: string) =>
@@ -347,6 +365,16 @@ async function disputeScene() {
       200,
     );
   return { ...scene, dispute };
+}
+
+/** The conflict scene after the owner's cancel opened the case of its card, which nobody handles. */
+async function caseScene() {
+  const scene = await conflictScene();
+  await scene.conflict(scene.owner);
+  const [opened] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+    SELECT id FROM dispute_cases WHERE card_id = ${scene.cardId}::uuid`;
+  if (opened === undefined) throw new Error('The scene has no case.');
+  return { ...scene, caseId: opened.id };
 }
 
 interface Actor {
@@ -574,6 +602,28 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
   'membership.remove (organization)': organizationMembership('remove'),
   'membership.deactivate (organization)': organizationMembership('deactivate'),
   'membership.reactivate (organization)': organizationMembership('reactivate'),
+  'membership.remove (organization, handler)': async () => {
+    const { owner, organizationId, handler } = await handlerScene();
+    return {
+      act: () =>
+        expectStatus(
+          as(owner.token).post(organizationMember(organizationId, handler.episodeId, 'remove')),
+          200,
+        ),
+    };
+  },
+  'membership.remove (workspace, handler)': async () => {
+    const { workspaceId, handler, workspaceOwner } = await handlerScene();
+    return {
+      act: () =>
+        expectStatus(
+          as(workspaceOwner.token).post(
+            workspaceMember(workspaceId, handler.workspaceEpisodeId, 'remove'),
+          ),
+          200,
+        ),
+    };
+  },
   'membership.leave (organization)': async () => {
     const { organizationId, member } = await memberScene();
     return {
@@ -913,6 +963,61 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
     await scene.conflict(scene.owner);
     return { boardId: scene.boardId, act: () => scene.dispute() };
   },
+  'case.claim': async () => {
+    const scene = await caseScene();
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        expectStatus(
+          as(scene.otherOwner.token)
+            .post(`/cases/${scene.caseId}/claim`)
+            .send({ operationId: uuidv7() }),
+          200,
+        ),
+    };
+  },
+  'case.transfer': async () => {
+    const scene = await caseScene();
+    await expectStatus(
+      as(scene.owner.token).post(`/cases/${scene.caseId}/claim`).send({ operationId: uuidv7() }),
+      200,
+    );
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        expectStatus(
+          as(scene.owner.token)
+            .post(`/cases/${scene.caseId}/transfer`)
+            .send({ operationId: uuidv7(), toUserId: scene.otherOwner.userId }),
+          200,
+        ),
+    };
+  },
+  'card.replace-assignment (repair)': async () => {
+    const scene = await caseScene();
+    await expectStatus(
+      as(scene.owner.token).post(`/cases/${scene.caseId}/claim`).send({ operationId: uuidv7() }),
+      200,
+    );
+    const next = await workspaceActorIn(
+      scene.workspaceId,
+      scene.organizationId,
+      'workspace member',
+    );
+    await fixtureClient().query(
+      `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'LEFT', ended_at = now()
+        WHERE id = $1`,
+      [scene.assignee.workspaceEpisodeId],
+    );
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        command(scene.owner, scene.cardId, 'replace-assignment', 1, {
+          role: 'ASSIGNEE',
+          newUserId: next.userId,
+        }),
+    };
+  },
   'comment.create': async () => {
     const scene = await cardScene();
     const cardId = await scene.create();
@@ -1062,12 +1167,16 @@ const ROUTES: Record<PathKey, string> = {
     'POST /organizations/:organizationId/members/:membershipId/deactivate',
   'membership.reactivate (organization)':
     'POST /organizations/:organizationId/members/:membershipId/reactivate',
+  'membership.remove (organization, handler)':
+    'POST /organizations/:organizationId/members/:membershipId/remove',
   'membership.leave (organization)': 'POST /organizations/:organizationId/leave',
   'membership.remove (workspace)': 'POST /workspaces/:workspaceId/members/:membershipId/remove',
   'membership.deactivate (workspace)':
     'POST /workspaces/:workspaceId/members/:membershipId/deactivate',
   'membership.reactivate (workspace)':
     'POST /workspaces/:workspaceId/members/:membershipId/reactivate',
+  'membership.remove (workspace, handler)':
+    'POST /workspaces/:workspaceId/members/:membershipId/remove',
   'membership.leave (workspace)': 'POST /workspaces/:workspaceId/leave',
   'invitation.create (organization)': 'POST /organizations/:organizationId/invitations',
   'invitation.create (organization, pending)': 'POST /organizations/:organizationId/invitations',
@@ -1122,6 +1231,9 @@ const ROUTES: Record<PathKey, string> = {
   'card.conflict.join': 'POST /cards/:cardId/cancel',
   'card.dispute': 'POST /cards/:cardId/disputes',
   'card.dispute (join)': 'POST /cards/:cardId/disputes',
+  'case.claim': 'POST /cases/:caseId/claim',
+  'case.transfer': 'POST /cases/:caseId/transfer',
+  'card.replace-assignment (repair)': 'POST /cards/:cardId/replace-assignment',
   'comment.create': 'POST /cards/:cardId/comments',
   'comment.edit': 'PATCH /comments/:commentId',
   'comment.delete': 'POST /comments/:commentId/delete',

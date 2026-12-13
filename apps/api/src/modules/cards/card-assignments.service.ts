@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import type { CardReplaceAssignmentRequest } from '@workaholyx/contracts';
 import { AppConfig } from '../../common/config/config.module';
 import { ApiException } from '../../common/http/exception.filter';
-import { registerConflict, requireAdmitted } from '../disputes/case-intake';
+import { registerConflict, requireAdmittedOrHandlerRepair } from '../disputes/case-intake';
 import { executeOnce, type Intent, payloadHash } from '../operations/receipts';
 import {
   clockAfterLocks,
@@ -37,8 +37,9 @@ import { verifyCardContext } from './context-ref';
 // rule on the role the body names; the role must be on hold; the new holder must satisfy the
 // creation rules for it. A replacement behind the card's version that fails the last two only
 // because of a change since its base is a conflict with that change (step 4), not a refusal. The hold check of the other commands does
-// not apply: replacement is how a hold ends. The handler-only repair during a case (FR-37) is not
-// here.
+// not apply: replacement is how a hold ends. During an open case only its handler may replace
+// (FR-37): the change is recorded against the case, advances its `caseRevision` and leaves the
+// status and the case as they are; the other commands stay frozen.
 
 @Injectable()
 export class CardAssignmentsService {
@@ -82,6 +83,8 @@ export class CardAssignmentsService {
         await requireWorkspaceMember(tx, scope.workspace, userId);
 
         const changeIds: string[] = [];
+        // The open case the caller repairs during, when they are its handler (FR-37).
+        const repair: { caseId: string | null } = { caseId: null };
         const outcome = await executeOnce(tx, intent, async () => {
           const { role, newUserId } = input;
           const previousUserId = role === 'ASSIGNEE' ? card.assigneeUserId : card.reviewerUserId;
@@ -144,7 +147,7 @@ export class CardAssignmentsService {
                         ),
                 },
               );
-              await requireAdmitted(tx, cardId);
+              repair.caseId = await requireAdmittedOrHandlerRepair(tx, cardId, userId);
               if (refusedNow !== null) throw refusalAtBase ?? refusedNow;
             },
             (found) =>
@@ -176,6 +179,12 @@ export class CardAssignmentsService {
             role,
             previousUserId,
           );
+          if (repair.caseId !== null) {
+            await context.lockRows('entity', 'dispute_cases', [repair.caseId], 'UPDATE');
+            await tx.$executeRaw`
+              UPDATE dispute_cases SET case_revision = case_revision + 1
+               WHERE id = ${repair.caseId}::uuid`;
+          }
           const at = await clockAfterLocks(tx);
           const version = card.version + 1;
           const changeId = await recordReplacementChange(tx, {
@@ -187,6 +196,7 @@ export class CardAssignmentsService {
             reason,
             baseVersion: input.expectedVersion,
             resultingVersion: version,
+            ...(repair.caseId === null ? {} : { duringCaseId: repair.caseId }),
             at,
           });
           changeIds.push(changeId);

@@ -691,7 +691,6 @@ describe('an open case freezes the card (FR-39)', () => {
     const refused: [Actor, string, Record<string, unknown>][] = [
       [s.assignee, 'submit', submitFields()],
       [s.owner, 'cancel', cancelFields()],
-      [s.owner, 'replace-assignment', { role: 'ASSIGNEE', newUserId: s.reviewer.userId }],
     ];
     for (const [who, route, fields] of refused) {
       const sent = await bodyOf(who, cardId, version, fields);
@@ -701,6 +700,22 @@ describe('an open case freezes the card (FR-39)', () => {
         outcomeCode: 'CARD_UNDER_CASE',
       });
     }
+    // A replacement is the one command a case allows, to its handler only (FR-37, System Design
+    // §4.5): an owner who is not the handler, here while nobody handles the case, answers
+    // NOT_CASE_HANDLER and not the freeze.
+    const replace = await bodyOf(s.owner, cardId, version, {
+      role: 'ASSIGNEE',
+      newUserId: s.reviewer.userId,
+    });
+    expectError(
+      await post(s.owner, cardId, 'replace-assignment', replace),
+      'NOT_CASE_HANDLER',
+      403,
+    );
+    expect(await receiptOf(replace.operationId)).toMatchObject({
+      status: 'REJECTED',
+      outcomeCode: 'NOT_CASE_HANDLER',
+    });
     const metadata = await bodyOf(s.owner, cardId, version, { priority: 'HIGH' });
     expectError(await patch(s.owner, cardId, metadata), 'CARD_UNDER_CASE', 409);
     const moved = await as(s.owner.token)
@@ -721,8 +736,8 @@ describe('an open case freezes the card (FR-39)', () => {
   });
 });
 
-describe('the freeze reaches a replacement that would apply', () => {
-  it('refuses a valid replacement of a held assignee with CARD_UNDER_CASE', async () => {
+describe('the freeze reaches a replacement that would apply, unless the handler makes it (FR-37)', () => {
+  it('refuses a valid replacement of a held assignee by an owner who is not the handler with NOT_CASE_HANDLER', async () => {
     const s = await setup();
     const { cardId } = await openedCase(s);
     await leave(s.assignee);
@@ -732,10 +747,10 @@ describe('the freeze reaches a replacement that would apply', () => {
       newUserId: (await newMember(s)).userId,
     });
 
-    expectError(await post(s.owner, cardId, 'replace-assignment', sent), 'CARD_UNDER_CASE', 409);
+    expectError(await post(s.owner, cardId, 'replace-assignment', sent), 'NOT_CASE_HANDLER', 403);
     expect(await receiptOf(sent.operationId)).toMatchObject({
       status: 'REJECTED',
-      outcomeCode: 'CARD_UNDER_CASE',
+      outcomeCode: 'NOT_CASE_HANDLER',
     });
     expect((await cardRow(cardId)).version).toBe(version);
   });
@@ -755,7 +770,11 @@ describe('the freeze reaches a command that did not conflict', () => {
       role: 'ASSIGNEE',
       newUserId: s.reviewer.userId,
     });
-    expectError(await post(s.owner, cardId, 'replace-assignment', replace), 'CARD_UNDER_CASE', 409);
+    expectError(
+      await post(s.owner, cardId, 'replace-assignment', replace),
+      'NOT_CASE_HANDLER',
+      403,
+    );
     expect(await objectionsOf(cardId)).toHaveLength(1);
   });
 });

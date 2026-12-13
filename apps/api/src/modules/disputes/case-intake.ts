@@ -305,3 +305,23 @@ export async function requireAdmitted(db: PolicyDb, cardId: string): Promise<voi
     SELECT id FROM dispute_cases WHERE card_id = ${cardId}::uuid AND status = 'OPEN'`;
   if (open.length > 0) throw new ApiException('CARD_UNDER_CASE');
 }
+
+/**
+ * The admission check of the one command a case allows, the handler's repair of an invalid
+ * assignment (FR-37, AC-38): with no open case it admits (null); with one it admits only the case's
+ * handler and returns the case ID, so the repair is recorded against it; anyone else answers 403
+ * NOT_CASE_HANDLER, also while nobody handles the case. The card's row lock is held, as for
+ * `requireAdmitted`.
+ */
+export async function requireAdmittedOrHandlerRepair(
+  db: PolicyDb,
+  cardId: string,
+  userId: string,
+): Promise<string | null> {
+  const [open] = await db.$queryRaw<{ id: string; handlerUserId: string | null }[]>`
+    SELECT id, handler_user_id AS "handlerUserId" FROM dispute_cases
+     WHERE card_id = ${cardId}::uuid AND status = 'OPEN'`;
+  if (open === undefined) return null;
+  if (open.handlerUserId !== userId) throw new ApiException('NOT_CASE_HANDLER');
+  return open.id;
+}

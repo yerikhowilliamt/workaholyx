@@ -1,4 +1,10 @@
-import { MAX_DISPUTE_EVIDENCE, manualDisputeRequestSchema, TEXT_LIMITS } from '../index.js';
+import {
+  claimCaseRequestSchema,
+  MAX_DISPUTE_EVIDENCE,
+  manualDisputeRequestSchema,
+  TEXT_LIMITS,
+  transferCaseRequestSchema,
+} from '../index.js';
 
 const GRINNING_FACE = '\u{1F600}'; // one code point, two UTF-16 code units
 const id = (n: number) => `0190a5f2-7c3b-7d4e-8f00-${String(n).padStart(12, '0')}`;
@@ -104,5 +110,37 @@ describe('the manual dispute body (FR-36, System Design §4.5, §6.2)', () => {
       evidence: [{ attachmentId: id(5) }, { attachmentId: upper }],
     });
     expect(repeated.success).toBe(false);
+  });
+});
+
+describe('the claim and the transfer bodies (FR-37)', () => {
+  it('takes an operation ID alone to claim, and refuses any other field', () => {
+    expect(claimCaseRequestSchema.safeParse({ operationId: id(1) }).success).toBe(true);
+    expect(claimCaseRequestSchema.safeParse({ operationId: id(1), toUserId: id(2) }).success).toBe(
+      false,
+    );
+    expect(claimCaseRequestSchema.safeParse({}).success).toBe(false);
+  });
+
+  it('takes an operation ID and the person to hand the case to', () => {
+    expect(transferCaseRequestSchema.parse({ operationId: id(1), toUserId: id(2) })).toEqual({
+      operationId: id(1),
+      toUserId: id(2),
+    });
+  });
+
+  it.each([
+    { operationId: id(1) },
+    { operationId: id(1), toUserId: 'not-an-id' },
+    { toUserId: id(2) },
+  ])('refuses a transfer without a valid target or operation ID: %j', (body) => {
+    expect(transferCaseRequestSchema.safeParse(body).success).toBe(false);
+  });
+
+  it('refuses a field the transfer does not know', () => {
+    expect(
+      transferCaseRequestSchema.safeParse({ operationId: id(1), toUserId: id(2), reason: 'x' })
+        .success,
+    ).toBe(false);
   });
 });

@@ -216,7 +216,11 @@ describe('the time is sampled after the gate (§4.4)', () => {
     const waiter = dispute(s.reviewer, s, body(s.targetId));
     const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
     expect(wait.waitEventType).toBe('Lock');
-    const releasedAt = Date.now();
+    // The database's own clock: the registration time is sampled there, and the clocks of Node and of
+    // the database container differ by tens of milliseconds under load.
+    const [clock] = await testDb().prisma.$queryRaw<{ now: Date }[]>`
+      SELECT clock_timestamp() AS now`;
+    const releasedAt = clock?.now.getTime() ?? Number.POSITIVE_INFINITY;
     held.release();
 
     const answers = [expectRecorded(await holder), expectRecorded(await waiter)];

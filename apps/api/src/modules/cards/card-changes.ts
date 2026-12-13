@@ -171,6 +171,8 @@ export interface ReplacementChange {
   readonly baseVersion: number;
   /** The card's current version plus one. */
   readonly resultingVersion: number;
+  /** The open case a handler's repair was made during (FR-37); absent for an ordinary replacement. */
+  readonly duringCaseId?: string;
   /** The write time, read after the last lock; replaced by the anchor. */
   readonly at: Prisma.Sql;
 }
@@ -195,9 +197,10 @@ export async function recordReplacementChange(
       FROM card_changes WHERE card_id = ${change.cardId}::uuid`;
   await tx.$executeRaw`
     INSERT INTO card_assignment_changes (change_id, role, previous_user_id, new_user_id, reason,
-                                         created_at)
+                                         during_case_id, created_at)
     VALUES (${changeId}::uuid, ${change.role}::assignment_role, ${change.previousUserId}::uuid,
-            ${change.newUserId}::uuid, ${change.reason}::replacement_reason, ${change.at})`;
+            ${change.newUserId}::uuid, ${change.reason}::replacement_reason,
+            ${change.duringCaseId ?? null}::uuid, ${change.at})`;
   await enqueueAnchorJob(tx, changeId, change.cardId);
   return changeId;
 }
