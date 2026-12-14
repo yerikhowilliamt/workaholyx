@@ -24,7 +24,7 @@ import { type ProposalInput, planProposal, proposalWrites } from './resolution-p
 //   const { changeId, version } = await applyRevert(tx, plan, { ... });             // writes
 //
 // A selected proposal is planned on the card the revert leaves and written in the same change
-// (resolution-proposals.ts). A refusal is 409 RESOLUTION_NOT_APPLICABLE on `body.outcomes`: a
+// (resolution-proposals.ts); a comment change has no revert, so the proposal alone replaces it. A refusal is 409 RESOLUTION_NOT_APPLICABLE on `body.outcomes`: a
 // stored refusal names a field, never an objection (the receipt holds no input).
 
 /**
@@ -59,6 +59,13 @@ const OTHER_REVERTIBLE = [
 /** Whether a decision may grant a correction to a change of this type. */
 export const isRevertible = (changeType: string): boolean =>
   changeType in STATUS_REVERT || OTHER_REVERTIBLE.includes(changeType);
+
+/**
+ * A comment change has no revert (the design only lets it stand, FR-30), but a competing
+ * proposal against it can be selected: the proposal runs on the comment as it stands.
+ */
+export const isCommentChange = (changeType: string): boolean =>
+  changeType === 'COMMENT_EDITED' || changeType === 'COMMENT_DELETED';
 
 /** The card the plan is made for, as the closure locked it. */
 export interface PlanContext {
@@ -116,7 +123,9 @@ export type RevertStep =
     }
   | { readonly kind: 'ASSIGNMENT'; readonly role: AssignmentRole; readonly userId: string }
   | { readonly kind: 'FILE'; readonly attachmentId: string; readonly to: 'ACTIVE' | 'REMOVED' }
-  | { readonly kind: 'DELETION'; readonly requestId: string };
+  | { readonly kind: 'DELETION'; readonly requestId: string }
+  | { readonly kind: 'COMMENT_EDIT'; readonly commentId: string; readonly body: string }
+  | { readonly kind: 'COMMENT_DELETE'; readonly commentId: string };
 
 /** The revert of one challenged change: what it shows the handler and what it writes. */
 export interface RevertPlan {
@@ -172,10 +181,13 @@ export async function planRevert(
   );
   if (position === undefined || target === undefined) throw notApplicable();
 
-  const reverted = await stepOf(db, context, state, target, position.sequence);
-  let steps: RevertStep[] = [reverted.step];
-  let effects = reverted.effects;
-  const writes = new Set<WriteElement>(reverted.writes);
+  // A comment change is replaced by the selected proposal alone: there is nothing to revert.
+  const comment = isCommentChange(target.changeType);
+  if (comment && proposals.length === 0) throw notApplicable();
+  const reverted = comment ? null : await stepOf(db, context, state, target, position.sequence);
+  let steps: RevertStep[] = reverted === null ? [] : [reverted.step];
+  let effects = reverted?.effects ?? [];
+  const writes = new Set<WriteElement>(reverted?.writes ?? []);
   // The proposals run in registration order, each on the card the steps before it leave, and
   // none may write an element another proposal of the group writes (a revert and a proposal may:
   // the proposal is the correction's replacement value). That is judged on the write sets before
@@ -183,7 +195,7 @@ export async function planRevert(
   // as not applicable on the result of the first, which answers a different error.
   const claimed = new Set<WriteElement>();
   for (const input of proposals) {
-    for (const element of proposalWrites(input.proposal) ?? []) {
+    for (const element of proposalWrites(input.proposal, target.commentId) ?? []) {
       if (claimed.has(element)) throw new ApiException('VALIDATION_ERROR', 'body.outcomes');
       claimed.add(element);
     }
@@ -191,9 +203,12 @@ export async function planRevert(
   // A proposal for a status step is judged on the status the card had before the challenged status
   // change: reverting an approval leaves the card in progress, but the competing request for a
   // revision was made from review, and its result is the same card.
-  const origin = target.changeType in STATUS_REVERT ? target.fromStatus : null;
+  const subject = {
+    origin: target.changeType in STATUS_REVERT ? target.fromStatus : null,
+    commentId: target.commentId,
+  };
   for (const input of proposals) {
-    const next = await planProposal(db, context, state, steps, input, origin);
+    const next = await planProposal(db, context, state, steps, input, subject);
     for (const element of next.writes) writes.add(element);
     const replaces = next.effects.some(({ element }) => element === 'STATUS');
     effects = [
@@ -411,15 +426,26 @@ export async function applyRevert(
   const version = input.version + 1;
   const toStatus = plan.steps.find((step) => step.kind === 'STATUS')?.to ?? null;
 
+  // A resolution that edits or deletes a comment names it (ERD §2.3); the new version of an edit
+  // is inserted below, and the foreign key from the change is deferred to the commit.
+  const commented = plan.steps.find(
+    (step): step is Extract<RevertStep, { kind: 'COMMENT_EDIT' | 'COMMENT_DELETE' }> =>
+      step.kind === 'COMMENT_EDIT' || step.kind === 'COMMENT_DELETE',
+  );
+  const commentId = commented?.commentId ?? null;
+  const commentVersionId = commented?.kind === 'COMMENT_EDIT' ? uuidv7() : null;
+
   const changeId = uuidv7();
   await tx.$executeRaw`
     INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, decision_id,
                               from_status, to_status, base_card_version, resulting_card_version,
+                              comment_id, comment_version_id,
                               persisted_at, dispute_closes_at, finality, created_at)
     SELECT ${changeId}::uuid, ${cardId}::uuid, MAX(sequence) + 1, 'RESOLUTION_APPLIED',
            ${input.actorUserId}::uuid, ${input.decisionId}::uuid,
            ${toStatus === null ? null : card.status}::card_status, ${toStatus}::card_status,
-           ${input.version}, ${version}, ${at}, NULL, 'NOT_APPLICABLE', ${at}
+           ${input.version}, ${version}, ${commentId}::uuid, ${commentVersionId}::uuid,
+           ${at}, NULL, 'NOT_APPLICABLE', ${at}
       FROM card_changes WHERE card_id = ${cardId}::uuid`;
 
   for (const step of plan.steps) {
@@ -480,6 +506,19 @@ export async function applyRevert(
         UPDATE card_deletion_requests
            SET status = 'REJECTED', rejected_by_decision_id = ${input.decisionId}::uuid
          WHERE id = ${step.requestId}::uuid AND status = 'PENDING'`;
+        break;
+      case 'COMMENT_EDIT':
+        await tx.$executeRaw`
+        WITH bumped AS (
+          UPDATE comments SET current_version_no = current_version_no + 1
+           WHERE id = ${step.commentId}::uuid
+          RETURNING id, current_version_no)
+        INSERT INTO comment_versions (id, comment_id, version_no, body, created_at)
+        SELECT ${commentVersionId}::uuid, id, current_version_no, ${step.body}, ${at} FROM bumped`;
+        break;
+      case 'COMMENT_DELETE':
+        await tx.$executeRaw`
+        UPDATE comments SET deleted_at = ${at} WHERE id = ${step.commentId}::uuid`;
         break;
     }
   }

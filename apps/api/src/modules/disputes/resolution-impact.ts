@@ -10,7 +10,7 @@ import {
   requireValidRestores,
   startState,
 } from './resolution-effects';
-import { isRunnable, type ProposalInput } from './resolution-proposals';
+import { isCommentProposal, isRunnable, type ProposalInput } from './resolution-proposals';
 
 // What a decision may do with each objection of a case and what it would change (System Design
 // §4.5, FR-30). The preview and the confirmation call the same functions over the same rows, so
@@ -30,16 +30,20 @@ export interface CaseObjectionRef {
 /**
  * The outcomes the design offers for an objection (ERD §2.5): the saved result can always stand, a
  * competing proposal can be selected only for a conflict proposal whose command a decision can run
- * against a change that can be reverted, and a correction can be granted only for a manual
- * objection against a change that can be reverted (a created card, a comment and a resolution can
- * only be preserved).
+ * against a change it can replace (a change that can be reverted, or, for the edit or deletion of a
+ * comment, a later edit of that comment: a deleted comment cannot be edited or deleted again), and
+ * a correction can be granted only for a manual objection against a change that can be reverted (a
+ * created card, a comment and a resolution can only be preserved).
  */
 export function allowedOutcomes(
   objection: Pick<CaseObjectionRef, 'kind' | 'targetType' | 'proposedCommand'>,
 ): ObjectionOutcome[] {
   const { kind, targetType, proposedCommand } = objection;
   if (kind === 'CONFLICT_PROPOSAL') {
-    return isRevertible(targetType) && isRunnable(proposedCommand)
+    const replaceable = isCommentProposal(proposedCommand)
+      ? targetType === 'COMMENT_EDITED'
+      : isRevertible(targetType);
+    return replaceable && isRunnable(proposedCommand)
       ? ['PRESERVE_SAVED', 'SELECT_PROPOSAL']
       : ['PRESERVE_SAVED'];
   }

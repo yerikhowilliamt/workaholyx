@@ -9,13 +9,23 @@ import {
   cardRevisionRequestSchema,
   cardSubmissionRequestSchema,
   cardTransitionRequestSchema,
+  deleteCommentRequestSchema,
+  editCommentRequestSchema,
+  removeAttachmentRequestSchema,
 } from '@workaholyx/contracts';
+import { z } from 'zod';
 import { ApiException } from '../../common/http/exception.filter';
 import { uuidv7 } from '../../common/ids/uuidv7';
 import { EDITABLE, metadataOf, metadataValues, sentFields } from '../cards/card-metadata.service';
 import { effectiveMembers, FINISHED, heldRolesOf, invalidRoles } from '../cards/card-policy';
-import { COMMAND_WRITE_SETS, type WriteElement } from '../cards/card-staleness';
+import {
+  attachmentElement,
+  COMMAND_WRITE_SETS,
+  commentElement,
+  type WriteElement,
+} from '../cards/card-staleness';
 import { TRANSITIONS, type TransitionCommand } from '../cards/card-workflow.service';
+import { takesFiles } from '../discussion/discussion-policy';
 import type { PolicyDb } from '../organizations/access';
 import type { PlanContext, PlanState, ProposalPlan, RevertStep } from './resolution-effects';
 
@@ -37,17 +47,31 @@ export interface ProposalInput {
 
 const TRANSITION_COMMANDS = Object.keys(TRANSITIONS);
 
-/** The proposals a decision can run: a status step, a cancellation, a field edit, an assignment. */
+/**
+ * The proposals a decision can run: a status step, a cancellation, a field edit, an assignment,
+ * the author's edit or deletion of a comment and the removal of a file. A deletion request and the
+ * finalization of an upload are not here: nothing in the design says how a resolution, which has
+ * no dispute window, would create the request or name the file's uploader (FR-22, FR-30).
+ */
 const RUNNABLE: ReadonlySet<string> = new Set([
   ...TRANSITION_COMMANDS,
   'card.cancel',
   'card.edit-metadata',
   'card.replace-assignment',
+  'comment.edit',
+  'comment.delete',
+  'attachment.remove',
 ]);
 
 /** Whether the stored proposal names a command that a decision can run. */
 export function isRunnable(proposal: unknown): boolean {
   return commandOf(proposal) !== null;
+}
+
+/** Whether the stored proposal is the edit or the deletion of a comment. */
+export function isCommentProposal(proposal: unknown): boolean {
+  const command = commandOf(proposal);
+  return command === 'comment.edit' || command === 'comment.delete';
 }
 
 function commandOf(proposal: unknown): string | null {
@@ -63,7 +87,20 @@ type Parsed =
   | { readonly kind: 'TRANSITION'; readonly command: TransitionCommand }
   | { readonly kind: 'CANCEL' }
   | { readonly kind: 'METADATA'; readonly body: CardMetadataEditRequest }
-  | { readonly kind: 'ASSIGNMENT'; readonly body: CardReplaceAssignmentRequest };
+  | { readonly kind: 'ASSIGNMENT'; readonly body: CardReplaceAssignmentRequest }
+  | { readonly kind: 'COMMENT_EDIT'; readonly text: string }
+  | { readonly kind: 'COMMENT_DELETE' }
+  | { readonly kind: 'FILE_REMOVE'; readonly attachmentId: string };
+
+/**
+ * What the challenged change names, for the proposals that depend on it: the status it started
+ * from (a status step is judged against it) and the comment it changed (a comment proposal
+ * stores no comment ID, its target is the comment of the challenged change).
+ */
+export interface ProposalSubject {
+  readonly origin: CardStatus | null;
+  readonly commentId: string | null;
+}
 
 /**
  * The stored proposal read through the command's request schema, with the operation ID and the
@@ -74,7 +111,12 @@ function parse(proposal: unknown): Parsed | null {
   const command = commandOf(proposal);
   if (command === null) return null;
   const body = {
-    ...Object.fromEntries(Object.entries(proposal as object).filter(([key]) => key !== 'command')),
+    ...Object.fromEntries(
+      Object.entries(proposal as object).filter(
+        ([key]) =>
+          key !== 'command' && !(command === 'attachment.remove' && key === 'attachmentId'),
+      ),
+    ),
     operationId: uuidv7(),
     contextRef: 'stored',
   };
@@ -100,6 +142,22 @@ function parse(proposal: unknown): Parsed | null {
       const result = cardMetadataEditRequestSchema.safeParse(body);
       return result.success ? { kind: 'METADATA', body: result.data } : null;
     }
+    case 'comment.edit': {
+      const result = editCommentRequestSchema.safeParse(body);
+      return result.success
+        ? { kind: 'COMMENT_EDIT', text: result.data.body.toWellFormed() }
+        : null;
+    }
+    case 'comment.delete':
+      return deleteCommentRequestSchema.safeParse(body).success ? { kind: 'COMMENT_DELETE' } : null;
+    case 'attachment.remove': {
+      const attachmentId = z
+        .uuid()
+        .safeParse((proposal as { attachmentId?: unknown }).attachmentId);
+      return attachmentId.success && removeAttachmentRequestSchema.safeParse(body).success
+        ? { kind: 'FILE_REMOVE', attachmentId: attachmentId.data }
+        : null;
+    }
     default: {
       const result = cardReplaceAssignmentRequestSchema.safeParse(body);
       return result.success ? { kind: 'ASSIGNMENT', body: result.data } : null;
@@ -112,10 +170,15 @@ function parse(proposal: unknown): Parsed | null {
  * does not parse (it is then refused when it is planned). The write sets are those the command's
  * conflict detection uses (System Design §4.8.2).
  */
-export function proposalWrites(proposal: unknown): WriteElement[] | null {
+export function proposalWrites(proposal: unknown, commentId: string | null): WriteElement[] | null {
   const parsed = parse(proposal);
   if (parsed === null) return null;
   switch (parsed.kind) {
+    case 'COMMENT_EDIT':
+    case 'COMMENT_DELETE':
+      return commentId === null ? null : [commentElement(commentId)];
+    case 'FILE_REMOVE':
+      return [attachmentElement(parsed.attachmentId)];
     case 'TRANSITION':
       return [...COMMAND_WRITE_SETS[parsed.command]];
     case 'CANCEL':
@@ -134,8 +197,12 @@ export function proposalWrites(proposal: unknown): WriteElement[] | null {
  * needs, the card holds an invalid assignment (FR-20), or the command's own rule refuses the card
  * it would run on: the step's origin status and review mode, the status that locks the fields,
  * nothing that would change, a role that is not on hold, or a new holder who is not valid. A step
- * is judged against `origin` when the revert leaves a different status than the challenged change
- * started from (an overturned approval), and against the card as it stands otherwise.
+ * is judged against the subject's `origin` when the revert leaves a different status than the
+ * challenged change started from (an overturned approval), and against the card as it stands
+ * otherwise. A comment proposal runs on the comment as it stands, with no revert (a comment change
+ * has none): the author must still be a participant and the comment not deleted, and an edit must
+ * change the text. A file removal needs the person who may remove it (an owner, or the uploader who
+ * still holds an assignment), a card that takes files after the revert, and an active file.
  */
 export async function planProposal(
   db: PolicyDb,
@@ -143,7 +210,7 @@ export async function planProposal(
   state: PlanState,
   done: readonly RevertStep[],
   { proposerUserId, proposal }: ProposalInput,
-  origin: CardStatus | null = null,
+  subject: ProposalSubject,
 ): Promise<ProposalPlan> {
   const parsed = parse(proposal);
   if (parsed === null) throw notApplicable();
@@ -164,7 +231,7 @@ export async function planProposal(
       if (
         holder !== proposerUserId ||
         held.length > 0 ||
-        (origin ?? card.status) !== step.from ||
+        (subject.origin ?? card.status) !== step.from ||
         (step.reviewRequired !== 'either' && step.reviewRequired !== context.reviewRequired)
       ) {
         throw notApplicable();
@@ -200,6 +267,60 @@ export async function planProposal(
         writes: sent.map(({ field }) => field),
       };
     }
+    case 'COMMENT_EDIT':
+    case 'COMMENT_DELETE': {
+      const comment = await commentOf(db, context.cardId, subject.commentId);
+      const participant =
+        proposer.role === 'OWNER' ||
+        card.assigneeUserId === proposerUserId ||
+        card.reviewerUserId === proposerUserId;
+      if (comment === undefined) throw notApplicable();
+      if (comment.deletedAt !== null || comment.authorUserId !== proposerUserId || !participant) {
+        throw notApplicable();
+      }
+      const element = commentElement(comment.id);
+      if (parsed.kind === 'COMMENT_DELETE') {
+        return {
+          steps: [{ kind: 'COMMENT_DELETE', commentId: comment.id }],
+          effects: [{ element, to: 'DELETED' }],
+          writes: [element],
+        };
+      }
+      if (comment.body === parsed.text) throw notApplicable();
+      return {
+        steps: [{ kind: 'COMMENT_EDIT', commentId: comment.id, body: parsed.text }],
+        effects: [{ element, to: null }],
+        writes: [element],
+      };
+    }
+    case 'FILE_REMOVE': {
+      const file = await fileOf(db, context.cardId, parsed.attachmentId);
+      const after = done.findLast(
+        (step) => step.kind === 'FILE' && step.attachmentId === parsed.attachmentId,
+      );
+      const present = after?.kind === 'FILE' ? after.to : file?.state;
+      const participant =
+        proposer.role === 'OWNER' ||
+        card.assigneeUserId === proposerUserId ||
+        card.reviewerUserId === proposerUserId;
+      if (
+        file === undefined ||
+        present !== 'ACTIVE' ||
+        !participant ||
+        (proposer.role !== 'OWNER' && file.uploaderUserId !== proposerUserId) ||
+        held.length > 0 ||
+        !takesFiles(card.status)
+      ) {
+        throw notApplicable();
+      }
+      state.activeFiles -= 1;
+      const element = attachmentElement(parsed.attachmentId);
+      return {
+        steps: [{ kind: 'FILE', attachmentId: parsed.attachmentId, to: 'REMOVED' }],
+        effects: [{ element, to: 'REMOVED' }],
+        writes: [element],
+      };
+    }
     case 'ASSIGNMENT': {
       const { role, newUserId } = parsed.body;
       if (proposer.role !== 'OWNER' || !held.includes(role)) throw notApplicable();
@@ -213,6 +334,34 @@ export async function planProposal(
       return replacement(state, role, newUserId);
     }
   }
+}
+
+async function commentOf(
+  db: PolicyDb,
+  cardId: string,
+  commentId: string | null,
+): Promise<{ id: string; authorUserId: string; deletedAt: Date | null; body: string } | undefined> {
+  if (commentId === null) return undefined;
+  const [row] = await db.$queryRaw<
+    { id: string; authorUserId: string; deletedAt: Date | null; body: string }[]
+  >`
+    SELECT c.id, c.author_user_id AS "authorUserId", c.deleted_at AS "deletedAt", v.body
+      FROM comments c
+      JOIN comment_versions v ON v.comment_id = c.id AND v.version_no = c.current_version_no
+     WHERE c.id = ${commentId}::uuid AND c.card_id = ${cardId}::uuid`;
+  return row;
+}
+
+async function fileOf(
+  db: PolicyDb,
+  cardId: string,
+  attachmentId: string,
+): Promise<{ state: string; uploaderUserId: string } | undefined> {
+  const [row] = await db.$queryRaw<{ state: string; uploaderUserId: string }[]>`
+    SELECT a.state::text AS state, ch.actor_user_id AS "uploaderUserId"
+      FROM attachments a JOIN card_changes ch ON ch.id = a.added_change_id
+     WHERE a.id = ${attachmentId}::uuid AND a.card_id = ${cardId}::uuid`;
+  return row;
 }
 
 function status(
