@@ -25,7 +25,9 @@ export class RealtimePublisher {
 
   /**
    * Best effort: a failure is logged once and never reaches the caller, because the change is
-   * committed and a lost signal is repaired by the revision probe. The sockets of this process
+   * committed. A lost signal is repaired by the revision probe only when the change advanced the
+   * board revision; any other is repaired when the client reconnects or regains focus and reads
+   * the board again (System Design §4.6). The sockets of this process
    * are served first; a send to the other processes that Redis does not take, whether the link is
    * down or Redis refuses it, is logged when its rejection arrives.
    */

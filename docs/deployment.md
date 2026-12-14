@@ -303,7 +303,7 @@ Then run the checks of §3.7 "After provisioning".
 
 ### 3.3 Copy the deploy files of a release
 
-The host has no checkout of this private repository, and its token can only pull images. The operator copies the `deploy/` files of the release through the session.
+The host has no checkout of this repository (public since 2026-12-12), and its token can only pull images. The operator copies the `deploy/` files of the release through the session.
 
 **[read-only]** On the operator's machine, in a checkout that has the commit:
 
