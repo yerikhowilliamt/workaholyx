@@ -1,0 +1,369 @@
+import type { AssignmentRole, CardStatus, ImpactEffect } from '@workaholyx/contracts';
+import { ApiException } from '../../common/http/exception.filter';
+import { uuidv7 } from '../../common/ids/uuidv7';
+import { Prisma } from '../../generated/prisma/client';
+import { closeGap, endOfColumn } from '../cards/card-placement';
+import { effectiveMembers, invalidRoles } from '../cards/card-policy';
+import {
+  type LaterChange,
+  overlappingChanges,
+  readChanges,
+  type WriteElement,
+} from '../cards/card-staleness';
+import type { PolicyDb } from '../organizations/access';
+
+// What a decision that grants a correction does to the card (FR-30, System Design §4.5): it
+// reverts the challenged change to the values the history holds from before it, as one
+// RESOLUTION_APPLIED change that has no dispute window. Planning reads rows and writes nothing,
+// so the preview and the confirmation compute the same plan over the same rows and the
+// confirmation can compare what the handler saw with what it would write; applying writes the plan
+// under the closure's locks.
+//
+//   const plan = await planRevert(tx, context, state, objection.targetChangeId);   // reads only
+//   const { changeId, version } = await applyRevert(tx, plan, { ... });             // writes
+//
+// A refusal is 409 RESOLUTION_NOT_APPLICABLE on `body.outcomes`: a stored refusal names a field,
+// never an objection (the receipt holds no input).
+
+/** The change types a correction can revert; a created card, a comment and a resolution cannot. */
+const STATUS_REVERT: Readonly<
+  Record<string, { readonly to: CardStatus | 'FROM'; readonly revisionRequested: boolean }>
+> = {
+  STARTED: { to: 'TO_DO', revisionRequested: false },
+  SUBMITTED: { to: 'IN_PROGRESS', revisionRequested: false },
+  // An overturned approval or completion goes back for rework (FR-30), and a later completion
+  // gets its own instant (AC-44).
+  COMPLETED: { to: 'IN_PROGRESS', revisionRequested: true },
+  APPROVED: { to: 'IN_PROGRESS', revisionRequested: true },
+  REVIEW_STARTED: { to: 'AWAITING_REVIEW', revisionRequested: false },
+  REVISION_REQUESTED: { to: 'IN_REVIEW', revisionRequested: false },
+  CANCELLED: { to: 'FROM', revisionRequested: false },
+};
+
+const OTHER_REVERTIBLE = [
+  'METADATA_EDITED',
+  'ASSIGNMENT_REPLACED',
+  'ATTACHMENT_ADDED',
+  'ATTACHMENT_REMOVED',
+  'DELETION_REQUESTED',
+];
+
+/** Whether a decision may grant a correction to a change of this type. */
+export const isRevertible = (changeType: string): boolean =>
+  changeType in STATUS_REVERT || OTHER_REVERTIBLE.includes(changeType);
+
+/** The card the plan is made for, as the closure locked it. */
+export interface PlanContext {
+  readonly cardId: string;
+  readonly workspaceId: string;
+  readonly reviewRequired: boolean;
+  readonly maxActiveFiles: number;
+}
+
+/** What the outcomes planned so far leave behind, so two restores together respect the cap. */
+export interface PlanState {
+  activeFiles: number;
+}
+
+/** The writes of a revert, as `applyRevert` makes them. */
+export type RevertStep =
+  | {
+      readonly kind: 'STATUS';
+      readonly to: CardStatus;
+      readonly revisionRequested: boolean;
+    }
+  | {
+      readonly kind: 'METADATA';
+      readonly fields: readonly { readonly field: string; readonly before: string | null }[];
+    }
+  | { readonly kind: 'ASSIGNMENT'; readonly role: AssignmentRole; readonly userId: string }
+  | { readonly kind: 'FILE'; readonly attachmentId: string; readonly to: 'ACTIVE' | 'REMOVED' }
+  | { readonly kind: 'DELETION'; readonly requestId: string };
+
+/** The revert of one challenged change: what it shows the handler and what it writes. */
+export interface RevertPlan {
+  readonly targetChangeId: string;
+  /** The challenged change's place in the card's history: outcomes apply oldest first. */
+  readonly sequence: bigint;
+  readonly effects: ImpactEffect[];
+  /** The later changes the revert replaces, oldest first. */
+  readonly supersedes: string[];
+  /** The write-set elements the revert writes, for the check between two outcomes of a case. */
+  readonly writes: readonly WriteElement[];
+  readonly step: RevertStep;
+}
+
+const notApplicable = (): ApiException =>
+  new ApiException('RESOLUTION_NOT_APPLICABLE', 'body.outcomes');
+
+/** Finalities of a later change that a decision may replace; any other is settled (FR-30). */
+const REPLACEABLE: readonly string[] = ['OPEN', 'UNDER_CASE'];
+
+/**
+ * Plans the revert of the challenged change `targetChangeId` of the card (P26), or throws 409
+ * RESOLUTION_NOT_APPLICABLE: the change type has no revert, the restored holder is not valid for
+ * the role now, the file is gone or the card would hold more than `maxActiveFiles`, the deletion
+ * request is not pending, or a later change that overlaps the revert is already final or
+ * resolved, or is a resolution (FR-30: no overturning another settled matter). Every later
+ * change that wrote an element the revert writes, a later status change after a reverted status
+ * change included, is replaced (P27). Reads only; `state` is advanced by the file effects.
+ */
+export async function planRevert(
+  db: PolicyDb,
+  context: PlanContext,
+  state: PlanState,
+  targetChangeId: string,
+): Promise<RevertPlan> {
+  const [position] = await db.$queryRaw<{ sequence: bigint }[]>`
+    SELECT sequence FROM card_changes
+     WHERE id = ${targetChangeId}::uuid AND card_id = ${context.cardId}::uuid`;
+  const [target] = await readChanges(
+    db,
+    Prisma.sql`ch.id = ${targetChangeId}::uuid`,
+    new Date().toISOString(),
+  );
+  if (position === undefined || target === undefined) throw notApplicable();
+
+  const { step, effects, writes } = await stepOf(db, context, state, target);
+  const later = await readChanges(
+    db,
+    Prisma.sql`ch.card_id = ${context.cardId}::uuid AND ch.sequence > ${position.sequence}`,
+    new Date().toISOString(),
+  );
+  const overlapping = overlappingChanges(later, writes).filter(
+    (change) => change.finality !== 'SUPERSEDED',
+  );
+  if (overlapping.some((change) => !REPLACEABLE.includes(change.finality))) throw notApplicable();
+  return {
+    targetChangeId,
+    sequence: position.sequence,
+    effects,
+    supersedes: overlapping.map((change) => change.id),
+    writes,
+    step,
+  };
+}
+
+async function stepOf(
+  db: PolicyDb,
+  context: PlanContext,
+  state: PlanState,
+  target: LaterChange,
+): Promise<{ step: RevertStep; effects: ImpactEffect[]; writes: readonly WriteElement[] }> {
+  const status = STATUS_REVERT[target.changeType];
+  if (status !== undefined) {
+    const to = status.to === 'FROM' ? target.fromStatus : status.to;
+    if (to === null) throw notApplicable();
+    return {
+      step: { kind: 'STATUS', to, revisionRequested: status.revisionRequested },
+      effects: [
+        { element: 'STATUS', to },
+        ...(status.revisionRequested ? [{ element: 'REVISION_REQUESTED', to: 'true' }] : []),
+      ],
+      writes: ['STATUS'],
+    };
+  }
+  switch (target.changeType) {
+    case 'METADATA_EDITED': {
+      const fields = target.fieldValues
+        .map(({ field, before }) => ({ field, before }))
+        .sort(byField);
+      if (fields.length === 0) throw notApplicable();
+      return {
+        step: { kind: 'METADATA', fields },
+        effects: fields.map(({ field }) => ({ element: field, to: null })),
+        writes: fields.map(({ field }) => field as WriteElement),
+      };
+    }
+    case 'ASSIGNMENT_REPLACED': {
+      const replaced = target.replaced[0];
+      if (replaced === undefined) throw notApplicable();
+      await requireValidHolder(db, context, replaced.role, replaced.previousUserId);
+      return {
+        step: { kind: 'ASSIGNMENT', role: replaced.role, userId: replaced.previousUserId },
+        effects: [{ element: replaced.role, to: replaced.previousUserId }],
+        writes: [replaced.role],
+      };
+    }
+    case 'ATTACHMENT_ADDED':
+    case 'ATTACHMENT_REMOVED':
+      return fileStep(db, context, state, target);
+    case 'DELETION_REQUESTED': {
+      const [request] = await db.$queryRaw<{ id: string; status: string }[]>`
+        SELECT id, status::text AS status FROM card_deletion_requests
+         WHERE change_id = ${target.id}::uuid`;
+      if (request?.status !== 'PENDING') throw notApplicable();
+      return {
+        step: { kind: 'DELETION', requestId: request.id },
+        effects: [{ element: 'DELETION_REQUEST', to: 'REJECTED' }],
+        writes: [],
+      };
+    }
+    default:
+      throw notApplicable();
+  }
+}
+
+const byField = (a: { field: string }, b: { field: string }): number =>
+  a.field < b.field ? -1 : a.field > b.field ? 1 : 0;
+
+/** The restored holder must be valid for the role as the card stands now (FR-20). */
+async function requireValidHolder(
+  db: PolicyDb,
+  context: PlanContext,
+  role: AssignmentRole,
+  userId: string,
+): Promise<void> {
+  const [card] = await db.$queryRaw<{ assigneeUserId: string; reviewerUserId: string | null }[]>`
+    SELECT assignee_user_id AS "assigneeUserId", reviewer_user_id AS "reviewerUserId"
+      FROM cards WHERE id = ${context.cardId}::uuid`;
+  if (card === undefined) throw notApplicable();
+  const members = await effectiveMembers(db, context.workspaceId);
+  const restored = {
+    assigneeUserId: role === 'ASSIGNEE' ? userId : card.assigneeUserId,
+    reviewerUserId: role === 'REVIEWER' ? userId : card.reviewerUserId,
+  };
+  if (invalidRoles(members, context.reviewRequired, restored).includes(role)) {
+    throw notApplicable();
+  }
+}
+
+/** An added file is removed again, a removed file is restored while a slot is free (FR-22). */
+async function fileStep(
+  db: PolicyDb,
+  context: PlanContext,
+  state: PlanState,
+  target: LaterChange,
+): Promise<{ step: RevertStep; effects: ImpactEffect[]; writes: readonly WriteElement[] }> {
+  const attachmentId = target.attachmentId;
+  if (attachmentId === null) throw notApplicable();
+  const [file] = await db.$queryRaw<{ state: string; removedChangeId: string | null }[]>`
+    SELECT state::text AS state, removed_change_id AS "removedChangeId"
+      FROM attachments WHERE id = ${attachmentId}::uuid AND card_id = ${context.cardId}::uuid`;
+  if (file === undefined || file.state === 'PURGED') throw notApplicable();
+  let to: 'ACTIVE' | 'REMOVED';
+  if (target.changeType === 'ATTACHMENT_ADDED') {
+    to = 'REMOVED';
+    if (file.state === 'ACTIVE') state.activeFiles -= 1;
+  } else {
+    // Only the removal that still holds the file can be reverted.
+    if (file.state !== 'REMOVED' || file.removedChangeId !== target.id) throw notApplicable();
+    if (state.activeFiles + 1 > context.maxActiveFiles) throw notApplicable();
+    to = 'ACTIVE';
+    state.activeFiles += 1;
+  }
+  const element: WriteElement = `ATTACHMENT:${attachmentId}`;
+  return {
+    step: { kind: 'FILE', attachmentId, to },
+    effects: [{ element, to }],
+    writes: [element],
+  };
+}
+
+/** What `applyRevert` needs besides the plan. */
+export interface ApplyInput {
+  readonly cardId: string;
+  readonly boardId: string;
+  readonly actorUserId: string;
+  readonly decisionId: string;
+  /** The card's version before this change; the change makes it one higher. */
+  readonly version: number;
+  readonly at: Prisma.Sql;
+}
+
+/**
+ * Writes the plan as the card's next change, a RESOLUTION_APPLIED one: it carries the decision, no
+ * dispute window and finality `NOT_APPLICABLE` (FR-30: a resolution starts no appeal window), and
+ * it names no file (ERD §2.3 `attachmentId` is for the file's own add and remove). Applies the
+ * revert, marks the challenged change and every later change it replaces `SUPERSEDED` by it, and
+ * advances the card's version. The caller holds the board and card rows FOR UPDATE, which also
+ * keeps every other writer of the card's files out. Returns the change ID and the new version.
+ */
+export async function applyRevert(
+  tx: Prisma.TransactionClient,
+  plan: RevertPlan,
+  input: ApplyInput,
+): Promise<{ changeId: string; version: number }> {
+  const { cardId, boardId, at } = input;
+  const [card] = await tx.$queryRaw<{ status: CardStatus; columnPosition: number }[]>`
+    SELECT status::text AS status, column_position AS "columnPosition"
+      FROM cards WHERE id = ${cardId}::uuid`;
+  if (card === undefined) throw new Error('The locked card was not read back.');
+  const version = input.version + 1;
+  const { step } = plan;
+  const toStatus = step.kind === 'STATUS' ? step.to : null;
+
+  const changeId = uuidv7();
+  await tx.$executeRaw`
+    INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, decision_id,
+                              from_status, to_status, base_card_version, resulting_card_version,
+                              persisted_at, dispute_closes_at, finality, created_at)
+    SELECT ${changeId}::uuid, ${cardId}::uuid, MAX(sequence) + 1, 'RESOLUTION_APPLIED',
+           ${input.actorUserId}::uuid, ${input.decisionId}::uuid,
+           ${toStatus === null ? null : card.status}::card_status, ${toStatus}::card_status,
+           ${input.version}, ${version}, ${at}, NULL, 'NOT_APPLICABLE', ${at}
+      FROM card_changes WHERE card_id = ${cardId}::uuid`;
+
+  switch (step.kind) {
+    case 'STATUS':
+      await tx.$executeRaw`
+        UPDATE cards
+           SET status = ${step.to}::card_status,
+               column_position = CASE WHEN status = ${step.to}::card_status THEN column_position
+                                      ELSE ${endOfColumn(boardId, step.to)} END,
+               revision_requested = ${step.revisionRequested},
+               effective_completed_at = NULL,
+               outcome_change_id = NULL
+         WHERE id = ${cardId}::uuid`;
+      if (card.status !== step.to) {
+        await closeGap(tx, boardId, card.status, card.columnPosition);
+      }
+      break;
+    case 'METADATA': {
+      const changed = (field: string) => step.fields.some((item) => item.field === field);
+      const before = (field: string) => step.fields.find((item) => item.field === field)?.before;
+      await tx.$executeRaw`
+        UPDATE cards
+           SET title = CASE WHEN ${changed('TITLE')} THEN ${before('TITLE') ?? null} ELSE title END,
+               description = CASE WHEN ${changed('DESCRIPTION')} THEN ${before('DESCRIPTION') ?? null}
+                                  ELSE description END,
+               due_at = CASE WHEN ${changed('DUE_AT')} THEN ${before('DUE_AT') ?? null}::timestamptz
+                             ELSE due_at END,
+               priority = CASE WHEN ${changed('PRIORITY')}
+                               THEN ${before('PRIORITY') ?? null}::card_priority ELSE priority END
+         WHERE id = ${cardId}::uuid`;
+      break;
+    }
+    case 'ASSIGNMENT':
+      await tx.$executeRaw`
+        UPDATE cards
+           SET assignee_user_id = CASE WHEN ${step.role === 'ASSIGNEE'} THEN ${step.userId}::uuid
+                                       ELSE assignee_user_id END,
+               reviewer_user_id = CASE WHEN ${step.role === 'REVIEWER'} THEN ${step.userId}::uuid
+                                       ELSE reviewer_user_id END
+         WHERE id = ${cardId}::uuid`;
+      break;
+    case 'FILE':
+      await tx.$executeRaw`
+        UPDATE attachments
+           SET state = ${step.to}::attachment_state,
+               removed_change_id = CASE WHEN ${step.to === 'REMOVED'} THEN ${changeId}::uuid
+                                        ELSE NULL END
+         WHERE id = ${step.attachmentId}::uuid`;
+      break;
+    case 'DELETION':
+      await tx.$executeRaw`
+        UPDATE card_deletion_requests
+           SET status = 'REJECTED', rejected_by_decision_id = ${input.decisionId}::uuid
+         WHERE id = ${step.requestId}::uuid AND status = 'PENDING'`;
+      break;
+  }
+
+  await tx.$executeRaw`
+    UPDATE card_changes SET finality = 'SUPERSEDED', superseded_by_change_id = ${changeId}::uuid
+     WHERE id = ANY(${[plan.targetChangeId, ...plan.supersedes]}::uuid[])
+       AND finality IN ('OPEN', 'UNDER_CASE')`;
+  await tx.$executeRaw`
+    UPDATE cards SET version = ${version}, updated_at = ${at} WHERE id = ${cardId}::uuid`;
+  return { changeId, version };
+}

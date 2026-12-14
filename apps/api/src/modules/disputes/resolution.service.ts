@@ -7,6 +7,7 @@ import {
   type PreviewCaseRequest,
   type ResolveCaseRequest,
 } from '@workaholyx/contracts';
+import { AppConfig } from '../../common/config/config.module';
 import { PrismaService } from '../../common/database/prisma.service';
 import { ApiException } from '../../common/http/exception.filter';
 import { uuidv7 } from '../../common/ids/uuidv7';
@@ -26,11 +27,13 @@ import { boardSignals, notifiedSignals } from '../realtime/realtime-publisher';
 import { inReadOnlySnapshot } from '../workspaces/board-summary.service';
 import { requireNotBeingDeleted } from './case-intake';
 import { findCaseScope } from './cases.service';
+import { applyRevert, type PlanContext } from './resolution-effects';
 import {
   allowedOutcomes,
   type CaseObjectionRef,
   chosenOutcomes,
-  impactOf,
+  planDecision,
+  type PlannedDecision,
 } from './resolution-impact';
 
 // The owner's decision on a case (FR-30, System Design §4.4, §4.5): a preview that writes nothing,
@@ -52,8 +55,10 @@ interface CaseState {
 /** The case's objections in registration order, the order of every impact. */
 async function objectionsOf(db: PolicyDb, caseId: string): Promise<CaseObjectionRef[]> {
   return db.$queryRaw<CaseObjectionRef[]>`
-    SELECT id, kind::text AS kind, target_change_id AS "targetChangeId"
-      FROM dispute_objections WHERE case_id = ${caseId}::uuid ORDER BY registered_at, id`;
+    SELECT o.id, o.kind::text AS kind, o.target_change_id AS "targetChangeId",
+           t.change_type::text AS "targetType"
+      FROM dispute_objections o JOIN card_changes t ON t.id = o.target_change_id
+     WHERE o.case_id = ${caseId}::uuid ORDER BY o.registered_at, o.id`;
 }
 
 /**
@@ -79,6 +84,7 @@ export class ResolutionService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly commands: CardCommandsService,
+    private readonly config: AppConfig,
   ) {}
 
   /**
@@ -92,11 +98,16 @@ export class ResolutionService {
   preview(userId: string, caseId: string, input: PreviewCaseRequest): Promise<CasePreview> {
     return inReadOnlySnapshot(this.prisma, async (tx) => {
       const [row] = await tx.$queryRaw<
-        (CaseState & { cardId: string; workspace: WorkspaceRef; cardVersion: number })[]
+        (CaseState & {
+          cardId: string;
+          workspace: WorkspaceRef;
+          cardVersion: number;
+          reviewRequired: boolean;
+        })[]
       >`
         SELECT d.status::text AS status, d.handler_user_id AS "handlerUserId",
                d.case_revision::integer AS "caseRevision", d.card_id AS "cardId",
-               c.version::integer AS "cardVersion",
+               c.version::integer AS "cardVersion", w.review_required AS "reviewRequired",
                jsonb_build_object('id', w.id, 'organizationId', w.organization_id,
                                   'name', w.name, 'status', w.status) AS workspace
           FROM dispute_cases d
@@ -111,16 +122,27 @@ export class ResolutionService {
 
       const objections = await objectionsOf(tx, caseId);
       const outcomes = chosenOutcomes(objections, input.outcomes, false);
+      const { impact } = await planDecision(
+        tx,
+        {
+          cardId: row.cardId,
+          workspaceId: row.workspace.id,
+          reviewRequired: row.reviewRequired,
+          maxActiveFiles: this.config.values.attachments.maxActiveFilesPerCard,
+        },
+        objections,
+        outcomes,
+      );
       return {
         caseId,
         cardId: row.cardId,
         caseRevision: row.caseRevision,
         cardVersion: row.cardVersion,
-        objections: objections.map(({ id, kind }) => ({
+        objections: objections.map(({ id, kind, targetType }) => ({
           objectionId: id,
-          allowedOutcomes: allowedOutcomes(kind),
+          allowedOutcomes: allowedOutcomes(kind, targetType),
         })),
-        impact: impactOf(objections, outcomes),
+        impact,
       };
     });
   }
@@ -129,10 +151,12 @@ export class ResolutionService {
    * Closes the case with the handler's decision (FR-30): the caller is the handler and an active
    * Workspace Owner, `caseRevision` and `confirmedImpact` are those of a preview that is still
    * current (409 PREVIEW_STALE), every objection has exactly one outcome and a nonblank reason is
-   * given. For PRESERVE_SAVED it writes the decision and an outcome per objection, settles each
-   * challenged change as `RESOLVED`, closes the objections and the case, and advances the board
-   * revision; it writes no change and starts no window, and the card's version stays. `caseRevision`
-   * stays too: the decision records the revision it confirmed, which must equal it at commit
+   * given. It writes the decision and an outcome per objection, settles each challenged change
+   * that stands as `RESOLVED`, closes the objections and the case, and advances the board
+   * revision. A challenged change that a decision corrects (GRANT_CORRECTION) is reverted by one
+   * RESOLUTION_APPLIED change and, with the later changes it replaces, becomes `SUPERSEDED`; each
+   * such change advances the card's version, and nothing else does. `caseRevision` stays: the
+   * decision records the revision it confirmed, which must equal it at commit
    * (ERD §2.5). Then it queues the cleanup of every removed file whose removal is settled, and the
    * finalizer of a pending deletion request whose change is settled, which the open case had held
    * back; tells the participants `DISPUTE_RESOLVED`; and signals after COMMIT.
@@ -168,9 +192,9 @@ export class ResolutionService {
           cardId: scope.cardId,
         };
         return executeOnce(tx, intent, async () => {
-          const checked: { objections: CaseObjectionRef[]; impact: unknown } = {
+          const checked: { objections: CaseObjectionRef[]; planned: PlannedDecision | null } = {
             objections: [],
-            impact: null,
+            planned: null,
           };
           const refusal = await refusalOf(async () => {
             await requireWorkspaceOwner(tx, scope.workspace, userId);
@@ -184,25 +208,58 @@ export class ResolutionService {
             if (found.caseRevision !== input.caseRevision) throw new ApiException('PREVIEW_STALE');
             checked.objections = await objectionsOf(tx, caseId);
             const outcomes = chosenOutcomes(checked.objections, input.outcomes, true);
-            checked.impact = impactOf(checked.objections, outcomes);
-            if (!isDeepStrictEqual(checked.impact, input.confirmedImpact)) {
+            checked.planned = await planDecision(
+              tx,
+              {
+                cardId: scope.cardId,
+                workspaceId: scope.workspace.id,
+                reviewRequired: card.reviewRequired,
+                maxActiveFiles: this.config.values.attachments.maxActiveFilesPerCard,
+              } satisfies PlanContext,
+              checked.objections,
+              outcomes,
+            );
+            if (!isDeepStrictEqual(checked.planned.impact, input.confirmedImpact)) {
               throw new ApiException('PREVIEW_STALE');
             }
           });
           if (refusal !== null) return refusal;
 
+          const planned = checked.planned;
+          if (planned === null) throw new Error('A checked decision has no plan.');
           const at = await clockAfterLocks(tx);
           const decisionId = uuidv7();
           await tx.$executeRaw`
             INSERT INTO dispute_decisions (id, case_id, decided_by_user_id, reason,
                                            confirmed_case_revision, confirmed_impact, created_at)
             VALUES (${decisionId}::uuid, ${caseId}::uuid, ${userId}::uuid, ${input.reason},
-                    ${found.caseRevision}, ${JSON.stringify(checked.impact)}::jsonb, ${at})`;
+                    ${found.caseRevision}, ${JSON.stringify(planned.impact)}::jsonb, ${at})`;
+          // One RESOLUTION_APPLIED change per challenged change that is corrected, oldest first.
+          let version = card.version;
+          const resulting = new Map<string, string>();
+          for (const group of planned.applying) {
+            if (group.plan === null) continue;
+            const applied = await applyRevert(tx, group.plan, {
+              cardId: scope.cardId,
+              boardId: scope.boardId,
+              actorUserId: userId,
+              decisionId,
+              version,
+              at,
+            });
+            version = applied.version;
+            for (const objectionId of group.objectionIds) {
+              resulting.set(objectionId, applied.changeId);
+            }
+          }
           for (const { objectionId, outcome } of input.outcomes) {
             await tx.$executeRaw`
-              INSERT INTO dispute_objection_outcomes (objection_id, decision_id, outcome, created_at)
-              VALUES (${objectionId}::uuid, ${decisionId}::uuid, ${outcome}::objection_outcome, ${at})`;
+              INSERT INTO dispute_objection_outcomes (objection_id, decision_id, outcome,
+                                                      resulting_change_id, created_at)
+              VALUES (${objectionId}::uuid, ${decisionId}::uuid, ${outcome}::objection_outcome,
+                      ${resulting.get(objectionId) ?? null}::uuid, ${at})`;
           }
+          // What a correction replaced is not settled here: only the changes that still stand.
           await tx.$executeRaw`
             UPDATE card_changes SET finality = 'RESOLVED', finalized_at = ${at}
              WHERE id = ANY(${checked.objections.map((o) => o.targetChangeId)}::uuid[])
@@ -219,7 +276,7 @@ export class ResolutionService {
           const files = await tx.$queryRaw<{ id: string }[]>`
             SELECT a.id FROM attachments a JOIN card_changes ch ON ch.id = a.removed_change_id
              WHERE a.card_id = ${scope.cardId}::uuid AND a.state = 'REMOVED'
-               AND ch.finality IN ('FINAL', 'RESOLVED')`;
+               AND ch.finality IN ('FINAL', 'RESOLVED', 'NOT_APPLICABLE')`;
           for (const file of files)
             await enqueueJob(tx, cleanRetainedFileJob(file.id, scope.cardId));
           const requests = await tx.$queryRaw<{ changeId: string }[]>`
@@ -247,7 +304,7 @@ export class ResolutionService {
           ]);
           return {
             status: 'APPLIED',
-            resultRef: { caseId, decisionId, cardId: scope.cardId, version: card.version },
+            resultRef: { caseId, decisionId, cardId: scope.cardId, version },
           };
         });
       },

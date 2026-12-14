@@ -15,6 +15,7 @@
 // not advance the card version and writes no element of the card write set, only its own comment.
 import type { AssignmentRole, CardStatus } from '@workaholyx/contracts';
 import { ApiException } from '../../common/http/exception.filter';
+import { Prisma } from '../../generated/prisma/client';
 import type { PolicyDb } from '../organizations/access';
 import type { VerifiedContext } from './context-ref';
 
@@ -263,13 +264,14 @@ export function fieldsAtBase(
   return atBase;
 }
 
-/** The changes recorded after the context's last change sequence, oldest first. */
-async function laterChanges(
+/**
+ * The card's changes that match `where` (a condition on `ch`), oldest first, with their field,
+ * assignment and file rows. `registeredAt` judges each change's window (`windowOpen`).
+ */
+export async function readChanges(
   db: PolicyDb,
-  cardId: string,
-  context: VerifiedContext,
+  where: Prisma.Sql,
   registeredAt: string,
-  commentId: string | null,
 ): Promise<LaterChange[]> {
   return db.$queryRaw<LaterChange[]>`
     SELECT ch.id, ch.actor_user_id AS "actorUserId", ch.finality::text AS finality,
@@ -288,14 +290,29 @@ async function laterChanges(
                               'role', a.role, 'previousUserId', a.previous_user_id))
                        FROM card_assignment_changes a
                       WHERE a.change_id = ch.id AND a.previous_user_id IS NOT NULL),
-                    '[]'::jsonb) AS replaced,
+                    '[]'::jsonb) AS "replaced",
            ch.attachment_id AS "attachmentId",
            ch.comment_id AS "commentId"
       FROM card_changes ch
-     WHERE ch.card_id = ${cardId}::uuid
-       AND ch.sequence > ${context.lastChangeSequence}
-       AND (${commentId}::uuid IS NULL OR ch.comment_id = ${commentId}::uuid)
+     WHERE ${where}
      ORDER BY ch.sequence`;
+}
+
+/** The changes recorded after the context's last change sequence, oldest first. */
+async function laterChanges(
+  db: PolicyDb,
+  cardId: string,
+  context: VerifiedContext,
+  registeredAt: string,
+  commentId: string | null,
+): Promise<LaterChange[]> {
+  return readChanges(
+    db,
+    Prisma.sql`ch.card_id = ${cardId}::uuid
+       AND ch.sequence > ${context.lastChangeSequence}
+       AND (${commentId}::uuid IS NULL OR ch.comment_id = ${commentId}::uuid)`,
+    registeredAt,
+  );
 }
 
 /** The database clock as text, at full precision: what the objection stores as `registered_at`. */

@@ -201,6 +201,45 @@ describe('the preview and the confirmation of a decision (FR-30, System Design Â
     expect(resolveCaseRequestSchema.safeParse({ ...resolve, ...change }).success).toBe(false);
   });
 
+  it('accepts an impact whose outcome changes the card and names what it supersedes', () => {
+    const changing = {
+      outcomes: [
+        {
+          ...impact.outcomes[0],
+          outcome: 'GRANT_CORRECTION',
+          resultingChange: {
+            changeType: 'RESOLUTION_APPLIED',
+            effects: [
+              { element: 'STATUS', to: 'IN_PROGRESS' },
+              { element: 'TITLE', to: null },
+            ],
+          },
+          supersedes: [id(3)],
+        },
+      ],
+    };
+    expect(
+      resolveCaseRequestSchema.safeParse({ ...resolve, confirmedImpact: changing }).success,
+    ).toBe(true);
+  });
+
+  it.each([
+    ['another change type', { changeType: 'STARTED', effects: [] }],
+    [
+      'an effect with an unknown field',
+      { changeType: 'RESOLUTION_APPLIED', effects: [{ element: 'STATUS', to: null, extra: 1 }] },
+    ],
+    [
+      'an effect without an element',
+      { changeType: 'RESOLUTION_APPLIED', effects: [{ element: '', to: null }] },
+    ],
+  ])('refuses an impact with %s', (_, resultingChange) => {
+    const bad = { outcomes: [{ ...impact.outcomes[0], resultingChange }] };
+    expect(resolveCaseRequestSchema.safeParse({ ...resolve, confirmedImpact: bad }).success).toBe(
+      false,
+    );
+  });
+
   it('counts the reason in code points after trimming', () => {
     const text = GRINNING_FACE.repeat(TEXT_LIMITS.decisionReason);
     expect(resolveCaseRequestSchema.parse({ ...resolve, reason: ` ${text} ` }).reason).toBe(text);

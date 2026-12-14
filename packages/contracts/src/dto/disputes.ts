@@ -73,10 +73,23 @@ export const objectionOutcomeSchema = z.enum([
 export type ObjectionOutcome = z.output<typeof objectionOutcomeSchema>;
 
 /**
+ * What an applied outcome does to the card, one element at a time: the status or the holder it
+ * returns to, a file, the deletion request. `to` names a status, a user ID, a file state or a
+ * request state, and is null where only the element is named (a metadata field): the impact
+ * never carries card text.
+ */
+export const impactEffectSchema = z.strictObject({
+  element: z.string().min(1),
+  to: z.string().nullable(),
+});
+export type ImpactEffect = z.output<typeof impactEffectSchema>;
+
+/**
  * The impact of a set of outcomes (System Design §4.5): per objection what the decision would do.
  * The server computes it, the preview shows it and the confirmation sends it back unchanged, so
- * a decision is made on what was seen. `resultingChange` and `supersedes` stay empty until an
- * outcome can change the card.
+ * a decision is made on what was seen. `resultingChange` is null for an outcome that writes
+ * nothing to the card and names the `RESOLUTION_APPLIED` change's effects otherwise; `supersedes`
+ * lists the later changes the outcome replaces (FR-30, AC-43), oldest first.
  */
 export const resolutionImpactSchema = z.strictObject({
   outcomes: z.array(
@@ -84,7 +97,12 @@ export const resolutionImpactSchema = z.strictObject({
       objectionId: z.uuid(),
       outcome: objectionOutcomeSchema,
       targetChangeId: z.uuid(),
-      resultingChange: z.null(),
+      resultingChange: z
+        .strictObject({
+          changeType: z.literal('RESOLUTION_APPLIED'),
+          effects: z.array(impactEffectSchema),
+        })
+        .nullable(),
       supersedes: z.array(z.uuid()),
     }),
   ),

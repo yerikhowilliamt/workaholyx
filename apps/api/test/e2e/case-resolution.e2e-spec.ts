@@ -331,12 +331,12 @@ describe('the preview', () => {
     const scene = await twoObjectionCase();
     await claimCase(s.owner, scene.caseId);
     const choose = (objectionId: string, outcome: string) => [{ objectionId, outcome }];
-    // Not offered for the kind, and offered but not yet applicable: the same refusal.
+    // Not offered for the kind, and offered but not yet applicable (a proposal cannot be run
+    // yet): the same refusal.
     for (const wrong of [
       choose(scene.objectionId, 'GRANT_CORRECTION'),
       choose(scene.manualObjectionId, 'SELECT_PROPOSAL'),
       choose(scene.objectionId, 'SELECT_PROPOSAL'),
-      choose(scene.manualObjectionId, 'GRANT_CORRECTION'),
     ]) {
       const response = await previewCase(s.owner, scene.caseId, wrong);
       expectError(response, 'RESOLUTION_NOT_APPLICABLE', 409);
@@ -528,7 +528,7 @@ describe('the confirmation of PRESERVE_SAVED', () => {
     expectOk(await resolveCase(s.owner, scene.caseId, body));
   });
 
-  it('refuses SELECT_PROPOSAL and GRANT_CORRECTION until a decision can change the card, and writes nothing', async () => {
+  it('refuses SELECT_PROPOSAL until a decision can run a proposal, and writes nothing', async () => {
     const scene = await twoObjectionCase();
     await claimCase(s.owner, scene.caseId);
     const { body } = await readyToResolve(s.owner, scene.caseId);
