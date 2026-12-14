@@ -105,7 +105,13 @@ export function createFinalizeChangeWindowHandler(deps: {
                  COALESCE(c.outcome_change_id = ch.id, false) AS "isOutcome", c.board_id AS "boardId"
             FROM card_changes ch JOIN cards c ON c.id = ch.card_id
            WHERE ch.id = ${ids.changeId}::uuid AND ch.card_id = ${ids.cardId}::uuid`;
-        if (change?.changeType === 'DELETION_REQUESTED' && change.finality === 'FINAL') {
+        if (
+          change?.changeType === 'DELETION_REQUESTED' &&
+          (change.finality === 'FINAL' ||
+            // A decision upheld the request (a request that is rejected is no longer PENDING):
+            // it needs no finality of its own, but its window must have closed and be verified.
+            (change.finality === 'RESOLVED' && change.anchorVerified && change.due))
+        ) {
           // A run again, for example after a case closed: the authorization waited for it.
           await authorizePurge(tx, ids, change.boardId);
           return { outcome: 'succeeded' } as const;

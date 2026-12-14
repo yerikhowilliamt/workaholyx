@@ -33,7 +33,8 @@ export interface PathNotification {
     | 'CARD_CANCELLED'
     | 'CONFLICT_WARNING'
     | 'CONFLICT_DETECTED'
-    | 'MANUAL_DISPUTE_SUBMITTED';
+    | 'MANUAL_DISPUTE_SUBMITTED'
+    | 'DISPUTE_RESOLVED';
   /** `target actor` is the person whose change the conflict is against; `workspace owner` is any active owner. */
   readonly to: 'assignee' | 'reviewer' | 'target actor' | 'workspace owner';
 }
@@ -364,6 +365,30 @@ export const CARD_PATHS = {
       'CARD_BEING_DELETED',
     ],
     notifies: [],
+  },
+  // FR-30 (System Design §4.8.3 "Objection registration, case closure"): the chain of a card write,
+  // then the case row, so a decision waits for a registration in flight. It closes the case and
+  // settles the challenged changes, which the summary shows, so the board revision moves. The
+  // participants are told but the decider; the scene's decider is the owner who submitted the
+  // conflict, so the assignee and the reviewer are the recipients.
+  'case.resolve': {
+    locks: [...CARD_WRITE_LOCKS, CASE_ROW_UPDATE],
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'CARD_BEING_DELETED',
+      'CASE_CLOSED',
+      'NOT_CASE_HANDLER',
+      'PREVIEW_STALE',
+      'RESOLUTION_NOT_APPLICABLE',
+    ],
+    notifies: [
+      { event: 'DISPUTE_RESOLVED', to: 'assignee' },
+      { event: 'DISPUTE_RESOLVED', to: 'reviewer' },
+    ],
   },
   // FR-37: the handler of an open case replaces an invalid assignment. The case row is locked
   // after the card and takes a revision; the status and the case stay as they were.

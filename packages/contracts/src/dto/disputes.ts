@@ -63,3 +63,59 @@ export const transferCaseRequestSchema = z.strictObject({
   toUserId: z.uuid(),
 });
 export type TransferCaseRequest = z.output<typeof transferCaseRequestSchema>;
+
+/** ERD §2.8 ObjectionOutcome: what a decision does with one objection. */
+export const objectionOutcomeSchema = z.enum([
+  'PRESERVE_SAVED',
+  'SELECT_PROPOSAL',
+  'GRANT_CORRECTION',
+]);
+export type ObjectionOutcome = z.output<typeof objectionOutcomeSchema>;
+
+/**
+ * The impact of a set of outcomes (System Design §4.5): per objection what the decision would do.
+ * The server computes it, the preview shows it and the confirmation sends it back unchanged, so
+ * a decision is made on what was seen. `resultingChange` and `supersedes` stay empty until an
+ * outcome can change the card.
+ */
+export const resolutionImpactSchema = z.strictObject({
+  outcomes: z.array(
+    z.strictObject({
+      objectionId: z.uuid(),
+      outcome: objectionOutcomeSchema,
+      targetChangeId: z.uuid(),
+      resultingChange: z.null(),
+      supersedes: z.array(z.uuid()),
+    }),
+  ),
+});
+export type ResolutionImpact = z.output<typeof resolutionImpactSchema>;
+
+const chosenOutcomeSchema = z.strictObject({
+  objectionId: evidenceId,
+  outcome: objectionOutcomeSchema,
+});
+
+/**
+ * `POST /cases/:caseId/preview` (System Design §4.5): the outcomes chosen so far, one per
+ * objection at most, possibly none. The preview writes nothing. Whether every ID belongs to the
+ * case and none repeats is checked by the server.
+ */
+export const previewCaseRequestSchema = z.strictObject({
+  outcomes: z.array(chosenOutcomeSchema).default([]),
+});
+export type PreviewCaseRequest = z.output<typeof previewCaseRequestSchema>;
+
+/**
+ * `POST /cases/:caseId/resolve` (FR-30, System Design §4.5): the revision and the impact the
+ * handler saw, one outcome per objection of the case, and a nonblank reason. Whether the outcomes
+ * cover exactly the case's objections is checked by the server under the locks.
+ */
+export const resolveCaseRequestSchema = z.strictObject({
+  operationId: operationIdSchema,
+  caseRevision: z.number().int().nonnegative(),
+  outcomes: z.array(chosenOutcomeSchema),
+  reason: limitedText(TEXT_LIMITS.decisionReason).min(1),
+  confirmedImpact: resolutionImpactSchema,
+});
+export type ResolveCaseRequest = z.output<typeof resolveCaseRequestSchema>;

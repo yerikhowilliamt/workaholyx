@@ -1090,6 +1090,38 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
         ),
     };
   },
+  'case.resolve': async () => {
+    const scene = await caseScene();
+    await expectStatus(
+      as(scene.owner.token).post(`/cases/${scene.caseId}/claim`).send({ operationId: uuidv7() }),
+      200,
+    );
+    const [objection] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+      SELECT id FROM dispute_objections WHERE case_id = ${scene.caseId}::uuid`;
+    const outcomes = [{ objectionId: objection?.id, outcome: 'PRESERVE_SAVED' }];
+    const preview = dataOf(
+      await expectStatus(
+        as(scene.owner.token).post(`/cases/${scene.caseId}/preview`).send({ outcomes }),
+        200,
+      ),
+    );
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        expectStatus(
+          as(scene.owner.token)
+            .post(`/cases/${scene.caseId}/resolve`)
+            .send({
+              operationId: uuidv7(),
+              caseRevision: preview.caseRevision,
+              outcomes,
+              reason: recordSecret(`Reason ${uuidv7()}`),
+              confirmedImpact: preview.impact,
+            }),
+          200,
+        ),
+    };
+  },
   'card.replace-assignment (repair)': async () => {
     const scene = await caseScene();
     await expectStatus(
@@ -1334,6 +1366,7 @@ const ROUTES: Record<PathKey, string> = {
   'card.dispute (join)': 'POST /cards/:cardId/disputes',
   'case.claim': 'POST /cases/:caseId/claim',
   'case.transfer': 'POST /cases/:caseId/transfer',
+  'case.resolve': 'POST /cases/:caseId/resolve',
   'card.replace-assignment (repair)': 'POST /cards/:cardId/replace-assignment',
   'comment.create': 'POST /cards/:cardId/comments',
   'comment.edit': 'PATCH /comments/:commentId',
@@ -1348,6 +1381,12 @@ const ROUTES: Record<PathKey, string> = {
 };
 
 type ModuleEntry = { readonly module?: unknown; readonly imports?: unknown[] } | undefined;
+
+/**
+ * POST routes that write nothing, so they take no lock and have no row: the decision's preview
+ * reads one snapshot (System Design §4.5) and is proven by its own spec.
+ */
+const READ_ONLY_POSTS: readonly string[] = ['POST /cases/:caseId/preview'];
 
 /** Every route of the application that is not a GET, as `METHOD /path`, read from Nest's metadata. */
 function writeRoutes(): string[] {
@@ -1379,7 +1418,8 @@ function writeRoutes(): string[] {
         const path = Reflect.getMetadata(PATH_METADATA, handler) as string | undefined;
         const method = Reflect.getMetadata(METHOD_METADATA, handler) as RequestMethod | undefined;
         if (path === undefined || method === undefined || method === RequestMethod.GET) continue;
-        routes.push(`${RequestMethod[method]} ${join(prefix, path)}`);
+        const route = `${RequestMethod[method]} ${join(prefix, path)}`;
+        if (!READ_ONLY_POSTS.includes(route)) routes.push(route);
       }
     }
   };

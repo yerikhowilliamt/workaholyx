@@ -85,6 +85,21 @@ interface EventRow {
   readonly actorName: string | null;
 }
 
+interface DecisionRow {
+  readonly id: string;
+  readonly reason: string;
+  readonly confirmedCaseRevision: number;
+  readonly createdAt: Date;
+  readonly deciderId: string;
+  readonly deciderName: string;
+}
+
+interface OutcomeRow {
+  readonly objectionId: string;
+  readonly outcome: NonNullable<DisputeCase['decision']>['outcomes'][number]['outcome'];
+  readonly resultingChangeId: string | null;
+}
+
 /** The case's state under its locks. */
 interface LockedCase {
   readonly status: 'OPEN' | 'CLOSED';
@@ -92,7 +107,7 @@ interface LockedCase {
 }
 
 /** The card of a case, unlocked, only to learn which rows to lock; 404 when the case is unknown. */
-async function findCaseScope(db: PolicyDb, caseId: string): Promise<CardScope> {
+export async function findCaseScope(db: PolicyDb, caseId: string): Promise<CardScope> {
   const [row] = await db.$queryRaw<{ cardId: string }[]>`
     SELECT card_id AS "cardId" FROM dispute_cases WHERE id = ${caseId}::uuid`;
   if (row === undefined) throw new ApiException('NOT_FOUND');
@@ -109,7 +124,8 @@ export class CasesService {
   /**
    * The case for a reader of its card's workspace (FR-10, FR-37: other owners may inspect), in one
    * snapshot with no lock: the case, its objections in registration order with the challenged
-   * change, the submitter and the evidence, and the handler events. 404 for an unknown case, and
+   * change, the submitter and the evidence, the handler events and, once it is closed, the
+   * decision with the outcome of each objection. 404 for an unknown case, and
    * for a caller who cannot read the workspace the answers of requireWorkspaceMember. The texts of
    * an objection are caller input: they are returned as stored and never logged.
    */
@@ -162,6 +178,19 @@ export class CasesService {
           LEFT JOIN users a ON a.id = e.actor_user_id
          WHERE e.case_id = ${caseId}::uuid
          ORDER BY e.occurred_at, e.id`;
+      const [decision] = await tx.$queryRaw<DecisionRow[]>`
+        SELECT dd.id, dd.reason, dd.confirmed_case_revision::integer AS "confirmedCaseRevision",
+               dd.created_at AS "createdAt", u.id AS "deciderId", u.name AS "deciderName"
+          FROM dispute_decisions dd JOIN users u ON u.id = dd.decided_by_user_id
+         WHERE dd.case_id = ${caseId}::uuid`;
+      const outcomes =
+        decision === undefined
+          ? []
+          : await tx.$queryRaw<OutcomeRow[]>`
+              SELECT oo.objection_id AS "objectionId", oo.outcome::text AS outcome,
+                     oo.resulting_change_id AS "resultingChangeId"
+                FROM dispute_objection_outcomes oo JOIN dispute_objections o ON o.id = oo.objection_id
+               WHERE oo.decision_id = ${decision.id}::uuid ORDER BY o.registered_at, o.id`;
       return {
         id: row.id,
         cardId: row.cardId,
@@ -199,6 +228,17 @@ export class CasesService {
           releaseReason: e.releaseReason,
           occurredAt: e.occurredAt.toISOString(),
         })),
+        decision:
+          decision === undefined
+            ? null
+            : {
+                id: decision.id,
+                decidedBy: { id: decision.deciderId, name: decision.deciderName },
+                reason: decision.reason,
+                confirmedCaseRevision: decision.confirmedCaseRevision,
+                createdAt: decision.createdAt.toISOString(),
+                outcomes,
+              },
       };
     });
   }

@@ -67,6 +67,7 @@ export type CardCommand =
   | 'card.dispute'
   | 'case.claim'
   | 'case.transfer'
+  | 'case.resolve'
   | 'comment.create'
   | 'comment.edit'
   | 'comment.delete'

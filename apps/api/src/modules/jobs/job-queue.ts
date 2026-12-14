@@ -160,6 +160,25 @@ export function finalizeChangeWindowJob(
   };
 }
 
+/**
+ * The finalizer of the change `changeId` run again because the case `caseId` of its card closed:
+ * a deletion request whose window ran out during a case waits for it, and the job of its deadline
+ * is done and holds that key. The key carries the case, so each closure gets one; it is due at
+ * once and holds the payload of every finalizer job.
+ */
+export function finalizeAfterCaseJob(
+  changeId: string,
+  cardId: string,
+  caseId: string,
+): EnqueueJobInput {
+  return {
+    type: 'FINALIZE_CHANGE_WINDOW',
+    payload: { changeId, cardId },
+    idempotencyKey: `FINALIZE_CHANGE_WINDOW:${changeId}:case:${caseId}`,
+    maxAttempts: CHANGE_JOB_MAX_ATTEMPTS,
+  };
+}
+
 /** The job that cleans the retained file `attachmentId`; its handler is B11's, so it waits. */
 export function cleanRetainedFileJob(attachmentId: string, cardId: string): EnqueueJobInput {
   return {

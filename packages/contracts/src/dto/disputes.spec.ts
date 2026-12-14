@@ -2,6 +2,8 @@ import {
   claimCaseRequestSchema,
   MAX_DISPUTE_EVIDENCE,
   manualDisputeRequestSchema,
+  previewCaseRequestSchema,
+  resolveCaseRequestSchema,
   TEXT_LIMITS,
   transferCaseRequestSchema,
 } from '../index.js';
@@ -142,5 +144,65 @@ describe('the claim and the transfer bodies (FR-37)', () => {
       transferCaseRequestSchema.safeParse({ operationId: id(1), toUserId: id(2), reason: 'x' })
         .success,
     ).toBe(false);
+  });
+});
+
+describe('the preview and the confirmation of a decision (FR-30, System Design §4.5)', () => {
+  const impact = {
+    outcomes: [
+      {
+        objectionId: id(6),
+        outcome: 'PRESERVE_SAVED',
+        targetChangeId: id(2),
+        resultingChange: null,
+        supersedes: [],
+      },
+    ],
+  };
+  const resolve = {
+    operationId: id(1),
+    caseRevision: 3,
+    outcomes: [{ objectionId: id(6), outcome: 'PRESERVE_SAVED' }],
+    reason: 'The saved result stands.',
+    confirmedImpact: impact,
+  };
+
+  it('accepts a preview with no outcome, and lowercases the IDs of the outcomes', () => {
+    expect(previewCaseRequestSchema.parse({}).outcomes).toEqual([]);
+    const upper = id(6).toUpperCase();
+    expect(
+      previewCaseRequestSchema.parse({
+        outcomes: [{ objectionId: upper, outcome: 'GRANT_CORRECTION' }],
+      }).outcomes[0]?.objectionId,
+    ).toBe(id(6));
+  });
+
+  it('refuses an unknown outcome and an unknown field of a preview', () => {
+    expect(
+      previewCaseRequestSchema.safeParse({ outcomes: [{ objectionId: id(6), outcome: 'DELETE' }] })
+        .success,
+    ).toBe(false);
+    expect(previewCaseRequestSchema.safeParse({ outcomes: [], reason: 'x' }).success).toBe(false);
+  });
+
+  it('accepts the confirmation the preview describes and trims the reason', () => {
+    expect(resolveCaseRequestSchema.parse({ ...resolve, reason: ' ok \n' }).reason).toBe('ok');
+  });
+
+  it.each([
+    ['a blank reason', { reason: ' \n\u0085 ' }],
+    ['a missing reason', { reason: undefined }],
+    ['a negative revision', { caseRevision: -1 }],
+    ['a fractional revision', { caseRevision: 1.5 }],
+    ['a missing impact', { confirmedImpact: undefined }],
+    ['an impact with an unknown field', { confirmedImpact: { ...impact, extra: 1 } }],
+    ['a reason of 5,001 code points', { reason: GRINNING_FACE.repeat(5_001) }],
+  ])('refuses %s', (_, change) => {
+    expect(resolveCaseRequestSchema.safeParse({ ...resolve, ...change }).success).toBe(false);
+  });
+
+  it('counts the reason in code points after trimming', () => {
+    const text = GRINNING_FACE.repeat(TEXT_LIMITS.decisionReason);
+    expect(resolveCaseRequestSchema.parse({ ...resolve, reason: ` ${text} ` }).reason).toBe(text);
   });
 });

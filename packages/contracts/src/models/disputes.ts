@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import { disputeEvidenceItemSchema } from '../dto/disputes.js';
+import {
+  disputeEvidenceItemSchema,
+  objectionOutcomeSchema,
+  resolutionImpactSchema,
+} from '../dto/disputes.js';
 import { cardChangeTypeSchema } from './cards.js';
 import { cardPersonSchema, changeFinalitySchema, disputeOriginSchema } from './boards.js';
 
@@ -69,10 +73,28 @@ export const handlerEventSchema = z.strictObject({
 });
 export type HandlerEvent = z.output<typeof handlerEventSchema>;
 
+/** The decision that closed a case, with the outcome it gave each objection (FR-30). */
+export const caseDecisionSchema = z.strictObject({
+  id: z.uuid(),
+  decidedBy: cardPersonSchema,
+  reason: z.string(),
+  confirmedCaseRevision: z.number().int().nonnegative(),
+  createdAt: timestampSchema,
+  outcomes: z.array(
+    z.strictObject({
+      objectionId: z.uuid(),
+      outcome: objectionOutcomeSchema,
+      resultingChangeId: z.uuid().nullable(),
+    }),
+  ),
+});
+export type CaseDecision = z.output<typeof caseDecisionSchema>;
+
 /**
  * `GET /cases/:caseId` (FR-37): the case, its objections in registration order and its handler
  * events, for every reader of the card. `handler` is null until an owner claims the case and after
- * a release. `caseRevision` is what a decision's preview later has to match.
+ * a release. `caseRevision` is what a decision's preview later has to match. `decision` is null
+ * while the case is open.
  */
 export const disputeCaseSchema = z.strictObject({
   id: z.uuid(),
@@ -85,6 +107,7 @@ export const disputeCaseSchema = z.strictObject({
   createdAt: timestampSchema,
   objections: z.array(caseObjectionSchema),
   handlerEvents: z.array(handlerEventSchema),
+  decision: caseDecisionSchema.nullable(),
 });
 export type DisputeCase = z.output<typeof disputeCaseSchema>;
 
@@ -96,3 +119,29 @@ export const caseHandlerResultSchema = z.strictObject({
   caseRevision: z.number().int().nonnegative(),
 });
 export type CaseHandlerResult = z.output<typeof caseHandlerResultSchema>;
+
+/**
+ * `POST /cases/:caseId/preview` (System Design §4.5): what the handler may choose for each
+ * objection and the impact of the outcomes chosen so far. `caseRevision` and the impact are what
+ * the confirmation has to send back.
+ */
+export const casePreviewSchema = z.strictObject({
+  caseId: z.uuid(),
+  cardId: z.uuid(),
+  caseRevision: z.number().int().nonnegative(),
+  cardVersion: z.number().int().nonnegative(),
+  objections: z.array(
+    z.strictObject({ objectionId: z.uuid(), allowedOutcomes: z.array(objectionOutcomeSchema) }),
+  ),
+  impact: resolutionImpactSchema,
+});
+export type CasePreview = z.output<typeof casePreviewSchema>;
+
+/** What a confirmed decision answers, the first time and for a duplicate alike. */
+export const caseResolutionResultSchema = z.strictObject({
+  caseId: z.uuid(),
+  decisionId: z.uuid(),
+  cardId: z.uuid(),
+  version: z.number().int().nonnegative(),
+});
+export type CaseResolutionResult = z.output<typeof caseResolutionResultSchema>;

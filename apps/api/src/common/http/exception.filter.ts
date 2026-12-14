@@ -52,6 +52,8 @@ const MESSAGES = {
   CASE_CLOSED: 'The case is closed',
   NOT_CASE_HANDLER: 'Only the handler of the case may do this',
   TRANSFER_TARGET_INVALID: 'The case can only be transferred to another active Workspace Owner',
+  PREVIEW_STALE: 'The case changed since the preview; preview the decision again',
+  RESOLUTION_NOT_APPLICABLE: 'This outcome cannot be applied to the objection',
   CONTEXT_INVALID: 'The observed context is not valid; read the card again',
   CONTEXT_EXPIRED: 'The observed context is too old; read the card again',
   CARD_FIELDS_LOCKED: "The card's fields cannot be edited in its current status",
