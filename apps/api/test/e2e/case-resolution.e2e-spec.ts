@@ -162,7 +162,7 @@ async function twoObjectionCase() {
 
 // ---------------------------------------------------------------------------------------------
 
-describe('who may preview and confirm (FR-37, the matrix of the plan)', () => {
+describe('who may preview and confirm (FR-37)', () => {
   it.each(['preview', 'resolve'] as const)(
     '%s: only the handler; every other caller is refused as the matrix says',
     async (route) => {
@@ -729,6 +729,113 @@ describe('what a closure queues', () => {
     expect((await requestOf(card.cardId)).status).toBe('PENDING');
     await drain();
     expect(await jobsOf('PURGE_CARD', card.cardId)).toEqual([]);
+  });
+});
+
+describe('what a closure leaves to the later jobs', () => {
+  it('authorizes the purge of an upheld request only once its window has closed and its anchor is verified', async () => {
+    const card = await preparedCard(s);
+    expectOk(await requestDeletion(s, card.cardId));
+    const { changeId } = await requestOf(card.cardId);
+    const { caseId } = expectRecorded(await disputeTheRequest(s, card.cardId, changeId));
+    await claimCase(s.owner, caseId);
+    const { body } = await readyToResolve(s.owner, caseId);
+    expectOk(await resolveCase(s.owner, caseId, body));
+    expect((await changeOf(changeId)).finality).toBe('RESOLVED');
+
+    const past = new Date(Date.now() - 60_000);
+    const future = new Date(Date.now() + 3_600_000);
+    const window = (disputeClosesAt: Date, anchorVerified?: boolean) =>
+      setChangeWindow(fixtureClient(), changeId, { disputeClosesAt, anchorVerified });
+    // The finalizer of the request's deadline, as the worker runs it, and what it left.
+    const rerun = async () => {
+      expect(await runFinalizer(changeId, card.cardId)).toEqual({ outcome: 'succeeded' });
+      return (await requestOf(card.cardId)).status;
+    };
+
+    // The window is still open and the anchor unverified: the job the closure queued does nothing.
+    await drain();
+    expect((await requestOf(card.cardId)).status).toBe('PENDING');
+    // The window has closed but the anchor is not verified.
+    await window(past);
+    expect(await rerun()).toBe('PENDING');
+    // The anchor is verified but the window is still open.
+    await window(future, true);
+    expect(await rerun()).toBe('PENDING');
+    expect(await jobsOf('PURGE_CARD', card.cardId)).toEqual([]);
+    // Both: the purge is authorized, once.
+    await window(past, true);
+    expect(await rerun()).toBe('PURGE_AUTHORIZED');
+    expect(await jobsOf('PURGE_CARD', card.cardId)).toHaveLength(1);
+  });
+
+  it('queues the cleanup of a file whose removal the decision settled, and of none whose removal is still open', async () => {
+    const card = await preparedCard(s);
+    expectOk(
+      await post(
+        s.assignee,
+        `/cards/${card.cardId}/attachments`,
+        await bodyFor(s.assignee, card.cardId, { uploadAttemptId: card.uploadAttemptId }),
+      ),
+    );
+    for (const id of [card.attachmentId, card.uploadAttemptId]) {
+      expectOk(
+        await post(s.assignee, `/attachments/${id}/remove`, await bodyFor(s.assignee, card.cardId)),
+      );
+    }
+    const removals = await testDb().prisma.$queryRaw<{ id: string; change: string }[]>`
+      SELECT id, removed_change_id AS change FROM attachments
+       WHERE card_id = ${card.cardId}::uuid AND state = 'REMOVED'`;
+    const upheld = removals.find((one) => one.id === card.attachmentId);
+    const open = removals.find((one) => one.id === card.uploadAttemptId);
+    if (upheld === undefined || open === undefined) throw new Error('The files are missing.');
+
+    // The reviewer disputes the first removal itself; the decision preserves it.
+    const { caseId } = await manualDispute(s.reviewer, card.cardId, upheld.change);
+    await claimCase(s.owner, caseId);
+    const { body } = await readyToResolve(s.owner, caseId);
+    expectOk(await resolveCase(s.owner, caseId, body));
+    expect((await changeOf(upheld.change)).finality).toBe('RESOLVED');
+    expect((await changeOf(open.change)).finality).toBe('OPEN');
+
+    expect(await jobsOf('CLEAN_RETAINED_FILE', card.cardId)).toEqual([
+      {
+        status: 'PENDING',
+        key: `CLEAN_RETAINED_FILE:${upheld.id}`,
+        payload: { attachmentId: upheld.id, cardId: card.cardId },
+      },
+    ]);
+  });
+
+  it('settles the change of every objection when the objections name different changes', async () => {
+    const scene = await conflictCase(s);
+    const [created] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+      SELECT id FROM card_changes WHERE card_id = ${scene.cardId}::uuid AND change_type = 'CREATED'`;
+    if (created === undefined) throw new Error('The card has no creation change.');
+    const manual = await manualDispute(s.reviewer, scene.cardId, created.id);
+    expect(manual.caseId).toBe(scene.caseId);
+    await claimCase(s.owner, scene.caseId);
+
+    const preview = casePreviewSchema.parse(
+      dataOf(expectOk(await previewCase(s.owner, scene.caseId, await outcomesFor(scene.caseId)))),
+    );
+    // Each outcome of the impact names the change of its own objection.
+    expect(
+      Object.fromEntries(
+        preview.impact.outcomes.map((item) => [item.objectionId, item.targetChangeId]),
+      ),
+    ).toEqual({
+      [scene.objectionId]: scene.targetChangeId,
+      [manual.objectionId]: created.id,
+    });
+
+    const { body } = await readyToResolve(s.owner, scene.caseId);
+    expectOk(await resolveCase(s.owner, scene.caseId, body));
+    for (const changeId of [scene.targetChangeId, created.id]) {
+      const settled = await changeOf(changeId);
+      expect(settled.finality).toBe('RESOLVED');
+      expect(settled.finalizedAt).not.toBeNull();
+    }
   });
 });
 
