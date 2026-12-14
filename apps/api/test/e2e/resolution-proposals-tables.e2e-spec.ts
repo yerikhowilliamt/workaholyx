@@ -25,7 +25,7 @@ import {
   preparedCard,
   versionOf,
 } from '../support/deletion-scene';
-import { commentContextRef } from '../support/fixtures';
+import { commentContextRef, setChangeWindow } from '../support/fixtures';
 import {
   as,
   expectCommentRecorded,
@@ -775,5 +775,224 @@ describe('the commands that are not offered for selection', () => {
     });
     expectError(response, 'RESOLUTION_NOT_APPLICABLE', 409);
     expect(await decisionsOf(recorded.caseId)).toBe(0);
+  });
+
+  it('offers only keeping the saved result for a request to delete the card', async () => {
+    const cardId = (await preparedCard(s)).cardId;
+    const base = await versionOf(cardId);
+    expectOk(await post(s.assignee, `/cards/${cardId}/start`, await bodyFor(s.assignee, cardId)));
+    const recorded = expectRecorded(
+      await post(
+        s.owner,
+        `/cards/${cardId}/request-deletion`,
+        await bodyFor(s.owner, cardId, {}, base),
+      ),
+    );
+
+    await claimCase(s.owner, recorded.caseId);
+    const { preview } = await readyToResolve(s.owner, recorded.caseId, [
+      { objectionId: recorded.objectionId, outcome: 'PRESERVE_SAVED' },
+    ]);
+    expect(
+      (preview.objections as { allowedOutcomes: string[] }[]).map((o) => o.allowedOutcomes),
+    ).toEqual([['PRESERVE_SAVED']]);
+    expectError(
+      await previewCase(s.owner, recorded.caseId, [select(recorded.objectionId)]),
+      'RESOLUTION_NOT_APPLICABLE',
+      409,
+    );
+    const [requests] = await testDb().prisma.$queryRaw<{ n: number }[]>`
+      SELECT count(*)::integer AS n FROM card_deletion_requests WHERE card_id = ${cardId}::uuid`;
+    expect(requests?.n).toBe(0);
+    expect(await decisionsOf(recorded.caseId)).toBe(0);
+  });
+});
+
+const notificationsOf = (cardId: string) =>
+  testDb().prisma.$queryRaw<{ id: string; type: string }[]>`
+    SELECT id, event_type::text AS type FROM notifications WHERE card_id = ${cardId}::uuid`;
+
+describe('what a decision over a comment or a file leaves behind', () => {
+  it('refuses a comment proposal once a later edit of the comment is final', async () => {
+    const found = await commentCase(s, 'edit');
+    expectOk(
+      await sendEdit(
+        s.assignee,
+        found.commentId,
+        await commentBody(s.assignee, found.commentId, 2, { body: text() }),
+      ),
+    );
+    await setChangeWindow(fixtureClient(), await changeIdOf(found.cardId, 'COMMENT_EDITED'), {
+      finality: 'FINAL',
+    });
+
+    await claimCase(s.owner, found.caseId);
+    expectError(
+      await previewCase(s.owner, found.caseId, [select(found.objectionId)]),
+      'RESOLUTION_NOT_APPLICABLE',
+      409,
+    );
+    expect(await decisionsOf(found.caseId)).toBe(0);
+    expect((await commentOf(found.commentId)).currentVersionNo).toBe(3);
+  });
+
+  it('answers a stale preview when the author edits the comment before the confirmation', async () => {
+    const found = await commentCase(s, 'edit');
+    await claimCase(s.owner, found.caseId);
+    const { body } = await readyToResolve(s.owner, found.caseId, [select(found.objectionId)]);
+    const authored = text();
+    expectOk(
+      await sendEdit(
+        s.assignee,
+        found.commentId,
+        await commentBody(s.assignee, found.commentId, 2, { body: authored }),
+      ),
+    );
+
+    expectError(await resolveCase(s.owner, found.caseId, body), 'PREVIEW_STALE', 409);
+
+    expect(await decisionsOf(found.caseId)).toBe(0);
+    expect((await commentOf(found.commentId)).bodies.at(-1)).toBe(authored);
+    const [state] = await testDb().prisma.$queryRaw<{ status: string }[]>`
+      SELECT status::text AS status FROM dispute_cases WHERE id = ${found.caseId}::uuid`;
+    expect(state?.status).toBe('OPEN');
+  });
+
+  it('refuses a selected removal whose revert would restore a sixth active file', async () => {
+    const scene = await deletionScene();
+    const card = await preparedCard(scene);
+    const held = await removeBody(scene.owner, card.cardId);
+    expectOk(
+      await sendRemove(
+        scene.assignee,
+        card.attachmentId,
+        await removeBody(scene.assignee, card.cardId),
+      ),
+    );
+    for (let n = 0; n < 5; n += 1) {
+      const attempt = await as(scene.assignee.token)
+        .post(`/cards/${card.cardId}/upload-attempts`)
+        .query({ filename: recordSecret(`more-${uuidv7()}.txt`) })
+        .set('Content-Type', 'application/octet-stream')
+        .send(Buffer.from('More notes\n'));
+      expectOk(
+        await post(
+          scene.assignee,
+          `/cards/${card.cardId}/attachments`,
+          await bodyFor(scene.assignee, card.cardId, {
+            uploadAttemptId: (attempt.body as { data: { uploadAttemptId: string } }).data
+              .uploadAttemptId,
+          }),
+        ),
+      );
+    }
+    const recorded = expectRecorded(await sendRemove(scene.owner, card.attachmentId, held));
+
+    await claimCase(scene.owner, recorded.caseId);
+    expectError(
+      await previewCase(scene.owner, recorded.caseId, [select(recorded.objectionId)]),
+      'RESOLUTION_NOT_APPLICABLE',
+      409,
+    );
+    expect(await decisionsOf(recorded.caseId)).toBe(0);
+    expect(await resolutionsOf(card.cardId)).toEqual([]);
+  });
+
+  it.each(['edit', 'delete'] as const)(
+    'refuses a %s based on the challenged version once the decision has been made',
+    async (kind) => {
+      const found = await commentCase(s, 'edit');
+      const held =
+        kind === 'edit'
+          ? await commentBody(s.assignee, found.commentId, 2, { body: text() })
+          : await commentBody(s.assignee, found.commentId, 2);
+      await decide(s, found.caseId, [select(found.objectionId)]);
+
+      const response =
+        kind === 'edit'
+          ? await sendEdit(s.assignee, found.commentId, held)
+          : await sendDelete(s.assignee, found.commentId, held);
+
+      expectError(response, 'STALE_REFRESH', 409);
+      expect(await commentOf(found.commentId)).toMatchObject({
+        currentVersionNo: 3,
+        deleted: false,
+      });
+      expect((await commentOf(found.commentId)).bodies.at(-1)).toBe(found.proposedText);
+    },
+  );
+
+  it('tells nobody beyond the decision itself when a comment proposal is selected', async () => {
+    const found = await commentCase(s, 'edit');
+    const before = new Set((await notificationsOf(found.cardId)).map((row) => row.id));
+
+    await decide(s, found.caseId, [select(found.objectionId)]);
+
+    const added = (await notificationsOf(found.cardId)).filter((row) => !before.has(row.id));
+    expect(added.length).toBeGreaterThan(0);
+    expect(new Set(added.map((row) => row.type))).toEqual(new Set(['DISPUTE_RESOLVED']));
+  });
+
+  it('tells nobody beyond the decision itself when a file removal is selected', async () => {
+    const found = await removalCase(s);
+    const before = new Set((await notificationsOf(found.card.cardId)).map((row) => row.id));
+
+    await decide(s, found.caseId, [select(found.objectionId)]);
+
+    const added = (await notificationsOf(found.card.cardId)).filter((row) => !before.has(row.id));
+    expect(added.length).toBeGreaterThan(0);
+    expect(new Set(added.map((row) => row.type))).toEqual(new Set(['DISPUTE_RESOLVED']));
+  });
+
+  it('keeps the reads of the comment and the card working after a resolution edits a comment', async () => {
+    const found = await commentCase(s, 'edit');
+    await decide(s, found.caseId, [select(found.objectionId)]);
+
+    const comments = await as(s.owner.token).get(`/cards/${found.cardId}/comments`);
+    const versions = await as(s.owner.token).get(`/comments/${found.commentId}/versions`);
+    const changes = await as(s.owner.token).get(`/cards/${found.cardId}/changes`);
+
+    for (const response of [comments, versions, changes]) expect(response.status).toBe(200);
+    const bodies = (versions.body as { data: { body: string }[] }).data.map((item) => item.body);
+    expect(bodies.slice(-2)).toEqual([found.earlierText, found.proposedText]);
+    expect(JSON.stringify(changes.body)).not.toContain(found.proposedText);
+  });
+
+  it('advances the board revision once for one decision over a comment and a file', async () => {
+    const scene = await deletionScene();
+    const card = await preparedCard(scene);
+    const { cardId } = card;
+    expectOk(
+      await post(scene.assignee, `/cards/${cardId}/start`, await bodyFor(scene.assignee, cardId)),
+    );
+    const heldRemoval = await removeBody(scene.assignee, cardId);
+    const heldEdit = await commentBody(scene.assignee, card.commentId, 1, { body: text() });
+    const firstEdit = await commentBody(scene.assignee, card.commentId, 1, { body: text() });
+    expectOk(
+      await post(
+        scene.assignee,
+        `/cards/${cardId}/submit`,
+        await bodyFor(scene.assignee, cardId, { workSummary: recordSecret(`Summary ${uuidv7()}`) }),
+      ),
+    );
+    const removal = expectRecorded(
+      await sendRemove(scene.assignee, card.attachmentId, heldRemoval),
+    );
+    expectOk(await sendEdit(scene.assignee, card.commentId, firstEdit));
+    const edit = expectCommentRecorded(await sendEdit(scene.assignee, card.commentId, heldEdit));
+    expect(edit.caseId).toBe(removal.caseId);
+    const version = await versionOf(cardId);
+    const board = await boardRevisionOf(cardId);
+
+    await decide(scene, removal.caseId, [select(removal.objectionId), select(edit.objectionId)]);
+
+    const resolutions = await resolutionsOf(cardId);
+    expect(resolutions).toHaveLength(2);
+    const [decisions] = await testDb().prisma.$queryRaw<{ n: number }[]>`
+      SELECT count(DISTINCT decision_id)::integer AS n FROM card_changes
+       WHERE card_id = ${cardId}::uuid AND change_type = 'RESOLUTION_APPLIED'`;
+    expect(decisions?.n).toBe(1);
+    expect(await versionOf(cardId)).toBe(version + 2);
+    expect(await boardRevisionOf(cardId)).toBe(board + 1);
   });
 });
