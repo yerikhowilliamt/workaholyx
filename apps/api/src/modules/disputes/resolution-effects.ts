@@ -11,6 +11,7 @@ import {
   type WriteElement,
 } from '../cards/card-staleness';
 import type { PolicyDb } from '../organizations/access';
+import { type ProposalInput, planProposal } from './resolution-proposals';
 
 // What a decision that grants a correction does to the card (FR-30, System Design §4.5): it
 // reverts the challenged change to the values the history holds from before it, as one
@@ -19,11 +20,12 @@ import type { PolicyDb } from '../organizations/access';
 // confirmation can compare what the handler saw with what it would write; applying writes the plan
 // under the closure's locks.
 //
-//   const plan = await planRevert(tx, context, state, objection.targetChangeId);   // reads only
+//   const plan = await planRevert(tx, context, state, targetChangeId, proposals);   // reads only
 //   const { changeId, version } = await applyRevert(tx, plan, { ... });             // writes
 //
-// A refusal is 409 RESOLUTION_NOT_APPLICABLE on `body.outcomes`: a stored refusal names a field,
-// never an objection (the receipt holds no input).
+// A selected proposal is planned on the card the revert leaves and written in the same change
+// (resolution-proposals.ts). A refusal is 409 RESOLUTION_NOT_APPLICABLE on `body.outcomes`: a
+// stored refusal names a field, never an objection (the receipt holds no input).
 
 /**
  * The status each revertable status change goes back to. The revision indicator goes back to what
@@ -67,11 +69,13 @@ export interface PlanContext {
 }
 
 /**
- * What the outcomes planned so far leave behind: the active files, so two restores together respect
- * the cap, and the holders with the roles a restore put back, so the holders are judged together
- * once every outcome is planned (`requireValidRestores`).
+ * What the outcomes planned so far leave behind: the status, which a selected proposal is judged
+ * against; the active files, so two restores together respect the cap; and the holders with the
+ * roles a restore put back, so the holders are judged together once every outcome is planned
+ * (`requireValidRestores`).
  */
 export interface PlanState {
+  status: CardStatus;
   activeFiles: number;
   assigneeUserId: string;
   reviewerUserId: string | null;
@@ -81,9 +85,15 @@ export interface PlanState {
 /** The state of the card before any outcome is planned. */
 export async function startState(db: PolicyDb, cardId: string): Promise<PlanState> {
   const [card] = await db.$queryRaw<
-    { assigneeUserId: string; reviewerUserId: string | null; activeFiles: number }[]
+    {
+      status: CardStatus;
+      assigneeUserId: string;
+      reviewerUserId: string | null;
+      activeFiles: number;
+    }[]
   >`
-    SELECT c.assignee_user_id AS "assigneeUserId", c.reviewer_user_id AS "reviewerUserId",
+    SELECT c.status::text AS status, c.assignee_user_id AS "assigneeUserId",
+           c.reviewer_user_id AS "reviewerUserId",
            (SELECT count(*)::integer FROM attachments a
              WHERE a.card_id = c.id AND a.state = 'ACTIVE') AS "activeFiles"
       FROM cards c WHERE c.id = ${cardId}::uuid`;
@@ -91,16 +101,18 @@ export async function startState(db: PolicyDb, cardId: string): Promise<PlanStat
   return { ...card, restoredRoles: new Set() };
 }
 
-/** The writes of a revert, as `applyRevert` makes them. */
+/** The writes of a revert or of a proposal, as `applyRevert` makes them. */
 export type RevertStep =
   | {
       readonly kind: 'STATUS';
       readonly to: CardStatus;
       readonly revisionRequested: boolean;
+      /** A completion or an approval settles the card as DONE, a cancellation as CANCELLED. */
+      readonly settles?: 'DONE' | 'CANCELLED' | null;
     }
   | {
       readonly kind: 'METADATA';
-      readonly fields: readonly { readonly field: string; readonly before: string | null }[];
+      readonly fields: readonly { readonly field: string; readonly value: string | null }[];
     }
   | { readonly kind: 'ASSIGNMENT'; readonly role: AssignmentRole; readonly userId: string }
   | { readonly kind: 'FILE'; readonly attachmentId: string; readonly to: 'ACTIVE' | 'REMOVED' }
@@ -116,7 +128,15 @@ export interface RevertPlan {
   readonly supersedes: string[];
   /** The write-set elements the revert writes, for the check between two outcomes of a case. */
   readonly writes: readonly WriteElement[];
-  readonly step: RevertStep;
+  /** The revert, then what the selected proposals add; at most one status write. */
+  readonly steps: readonly RevertStep[];
+}
+
+/** What a selected proposal adds to the revert. */
+export interface ProposalPlan {
+  readonly steps: RevertStep[];
+  readonly effects: ImpactEffect[];
+  readonly writes: WriteElement[];
 }
 
 const notApplicable = (): ApiException =>
@@ -140,6 +160,7 @@ export async function planRevert(
   context: PlanContext,
   state: PlanState,
   targetChangeId: string,
+  proposals: readonly ProposalInput[] = [],
 ): Promise<RevertPlan> {
   const [position] = await db.$queryRaw<{ sequence: bigint }[]>`
     SELECT sequence FROM card_changes
@@ -151,13 +172,41 @@ export async function planRevert(
   );
   if (position === undefined || target === undefined) throw notApplicable();
 
-  const { step, effects, writes } = await stepOf(db, context, state, target, position.sequence);
+  const reverted = await stepOf(db, context, state, target, position.sequence);
+  let steps: RevertStep[] = [reverted.step];
+  let effects = reverted.effects;
+  const writes = new Set<WriteElement>(reverted.writes);
+  // The proposals run in registration order, each on the card the steps before it leave, and
+  // none may write an element another proposal of the group writes (a revert and a proposal may:
+  // the proposal is the correction's replacement value).
+  const proposed = new Set<WriteElement>();
+  for (const input of proposals) {
+    const next = await planProposal(db, context, state, steps, input);
+    if (next.writes.some((element) => proposed.has(element))) {
+      throw new ApiException('VALIDATION_ERROR', 'body.outcomes');
+    }
+    for (const element of next.writes) {
+      proposed.add(element);
+      writes.add(element);
+    }
+    const replaces = next.effects.some(({ element }) => element === 'STATUS');
+    effects = [
+      ...effects.filter(
+        ({ element }) =>
+          !next.effects.some((effect) => effect.element === element) &&
+          !(replaces && element === 'REVISION_REQUESTED'),
+      ),
+      ...next.effects,
+    ];
+    const status = next.steps.some((step) => step.kind === 'STATUS');
+    steps = [...steps.filter((step) => !(status && step.kind === 'STATUS')), ...next.steps];
+  }
   const later = await readChanges(
     db,
     Prisma.sql`ch.card_id = ${context.cardId}::uuid AND ch.sequence > ${position.sequence}`,
     new Date().toISOString(),
   );
-  const overlapping = overlappingChanges(later, writes).filter(
+  const overlapping = overlappingChanges(later, [...writes]).filter(
     (change) => change.finality !== 'SUPERSEDED',
   );
   if (overlapping.some((change) => !REPLACEABLE.includes(change.finality))) throw notApplicable();
@@ -166,8 +215,8 @@ export async function planRevert(
     sequence: position.sequence,
     effects,
     supersedes: overlapping.map((change) => change.id),
-    writes,
-    step,
+    writes: [...writes],
+    steps,
   };
 }
 
@@ -186,6 +235,7 @@ async function stepOf(
       status.revisionRequested === 'HISTORY'
         ? await revisionRequestedBefore(db, context.cardId, sequence)
         : status.revisionRequested;
+    state.status = to;
     return {
       step: { kind: 'STATUS', to, revisionRequested },
       effects: [
@@ -198,7 +248,7 @@ async function stepOf(
   switch (target.changeType) {
     case 'METADATA_EDITED': {
       const fields = target.fieldValues
-        .map(({ field, before }) => ({ field, before }))
+        .map(({ field, before }) => ({ field, value: before }))
         .sort(byField);
       if (fields.length === 0) throw notApplicable();
       return {
@@ -243,32 +293,33 @@ const byField = (a: { field: string }, b: { field: string }): number =>
 
 /**
  * Whether the revision indicator stood on just before the change at `sequence`: the latest status
- * change before it decides. A resolution wrote the indicator itself, by the rule it was applied
- * under: on after an overturned approval or completion, else what the history held before the
- * change it replaced first (the target), so an earlier resolution is read the same way down the
- * history.
+ * change before it decides. A resolution wrote the indicator itself, and its decision recorded
+ * what it wrote: the indicator is on exactly when the effects of its outcome name it, so an
+ * earlier resolution is read the same way however many came before, and whichever revert or
+ * proposal wrote it.
  */
 async function revisionRequestedBefore(
   db: PolicyDb,
   cardId: string,
   sequence: bigint,
 ): Promise<boolean> {
-  let before = sequence;
-  for (;;) {
-    const [previous] = await db.$queryRaw<{ id: string; changeType: string }[]>`
-      SELECT id, change_type::text AS "changeType" FROM card_changes
-       WHERE card_id = ${cardId}::uuid AND sequence < ${before} AND to_status IS NOT NULL
-       ORDER BY sequence DESC LIMIT 1`;
-    if (previous === undefined) return false;
-    if (previous.changeType === 'REVISION_REQUESTED') return true;
-    if (previous.changeType !== 'RESOLUTION_APPLIED') return false;
-    const [target] = await db.$queryRaw<{ changeType: string; sequence: bigint }[]>`
-      SELECT change_type::text AS "changeType", sequence FROM card_changes
-       WHERE superseded_by_change_id = ${previous.id}::uuid ORDER BY sequence LIMIT 1`;
-    if (target === undefined) return false;
-    if (target.changeType === 'COMPLETED' || target.changeType === 'APPROVED') return true;
-    before = target.sequence;
-  }
+  const [previous] = await db.$queryRaw<{ id: string; changeType: string }[]>`
+    SELECT id, change_type::text AS "changeType" FROM card_changes
+     WHERE card_id = ${cardId}::uuid AND sequence < ${sequence} AND to_status IS NOT NULL
+     ORDER BY sequence DESC LIMIT 1`;
+  if (previous === undefined) return false;
+  if (previous.changeType === 'REVISION_REQUESTED') return true;
+  if (previous.changeType !== 'RESOLUTION_APPLIED') return false;
+  const [written] = await db.$queryRaw<{ on: boolean }[]>`
+    SELECT EXISTS (
+             SELECT 1
+               FROM jsonb_array_elements(d.confirmed_impact -> 'outcomes') AS item,
+                    jsonb_array_elements(item -> 'resultingChange' -> 'effects') AS effect
+              WHERE item ->> 'objectionId' = o.objection_id::text
+                AND effect ->> 'element' = 'REVISION_REQUESTED') AS "on"
+      FROM dispute_objection_outcomes o JOIN dispute_decisions d ON d.id = o.decision_id
+     WHERE o.resulting_change_id = ${previous.id}::uuid LIMIT 1`;
+  return written?.on === true;
 }
 
 /**
@@ -352,8 +403,7 @@ export async function applyRevert(
       FROM cards WHERE id = ${cardId}::uuid`;
   if (card === undefined) throw new Error('The locked card was not read back.');
   const version = input.version + 1;
-  const { step } = plan;
-  const toStatus = step.kind === 'STATUS' ? step.to : null;
+  const toStatus = plan.steps.find((step) => step.kind === 'STATUS')?.to ?? null;
 
   const changeId = uuidv7();
   await tx.$executeRaw`
@@ -366,59 +416,63 @@ export async function applyRevert(
            ${input.version}, ${version}, ${at}, NULL, 'NOT_APPLICABLE', ${at}
       FROM card_changes WHERE card_id = ${cardId}::uuid`;
 
-  switch (step.kind) {
-    case 'STATUS':
-      await tx.$executeRaw`
+  for (const step of plan.steps) {
+    switch (step.kind) {
+      case 'STATUS':
+        await tx.$executeRaw`
         UPDATE cards
            SET status = ${step.to}::card_status,
                column_position = CASE WHEN status = ${step.to}::card_status THEN column_position
                                       ELSE ${endOfColumn(boardId, step.to)} END,
                revision_requested = ${step.revisionRequested},
-               effective_completed_at = NULL,
-               outcome_change_id = NULL
+               effective_completed_at = CASE WHEN ${step.settles === 'DONE'} THEN ${at}
+                                             ELSE NULL END,
+               outcome_change_id = CASE WHEN ${step.settles != null} THEN ${changeId}::uuid
+                                        ELSE NULL END
          WHERE id = ${cardId}::uuid`;
-      if (card.status !== step.to) {
-        await closeGap(tx, boardId, card.status, card.columnPosition);
-      }
-      break;
-    case 'METADATA': {
-      const changed = (field: string) => step.fields.some((item) => item.field === field);
-      const before = (field: string) => step.fields.find((item) => item.field === field)?.before;
-      await tx.$executeRaw`
+        if (card.status !== step.to) {
+          await closeGap(tx, boardId, card.status, card.columnPosition);
+        }
+        break;
+      case 'METADATA': {
+        const changed = (field: string) => step.fields.some((item) => item.field === field);
+        const value = (field: string) => step.fields.find((item) => item.field === field)?.value;
+        await tx.$executeRaw`
         UPDATE cards
-           SET title = CASE WHEN ${changed('TITLE')} THEN ${before('TITLE') ?? null} ELSE title END,
-               description = CASE WHEN ${changed('DESCRIPTION')} THEN ${before('DESCRIPTION') ?? null}
+           SET title = CASE WHEN ${changed('TITLE')} THEN ${value('TITLE') ?? null} ELSE title END,
+               description = CASE WHEN ${changed('DESCRIPTION')} THEN ${value('DESCRIPTION') ?? null}
                                   ELSE description END,
-               due_at = CASE WHEN ${changed('DUE_AT')} THEN ${before('DUE_AT') ?? null}::timestamptz
+               due_at = CASE WHEN ${changed('DUE_AT')} THEN ${value('DUE_AT') ?? null}::timestamptz
                              ELSE due_at END,
                priority = CASE WHEN ${changed('PRIORITY')}
-                               THEN ${before('PRIORITY') ?? null}::card_priority ELSE priority END
+                               THEN ${value('PRIORITY') ?? null}::card_priority ELSE priority END
          WHERE id = ${cardId}::uuid`;
-      break;
-    }
-    case 'ASSIGNMENT':
-      await tx.$executeRaw`
+        break;
+      }
+      case 'ASSIGNMENT':
+        await tx.$executeRaw`
         UPDATE cards
            SET assignee_user_id = CASE WHEN ${step.role === 'ASSIGNEE'} THEN ${step.userId}::uuid
                                        ELSE assignee_user_id END,
                reviewer_user_id = CASE WHEN ${step.role === 'REVIEWER'} THEN ${step.userId}::uuid
                                        ELSE reviewer_user_id END
          WHERE id = ${cardId}::uuid`;
-      break;
-    case 'FILE':
-      await tx.$executeRaw`
+        break;
+      case 'FILE':
+        await tx.$executeRaw`
         UPDATE attachments
            SET state = ${step.to}::attachment_state,
                removed_change_id = CASE WHEN ${step.to === 'REMOVED'} THEN ${changeId}::uuid
                                         ELSE NULL END
          WHERE id = ${step.attachmentId}::uuid`;
-      break;
-    case 'DELETION':
-      await tx.$executeRaw`
+        break;
+      case 'DELETION':
+        await tx.$executeRaw`
         UPDATE card_deletion_requests
            SET status = 'REJECTED', rejected_by_decision_id = ${input.decisionId}::uuid
          WHERE id = ${step.requestId}::uuid AND status = 'PENDING'`;
-      break;
+        break;
+    }
   }
 
   await tx.$executeRaw`

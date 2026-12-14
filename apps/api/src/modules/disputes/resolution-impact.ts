@@ -10,6 +10,7 @@ import {
   requireValidRestores,
   startState,
 } from './resolution-effects';
+import { isRunnable, type ProposalInput } from './resolution-proposals';
 
 // What a decision may do with each objection of a case and what it would change (System Design
 // §4.5, FR-30). The preview and the confirmation call the same functions over the same rows, so
@@ -21,25 +22,29 @@ export interface CaseObjectionRef {
   readonly kind: 'CONFLICT_PROPOSAL' | 'MANUAL_OBJECTION';
   readonly targetChangeId: string;
   readonly targetType: string;
+  readonly submittedByUserId: string;
+  /** `proposed_command` as stored; null for a manual objection. */
+  readonly proposedCommand: unknown;
 }
 
 /**
  * The outcomes the design offers for an objection (ERD §2.5): the saved result can always stand, a
- * competing proposal can be selected only for a conflict proposal, and a correction can be granted
- * only for a manual objection against a change that can be reverted (a created card, a comment and
- * a resolution can only be preserved).
+ * competing proposal can be selected only for a conflict proposal whose command a decision can run
+ * against a change that can be reverted, and a correction can be granted only for a manual
+ * objection against a change that can be reverted (a created card, a comment and a resolution can
+ * only be preserved).
  */
 export function allowedOutcomes(
-  kind: CaseObjectionRef['kind'],
-  targetType: string,
+  objection: Pick<CaseObjectionRef, 'kind' | 'targetType' | 'proposedCommand'>,
 ): ObjectionOutcome[] {
-  if (kind === 'CONFLICT_PROPOSAL') return ['PRESERVE_SAVED', 'SELECT_PROPOSAL'];
+  const { kind, targetType, proposedCommand } = objection;
+  if (kind === 'CONFLICT_PROPOSAL') {
+    return isRevertible(targetType) && isRunnable(proposedCommand)
+      ? ['PRESERVE_SAVED', 'SELECT_PROPOSAL']
+      : ['PRESERVE_SAVED'];
+  }
   return isRevertible(targetType) ? ['PRESERVE_SAVED', 'GRANT_CORRECTION'] : ['PRESERVE_SAVED'];
 }
-
-/** Whether a decision can apply the outcome today. */
-const isApplicable = (outcome: ObjectionOutcome): boolean =>
-  outcome === 'PRESERVE_SAVED' || outcome === 'GRANT_CORRECTION';
 
 /**
  * The chosen outcomes by objection. 400 VALIDATION_ERROR on `body.outcomes` when one names an
@@ -66,11 +71,7 @@ export function chosenOutcomes(
   }
   for (const [objectionId, outcome] of outcomes) {
     const objection = byId.get(objectionId);
-    if (
-      objection === undefined ||
-      !allowedOutcomes(objection.kind, objection.targetType).includes(outcome) ||
-      !isApplicable(outcome)
-    ) {
+    if (objection === undefined || !allowedOutcomes(objection).includes(outcome)) {
       throw new ApiException('RESOLUTION_NOT_APPLICABLE', 'body.outcomes');
     }
   }
@@ -95,9 +96,9 @@ export interface PlannedDecision {
 /**
  * Plans the chosen outcomes (a subset for a preview) over the card as it stands: the impact in the
  * order of `objections`, so two runs compare equal, and the reverts that a confirmation applies.
- * Objections that challenge one change form one group: they must agree (400 VALIDATION_ERROR on
- * `body.outcomes` when one preserves what another corrects), and a correction granted twice is
- * applied once. 400 as well when two corrections would write one element, or when a correction would
+ * Objections that challenge one change form one group: a group that keeps the change cannot also
+ * correct or select (400 VALIDATION_ERROR on `body.outcomes`), a correction granted twice is
+ * applied once, and the proposals a group selects run after its revert, in registration order. 400 as well when two corrections would write one element, or when a correction would
  * replace a change that another objection of the case challenges (no two outcomes may write one
  * element differently; keeping an older change while correcting a newer one is consistent). Reads
  * only; 409 RESOLUTION_NOT_APPLICABLE from `planRevert` and from the judgment of the restored holders
@@ -109,20 +110,32 @@ export async function planDecision(
   objections: readonly CaseObjectionRef[],
   outcomes: ReadonlyMap<string, ObjectionOutcome>,
 ): Promise<PlannedDecision> {
-  const groups = new Map<string, { objectionIds: string[]; outcomes: Set<ObjectionOutcome> }>();
+  const groups = new Map<
+    string,
+    { objectionIds: string[]; outcomes: Set<ObjectionOutcome>; proposals: ProposalInput[] }
+  >();
   for (const objection of objections) {
     const outcome = outcomes.get(objection.id);
     if (outcome === undefined) continue;
     const group = groups.get(objection.targetChangeId) ?? {
       objectionIds: [],
       outcomes: new Set<ObjectionOutcome>(),
+      proposals: [],
     };
     group.objectionIds.push(objection.id);
     group.outcomes.add(outcome);
+    if (outcome === 'SELECT_PROPOSAL') {
+      group.proposals.push({
+        proposerUserId: objection.submittedByUserId,
+        proposal: objection.proposedCommand,
+      });
+    }
     groups.set(objection.targetChangeId, group);
   }
   for (const group of groups.values()) {
-    if (group.outcomes.size > 1) throw new ApiException('VALIDATION_ERROR', 'body.outcomes');
+    if (group.outcomes.has('PRESERVE_SAVED') && group.outcomes.size > 1) {
+      throw new ApiException('VALIDATION_ERROR', 'body.outcomes');
+    }
   }
 
   const state: PlanState = await startState(db, context.cardId);
@@ -133,7 +146,8 @@ export async function planDecision(
   // Oldest challenged change first, so the file cap is judged in the order the history was written.
   const plans = new Map<string, RevertPlan>();
   for (const targetChangeId of await inHistoryOrder(db, applyingIds)) {
-    plans.set(targetChangeId, await planRevert(db, context, state, targetChangeId));
+    const proposals = groups.get(targetChangeId)?.proposals ?? [];
+    plans.set(targetChangeId, await planRevert(db, context, state, targetChangeId, proposals));
   }
   await requireValidRestores(db, context, state);
   requireNoClash([...groups.keys()], plans);

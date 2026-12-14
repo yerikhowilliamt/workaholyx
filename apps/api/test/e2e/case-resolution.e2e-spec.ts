@@ -21,6 +21,7 @@ import {
   type Actor,
   claimCase,
   conflictCase,
+  createCard,
   expectOk,
   manualDispute,
   outcomesFor,
@@ -331,12 +332,10 @@ describe('the preview', () => {
     const scene = await twoObjectionCase();
     await claimCase(s.owner, scene.caseId);
     const choose = (objectionId: string, outcome: string) => [{ objectionId, outcome }];
-    // Not offered for the kind, and offered but not yet applicable (a proposal cannot be run
-    // yet): the same refusal.
+    // Not offered for the kind: the same refusal.
     for (const wrong of [
       choose(scene.objectionId, 'GRANT_CORRECTION'),
       choose(scene.manualObjectionId, 'SELECT_PROPOSAL'),
-      choose(scene.objectionId, 'SELECT_PROPOSAL'),
     ]) {
       const response = await previewCase(s.owner, scene.caseId, wrong);
       expectError(response, 'RESOLUTION_NOT_APPLICABLE', 409);
@@ -528,23 +527,37 @@ describe('the confirmation of PRESERVE_SAVED', () => {
     expectOk(await resolveCase(s.owner, scene.caseId, body));
   });
 
-  it('refuses SELECT_PROPOSAL until a decision can run a proposal, and writes nothing', async () => {
-    const scene = await twoObjectionCase();
-    await claimCase(s.owner, scene.caseId);
-    const { body } = await readyToResolve(s.owner, scene.caseId);
-    const select = (await outcomesFor(scene.caseId, 'SELECT_PROPOSAL')).slice(0, 1);
-    const rest = (await outcomesFor(scene.caseId)).slice(1);
-    const response = await resolveCase(s.owner, scene.caseId, {
+  it('refuses SELECT_PROPOSAL for a proposal that no decision can run, and writes nothing', async () => {
+    // The owner's request to delete the card, sent from the version before the start, conflicts
+    // with the start; a deletion request is not a command a decision runs.
+    const cardId = await createCard(s);
+    const base = await versionOf(cardId);
+    expectOk(await post(s.assignee, `/cards/${cardId}/start`, await bodyFor(s.assignee, cardId)));
+    const proposed = expectRecorded(
+      await post(
+        s.owner,
+        `/cards/${cardId}/request-deletion`,
+        await bodyFor(s.owner, cardId, {}, base),
+      ),
+    );
+    const [start] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+      SELECT id FROM card_changes WHERE card_id = ${cardId}::uuid AND change_type = 'STARTED'`;
+    await claimCase(s.owner, proposed.caseId);
+    const { body, preview } = await readyToResolve(s.owner, proposed.caseId);
+    expect(
+      (preview.objections as { allowedOutcomes: string[] }[]).map((o) => o.allowedOutcomes),
+    ).toEqual([['PRESERVE_SAVED']]);
+    const response = await resolveCase(s.owner, proposed.caseId, {
       ...body,
       operationId: uuidv7(),
-      outcomes: [...select, ...rest],
+      outcomes: (await outcomesFor(proposed.caseId, 'SELECT_PROPOSAL')).slice(0, 1),
     });
     expectError(response, 'RESOLUTION_NOT_APPLICABLE', 409);
     expect((response.body as { errors: { field: string }[] }).errors[0]?.field).toBe(
       'body.outcomes',
     );
-    expect(await decisionsOf(scene.caseId)).toBe(0);
-    expect((await changeOf(scene.targetChangeId)).finality).toBe('UNDER_CASE');
+    expect(await decisionsOf(proposed.caseId)).toBe(0);
+    expect((await changeOf(start?.id ?? '')).finality).toBe('UNDER_CASE');
   });
 
   it('is refused once the card is being deleted', async () => {

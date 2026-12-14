@@ -30,9 +30,9 @@ import { verifyCardContext } from './context-ref';
 // the fields the body names; the field lock of the current status; and whether anything changes.
 
 /** The statuses whose fields may be edited (FR-15); every later status locks them. */
-const EDITABLE: readonly CardStatus[] = ['TO_DO', 'IN_PROGRESS'];
+export const EDITABLE: readonly CardStatus[] = ['TO_DO', 'IN_PROGRESS'];
 
-interface Metadata {
+export interface Metadata {
   readonly title: string;
   readonly description: string | null;
   readonly dueAt: Date | null;
@@ -201,7 +201,7 @@ export class CardMetadataService {
  * UTF-16 surrogate becomes U+FFFD, as the database stores it in a text column: jsonb refuses it,
  * and the compared value must be the stored one.
  */
-function sentFields(input: CardMetadataEditRequest): Omit<FieldValue, 'before'>[] {
+export function sentFields(input: CardMetadataEditRequest): Omit<FieldValue, 'before'>[] {
   const sent: Omit<FieldValue, 'before'>[] = [];
   if (input.title !== undefined) sent.push({ field: 'TITLE', after: input.title.toWellFormed() });
   if (input.description !== undefined) {
@@ -226,7 +226,7 @@ function changedFields(current: Metadata, input: CardMetadataEditRequest): Field
 }
 
 /** The card's fields as the changes store them (ERD §2.3): text, an ISO instant, or null. */
-function metadataValues(current: Metadata): Record<FieldValue['field'], string | null> {
+export function metadataValues(current: Metadata): Record<FieldValue['field'], string | null> {
   return {
     TITLE: current.title,
     DESCRIPTION: current.description,
@@ -235,7 +235,7 @@ function metadataValues(current: Metadata): Record<FieldValue['field'], string |
   };
 }
 
-async function metadataOf(tx: PolicyDb, cardId: string): Promise<Metadata> {
+export async function metadataOf(tx: PolicyDb, cardId: string): Promise<Metadata> {
   const [row] = await tx.$queryRaw<Metadata[]>`
     SELECT title, description, due_at AS "dueAt", priority::text AS priority
       FROM cards WHERE id = ${cardId}::uuid`;

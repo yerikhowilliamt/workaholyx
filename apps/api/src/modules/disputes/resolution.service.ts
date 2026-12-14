@@ -56,7 +56,8 @@ interface CaseState {
 async function objectionsOf(db: PolicyDb, caseId: string): Promise<CaseObjectionRef[]> {
   return db.$queryRaw<CaseObjectionRef[]>`
     SELECT o.id, o.kind::text AS kind, o.target_change_id AS "targetChangeId",
-           t.change_type::text AS "targetType"
+           t.change_type::text AS "targetType", o.submitted_by_user_id AS "submittedByUserId",
+           o.proposed_command AS "proposedCommand"
       FROM dispute_objections o JOIN card_changes t ON t.id = o.target_change_id
      WHERE o.case_id = ${caseId}::uuid ORDER BY o.registered_at, o.id`;
 }
@@ -138,9 +139,9 @@ export class ResolutionService {
         cardId: row.cardId,
         caseRevision: row.caseRevision,
         cardVersion: row.cardVersion,
-        objections: objections.map(({ id, kind, targetType }) => ({
-          objectionId: id,
-          allowedOutcomes: allowedOutcomes(kind, targetType),
+        objections: objections.map((objection) => ({
+          objectionId: objection.id,
+          allowedOutcomes: allowedOutcomes(objection),
         })),
         impact,
       };
@@ -153,8 +154,10 @@ export class ResolutionService {
    * current (409 PREVIEW_STALE), every objection has exactly one outcome and a nonblank reason is
    * given. It writes the decision and an outcome per objection, settles each challenged change
    * that stands as `RESOLVED`, closes the objections and the case, and advances the board
-   * revision. A challenged change that a decision corrects (GRANT_CORRECTION) is reverted by one
-   * RESOLUTION_APPLIED change and, with the later changes it replaces, becomes `SUPERSEDED`; each
+   * revision. A challenged change that a decision corrects (GRANT_CORRECTION) or whose competing
+   * proposal it selects (SELECT_PROPOSAL, which runs the proposal on the result of the revert) is
+   * reverted by one RESOLUTION_APPLIED change and, with the later changes it replaces, becomes
+   * `SUPERSEDED`; each
    * such change advances the card's version, and nothing else does. `caseRevision` stays: the
    * decision records the revision it confirmed, which must equal it at commit
    * (ERD §2.5). Then it queues the cleanup of every removed file whose removal is settled, and the
