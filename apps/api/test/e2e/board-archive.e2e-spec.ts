@@ -9,13 +9,32 @@ import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { createFinalizeChangeWindowHandler } from '../../src/modules/jobs/finalize-change-window.handler';
 import { waitUntilBlocked } from '../support/barrier';
 import {
+  claimCase,
+  conflictCase,
+  manualDispute,
+  outcomesFor,
+  readyToResolve,
+  resolveCase,
+} from '../support/case-scene';
+import {
+  bodyFor,
+  dataOf,
+  type DeletionScene,
+  deletionScene,
+  requestDeletion,
+  runFinalizer,
+} from '../support/deletion-scene';
+import {
   commentContextRef,
+  insertBoard,
   insertCard,
   insertCardDeletionRequest,
   insertComment,
   insertDisputeCase,
+  insertDisputeDecision,
   insertFinishedCard,
   type OutcomeKind,
+  setChangeWindow,
 } from '../support/fixtures';
 import {
   account,
@@ -419,7 +438,13 @@ describe('while the board is archived (FR-34)', () => {
   });
 });
 
-describe('the board row serializes the archive with a finalizer and a card create (V-05)', () => {
+// What these two specs prove is that the archive and the other writer wait for one another and
+// that the archive judges the cards as they are once it has run. They cannot tell the explicit
+// board lock from the rows the archive and the other writer also take: an UPDATE of the board
+// locks its row, a finalizer holds its card FOR UPDATE, and a card create locks the workspace
+// FOR UPDATE (System Design 4.8.3), so the card create waits at the workspace row, not the board
+// row. The lock order itself is proven by the path table in lock-paths.e2e-spec.ts.
+describe('an archive and a finalizer or a card create on the board wait for one another (V-05)', () => {
   const finalize = (changeId: string, cardId: string) =>
     createFinalizeChangeWindowHandler({ prisma: testDb().prisma })({
       id: uuidv7(),
@@ -521,6 +546,252 @@ describe('a card create in flight when the archive starts (V-05)', () => {
     expect((await creating).status).toBe(200);
     // The eligibility was read after the create committed: the new card is a TO_DO card.
     expectError(await archiving, 'BOARD_NOT_ARCHIVABLE', 409);
+    expect(await storedBoard(boardId)).toMatchObject({ status: 'ACTIVE' });
+  });
+});
+
+// Everything above builds its cards with insertFinishedCard. These tests reach the same states
+// through the commands, so the shape of the rows the commands write is what the archive reads.
+describe('a board whose cards became final through the real commands', () => {
+  let real: DeletionScene;
+  beforeAll(async () => {
+    real = await deletionScene();
+  });
+
+  const newBoard = () =>
+    insertBoard(fixtureClient(), {
+      workspaceId: real.workspaceId,
+      createdByUserId: real.owner.userId,
+      name: uniqueBoardName(),
+    });
+  const onBoard = (boardId: string): DeletionScene => ({ ...real, boardId });
+  const create = (boardId: string) =>
+    as(real.owner.token)
+      .post(`/boards/${boardId}/cards`)
+      .send({
+        operationId: uuidv7(),
+        title: recordSecret(`Card ${uuidv7()}`),
+        assigneeUserId: real.assignee.userId,
+        reviewerUserId: real.reviewer.userId,
+      })
+      .then((response) => response);
+  const archiveBy = (who: { token: string }, boardId: string) =>
+    archive(who.token, boardId).then((response) => response);
+
+  /** Cancels a card through the API and returns its outcome change, still OPEN. */
+  async function cancelled(cardId: string): Promise<string> {
+    const response = await as(real.owner.token)
+      .post(`/cards/${cardId}/cancel`)
+      .send(await bodyFor(real.owner, cardId, { reason: recordSecret(`Reason ${uuidv7()}`) }));
+    expect(response.status).toBe(200);
+    const [row] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+      SELECT outcome_change_id AS id FROM cards WHERE id = ${cardId}::uuid`;
+    if (row === undefined) throw new Error('No outcome change.');
+    return row.id;
+  }
+
+  /** Closes the window with a verified anchor and runs the finalizer as the worker would. */
+  async function finalized(cardId: string, changeId: string): Promise<void> {
+    await setChangeWindow(fixtureClient(), changeId, {
+      disputeClosesAt: new Date(Date.now() - 60_000),
+      anchorVerified: true,
+    });
+    expect(await runFinalizer(changeId, cardId)).toEqual({ outcome: 'succeeded' });
+  }
+
+  it('waits for the window, the verified anchor and the finalizer after a cancellation', async () => {
+    const boardId = await newBoard();
+    const cardId = String(dataOf(await create(boardId)).cardId);
+    await expectNotArchivable(real.owner.token, boardId);
+    const changeId = await cancelled(cardId);
+    await expectNotArchivable(real.owner.token, boardId);
+    // The window closed but the anchor was never verified: still open (V-16).
+    await setChangeWindow(fixtureClient(), changeId, {
+      disputeClosesAt: new Date(Date.now() - 60_000),
+      anchorVerified: false,
+    });
+    expect(await runFinalizer(changeId, cardId)).toEqual({ outcome: 'succeeded' });
+    await expectNotArchivable(real.owner.token, boardId);
+    await finalized(cardId, changeId);
+    expect(expectBoard(await archive(real.owner.token, boardId), 200).status).toBe('ARCHIVED');
+  });
+
+  it('waits for the handler to decide a disputed cancellation, then lets the resolved card through', async () => {
+    const boardId = await newBoard();
+    const cardId = String(dataOf(await create(boardId)).cardId);
+    const changeId = await cancelled(cardId);
+    const { caseId } = await manualDispute(real.assignee, cardId, changeId);
+    await expectNotArchivable(real.owner.token, boardId);
+    await claimCase(real.otherOwner, caseId);
+    await expectNotArchivable(real.owner.token, boardId);
+    const { body } = await readyToResolve(real.otherOwner, caseId);
+    expect((await resolveCase(real.otherOwner, caseId, body)).status).toBe(200);
+    const [outcome] = await testDb().prisma.$queryRaw<{ finality: string }[]>`
+      SELECT ch.finality::text AS finality
+        FROM cards c JOIN card_changes ch ON ch.id = c.outcome_change_id
+       WHERE c.id = ${cardId}::uuid`;
+    expect(outcome).toEqual({ finality: 'RESOLVED' });
+    expect(expectBoard(await archive(real.owner.token, boardId), 200).status).toBe('ARCHIVED');
+  });
+
+  it('lets a board through at once when a decision selected a proposal, which is a resolution change with no window', async () => {
+    const boardId = await newBoard();
+    const found = await conflictCase(onBoard(boardId));
+    await expectNotArchivable(real.owner.token, boardId);
+    await claimCase(real.otherOwner, found.caseId);
+    const { body } = await readyToResolve(
+      real.otherOwner,
+      found.caseId,
+      await outcomesFor(found.caseId, 'SELECT_PROPOSAL'),
+    );
+    expect((await resolveCase(real.otherOwner, found.caseId, body)).status).toBe(200);
+    const [outcome] = await testDb().prisma.$queryRaw<Record<string, unknown>[]>`
+      SELECT ch.finality::text AS finality, ch.change_type::text AS type,
+             ch.dispute_closes_at AS closes
+        FROM cards c JOIN card_changes ch ON ch.id = c.outcome_change_id
+       WHERE c.id = ${found.cardId}::uuid`;
+    expect(outcome).toEqual({
+      finality: 'NOT_APPLICABLE',
+      type: 'RESOLUTION_APPLIED',
+      closes: null,
+    });
+    expect(expectBoard(await archive(real.owner.token, boardId), 200).status).toBe('ARCHIVED');
+  });
+
+  it('refuses a card under a deletion request, pending and once its purge is authorized', async () => {
+    const boardId = await newBoard();
+    const cardId = String(dataOf(await create(boardId)).cardId);
+    expect((await requestDeletion(onBoard(boardId), cardId)).status).toBe(200);
+    await expectNotArchivable(real.owner.token, boardId);
+    const [request] = await testDb().prisma.$queryRaw<{ changeId: string }[]>`
+      SELECT change_id AS "changeId" FROM card_deletion_requests WHERE card_id = ${cardId}::uuid`;
+    await finalized(cardId, request?.changeId ?? '');
+    const [after] = await testDb().prisma.$queryRaw<{ status: string }[]>`
+      SELECT status::text AS status FROM card_deletion_requests WHERE card_id = ${cardId}::uuid`;
+    expect(after?.status).toBe('PURGE_AUTHORIZED');
+    await expectNotArchivable(real.owner.token, boardId);
+  });
+
+  it('is not held by a deletion request that a decision rejected', async () => {
+    const boardId = await newBoard();
+    const { cardId } = await insertFinishedCard(fixtureClient(), {
+      boardId,
+      workspaceId: real.workspaceId,
+      userId: real.assignee.userId,
+    });
+    const { caseId } = await insertDisputeCase(fixtureClient(), {
+      cardId,
+      status: 'CLOSED',
+      closedAt: new Date(),
+    });
+    const { decisionId } = await insertDisputeDecision(fixtureClient(), {
+      caseId,
+      decidedByUserId: real.owner.userId,
+    });
+    await insertCardDeletionRequest(fixtureClient(), {
+      cardId,
+      status: 'REJECTED',
+      rejectedByDecisionId: decisionId,
+    });
+    expect(expectBoard(await archive(real.owner.token, boardId), 200).status).toBe('ARCHIVED');
+  });
+
+  // The interleavings the finalizer and card create specs above do not reach: a command that
+  // takes the board FOR SHARE, a second archive, a restore, and a finalizer behind the archive.
+  it('holds a comment behind the archive, which then refuses it with BOARD_ARCHIVED', async () => {
+    const boardId = await newBoard();
+    const { cardId } = await insertFinishedCard(fixtureClient(), {
+      boardId,
+      workspaceId: real.workspaceId,
+      userId: real.assignee.userId,
+    });
+    const barrier = useBarrier();
+    const held = barrier.checkpoint('archive before COMMIT', 'beforeCommit', {
+      label: 'board.archive',
+    });
+    const archiving = archiveBy(real.owner, boardId);
+    await held.reached;
+    const commenting = as(real.assignee.token)
+      .post(`/cards/${cardId}/comments`)
+      .send({ operationId: uuidv7(), body: recordSecret(`Comment ${uuidv7()}`) })
+      .then((response) => response);
+    const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+    expect(wait.waitEventType).toBe('Lock');
+    held.release();
+
+    expect(expectBoard(await archiving, 200).status).toBe('ARCHIVED');
+    expectError(await commenting, 'BOARD_ARCHIVED', 409);
+    const [count] = await testDb().prisma.$queryRaw<{ n: number }[]>`
+      SELECT count(*)::integer AS n FROM comments WHERE card_id = ${cardId}::uuid`;
+    expect(count?.n).toBe(0);
+  });
+
+  it('holds a second archive behind the first, which answers BOARD_ARCHIVED and moves the revision once', async () => {
+    const boardId = await newBoard();
+    const before = await revisionOf(boardId);
+    const barrier = useBarrier();
+    const held = barrier.checkpoint('first archive before COMMIT', 'beforeCommit', {
+      label: 'board.archive',
+    });
+    const first = archiveBy(real.owner, boardId);
+    await held.reached;
+    const second = archiveBy(real.otherOwner, boardId);
+    const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+    expect(wait.waitEventType).toBe('Lock');
+    held.release();
+
+    expect(expectBoard(await first, 200).status).toBe('ARCHIVED');
+    expectError(await second, 'BOARD_ARCHIVED', 409);
+    expect(await revisionOf(boardId)).toBe(before + 1);
+    expect(await storedBoard(boardId)).toMatchObject({ archived_by_user_id: real.owner.userId });
+  });
+
+  it('holds a card create behind a restore, which then lets it in', async () => {
+    const boardId = await newBoard();
+    expectBoard(await archive(real.owner.token, boardId), 200);
+    const barrier = useBarrier();
+    const held = barrier.checkpoint('restore before COMMIT', 'beforeCommit', {
+      label: 'board.restore',
+    });
+    const restoring = restore(real.owner.token, boardId).then((response) => response);
+    await held.reached;
+    const creating = create(boardId);
+    const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+    expect(wait.waitEventType).toBe('Lock');
+    held.release();
+
+    expect(expectBoard(await restoring, 200).status).toBe('ACTIVE');
+    expect((await creating).status).toBe(200);
+  });
+
+  it('holds a finalizer behind an archive that has taken its card lock, and the card is final afterwards', async () => {
+    const boardId = await newBoard();
+    const { cardId, outcomeChangeId } = await insertFinishedCard(fixtureClient(), {
+      boardId,
+      workspaceId: real.workspaceId,
+      userId: real.assignee.userId,
+      status: 'DONE',
+      outcome: 'OPEN_PAST_VERIFIED',
+    });
+    const barrier = useBarrier();
+    // The refusal rolls back, so the archive is held after its card lock, not before COMMIT.
+    const held = barrier.checkpoint('archive after the card lock', 'afterLock', {
+      label: 'board.archive',
+      level: 'card',
+    });
+    const archiving = archiveBy(real.owner, boardId);
+    await held.reached;
+    const finalizing = runFinalizer(outcomeChangeId, cardId);
+    const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+    expect(wait.waitEventType).toBe('Lock');
+    held.release();
+
+    // The archive judged the card as it was before the finalizer could run.
+    expectError(await archiving, 'BOARD_NOT_ARCHIVABLE', 409);
+    expect(await finalizing).toEqual({ outcome: 'succeeded' });
+    const [change] = await testDb().prisma.$queryRaw<{ finality: string }[]>`
+      SELECT finality::text AS finality FROM card_changes WHERE id = ${outcomeChangeId}::uuid`;
+    expect(change?.finality).toBe('FINAL');
     expect(await storedBoard(boardId)).toMatchObject({ status: 'ACTIVE' });
   });
 });
