@@ -335,4 +335,88 @@ describe('a decision that corrects more than one change', () => {
     expectOk(await resolveCase(a.owner, one.caseId, body));
     expect((await versionAndRevision(cardId)).version).toBe(before.version + 1);
   });
+  it('judges a restored holder against the other role as it stays, and two restores that are valid only together as one', async () => {
+    const a = await deletionScene();
+    const cardId = await createCard(a);
+    const w = await workspaceActorIn(a.workspaceId, a.organizationId, 'workspace member');
+    await fixtureClient().query(
+      'UPDATE workspace_memberships SET reviewer_eligible = true WHERE id = $1',
+      [a.assignee.workspaceEpisodeId],
+    );
+    const setStatus = (who: { workspaceEpisodeId: string | null }, away: boolean) =>
+      fixtureClient().query(
+        away
+          ? `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now() WHERE id = $1`
+          : `UPDATE workspace_memberships SET status = 'ACTIVE', deactivated_at = NULL WHERE id = $1`,
+        [who.workspaceEpisodeId],
+      );
+    const replace = async (role: string, newUserId: string) =>
+      expectOk(
+        await post(
+          a.owner,
+          `/cards/${cardId}/replace-assignment`,
+          await bodyFor(a.owner, cardId, { role, newUserId }),
+        ),
+      );
+    // The first assignee is replaced while away, then the first reviewer is replaced by that
+    // person: restoring only the assignee would put the same member in both roles.
+    await setStatus(a.assignee, true);
+    await replace('ASSIGNEE', w.userId);
+    const asAssignee = await changeIdOf(cardId, 'ASSIGNMENT_REPLACED');
+    await setStatus(a.assignee, false);
+    await setStatus(a.reviewer, true);
+    await replace('REVIEWER', a.assignee.userId);
+    const asReviewer = await changeIdOf(cardId, 'ASSIGNMENT_REPLACED');
+    await setStatus(a.reviewer, false);
+
+    const one = await manualDispute(w, cardId, asAssignee);
+    const two = await manualDispute(a.assignee, cardId, asReviewer);
+    await claimCase(a.owner, one.caseId);
+
+    expectError(
+      await previewCase(a.owner, one.caseId, [
+        ...grantEach([one.objectionId]),
+        { objectionId: two.objectionId, outcome: 'PRESERVE_SAVED' },
+      ]),
+      'RESOLUTION_NOT_APPLICABLE',
+      409,
+    );
+    const { body } = await readyToResolve(
+      a.owner,
+      one.caseId,
+      grantEach([one.objectionId, two.objectionId]),
+    );
+    expectOk(await resolveCase(a.owner, one.caseId, body));
+    const [holders] = await testDb().prisma.$queryRaw<{ assignee: string; reviewer: string }[]>`
+      SELECT assignee_user_id AS assignee, reviewer_user_id AS reviewer
+        FROM cards WHERE id = ${cardId}::uuid`;
+    expect(holders).toEqual({ assignee: a.assignee.userId, reviewer: a.reviewer.userId });
+  });
+
+  it('replaces the later removal of an added file when the addition is corrected, and the file stays removed by the resolution', async () => {
+    const cardId = await createCard(s);
+    const file = await insertAttachment(fixtureClient(), {
+      cardId,
+      state: 'REMOVED',
+      withRemoval: true,
+    });
+    const removal = file.removedChangeId ?? '';
+    const { caseId, objectionId } = await manualDispute(s.assignee, cardId, file.addedChangeId);
+    await claimCase(s.owner, caseId);
+
+    const { body, preview } = await readyToResolve(s.owner, caseId, grantEach([objectionId]));
+    expect(
+      (preview.impact as { outcomes: { supersedes: string[] }[] }).outcomes[0]?.supersedes,
+    ).toEqual([removal]);
+    expectOk(await resolveCase(s.owner, caseId, body));
+
+    const [applied] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+      SELECT id FROM card_changes
+       WHERE card_id = ${cardId}::uuid AND change_type = 'RESOLUTION_APPLIED'::card_change_type`;
+    const [row] = await testDb().prisma.$queryRaw<{ state: string; removedBy: string | null }[]>`
+      SELECT state::text AS state, removed_change_id AS "removedBy"
+        FROM attachments WHERE id = ${file.attachmentId}::uuid`;
+    expect(row).toEqual({ state: 'REMOVED', removedBy: applied?.id });
+    expect((await changeState(removal)).finality).toBe('SUPERSEDED');
+  });
 });

@@ -243,25 +243,32 @@ const byField = (a: { field: string }, b: { field: string }): number =>
 
 /**
  * Whether the revision indicator stood on just before the change at `sequence`: the latest status
- * change before it decides, and a resolution that went back for rework left it on (an overturned
- * approval or completion), which shows in the change it replaced first.
+ * change before it decides. A resolution wrote the indicator itself, by the rule it was applied
+ * under: on after an overturned approval or completion, else what the history held before the
+ * change it replaced first (the target), so an earlier resolution is read the same way down the
+ * history.
  */
 async function revisionRequestedBefore(
   db: PolicyDb,
   cardId: string,
   sequence: bigint,
 ): Promise<boolean> {
-  const [previous] = await db.$queryRaw<{ id: string; changeType: string }[]>`
-    SELECT id, change_type::text AS "changeType" FROM card_changes
-     WHERE card_id = ${cardId}::uuid AND sequence < ${sequence} AND to_status IS NOT NULL
-     ORDER BY sequence DESC LIMIT 1`;
-  if (previous === undefined) return false;
-  if (previous.changeType === 'REVISION_REQUESTED') return true;
-  if (previous.changeType !== 'RESOLUTION_APPLIED') return false;
-  const [replaced] = await db.$queryRaw<{ changeType: string }[]>`
-    SELECT change_type::text AS "changeType" FROM card_changes
-     WHERE superseded_by_change_id = ${previous.id}::uuid ORDER BY sequence LIMIT 1`;
-  return replaced?.changeType === 'COMPLETED' || replaced?.changeType === 'APPROVED';
+  let before = sequence;
+  for (;;) {
+    const [previous] = await db.$queryRaw<{ id: string; changeType: string }[]>`
+      SELECT id, change_type::text AS "changeType" FROM card_changes
+       WHERE card_id = ${cardId}::uuid AND sequence < ${before} AND to_status IS NOT NULL
+       ORDER BY sequence DESC LIMIT 1`;
+    if (previous === undefined) return false;
+    if (previous.changeType === 'REVISION_REQUESTED') return true;
+    if (previous.changeType !== 'RESOLUTION_APPLIED') return false;
+    const [target] = await db.$queryRaw<{ changeType: string; sequence: bigint }[]>`
+      SELECT change_type::text AS "changeType", sequence FROM card_changes
+       WHERE superseded_by_change_id = ${previous.id}::uuid ORDER BY sequence LIMIT 1`;
+    if (target === undefined) return false;
+    if (target.changeType === 'COMPLETED' || target.changeType === 'APPROVED') return true;
+    before = target.sequence;
+  }
 }
 
 /**

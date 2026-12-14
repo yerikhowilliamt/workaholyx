@@ -663,6 +663,32 @@ describe('the revision indicator goes back to what the history held before the c
     expect(await cardRow(cardId)).toMatchObject({ status: 'IN_PROGRESS', revisionRequested: true });
   });
 
+  it('keeps it on through two corrections of resubmissions, one case after the other', async () => {
+    const cardId = await createCard(s);
+    for (const command of reviewed) await step(s, cardId, command);
+    for (let round = 0; round < 2; round += 1) {
+      await step(s, cardId, 'submit');
+      await grant(s, cardId, await changeIdOf(cardId, 'SUBMITTED'));
+      expect(await cardRow(cardId)).toMatchObject({
+        status: 'IN_PROGRESS',
+        revisionRequested: true,
+      });
+    }
+  });
+
+  it('keeps it on through two corrections of cancellations, one case after the other', async () => {
+    const cardId = await createCard(s);
+    for (const command of reviewed) await step(s, cardId, command);
+    for (let round = 0; round < 2; round += 1) {
+      await step(s, cardId, 'cancel');
+      await grant(s, cardId, await changeIdOf(cardId, 'CANCELLED'));
+      expect(await cardRow(cardId)).toMatchObject({
+        status: 'IN_PROGRESS',
+        revisionRequested: true,
+      });
+    }
+  });
+
   it('puts an overturned completion back for rework, with no completion instant', async () => {
     const scene = await deletionScene();
     await fixtureClient().query('UPDATE workspaces SET review_required = false WHERE id = $1', [
