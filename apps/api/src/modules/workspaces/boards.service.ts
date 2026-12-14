@@ -30,7 +30,8 @@ import { boardSignals, RealtimePublisher } from '../realtime/realtime-publisher'
 // Boards (PRD FR-13, FR-41). Each write logs one line with a fixed event, an outcome code and
 // IDs: never a name or a description.
 
-type BoardEvent = 'board.create' | 'board.update' | 'board.preference';
+type BoardEvent =
+  'board.create' | 'board.update' | 'board.preference' | 'board.archive' | 'board.restore';
 
 /** The IDs a log line carries; filled in as the write learns them. */
 interface LogTarget {
@@ -107,6 +108,51 @@ async function lockForBoardWrite(
   await lockRows('organization', 'organizations', [workspace.organizationId], 'SHARE');
   await lockRows('workspace', 'workspaces', [workspace.id], 'SHARE');
   await requireWorkspaceOwner(tx, workspace, userId);
+}
+
+/**
+ * The chain of a Workspace Owner's write to one board (System Design §4.8.3 "Board create,
+ * metadata, archive, restore"): the organization and workspace rows FOR SHARE, the caller's
+ * authority under them, then the board row FOR UPDATE. Authority comes before the board's state,
+ * so a caller without it never learns that the board is archived. Returns the workspace and the
+ * board as it stands under its lock; 404 NOT_FOUND for an unknown board.
+ */
+async function lockedBoard(
+  context: TransactionContext,
+  userId: string,
+  boardId: string,
+  target: LogTarget,
+): Promise<{ workspace: WorkspaceRef; board: BoardRow }> {
+  const { tx, lockRows } = context;
+  const [found] = await tx.$queryRaw<{ workspaceId: string }[]>`
+    SELECT workspace_id AS "workspaceId" FROM boards WHERE id = ${boardId}::uuid`;
+  if (found === undefined) throw new ApiException('NOT_FOUND');
+  const workspace = await workspaceOf(tx, found.workspaceId, target);
+  await lockForBoardWrite(context, workspace, userId);
+  await lockRows('board', 'boards', [boardId], 'UPDATE');
+  return { workspace, board: await boardRow(tx, boardId) };
+}
+
+/**
+ * How many cards of the board stop it from being archived (FR-34, AC-22, ERD Q-07): a card with no
+ * outcome change (a CHECK ties `outcome_change_id` to DONE and CANCELLED, so that is every card
+ * not finished), one whose outcome change is still OPEN or UNDER_CASE (an OPEN change with a closed
+ * window but no finalizer run yet, or with an unverified anchor, is still OPEN: V-16), one with an
+ * open case, and one with an active deletion request. FINAL needs a verified anchor by a CHECK; a
+ * resolution change has no window and no finality of its own.
+ */
+async function cardsBlockingArchive(tx: PolicyDb, boardId: string): Promise<number> {
+  const [row] = await tx.$queryRaw<{ blocking: number }[]>`
+    SELECT count(*)::integer AS blocking
+      FROM cards c
+      LEFT JOIN card_changes oc ON oc.id = c.outcome_change_id
+     WHERE c.board_id = ${boardId}::uuid
+       AND (oc.id IS NULL
+            OR NOT (oc.finality IN ('FINAL', 'RESOLVED') OR oc.change_type = 'RESOLUTION_APPLIED')
+            OR EXISTS (SELECT 1 FROM dispute_cases d WHERE d.card_id = c.id AND d.status = 'OPEN')
+            OR EXISTS (SELECT 1 FROM card_deletion_requests r
+                        WHERE r.card_id = c.id AND r.status IN ('PENDING', 'PURGE_AUTHORIZED')))`;
+  return row?.blocking ?? 0;
 }
 
 @Injectable()
@@ -245,6 +291,79 @@ export class BoardsService {
         return { sortMode: input.sortMode };
       },
     );
+  }
+
+  /**
+   * Archives the board, for an effective Workspace Owner (FR-34). The eligibility is read under
+   * the board row FOR UPDATE and every card of the board FOR SHARE, so a finalizer or an intake
+   * on a card waits for the archive, or the archive sees what it committed (V-05, V-16): 409
+   * BOARD_NOT_ARCHIVABLE while any card is not final. An empty board can be archived. Advances
+   * `boardRevision`: the summary changes.
+   */
+  archive(userId: string, boardId: string): Promise<Board> {
+    return this.logged('board.archive', userId, { boardId }, async (context, target) => {
+      const { tx, lockRows } = context;
+      const { workspace, board } = await lockedBoard(context, userId, boardId, target);
+      if (board.status === 'ARCHIVED') throw new ApiException('BOARD_ARCHIVED');
+      // Read under the board lock: a card cannot be added or moved in between.
+      const cards = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM cards WHERE board_id = ${boardId}::uuid`;
+      if (cards.length > 0) {
+        await lockRows(
+          'card',
+          'cards',
+          cards.map(({ id }) => id),
+          'SHARE',
+        );
+      }
+      if ((await cardsBlockingArchive(tx, boardId)) > 0) {
+        throw new ApiException('BOARD_NOT_ARCHIVABLE');
+      }
+      const at = await clockAfterLocks(tx);
+      await tx.$executeRaw`
+        UPDATE boards
+           SET status = 'ARCHIVED', archived_at = ${at}, archived_by_user_id = ${userId}::uuid,
+               board_revision = board_revision + 1, updated_at = ${at}
+         WHERE id = ${boardId}::uuid`;
+      await this.signalAfterCommit(context, boardId, workspace.id);
+      return toBoard(await boardRow(tx, boardId));
+    });
+  }
+
+  /**
+   * Makes an ARCHIVED board active again, for an effective Workspace Owner (FR-34). Reopens no
+   * card and takes no card lock: nothing about a card changes. 409 BOARD_NOT_ARCHIVED for an
+   * active board.
+   */
+  restore(userId: string, boardId: string): Promise<Board> {
+    return this.logged('board.restore', userId, { boardId }, async (context, target) => {
+      const { tx } = context;
+      const { workspace, board } = await lockedBoard(context, userId, boardId, target);
+      if (board.status !== 'ARCHIVED') throw new ApiException('BOARD_NOT_ARCHIVED');
+      const at = await clockAfterLocks(tx);
+      await tx.$executeRaw`
+        UPDATE boards
+           SET status = 'ACTIVE', archived_at = NULL, archived_by_user_id = NULL,
+               board_revision = board_revision + 1, updated_at = ${at}
+         WHERE id = ${boardId}::uuid`;
+      await this.signalAfterCommit(context, boardId, workspace.id);
+      return toBoard(await boardRow(tx, boardId));
+    });
+  }
+
+  /** The board room refetches its summary, and the workspace's board list shows the state. */
+  private async signalAfterCommit(
+    { tx, afterCommit }: TransactionContext,
+    boardId: string,
+    workspaceId: string,
+  ): Promise<void> {
+    const signals = [
+      ...(await boardSignals(tx, boardId)),
+      { scope: 'workspace' as const, id: workspaceId, boardRevision: null },
+    ];
+    afterCommit(() => {
+      this.publisher.publish(signals);
+    });
   }
 
   /**

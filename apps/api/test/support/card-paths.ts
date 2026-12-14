@@ -829,6 +829,30 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
     checks: ['BOARD_ARCHIVED'],
     notifies: [],
   },
+  // The eligibility is read under the board lock with every card of the board shared (FR-34, Q-07).
+  'board.archive': {
+    locks: [
+      ORGANIZATION_SHARE,
+      WORKSPACE_SHARE,
+      { level: 'board', table: 'boards', mode: 'UPDATE' },
+      { level: 'card', table: 'cards', mode: 'SHARE' },
+    ],
+    advancesBoardRevision: true,
+    invalidates: ['board', 'workspace'],
+    checks: ['BOARD_ARCHIVED', 'BOARD_NOT_ARCHIVABLE'],
+    notifies: [],
+  },
+  'board.restore': {
+    locks: [
+      ORGANIZATION_SHARE,
+      WORKSPACE_SHARE,
+      { level: 'board', table: 'boards', mode: 'UPDATE' },
+    ],
+    advancesBoardRevision: true,
+    invalidates: ['board', 'workspace'],
+    checks: ['BOARD_NOT_ARCHIVED'],
+    notifies: [],
+  },
   // The caller's own view setting; no other client shows it.
   'board.preference': { ...UNLOCKED, locks: [ORGANIZATION_SHARE] },
   // B2: accounts and sessions. A user row is not in the hierarchy; it is the only row locked.

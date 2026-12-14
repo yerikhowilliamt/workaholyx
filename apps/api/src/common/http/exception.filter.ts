@@ -34,6 +34,8 @@ const MESSAGES = {
   REVIEW_POLICY_LOCKED: 'Review policy locked after the first card',
   STATUS_LABEL_TAKEN: 'Status label already in use',
   BOARD_ARCHIVED: 'Board archived',
+  BOARD_NOT_ARCHIVABLE: 'Board has cards that are not final',
+  BOARD_NOT_ARCHIVED: 'Board is not archived',
   OPERATION_EXPIRED: 'Operation ID outside the accepted time range',
   OPERATION_ID_REUSED: 'Operation ID already used for another request',
   OPERATION_NOT_APPLIED: 'Operation not applied; send it again with a new operation ID',

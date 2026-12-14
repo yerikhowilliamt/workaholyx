@@ -620,6 +620,134 @@ export async function insertCard(
   return { cardId: id, changeId };
 }
 
+/**
+ * How the outcome change of a finished card stands. `FINAL` and `RESOLVED` are settled; `RESOLUTION`
+ * is a `RESOLUTION_APPLIED` change, which has no window; the rest are not final: `OPEN` has a
+ * window still running, `OPEN_PAST_VERIFIED` and `OPEN_PAST_UNVERIFIED` a window that has closed
+ * with no finalizer run yet (the second with an anchor that was never verified, V-16), and
+ * `UNDER_CASE` is held by a case.
+ */
+export type OutcomeKind =
+  | 'FINAL'
+  | 'RESOLVED'
+  | 'RESOLUTION'
+  | 'OPEN'
+  | 'OPEN_PAST_VERIFIED'
+  | 'OPEN_PAST_UNVERIFIED'
+  | 'UNDER_CASE';
+
+export interface FinishedCardOverrides {
+  boardId: string;
+  workspaceId: string;
+  /** The assignee, creator and actor of every change. */
+  userId: string;
+  /** Default `CANCELLED`. A `DONE` card is approved. */
+  status?: 'DONE' | 'CANCELLED';
+  /** Default `FINAL`. */
+  outcome?: OutcomeKind;
+}
+
+/**
+ * Inserts a `DONE` or `CANCELLED` card with its `CREATED` change and its outcome change, which the
+ * card names (`outcome_change_id`), in one transaction that this fixture opens and commits: the
+ * client must not be inside one. A `RESOLUTION` outcome also gets the closed case and the decision
+ * its change names. Returns the card and its outcome change.
+ */
+export async function insertFinishedCard(
+  client: Queryable,
+  overrides: FinishedCardOverrides,
+): Promise<{ cardId: string; outcomeChangeId: string }> {
+  const { boardId, workspaceId, userId } = overrides;
+  const status = overrides.status ?? 'CANCELLED';
+  const outcome = overrides.outcome ?? 'FINAL';
+  const cardId = uuidv7();
+  const outcomeChangeId = uuidv7();
+  const day = 24 * 60 * 60 * 1000;
+  const past = new Date(Date.now() - 8 * day);
+  const settled =
+    outcome === 'FINAL' || outcome === 'RESOLVED'
+      ? {
+          persistedAt: past,
+          disputeClosesAt: new Date(Date.now() - day),
+          anchorVerified: outcome === 'FINAL',
+          finality: outcome,
+          finalizedAt: new Date(),
+        }
+      : null;
+  const open = {
+    OPEN: {},
+    OPEN_PAST_VERIFIED: {
+      persistedAt: past,
+      disputeClosesAt: new Date(Date.now() - day),
+      anchorVerified: true,
+    },
+    OPEN_PAST_UNVERIFIED: { persistedAt: past, disputeClosesAt: new Date(Date.now() - day) },
+    UNDER_CASE: { finality: 'UNDER_CASE' as const },
+  } as const;
+  await client.query('BEGIN');
+  try {
+    const position = await client.query<{ next: number }>(
+      `SELECT COALESCE(MAX(column_position), 0) + 1 AS next
+         FROM cards WHERE board_id = $1 AND status = $2`,
+      [boardId, status],
+    );
+    await client.query(
+      `INSERT INTO cards (id, board_id, workspace_id, title, status, column_position,
+         effective_completed_at, assignee_user_id, created_by_user_id, outcome_change_id, updated_at)
+       VALUES ($1, $2, $3, 'Test Card', $4, $5, $6, $7, $7, $8, now())`,
+      [
+        cardId,
+        boardId,
+        workspaceId,
+        status,
+        position.rows[0]?.next ?? 1,
+        status === 'DONE' ? new Date() : null,
+        userId,
+        outcomeChangeId,
+      ],
+    );
+    await insertCardChange(client, { cardId, sequence: 1, actorUserId: userId });
+    if (outcome === 'RESOLUTION') {
+      const decisionId = uuidv7();
+      const caseId = uuidv7();
+      await client.query(
+        `INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, decision_id,
+           base_card_version, resulting_card_version, persisted_at, dispute_closes_at, finality)
+         VALUES ($1, $2, 2, 'RESOLUTION_APPLIED', $3, $4, 0, 0, now(), NULL, 'NOT_APPLICABLE')`,
+        [outcomeChangeId, cardId, userId, decisionId],
+      );
+      await insertDisputeCase(client, {
+        id: caseId,
+        cardId,
+        status: 'CLOSED',
+        closedAt: new Date(),
+      });
+      await insertDisputeDecision(client, { id: decisionId, caseId, decidedByUserId: userId });
+    } else {
+      await insertCardChange(client, {
+        id: outcomeChangeId,
+        cardId,
+        sequence: 2,
+        actorUserId: userId,
+        ...(status === 'DONE'
+          ? { changeType: 'APPROVED', fromStatus: 'IN_REVIEW', toStatus: 'DONE' }
+          : {
+              changeType: 'CANCELLED',
+              fromStatus: 'TO_DO',
+              toStatus: 'CANCELLED',
+              reason: 'Fixture',
+            }),
+        ...(settled ?? open[outcome as keyof typeof open]),
+      });
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  }
+  return { cardId, outcomeChangeId };
+}
+
 export type CardField = 'TITLE' | 'DESCRIPTION' | 'DUE_AT' | 'PRIORITY';
 export type AssignmentRole = 'ASSIGNEE' | 'REVIEWER';
 export type ReplacementReason =

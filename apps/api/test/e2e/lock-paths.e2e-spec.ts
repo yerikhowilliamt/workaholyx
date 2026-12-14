@@ -38,6 +38,7 @@ import {
   insertBoard,
   insertCard,
   insertDisputeCase,
+  insertFinishedCard,
   insertNotification,
 } from '../support/fixtures';
 import { fakeSubject } from '../support/google-id-tokens';
@@ -740,6 +741,22 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
         ),
     };
   },
+  'board.archive': async () => {
+    const { workspaceId, boardId, owner } = await cardScene();
+    await insertFinishedCard(fixtureClient(), { boardId, workspaceId, userId: owner.userId });
+    return {
+      boardId,
+      act: () => expectStatus(as(owner.token).post(`/boards/${boardId}/archive`), 200),
+    };
+  },
+  'board.restore': async () => {
+    const { boardId, owner } = await cardScene();
+    await expectStatus(as(owner.token).post(`/boards/${boardId}/archive`), 200);
+    return {
+      boardId,
+      act: () => expectStatus(as(owner.token).post(`/boards/${boardId}/restore`), 200),
+    };
+  },
   'board.preference': async () => {
     const { boardId, assignee } = await cardScene();
     return {
@@ -1327,6 +1344,8 @@ const ROUTES: Record<PathKey, string> = {
     'POST /workspaces/:workspaceId/members/:membershipId/revoke-reviewer',
   'board.create': 'POST /workspaces/:workspaceId/boards',
   'board.update': 'PATCH /boards/:boardId',
+  'board.archive': 'POST /boards/:boardId/archive',
+  'board.restore': 'POST /boards/:boardId/restore',
   'board.preference': 'PUT /boards/:boardId/preference',
   'auth.register': 'POST /auth/register',
   'auth.login': 'POST /auth/login',

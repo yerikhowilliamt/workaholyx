@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, Patch, Post, Put, Query } from '@nestjs/common';
 import {
   type Board,
   type BoardPreference,
@@ -48,8 +48,8 @@ export class WorkspaceBoardsController {
 
 /**
  * A board addressed by its ID; its workspace and organization come from the stored rows. The
- * summary and the revision probe are reads and have no rate limit; the preference shares
- * `workspace.write`.
+ * summary and the revision probe are reads and have no rate limit; the preference, archive and
+ * restore share `workspace.write`.
  */
 @Controller('boards')
 export class BoardsController {
@@ -83,6 +83,27 @@ export class BoardsController {
     @Body({ schema: updateBoardRequestSchema }) input: UpdateBoardRequest,
   ): Promise<Board> {
     return this.boards.update(session.userId, boardId, input);
+  }
+
+  /** Workspace Owners only; 409 `BOARD_NOT_ARCHIVABLE` while a card is not final (FR-34). */
+  @Post(':boardId/archive')
+  @HttpCode(200)
+  @RateLimit(WORKSPACE_WRITE_LIMIT)
+  archive(
+    @CurrentUser() session: FoundSession,
+    @Param('boardId', { schema: idParamSchema }) boardId: string,
+  ): Promise<Board> {
+    return this.boards.archive(session.userId, boardId);
+  }
+
+  @Post(':boardId/restore')
+  @HttpCode(200)
+  @RateLimit(WORKSPACE_WRITE_LIMIT)
+  restore(
+    @CurrentUser() session: FoundSession,
+    @Param('boardId', { schema: idParamSchema }) boardId: string,
+  ): Promise<Board> {
+    return this.boards.restore(session.userId, boardId);
   }
 
   @Put(':boardId/preference')
