@@ -16,13 +16,14 @@ import {
   resolveCase,
 } from '../support/case-scene';
 import { bodyFor, deletionScene, type DeletionScene } from '../support/deletion-scene';
-import { setChangeWindow } from '../support/fixtures';
+import { insertAttachment, setChangeWindow } from '../support/fixtures';
 import {
   expectError,
   fixtureClient,
   recordSecret,
   setupGovernanceApp,
   testDb,
+  workspaceActorIn,
 } from '../support/governance-app';
 
 jest.setTimeout(60_000);
@@ -77,7 +78,7 @@ async function startedAndSubmitted() {
   return { cardId, start, submit, caseId, objectionId };
 }
 
-describe('the changes a correction replaces (P27, AC-43)', () => {
+describe('the changes a correction replaces (AC-43)', () => {
   it('shows a later change that wrote the same element, and marks it replaced when the decision is confirmed', async () => {
     const c = await startedAndSubmitted();
     const outcomes = [{ objectionId: c.objectionId, outcome: 'GRANT_CORRECTION' }];
@@ -138,7 +139,7 @@ describe('what a card creation allows', () => {
   });
 });
 
-describe('outcomes that disagree (P24)', () => {
+describe('outcomes that disagree', () => {
   it('refuses a grant and a preserve of the same change, with a validation error on the outcomes', async () => {
     const cardId = await createCard(s);
     expectOk(await post(s.assignee, `/cards/${cardId}/start`, await bodyFor(s.assignee, cardId)));
@@ -193,5 +194,145 @@ describe('outcomes that disagree (P24)', () => {
       SELECT count(*) AS n FROM card_changes
        WHERE card_id = ${cardId}::uuid AND change_type = 'RESOLUTION_APPLIED'::card_change_type`;
     expect(Number(count?.n)).toBe(1);
+  });
+});
+
+describe('a decision that corrects more than one change', () => {
+  const versionAndRevision = async (cardId: string) => {
+    const [row] = await testDb().prisma.$queryRaw<{ version: number; revision: bigint }[]>`
+      SELECT c.version::integer AS version, b.board_revision AS revision
+        FROM cards c JOIN boards b ON b.id = c.board_id WHERE c.id = ${cardId}::uuid`;
+    return { version: row?.version ?? 0, revision: Number(row?.revision) };
+  };
+  const fileState = async (attachmentId: string) => {
+    const [row] = await testDb().prisma.$queryRaw<{ state: string }[]>`
+      SELECT state::text AS state FROM attachments WHERE id = ${attachmentId}::uuid`;
+    return row?.state;
+  };
+  const removedFile = (cardId: string) =>
+    insertAttachment(fixtureClient(), { cardId, state: 'REMOVED', withRemoval: true });
+  const grantEach = (ids: string[]) =>
+    ids.map((objectionId) => ({ objectionId, outcome: 'GRANT_CORRECTION' }));
+
+  it('writes one change for each, advances the version for each and the board revision once', async () => {
+    const cardId = await createCard(s);
+    const first = await removedFile(cardId);
+    const second = await removedFile(cardId);
+    const one = await manualDispute(s.assignee, cardId, first.removedChangeId ?? '');
+    const two = await manualDispute(s.reviewer, cardId, second.removedChangeId ?? '');
+    await claimCase(s.owner, one.caseId);
+    const before = await versionAndRevision(cardId);
+
+    const { body } = await readyToResolve(
+      s.owner,
+      one.caseId,
+      grantEach([one.objectionId, two.objectionId]),
+    );
+    expectOk(await resolveCase(s.owner, one.caseId, body));
+
+    expect(await versionAndRevision(cardId)).toEqual({
+      version: before.version + 2,
+      revision: before.revision + 1,
+    });
+    expect(await fileState(first.attachmentId)).toBe('ACTIVE');
+    expect(await fileState(second.attachmentId)).toBe('ACTIVE');
+    const [count] = await testDb().prisma.$queryRaw<{ n: bigint }[]>`
+      SELECT count(*) AS n FROM card_changes
+       WHERE card_id = ${cardId}::uuid AND change_type = 'RESOLUTION_APPLIED'::card_change_type`;
+    expect(Number(count?.n)).toBe(2);
+  });
+
+  it('judges the restored files together against the cap of five active files', async () => {
+    const cardId = await createCard(s);
+    const first = await removedFile(cardId);
+    const second = await removedFile(cardId);
+    for (let index = 0; index < 4; index += 1) await insertAttachment(fixtureClient(), { cardId });
+    const one = await manualDispute(s.assignee, cardId, first.removedChangeId ?? '');
+    const two = await manualDispute(s.reviewer, cardId, second.removedChangeId ?? '');
+    await claimCase(s.owner, one.caseId);
+
+    expectError(
+      await previewCase(s.owner, one.caseId, grantEach([one.objectionId, two.objectionId])),
+      'RESOLUTION_NOT_APPLICABLE',
+      409,
+    );
+    const { body } = await readyToResolve(s.owner, one.caseId, [
+      ...grantEach([one.objectionId]),
+      { objectionId: two.objectionId, outcome: 'PRESERVE_SAVED' },
+    ]);
+    expectOk(await resolveCase(s.owner, one.caseId, body));
+    expect(await fileState(first.attachmentId)).toBe('ACTIVE');
+    expect(await fileState(second.attachmentId)).toBe('REMOVED');
+  });
+
+  it('accepts keeping the older change and correcting the newer one of the same element', async () => {
+    const c = await startedAndSubmitted();
+    const second = await manualDispute(s.reviewer, c.cardId, c.submit);
+    const { body } = await readyToResolve(s.owner, c.caseId, [
+      { objectionId: c.objectionId, outcome: 'PRESERVE_SAVED' },
+      { objectionId: second.objectionId, outcome: 'GRANT_CORRECTION' },
+    ]);
+    expectOk(await resolveCase(s.owner, c.caseId, body));
+
+    expect(await cardStatus(c.cardId)).toBe('IN_PROGRESS');
+    expect((await changeState(c.start)).finality).toBe('RESOLVED');
+    expect((await changeState(c.submit)).finality).toBe('SUPERSEDED');
+  });
+
+  it('refuses two restored holders that would leave one member as assignee and reviewer', async () => {
+    const a = await deletionScene();
+    const cardId = await createCard(a);
+    const w = await workspaceActorIn(a.workspaceId, a.organizationId, 'workspace member');
+    const z = await workspaceActorIn(a.workspaceId, a.organizationId, 'workspace member');
+    const query = (sql: string, params: unknown[]) => fixtureClient().query(sql, params);
+    await query('UPDATE workspace_memberships SET reviewer_eligible = true WHERE id = ANY($1)', [
+      [z.workspaceEpisodeId, a.assignee.workspaceEpisodeId],
+    ]);
+    const away = (who: Actor & { workspaceEpisodeId: string | null }, away: boolean) =>
+      query(
+        away
+          ? `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now() WHERE id = $1`
+          : `UPDATE workspace_memberships SET status = 'ACTIVE', deactivated_at = NULL WHERE id = $1`,
+        [who.workspaceEpisodeId],
+      );
+    const replace = async (role: string, newUserId: string) =>
+      expectOk(
+        await post(
+          a.owner,
+          `/cards/${cardId}/replace-assignment`,
+          await bodyFor(a.owner, cardId, { role, newUserId }),
+        ),
+      );
+
+    // The assignee is replaced while away, then the reviewer by the first assignee, who is later
+    // replaced as reviewer while away: restoring both puts that person in both roles.
+    await away(a.assignee, true);
+    await replace('ASSIGNEE', w.userId);
+    const asAssignee = await changeIdOf(cardId, 'ASSIGNMENT_REPLACED');
+    await away(a.assignee, false);
+    await away(a.reviewer, true);
+    await replace('REVIEWER', a.assignee.userId);
+    await away(a.reviewer, false);
+    await away(a.assignee, true);
+    await replace('REVIEWER', z.userId);
+    const asReviewer = await changeIdOf(cardId, 'ASSIGNMENT_REPLACED');
+    await away(a.assignee, false);
+
+    const one = await manualDispute(w, cardId, asAssignee);
+    const two = await manualDispute(z, cardId, asReviewer);
+    await claimCase(a.owner, one.caseId);
+    const before = await versionAndRevision(cardId);
+
+    expectError(
+      await previewCase(a.owner, one.caseId, grantEach([one.objectionId, two.objectionId])),
+      'RESOLUTION_NOT_APPLICABLE',
+      409,
+    );
+    const { body } = await readyToResolve(a.owner, one.caseId, [
+      ...grantEach([one.objectionId]),
+      { objectionId: two.objectionId, outcome: 'PRESERVE_SAVED' },
+    ]);
+    expectOk(await resolveCase(a.owner, one.caseId, body));
+    expect((await versionAndRevision(cardId)).version).toBe(before.version + 1);
   });
 });

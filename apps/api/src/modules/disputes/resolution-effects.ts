@@ -25,19 +25,25 @@ import type { PolicyDb } from '../organizations/access';
 // A refusal is 409 RESOLUTION_NOT_APPLICABLE on `body.outcomes`: a stored refusal names a field,
 // never an objection (the receipt holds no input).
 
-/** The change types a correction can revert; a created card, a comment and a resolution cannot. */
+/**
+ * The status each revertable status change goes back to. The revision indicator goes back to what
+ * the history held before the change (`'HISTORY'`), except for an overturned approval or
+ * completion, which goes back for rework with the indicator on (FR-30); a later completion then
+ * gets its own instant (AC-44). A created card, a comment and a resolution cannot be reverted.
+ */
 const STATUS_REVERT: Readonly<
-  Record<string, { readonly to: CardStatus | 'FROM'; readonly revisionRequested: boolean }>
+  Record<
+    string,
+    { readonly to: CardStatus | 'FROM'; readonly revisionRequested: boolean | 'HISTORY' }
+  >
 > = {
-  STARTED: { to: 'TO_DO', revisionRequested: false },
-  SUBMITTED: { to: 'IN_PROGRESS', revisionRequested: false },
-  // An overturned approval or completion goes back for rework (FR-30), and a later completion
-  // gets its own instant (AC-44).
+  STARTED: { to: 'TO_DO', revisionRequested: 'HISTORY' },
+  SUBMITTED: { to: 'IN_PROGRESS', revisionRequested: 'HISTORY' },
   COMPLETED: { to: 'IN_PROGRESS', revisionRequested: true },
   APPROVED: { to: 'IN_PROGRESS', revisionRequested: true },
-  REVIEW_STARTED: { to: 'AWAITING_REVIEW', revisionRequested: false },
-  REVISION_REQUESTED: { to: 'IN_REVIEW', revisionRequested: false },
-  CANCELLED: { to: 'FROM', revisionRequested: false },
+  REVIEW_STARTED: { to: 'AWAITING_REVIEW', revisionRequested: 'HISTORY' },
+  REVISION_REQUESTED: { to: 'IN_REVIEW', revisionRequested: 'HISTORY' },
+  CANCELLED: { to: 'FROM', revisionRequested: 'HISTORY' },
 };
 
 const OTHER_REVERTIBLE = [
@@ -60,9 +66,29 @@ export interface PlanContext {
   readonly maxActiveFiles: number;
 }
 
-/** What the outcomes planned so far leave behind, so two restores together respect the cap. */
+/**
+ * What the outcomes planned so far leave behind: the active files, so two restores together respect
+ * the cap, and the holders with the roles a restore put back, so the holders are judged together
+ * once every outcome is planned (`requireValidRestores`).
+ */
 export interface PlanState {
   activeFiles: number;
+  assigneeUserId: string;
+  reviewerUserId: string | null;
+  readonly restoredRoles: Set<AssignmentRole>;
+}
+
+/** The state of the card before any outcome is planned. */
+export async function startState(db: PolicyDb, cardId: string): Promise<PlanState> {
+  const [card] = await db.$queryRaw<
+    { assigneeUserId: string; reviewerUserId: string | null; activeFiles: number }[]
+  >`
+    SELECT c.assignee_user_id AS "assigneeUserId", c.reviewer_user_id AS "reviewerUserId",
+           (SELECT count(*)::integer FROM attachments a
+             WHERE a.card_id = c.id AND a.state = 'ACTIVE') AS "activeFiles"
+      FROM cards c WHERE c.id = ${cardId}::uuid`;
+  if (card === undefined) throw notApplicable();
+  return { ...card, restoredRoles: new Set() };
 }
 
 /** The writes of a revert, as `applyRevert` makes them. */
@@ -100,13 +126,14 @@ const notApplicable = (): ApiException =>
 const REPLACEABLE: readonly string[] = ['OPEN', 'UNDER_CASE'];
 
 /**
- * Plans the revert of the challenged change `targetChangeId` of the card (P26), or throws 409
- * RESOLUTION_NOT_APPLICABLE: the change type has no revert, the restored holder is not valid for
- * the role now, the file is gone or the card would hold more than `maxActiveFiles`, the deletion
- * request is not pending, or a later change that overlaps the revert is already final or
- * resolved, or is a resolution (FR-30: no overturning another settled matter). Every later
- * change that wrote an element the revert writes, a later status change after a reverted status
- * change included, is replaced (P27). Reads only; `state` is advanced by the file effects.
+ * Plans the revert of the challenged change `targetChangeId` of the card, or throws 409
+ * RESOLUTION_NOT_APPLICABLE: the change type has no revert, the file is gone or the card would
+ * hold more than `maxActiveFiles`, the deletion request is not pending, or a later change that
+ * overlaps the revert is already final or resolved, or is a resolution (FR-30: no overturning
+ * another settled matter). Every later change that wrote an element the revert writes, a later
+ * status change after a reverted status change included, is replaced. Reads only; `state` is
+ * advanced by the file and holder effects, and the caller judges the restored holders once all
+ * outcomes are planned (`requireValidRestores`).
  */
 export async function planRevert(
   db: PolicyDb,
@@ -124,7 +151,7 @@ export async function planRevert(
   );
   if (position === undefined || target === undefined) throw notApplicable();
 
-  const { step, effects, writes } = await stepOf(db, context, state, target);
+  const { step, effects, writes } = await stepOf(db, context, state, target, position.sequence);
   const later = await readChanges(
     db,
     Prisma.sql`ch.card_id = ${context.cardId}::uuid AND ch.sequence > ${position.sequence}`,
@@ -149,16 +176,21 @@ async function stepOf(
   context: PlanContext,
   state: PlanState,
   target: LaterChange,
+  sequence: bigint,
 ): Promise<{ step: RevertStep; effects: ImpactEffect[]; writes: readonly WriteElement[] }> {
   const status = STATUS_REVERT[target.changeType];
   if (status !== undefined) {
     const to = status.to === 'FROM' ? target.fromStatus : status.to;
     if (to === null) throw notApplicable();
+    const revisionRequested =
+      status.revisionRequested === 'HISTORY'
+        ? await revisionRequestedBefore(db, context.cardId, sequence)
+        : status.revisionRequested;
     return {
-      step: { kind: 'STATUS', to, revisionRequested: status.revisionRequested },
+      step: { kind: 'STATUS', to, revisionRequested },
       effects: [
         { element: 'STATUS', to },
-        ...(status.revisionRequested ? [{ element: 'REVISION_REQUESTED', to: 'true' }] : []),
+        ...(revisionRequested ? [{ element: 'REVISION_REQUESTED', to: 'true' }] : []),
       ],
       writes: ['STATUS'],
     };
@@ -178,7 +210,9 @@ async function stepOf(
     case 'ASSIGNMENT_REPLACED': {
       const replaced = target.replaced[0];
       if (replaced === undefined) throw notApplicable();
-      await requireValidHolder(db, context, replaced.role, replaced.previousUserId);
+      if (replaced.role === 'ASSIGNEE') state.assigneeUserId = replaced.previousUserId;
+      else state.reviewerUserId = replaced.previousUserId;
+      state.restoredRoles.add(replaced.role);
       return {
         step: { kind: 'ASSIGNMENT', role: replaced.role, userId: replaced.previousUserId },
         effects: [{ element: replaced.role, to: replaced.previousUserId }],
@@ -207,25 +241,46 @@ async function stepOf(
 const byField = (a: { field: string }, b: { field: string }): number =>
   a.field < b.field ? -1 : a.field > b.field ? 1 : 0;
 
-/** The restored holder must be valid for the role as the card stands now (FR-20). */
-async function requireValidHolder(
+/**
+ * Whether the revision indicator stood on just before the change at `sequence`: the latest status
+ * change before it decides, and a resolution that went back for rework left it on (an overturned
+ * approval or completion), which shows in the change it replaced first.
+ */
+async function revisionRequestedBefore(
+  db: PolicyDb,
+  cardId: string,
+  sequence: bigint,
+): Promise<boolean> {
+  const [previous] = await db.$queryRaw<{ id: string; changeType: string }[]>`
+    SELECT id, change_type::text AS "changeType" FROM card_changes
+     WHERE card_id = ${cardId}::uuid AND sequence < ${sequence} AND to_status IS NOT NULL
+     ORDER BY sequence DESC LIMIT 1`;
+  if (previous === undefined) return false;
+  if (previous.changeType === 'REVISION_REQUESTED') return true;
+  if (previous.changeType !== 'RESOLUTION_APPLIED') return false;
+  const [replaced] = await db.$queryRaw<{ changeType: string }[]>`
+    SELECT change_type::text AS "changeType" FROM card_changes
+     WHERE superseded_by_change_id = ${previous.id}::uuid ORDER BY sequence LIMIT 1`;
+  return replaced?.changeType === 'COMPLETED' || replaced?.changeType === 'APPROVED';
+}
+
+/**
+ * Every holder a restore put back must be valid for its role in the card the decision leaves
+ * (FR-20): two restores that are each valid alone can together make one member both assignee and
+ * reviewer. 409 RESOLUTION_NOT_APPLICABLE otherwise.
+ */
+export async function requireValidRestores(
   db: PolicyDb,
   context: PlanContext,
-  role: AssignmentRole,
-  userId: string,
+  state: PlanState,
 ): Promise<void> {
-  const [card] = await db.$queryRaw<{ assigneeUserId: string; reviewerUserId: string | null }[]>`
-    SELECT assignee_user_id AS "assigneeUserId", reviewer_user_id AS "reviewerUserId"
-      FROM cards WHERE id = ${context.cardId}::uuid`;
-  if (card === undefined) throw notApplicable();
+  if (state.restoredRoles.size === 0) return;
   const members = await effectiveMembers(db, context.workspaceId);
-  const restored = {
-    assigneeUserId: role === 'ASSIGNEE' ? userId : card.assigneeUserId,
-    reviewerUserId: role === 'REVIEWER' ? userId : card.reviewerUserId,
-  };
-  if (invalidRoles(members, context.reviewRequired, restored).includes(role)) {
-    throw notApplicable();
-  }
+  const invalid = invalidRoles(members, context.reviewRequired, {
+    assigneeUserId: state.assigneeUserId,
+    reviewerUserId: state.reviewerUserId,
+  });
+  if (invalid.some((role) => state.restoredRoles.has(role))) throw notApplicable();
 }
 
 /** An added file is removed again, a removed file is restored while a slot is free (FR-22). */

@@ -1,4 +1,4 @@
-// A decision that corrects a change (FR-30, System Design §4.5; AC-42, AC-44, TR-B7.4-06), on real
+// A decision that corrects a change (FR-30, System Design §4.5; AC-42, AC-44), on real
 // PostgreSQL: GRANT_CORRECTION reverts the challenged change to the values the history holds from
 // before it, as one RESOLUTION_APPLIED change that has no dispute window, for every kind of change
 // that can be reverted. The cards go through the real commands, the cases through the real routes.
@@ -16,6 +16,7 @@ import {
 } from '../support/case-scene';
 import {
   bodyFor,
+  dataOf,
   deletionScene,
   type DeletionScene,
   disputeTheRequest,
@@ -46,18 +47,19 @@ beforeAll(async () => {
 
 const patch = (actor: Actor, path: string, body: object) => as(actor.token).patch(path).send(body);
 
-type Step = 'start' | 'submit' | 'begin-review' | 'request-revision' | 'approve' | 'cancel';
+type Step =
+  'start' | 'submit' | 'complete' | 'begin-review' | 'request-revision' | 'approve' | 'cancel';
 
 /** Who sends each workflow command, and the text it needs (FR-16, FR-18, FR-19, FR-32). */
 async function step(scene: DeletionScene, cardId: string, command: Step): Promise<void> {
   const actor: Actor =
-    command === 'start' || command === 'submit'
+    command === 'start' || command === 'submit' || command === 'complete'
       ? scene.assignee
       : command === 'cancel'
         ? scene.owner
         : scene.reviewer;
   const text =
-    command === 'submit'
+    command === 'submit' || command === 'complete'
       ? { workSummary: recordSecret(`Summary ${uuidv7()}`) }
       : command === 'request-revision' || command === 'cancel'
         ? { reason: recordSecret(`Reason ${uuidv7()}`) }
@@ -185,7 +187,7 @@ const COMMANDS_TO: Record<string, Step[]> = {
   APPROVED: ['start', 'submit', 'begin-review', 'approve'],
 };
 
-describe('a granted correction reverts a status change (P26)', () => {
+describe('a granted correction reverts a status change', () => {
   it.each([
     ['STARTED', 'TO_DO', false],
     ['SUBMITTED', 'IN_PROGRESS', false],
@@ -507,7 +509,7 @@ describe('a granted correction on a deletion request (FR-33)', () => {
   });
 });
 
-describe('a granted correction on a file (FR-22, TR-B7.4-06)', () => {
+describe('a granted correction on a file (FR-22)', () => {
   const fileOf = async (attachmentId: string) => {
     const [row] = await testDb().prisma.$queryRaw<
       { state: string; removedChangeId: string | null }[]
@@ -610,7 +612,7 @@ describe('a decision that cannot apply one of its outcomes writes nothing', () =
     await claimCase(s.owner, caseId);
     const before = { card: await cardRow(cardId), version: await versionOf(cardId) };
 
-    // A created card can only be preserved (P26): the whole decision is refused.
+    // A created card can only be preserved: the whole decision is refused.
     const outcomes = [
       { objectionId, outcome: 'GRANT_CORRECTION' },
       { objectionId: second.objectionId, outcome: 'GRANT_CORRECTION' },
@@ -634,5 +636,54 @@ describe('a decision that cannot apply one of its outcomes writes nothing', () =
     expect(open?.status).toBe('OPEN');
     expect(Number(open?.decisions)).toBe(0);
     expect((await changeRow(started)).finality).toBe('UNDER_CASE');
+  });
+});
+
+describe('the revision indicator goes back to what the history held before the change', () => {
+  const reviewed = ['start', 'submit', 'begin-review', 'request-revision'] as const;
+
+  it('keeps it on when a resubmission after a requested revision is reverted', async () => {
+    const cardId = await createCard(s);
+    for (const command of reviewed) await step(s, cardId, command);
+    await step(s, cardId, 'submit');
+    expect((await cardRow(cardId)).revisionRequested).toBe(false);
+
+    await grant(s, cardId, await changeIdOf(cardId, 'SUBMITTED'));
+
+    expect(await cardRow(cardId)).toMatchObject({ status: 'IN_PROGRESS', revisionRequested: true });
+  });
+
+  it('keeps it on when a cancellation of a card that was sent back is reverted', async () => {
+    const cardId = await createCard(s);
+    for (const command of reviewed) await step(s, cardId, command);
+    await step(s, cardId, 'cancel');
+
+    await grant(s, cardId, await changeIdOf(cardId, 'CANCELLED'));
+
+    expect(await cardRow(cardId)).toMatchObject({ status: 'IN_PROGRESS', revisionRequested: true });
+  });
+
+  it('puts an overturned completion back for rework, with no completion instant', async () => {
+    const scene = await deletionScene();
+    await fixtureClient().query('UPDATE workspaces SET review_required = false WHERE id = $1', [
+      scene.workspaceId,
+    ]);
+    // Without review a card has no reviewer.
+    const created = await post(scene.owner, `/boards/${scene.boardId}/cards`, {
+      operationId: uuidv7(),
+      title: recordSecret(`Card ${uuidv7()}`),
+      assigneeUserId: scene.assignee.userId,
+    });
+    const cardId = dataOf(expectOk(created)).cardId as string;
+    await step(scene, cardId, 'start');
+    await step(scene, cardId, 'complete');
+    expect((await cardRow(cardId)).status).toBe('DONE');
+
+    await grant(scene, cardId, await changeIdOf(cardId, 'COMPLETED'));
+
+    const after = await cardRow(cardId);
+    expect(after).toMatchObject({ status: 'IN_PROGRESS', revisionRequested: true });
+    expect(after.completedAt).toBeNull();
+    expect(after.outcomeChangeId).toBeNull();
   });
 });
