@@ -653,6 +653,18 @@ describe('the revision indicator goes back to what the history held before the c
     expect(await cardRow(cardId)).toMatchObject({ status: 'IN_PROGRESS', revisionRequested: true });
   });
 
+  it('leaves a card that was never started never started when its cancellation is reverted', async () => {
+    const cardId = await createCard(s);
+    await step(s, cardId, 'cancel');
+
+    await grant(s, cardId, await changeIdOf(cardId, 'CANCELLED'));
+
+    const [row] = await testDb().prisma.$queryRaw<{ status: string; startedAt: Date | null }[]>`
+      SELECT status::text AS status, first_started_at AS "startedAt"
+        FROM cards WHERE id = ${cardId}::uuid`;
+    expect(row).toEqual({ status: 'TO_DO', startedAt: null });
+  });
+
   it('keeps it on when a cancellation of a card that was sent back is reverted', async () => {
     const cardId = await createCard(s);
     for (const command of reviewed) await step(s, cardId, command);

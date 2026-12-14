@@ -344,6 +344,24 @@ describe('selecting a proposal runs its command on the card the revert leaves', 
     ]);
   });
 
+  it('leaves a card that was never started never started when a selected cancellation runs', async () => {
+    const { cardId, base } = await cancelledAfter(s, []);
+    const { caseId, objectionId } = await propose(
+      s.otherOwner,
+      cardId,
+      base,
+      '/cancel',
+      textFor('cancel'),
+    );
+
+    await decide(s, caseId, [select(objectionId)]);
+
+    const after = await cardRow(cardId);
+    expect(after).toMatchObject({ status: 'CANCELLED' });
+    expect(after.firstStartedAt).toBeNull();
+    expect(await resolutionsOf(cardId)).toHaveLength(1);
+  });
+
   it('records when the card was first started when the proposal is the start', async () => {
     const cardId = await createCard(s);
     const base = await versionOf(cardId);
@@ -522,6 +540,24 @@ describe('selecting a proposal that edits fields or replaces a holder', () => {
 });
 
 describe('a proposal that no longer passes, or never did, is refused and writes nothing', () => {
+  /** A request for a revision against an approval, which the selection can run (the card was in review). */
+  async function revisionAgainstApproval(scene: DeletionScene) {
+    const cardId = await createCard(scene);
+    for (const command of ['start', 'submit', 'begin-review'] as const) {
+      await run(scene, cardId, command);
+    }
+    const base = await versionOf(cardId);
+    await run(scene, cardId, 'approve');
+    const proposed = await propose(
+      scene.reviewer,
+      cardId,
+      base,
+      '/request-revision',
+      textFor('request-revision'),
+    );
+    return { cardId, ...proposed, start: await changeIdOf(cardId, 'APPROVED') };
+  }
+
   /** A cancellation of a started card by the other owner, against the start. */
   async function cancelProposal(scene: DeletionScene) {
     const cardId = await createCard(scene);
@@ -760,6 +796,42 @@ describe('a proposal that no longer passes, or never did, is refused and writes 
     expect((preview.objections as { allowedOutcomes: string[] }[])[0]?.allowedOutcomes).toEqual([
       'PRESERVE_SAVED',
     ]);
+  });
+
+  it.each([
+    ['begin-review', 'reviewer', {}],
+    ['start', 'assignee', {}],
+    ['submit', 'assignee', { workSummary: 'Summary' }],
+  ] as const)(
+    'refuses a %s against an approval: only the step from review is run on its status',
+    async (command, who, fields) => {
+      const scene = await deletionScene();
+      const found = await revisionAgainstApproval(scene);
+      await expectRefused(scene, found, async () => {
+        await setProposal(found.objectionId, {
+          command: `card.${command}`,
+          expectedVersion: 0,
+          ...fields,
+        });
+        await fixtureClient().query(
+          'UPDATE dispute_objections SET submitted_by_user_id = $1 WHERE id = $2',
+          [who === 'reviewer' ? scene.reviewer.userId : scene.assignee.userId, found.objectionId],
+        );
+      });
+    },
+  );
+
+  it('refuses a request for a revision whose author no longer holds the reviewer role', async () => {
+    const scene = await deletionScene();
+    const found = await revisionAgainstApproval(scene);
+    await expectRefused(scene, found, () =>
+      fixtureClient()
+        .query('UPDATE dispute_objections SET submitted_by_user_id = $1 WHERE id = $2', [
+          scene.otherOwner.userId,
+          found.objectionId,
+        ])
+        .then(() => undefined),
+    );
   });
 });
 
