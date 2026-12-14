@@ -88,6 +88,7 @@ interface CardRow {
   readonly status: string;
   readonly revisionRequested: boolean;
   readonly completedAt: Date | null;
+  readonly firstStartedAt: Date | null;
   readonly outcomeChangeId: string | null;
   readonly version: number;
   readonly title: string;
@@ -100,7 +101,8 @@ interface CardRow {
 async function cardRow(cardId: string): Promise<CardRow> {
   const [row] = await testDb().prisma.$queryRaw<CardRow[]>`
     SELECT status::text AS status, revision_requested AS "revisionRequested",
-           effective_completed_at AS "completedAt", outcome_change_id AS "outcomeChangeId",
+           effective_completed_at AS "completedAt", first_started_at AS "firstStartedAt",
+           outcome_change_id AS "outcomeChangeId",
            version::integer AS version, title, description, priority::text AS priority,
            assignee_user_id AS "assigneeUserId", board_id AS "boardId"
       FROM cards WHERE id = ${cardId}::uuid`;
@@ -311,6 +313,69 @@ describe('selecting a proposal runs its command on the card the revert leaves', 
     expect(after.completedAt).toBeNull();
     expect(after.outcomeChangeId).toBe(resolution?.id);
     expect(effectsOf(preview)).toEqual([{ element: 'STATUS', to: 'CANCELLED' }]);
+  });
+
+  it('lets the reviewer request a revision against an approval made from the same review', async () => {
+    const cardId = await createCard(s);
+    for (const command of ['start', 'submit', 'begin-review'] as const) {
+      await run(s, cardId, command);
+    }
+    const base = await versionOf(cardId);
+    await run(s, cardId, 'approve');
+    const { caseId, objectionId } = await propose(
+      s.reviewer,
+      cardId,
+      base,
+      '/request-revision',
+      textFor('request-revision'),
+    );
+
+    const { preview } = await decide(s, caseId, [select(objectionId)]);
+
+    const after = await cardRow(cardId);
+    const [resolution] = await resolutionsOf(cardId);
+    expect(after).toMatchObject({ status: 'IN_PROGRESS', revisionRequested: true });
+    expect(after.completedAt).toBeNull();
+    expect(after.outcomeChangeId).toBeNull();
+    expect(resolution).toMatchObject({ fromStatus: 'DONE', toStatus: 'IN_PROGRESS' });
+    expect(effectsOf(preview)).toEqual([
+      { element: 'STATUS', to: 'IN_PROGRESS' },
+      { element: 'REVISION_REQUESTED', to: 'true' },
+    ]);
+  });
+
+  it('records when the card was first started when the proposal is the start', async () => {
+    const cardId = await createCard(s);
+    const base = await versionOf(cardId);
+    await run(s, cardId, 'cancel');
+    expect((await cardRow(cardId)).firstStartedAt).toBeNull();
+    const { caseId, objectionId } = await propose(s.assignee, cardId, base, '/start', {});
+
+    await decide(s, caseId, [select(objectionId)]);
+
+    expect(await cardRow(cardId)).toMatchObject({ status: 'IN_PROGRESS' });
+    expect((await cardRow(cardId)).firstStartedAt).not.toBeNull();
+  });
+
+  it('tells the people of the case only that it was decided, whatever command the proposal ran', async () => {
+    const { cardId, base } = await cancelledAfter(s, ['start', 'submit', 'begin-review']);
+    const { caseId, objectionId } = await propose(
+      s.reviewer,
+      cardId,
+      base,
+      '/request-revision',
+      textFor('request-revision'),
+    );
+    const told = async () =>
+      testDb().prisma.$queryRaw<{ id: string; type: string }[]>`
+        SELECT id, event_type::text AS type FROM notifications WHERE card_id = ${cardId}::uuid`;
+    const before = new Set((await told()).map((row) => row.id));
+
+    await decide(s, caseId, [select(objectionId)]);
+
+    const added = (await told()).filter((row) => !before.has(row.id));
+    expect(added.length).toBeGreaterThan(0);
+    expect(new Set(added.map((row) => row.type))).toEqual(new Set(['DISPUTE_RESOLVED']));
   });
 
   it('keeps the revision indicator that a selected proposal wrote when a later correction goes back to it', async () => {
@@ -710,6 +775,25 @@ describe('a case with several objections to one change', () => {
     const second = await propose(scene.otherOwner, cardId, base, '', title(), 'patch');
     return { cardId, caseId: first.caseId, first: first.objectionId, second: second.objectionId };
   }
+
+  it('refuses two selections that write the status as a validation error, not as a step that cannot run', async () => {
+    const scene = await deletionScene();
+    const cardId = await createCard(scene);
+    const base = await versionOf(cardId);
+    await run(scene, cardId, 'start');
+    const first = await propose(scene.owner, cardId, base, '/cancel', textFor('cancel'));
+    const second = await propose(scene.otherOwner, cardId, base, '/cancel', textFor('cancel'));
+    await claimCase(scene.owner, first.caseId);
+
+    expectError(
+      await previewCase(scene.owner, first.caseId, [
+        select(first.objectionId),
+        select(second.objectionId),
+      ]),
+      'VALIDATION_ERROR',
+      400,
+    );
+  });
 
   it('refuses two selections that write one field, and a selection beside a preserved change', async () => {
     const scene = await deletionScene();

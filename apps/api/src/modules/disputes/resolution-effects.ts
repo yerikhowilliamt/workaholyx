@@ -11,7 +11,7 @@ import {
   type WriteElement,
 } from '../cards/card-staleness';
 import type { PolicyDb } from '../organizations/access';
-import { type ProposalInput, planProposal } from './resolution-proposals';
+import { type ProposalInput, planProposal, proposalWrites } from './resolution-proposals';
 
 // What a decision that grants a correction does to the card (FR-30, System Design §4.5): it
 // reverts the challenged change to the values the history holds from before it, as one
@@ -178,17 +178,23 @@ export async function planRevert(
   const writes = new Set<WriteElement>(reverted.writes);
   // The proposals run in registration order, each on the card the steps before it leave, and
   // none may write an element another proposal of the group writes (a revert and a proposal may:
-  // the proposal is the correction's replacement value).
-  const proposed = new Set<WriteElement>();
+  // the proposal is the correction's replacement value). That is judged on the write sets before
+  // any proposal is run: the second of two proposals for one element would otherwise be refused
+  // as not applicable on the result of the first, which answers a different error.
+  const claimed = new Set<WriteElement>();
   for (const input of proposals) {
-    const next = await planProposal(db, context, state, steps, input);
-    if (next.writes.some((element) => proposed.has(element))) {
-      throw new ApiException('VALIDATION_ERROR', 'body.outcomes');
+    for (const element of proposalWrites(input.proposal) ?? []) {
+      if (claimed.has(element)) throw new ApiException('VALIDATION_ERROR', 'body.outcomes');
+      claimed.add(element);
     }
-    for (const element of next.writes) {
-      proposed.add(element);
-      writes.add(element);
-    }
+  }
+  // A proposal for a status step is judged on the status the card had before the challenged status
+  // change: reverting an approval leaves the card in progress, but the competing request for a
+  // revision was made from review, and its result is the same card.
+  const origin = target.changeType in STATUS_REVERT ? target.fromStatus : null;
+  for (const input of proposals) {
+    const next = await planProposal(db, context, state, steps, input, origin);
+    for (const element of next.writes) writes.add(element);
     const replaces = next.effects.some(({ element }) => element === 'STATUS');
     effects = [
       ...effects.filter(
@@ -425,6 +431,9 @@ export async function applyRevert(
                column_position = CASE WHEN status = ${step.to}::card_status THEN column_position
                                       ELSE ${endOfColumn(boardId, step.to)} END,
                revision_requested = ${step.revisionRequested},
+               first_started_at = CASE WHEN ${step.to !== 'TO_DO' && step.to !== 'CANCELLED'}
+                                       THEN COALESCE(first_started_at, ${at})
+                                       ELSE first_started_at END,
                effective_completed_at = CASE WHEN ${step.settles === 'DONE'} THEN ${at}
                                              ELSE NULL END,
                outcome_change_id = CASE WHEN ${step.settles != null} THEN ${changeId}::uuid

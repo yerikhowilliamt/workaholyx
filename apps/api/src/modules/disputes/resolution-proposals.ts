@@ -1,5 +1,6 @@
 import {
   type AssignmentRole,
+  type CardStatus,
   type CardMetadataEditRequest,
   type CardReplaceAssignmentRequest,
   cardCancelRequestSchema,
@@ -107,12 +108,34 @@ function parse(proposal: unknown): Parsed | null {
 }
 
 /**
+ * The elements the stored proposal writes, from its own text and without the card: null when it
+ * does not parse (it is then refused when it is planned). The write sets are those the command's
+ * conflict detection uses (System Design §4.8.2).
+ */
+export function proposalWrites(proposal: unknown): WriteElement[] | null {
+  const parsed = parse(proposal);
+  if (parsed === null) return null;
+  switch (parsed.kind) {
+    case 'TRANSITION':
+      return [...COMMAND_WRITE_SETS[parsed.command]];
+    case 'CANCEL':
+      return [...COMMAND_WRITE_SETS['card.cancel']];
+    case 'METADATA':
+      return sentFields(parsed.body).map(({ field }) => field);
+    case 'ASSIGNMENT':
+      return [parsed.body.role];
+  }
+}
+
+/**
  * Plans the proposal on the card as the steps so far (`done`, the revert and the proposals before
  * this one) leave it, advancing `state`. 409 RESOLUTION_NOT_APPLICABLE when the stored proposal
  * does not parse, its author is no longer an effective member with the authority the command
  * needs, the card holds an invalid assignment (FR-20), or the command's own rule refuses the card
  * it would run on: the step's origin status and review mode, the status that locks the fields,
- * nothing that would change, a role that is not on hold, or a new holder who is not valid.
+ * nothing that would change, a role that is not on hold, or a new holder who is not valid. A step
+ * is judged against `origin` when the revert leaves a different status than the challenged change
+ * started from (an overturned approval), and against the card as it stands otherwise.
  */
 export async function planProposal(
   db: PolicyDb,
@@ -120,6 +143,7 @@ export async function planProposal(
   state: PlanState,
   done: readonly RevertStep[],
   { proposerUserId, proposal }: ProposalInput,
+  origin: CardStatus | null = null,
 ): Promise<ProposalPlan> {
   const parsed = parse(proposal);
   if (parsed === null) throw notApplicable();
@@ -140,7 +164,7 @@ export async function planProposal(
       if (
         holder !== proposerUserId ||
         held.length > 0 ||
-        card.status !== step.from ||
+        (origin ?? card.status) !== step.from ||
         (step.reviewRequired !== 'either' && step.reviewRequired !== context.reviewRequired)
       ) {
         throw notApplicable();
