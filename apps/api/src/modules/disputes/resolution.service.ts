@@ -42,9 +42,7 @@ import {
 // confirmation takes the chain of System Design §4.8.3 "Objection registration, case closure"
 // (board and card FOR UPDATE, then the case row), so it waits for a registration in flight and
 // judges the case as that registration left it: an objection that committed first advanced
-// `caseRevision`, and the confirmation answers PREVIEW_STALE instead of closing behind it. Only
-// PRESERVE_SAVED can be applied; the other two outcomes are offered and refused until a decision
-// may change the card.
+// `caseRevision`, and the confirmation answers PREVIEW_STALE instead of closing behind it.
 
 interface CaseState {
   readonly status: 'OPEN' | 'CLOSED';
