@@ -514,8 +514,8 @@ model CardChange {
   attachmentsRemoved Attachment[]           @relation("AttachmentRemovedChange")
 
   // ERD §2.3, §5.1: the file an attachment change is about, set iff the change is an
-  // `ATTACHMENT_ADDED` or `ATTACHMENT_REMOVED` (a CHECK added by a later migration, once the release
-  // that writes the column is live); a subtree FK, so CASCADE.
+  // `ATTACHMENT_ADDED` or `ATTACHMENT_REMOVED` (a CHECK in raw SQL, see the migrations); a subtree FK,
+  // so CASCADE.
   attachment Attachment? @relation("ChangeAttachment", fields: [attachmentId], references: [id], onDelete: Cascade)
 
   // ERD §2.3, §5.1: the decision a resolution change applied is a subtree FK, so CASCADE.
