@@ -10,7 +10,15 @@
 // migrations are not replayed one by one because the fixtures write the current schema.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { insertAttachment, insertCard, insertCardChange } from '../../support/fixtures';
+import { uuidv7 } from '../../../src/common/ids/uuidv7';
+import {
+  insertAttachment,
+  insertCard,
+  insertCardChange,
+  insertDisputeCase,
+  insertDisputeDecision,
+  insertUser,
+} from '../../support/fixtures';
 import { openSchemaSession, type SchemaSession } from '../../support/schema';
 import { connectTestDatabase, type TestDatabase } from '../database';
 
@@ -181,6 +189,41 @@ describe('the card_change_attachment_check migration on rows the previous releas
       notAFileChange: null,
       validated: true,
     });
+  });
+
+  it('leaves a resolution change that took a removed file as its removal link without a file, and adds the check', async () => {
+    const { cardId } = await insertCard(schema.client);
+    const file = await insertAttachment(schema.client, { cardId });
+    // A decision that reverts an upload makes the file REMOVED and points removed_change_id at its own
+    // RESOLUTION_APPLIED change, which is not an ATTACHMENT_REMOVED change and names no file.
+    const { caseId } = await insertDisputeCase(schema.client, {
+      cardId,
+      status: 'CLOSED',
+      closedAt: new Date(),
+    });
+    const { decisionId } = await insertDisputeDecision(schema.client, { caseId });
+    const resolutionId = uuidv7();
+    await schema.client.query(
+      `INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, decision_id,
+         base_card_version, resulting_card_version, persisted_at, dispute_closes_at, finality)
+       VALUES ($1, $2,
+         (SELECT COALESCE(MAX(sequence), 0) + 1 FROM card_changes WHERE card_id = $2),
+         'RESOLUTION_APPLIED', $3, $4, 0, 0, now(), NULL, 'NOT_APPLICABLE')`,
+      [resolutionId, cardId, await insertUser(schema.client), decisionId],
+    );
+    await schema.client.query(
+      `UPDATE attachments SET state = 'REMOVED', removed_change_id = $2 WHERE id = $1`,
+      [file.attachmentId, resolutionId],
+    );
+    await writtenByThePreviousRelease();
+
+    await schema.client.query(checkSql);
+
+    expect({
+      added: await attachmentOf(file.addedChangeId),
+      resolution: await attachmentOf(resolutionId),
+      validated: await checkIsValidated(),
+    }).toEqual({ added: file.attachmentId, resolution: null, validated: true });
   });
 
   it('fails on a removal whose file a decision restored, and changes no other row', async () => {
