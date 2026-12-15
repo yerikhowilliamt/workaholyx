@@ -9,7 +9,7 @@ import { invalidateSignalSchema } from '@workaholyx/contracts';
 import type { Socket } from 'socket.io-client';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { ownRoom } from '../../src/modules/realtime/socket-handshake';
-import { insertBoard } from '../support/fixtures';
+import { cardContextRef, commentContextRef, insertBoard } from '../support/fixtures';
 import {
   WORKSPACE_ACTOR_STATES,
   api,
@@ -97,17 +97,25 @@ async function scene(reviewRequired = true) {
 }
 type Scene = Awaited<ReturnType<typeof scene>>;
 
-const command = (
-  token: string,
+const command = async (
+  actor: { token: string; userId: string },
   cardId: string,
   name: string,
   expectedVersion: number,
   body: Record<string, unknown> = {},
   operationId = uuidv7(),
 ) =>
-  as(token)
+  as(actor.token)
     .post(`/cards/${cardId}/${name}`)
-    .send({ operationId, expectedVersion, ...body });
+    .send({
+      operationId,
+      expectedVersion,
+      // The token must name the sender and the version the body is based on.
+      contextRef: await cardContextRef(fixtureClient(), actor.userId, cardId, {
+        version: expectedVersion,
+      }),
+      ...body,
+    });
 
 /** A client that records the `invalidate` signals it receives. */
 interface Listener {
@@ -181,9 +189,9 @@ async function cardAt(
   const cardId = await s.create();
   let version = 0;
   for (const step of steps) {
-    const token = step === 'begin-review' ? s.reviewer.token : s.assignee.token;
+    const actor = step === 'begin-review' ? s.reviewer : s.assignee;
     const body = step === 'submit' ? { workSummary: recordSecret(`Summary ${uuidv7()}`) } : {};
-    const response = await command(token, cardId, step, version, body);
+    const response = await command(actor, cardId, step, version, body);
     expect(response.status).toBe(200);
     version = Number(dataOf(response.body).version);
   }
@@ -200,54 +208,64 @@ interface Action {
 }
 
 const ACTIONS: readonly Action[] = [
-  { name: 'card.start', steps: [], act: (s, id, v) => command(s.assignee.token, id, 'start', v) },
+  { name: 'card.start', steps: [], act: (s, id, v) => command(s.assignee, id, 'start', v) },
   {
     name: 'card.submit',
     steps: ['start'],
     act: (s, id, v) =>
-      command(s.assignee.token, id, 'submit', v, {
+      command(s.assignee, id, 'submit', v, {
         workSummary: recordSecret(`Summary ${uuidv7()}`),
       }),
   },
   {
     name: 'card.begin-review',
     steps: ['start', 'submit'],
-    act: (s, id, v) => command(s.reviewer.token, id, 'begin-review', v),
+    act: (s, id, v) => command(s.reviewer, id, 'begin-review', v),
   },
   {
     name: 'card.request-revision',
     steps: ['start', 'submit', 'begin-review'],
     act: (s, id, v) =>
-      command(s.reviewer.token, id, 'request-revision', v, {
+      command(s.reviewer, id, 'request-revision', v, {
         reason: recordSecret(`Reason ${uuidv7()}`),
       }),
   },
   {
     name: 'card.approve',
     steps: ['start', 'submit', 'begin-review'],
-    act: (s, id, v) => command(s.reviewer.token, id, 'approve', v),
+    act: (s, id, v) => command(s.reviewer, id, 'approve', v),
   },
   {
     name: 'card.cancel',
     steps: [],
     act: (s, id, v) =>
-      command(s.owner.token, id, 'cancel', v, { reason: recordSecret(`Reason ${uuidv7()}`) }),
+      command(s.owner, id, 'cancel', v, { reason: recordSecret(`Reason ${uuidv7()}`) }),
   },
   {
     name: 'card.edit-metadata',
     steps: [],
-    act: (s, id, v) =>
+    act: async (s, id, v) =>
       as(s.owner.token)
         .patch(`/cards/${id}`)
-        .send({ operationId: uuidv7(), expectedVersion: v, priority: 'HIGH' }),
+        .send({
+          operationId: uuidv7(),
+          expectedVersion: v,
+          contextRef: await cardContextRef(fixtureClient(), s.owner.userId, id, { version: v }),
+          priority: 'HIGH',
+        }),
   },
   {
     name: 'card.edit-metadata (description only: the revision stays)',
     steps: [],
-    act: (s, id, v) =>
+    act: async (s, id, v) =>
       as(s.owner.token)
         .patch(`/cards/${id}`)
-        .send({ operationId: uuidv7(), expectedVersion: v, description: recordSecret('Words') }),
+        .send({
+          operationId: uuidv7(),
+          expectedVersion: v,
+          contextRef: await cardContextRef(fixtureClient(), s.owner.userId, id, { version: v }),
+          description: recordSecret('Words'),
+        }),
   },
   {
     name: 'comment.create',
@@ -330,6 +348,9 @@ describe('the signals of a command that applied', () => {
       .send({
         operationId: uuidv7(),
         expectedVersionNo: 1,
+        contextRef: await commentContextRef(fixtureClient(), s.assignee.userId, commentId, {
+          version: 1,
+        }),
         body: recordSecret(`Comment ${uuidv7()}`),
       });
     expect(edited.status).toBe(200);
@@ -337,7 +358,13 @@ describe('the signals of a command that applied', () => {
 
     const deleted = await as(s.assignee.token)
       .post(`/comments/${commentId}/delete`)
-      .send({ operationId: uuidv7(), expectedVersionNo: 2 });
+      .send({
+        operationId: uuidv7(),
+        expectedVersionNo: 2,
+        contextRef: await commentContextRef(fixtureClient(), s.assignee.userId, commentId, {
+          version: 2,
+        }),
+      });
     expect(deleted.status).toBe(200);
     expect(await received(reader)).toEqual([card(cardId)]);
   });
@@ -384,7 +411,7 @@ describe('the signals of the paths a command table cannot tell apart', () => {
     const reader = await watch(s, cardId);
     await received(reader);
 
-    const response = await command(s.assignee.token, cardId, 'complete', version, {
+    const response = await command(s.assignee, cardId, 'complete', version, {
       workSummary: recordSecret(`Summary ${uuidv7()}`),
     });
 
@@ -409,7 +436,7 @@ describe('the signals of the paths a command table cannot tell apart', () => {
       [s.assignee.workspaceEpisodeId],
     );
 
-    const response = await command(s.owner.token, cardId, 'replace-assignment', 0, {
+    const response = await command(s.owner, cardId, 'replace-assignment', 0, {
       role: 'ASSIGNEE',
       newUserId: next.userId,
     });
@@ -443,13 +470,26 @@ describe('the signals of the paths a command table cannot tell apart', () => {
 
     const added = await as(s.assignee.token)
       .post(`/cards/${cardId}/attachments`)
-      .send({ operationId: uuidv7(), expectedVersion: 0, uploadAttemptId: attachmentId });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 0,
+        contextRef: await cardContextRef(fixtureClient(), s.assignee.userId, cardId, {
+          version: 0,
+        }),
+        uploadAttemptId: attachmentId,
+      });
     expect(added.status).toBe(200);
     expect(await received(reader)).toEqual([card(cardId)]);
 
     const removed = await as(s.assignee.token)
       .post(`/attachments/${attachmentId}/remove`)
-      .send({ operationId: uuidv7(), expectedVersion: 1 });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 1,
+        contextRef: await cardContextRef(fixtureClient(), s.assignee.userId, cardId, {
+          version: 1,
+        }),
+      });
     expect(removed.status).toBe(200);
     expect(await received(reader)).toEqual([card(cardId)]);
   });
@@ -464,7 +504,7 @@ describe('the badge signal', () => {
     const reader = await listen(s.reader);
     await Promise.all([received(reviewer), received(assignee), received(reader)]);
 
-    const response = await command(s.assignee.token, cardId, 'submit', version, {
+    const response = await command(s.assignee, cardId, 'submit', version, {
       workSummary: recordSecret(`Summary ${uuidv7()}`),
     });
     expect(response.status).toBe(200);
@@ -518,7 +558,7 @@ describe('the badge signal', () => {
       [s.assignee.workspaceEpisodeId],
     );
 
-    const response = await command(s.owner.token, cardId, 'cancel', 0, {
+    const response = await command(s.owner, cardId, 'cancel', 0, {
       reason: recordSecret(`Reason ${uuidv7()}`),
     });
 
@@ -557,9 +597,13 @@ describe('what sends nothing', () => {
     const reader = await watch(s, cardId);
     await received(reader);
     const operationId = uuidv7();
+    // A repeat is the same request byte for byte, so the token is issued once.
+    const body = {
+      contextRef: await cardContextRef(fixtureClient(), s.assignee.userId, cardId, { version: 0 }),
+    };
 
-    const first = await command(s.assignee.token, cardId, 'start', 0, {}, operationId);
-    const second = await command(s.assignee.token, cardId, 'start', 0, {}, operationId);
+    const first = await command(s.assignee, cardId, 'start', 0, body, operationId);
+    const second = await command(s.assignee, cardId, 'start', 0, body, operationId);
 
     expect([first.status, second.status]).toEqual([200, 200]);
     expect(await received(reader)).toHaveLength(2);
@@ -573,7 +617,7 @@ describe('what sends nothing', () => {
     const revision = await boardRevision(s.boardId);
 
     // A card in To Do cannot be submitted.
-    const response = await command(s.assignee.token, cardId, 'submit', 0, {
+    const response = await command(s.assignee, cardId, 'submit', 0, {
       workSummary: recordSecret(`Summary ${uuidv7()}`),
     });
 
@@ -589,7 +633,7 @@ describe('what sends nothing', () => {
     await received(reader);
     const outsider = await verifiedAccount();
 
-    const response = await command(outsider.token, cardId, 'start', 0);
+    const response = await command(outsider, cardId, 'start', 0);
 
     expect(response.status).toBe(404);
     expect(await received(reader)).toEqual([]);
@@ -607,7 +651,7 @@ describe('what sends nothing', () => {
       },
     });
 
-    const response = await command(s.assignee.token, cardId, 'start', 0);
+    const response = await command(s.assignee, cardId, 'start', 0);
 
     expect(response.status).toBe(500);
     expect(await boardRevision(s.boardId)).toBe(revision);
@@ -627,7 +671,7 @@ describe('a send that fails', () => {
     });
     const mark = logMark();
 
-    const response = await command(s.assignee.token, cardId, 'start', 0);
+    const response = await command(s.assignee, cardId, 'start', 0);
     send.mockRestore();
 
     expect(response.status).toBe(200);

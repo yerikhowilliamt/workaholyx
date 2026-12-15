@@ -2,6 +2,8 @@ import { Injectable } from '@nestjs/common';
 import {
   type CommentCommandResult,
   commentCommandResultSchema,
+  type CommentDisputeRecordedResult,
+  commentDisputeRecordedResultSchema,
   type CommentItem,
   type CommentVersionItem,
   type CreateCommentRequest,
@@ -12,13 +14,21 @@ import {
 import { AppConfig } from '../../common/config/config.module';
 import { PrismaService } from '../../common/database/prisma.service';
 import type { TransactionContext } from '../../common/database/transaction';
+import type { Recorded } from '../../common/http/envelope.interceptor';
 import { ApiException } from '../../common/http/exception.filter';
 import { uuidv7 } from '../../common/ids/uuidv7';
 import { RequestValidationException } from '../../common/validation/zod-validation.pipe';
 import type { Prisma } from '../../generated/prisma/client';
 import { anchorChanges, enqueueAnchorJob } from '../cards/card-changes';
-import { CardCommandsService, refusalOf } from '../cards/card-commands.service';
+import { CardCommandsService, outcomeOf, refusalOf } from '../cards/card-commands.service';
 import { findCardScope } from '../cards/card-policy';
+import { classifyStale, commentElement } from '../cards/card-staleness';
+import { signContext, verifyCommentContext } from '../cards/context-ref';
+import {
+  registerConflict,
+  requireNotBeingDeleted,
+  withObjectionChain,
+} from '../disputes/case-intake';
 import { executeOnce, type Intent, type Outcome, payloadHash } from '../operations/receipts';
 import { clockAfterLocks, type PolicyDb, requireWorkspaceMember } from '../organizations/access';
 import { type Page, toPage } from '../organizations/organizations.service';
@@ -34,11 +44,14 @@ import { cardSignal } from '../realtime/realtime-publisher';
 
 // Comments (FR-23), in the command order of card-commands.service.ts. A creation records no card
 // change (ERD §2.4). An edit or a delete is a card change with its own anchor and anchor job
-// (D-22) that leaves the card version and `boardRevision` as they were. It is based on the
-// comment's own version (System Design §4.8.2): every later change of a comment writes that
-// comment, so a command based on an older version, or on a deleted comment, always overlaps and
-// answers STALE_REFRESH until conflict cases exist. No body ever reaches a receipt, a job or a log
-// line.
+// (D-22) that leaves the card version and `boardRevision` as they were. It is classified over the
+// changes of that comment after the context's last change sequence (System Design §4.8.2): one that
+// overlaps a change that can still be disputed is recorded as an objection of the card's case
+// (DISPUTE_RECORDED), one that overlaps a settled change answers STALE_FINAL. Comments are never
+// frozen by a case (FR-23). No body ever reaches a receipt, a job or a log line.
+
+/** What an edit or a delete answers: its result, or the objection it was recorded as. */
+export type CommentCommandAnswer = CommentCommandResult | Recorded<CommentDisputeRecordedResult>;
 
 /** The comment under its row lock, with the text of its current version. */
 interface LockedComment {
@@ -112,6 +125,7 @@ export class CommentsService {
           const refusal = await refusalOf(async () => {
             await requireCommenter(tx, scope.workspace.id, card, userId);
             requireWritable(card);
+            await requireNotBeingDeleted(tx, cardId);
           });
           if (refusal !== null) return refusal;
           const at = await clockAfterLocks(tx);
@@ -140,14 +154,16 @@ export class CommentsService {
     userId: string,
     commentId: string,
     input: EditCommentRequest,
-  ): Promise<CommentCommandResult> {
+  ): Promise<CommentCommandAnswer> {
     const body = input.body.toWellFormed();
+    const unchanged = () => new ApiException('COMMENT_UNCHANGED');
     return this.change(
       'comment.edit',
       userId,
       commentId,
       input,
-      (comment) => (comment.body === body ? new ApiException('COMMENT_UNCHANGED') : null),
+      (comment) => (comment.body === body ? unchanged() : null),
+      (comment, baseBody) => (comment.body === body && baseBody === body ? unchanged() : null),
       async (tx, comment, at) => {
         const versionId = uuidv7();
         const versionNo = comment.currentVersionNo + 1;
@@ -166,12 +182,13 @@ export class CommentsService {
     userId: string,
     commentId: string,
     input: DeleteCommentRequest,
-  ): Promise<CommentCommandResult> {
+  ): Promise<CommentCommandAnswer> {
     return this.change(
       'comment.delete',
       userId,
       commentId,
       input,
+      () => null,
       () => null,
       async (tx, comment, at) => {
         await tx.$executeRaw`UPDATE comments SET deleted_at = ${at} WHERE id = ${commentId}::uuid`;
@@ -182,8 +199,14 @@ export class CommentsService {
 
   /**
    * An edit or a delete: the lock chain with the card and the comment FOR UPDATE; the read check;
-   * inside the receipt the author rule, the workspace, the board, the comment version, then the
-   * command's own refusal; then its writes and the change, anchored as the last statement.
+   * inside the receipt the author rule, the workspace, the board, the observed context, the
+   * classification (steps 2 to 5), the comment's version, then the command's own refusal; then its
+   * writes and the change, anchored as the last statement. The board is held FOR SHARE; a conflict
+   * to record runs the command again with it FOR UPDATE (`withObjectionChain`).
+   *
+   * `refuse` is the command's refusal on the comment now; `refuseAtBase` the one it deserved on the
+   * comment as the sender saw it, given that comment's text at the base version. A command refused
+   * by both is its own refusal, never a conflict (System Design §4.8.2 step 1).
    */
   private change(
     command: 'comment.edit' | 'comment.delete',
@@ -191,79 +214,125 @@ export class CommentsService {
     commentId: string,
     input: EditCommentRequest | DeleteCommentRequest,
     refuse: (comment: LockedComment) => ApiException | null,
+    refuseAtBase: (comment: LockedComment, baseBody: string | undefined) => ApiException | null,
     write: (
       tx: Prisma.TransactionClient,
       comment: LockedComment,
       at: Prisma.Sql,
     ) => Promise<{ versionNo: number; versionId: string | null }>,
-  ): Promise<CommentCommandResult> {
+  ): Promise<CommentCommandAnswer> {
     // runWith logs once the transaction has ended, committed or rolled back, so the comment's card,
     // set inside it, reaches the log line; a comment never moves to another card.
     const target: { operationId: string; commentId: string; cardId?: string } = {
       operationId: input.operationId,
       commentId,
     };
-    return this.commands.runWith(
-      command,
-      userId,
-      target,
-      async (context: TransactionContext) => {
-        const { tx, lockRows } = context;
-        const scope = await findCommentScope(tx, commentId);
-        target.cardId = scope.cardId;
-        const card = await lockDiscussedCard(context, scope, 'UPDATE');
-        await lockRows('entity', 'comments', [commentId], 'UPDATE');
-        const comment = await lockedComment(tx, commentId);
-        await requireWorkspaceMember(tx, scope.workspace, userId);
-        const intent: Intent = {
-          operationId: input.operationId,
-          actorUserId: userId,
-          commandType: command,
-          payloadHash: payloadHash(command, { commentId }, input),
-          targetType: 'comment',
-          targetId: commentId,
-          cardId: scope.cardId,
-        };
-        const changeIds: string[] = [];
-        const outcome = await executeOnce(tx, intent, async (): Promise<Outcome> => {
-          const refusal = await refusalOf(async () => {
-            await requireAuthor(tx, scope.workspace.id, card, comment.authorUserId, userId);
-            requireWritable(card);
-            if (
-              comment.deletedAt !== null ||
-              input.expectedVersionNo !== comment.currentVersionNo
-            ) {
-              throw new ApiException('STALE_REFRESH');
-            }
-            const own = refuse(comment);
-            if (own !== null) throw own;
+    return withObjectionChain((board) =>
+      this.commands.runRecordableWith(
+        command,
+        userId,
+        target,
+        async (context: TransactionContext) => {
+          const { tx, lockRows } = context;
+          const scope = await findCommentScope(tx, commentId);
+          target.cardId = scope.cardId;
+          const card = await lockDiscussedCard(context, scope, 'UPDATE', board);
+          await lockRows('entity', 'comments', [commentId], 'UPDATE');
+          const comment = await lockedComment(tx, commentId);
+          await requireWorkspaceMember(tx, scope.workspace, userId);
+          const intent: Intent = {
+            operationId: input.operationId,
+            actorUserId: userId,
+            commandType: command,
+            payloadHash: payloadHash(command, { commentId }, input),
+            targetType: 'comment',
+            targetId: commentId,
+            cardId: scope.cardId,
+          };
+          const changeIds: string[] = [];
+          const outcome = await executeOnce(tx, intent, async (): Promise<Outcome> => {
+            const refusal = await outcomeOf(
+              async () => {
+                await requireAuthor(tx, scope.workspace.id, card, comment.authorUserId, userId);
+                requireWritable(card);
+                await requireNotBeingDeleted(tx, scope.cardId);
+                const observed = await verifyCommentContext(
+                  tx,
+                  this.config,
+                  userId,
+                  scope.cardId,
+                  commentId,
+                  input,
+                );
+                const baseBody =
+                  input.expectedVersionNo === comment.currentVersionNo
+                    ? comment.body
+                    : await versionBody(tx, commentId, input.expectedVersionNo);
+                const { refusalAtBase } = await classifyStale(
+                  tx,
+                  scope.cardId,
+                  comment.currentVersionNo,
+                  observed,
+                  [commentElement(commentId)],
+                  { onlyComment: commentId, refusedAtBase: () => refuseAtBase(comment, baseBody) },
+                );
+                if (refusalAtBase !== null) throw refusalAtBase;
+                if (
+                  comment.deletedAt !== null ||
+                  input.expectedVersionNo !== comment.currentVersionNo
+                ) {
+                  throw new ApiException('STALE_REFRESH');
+                }
+                const own = refuse(comment);
+                if (own !== null) throw own;
+              },
+              (found) =>
+                registerConflict(
+                  context,
+                  (signals) => {
+                    this.commands.signalAfterCommit(context, signals);
+                  },
+                  {
+                    cardId: scope.cardId,
+                    boardId: scope.boardId,
+                    workspace: scope.workspace,
+                    actorUserId: userId,
+                    command,
+                    body: input,
+                    cardVersion: card.version,
+                    found,
+                    answer: { commentId, versionNo: comment.currentVersionNo },
+                    board,
+                  },
+                ),
+            );
+            if (refusal !== null) return refusal;
+            const at = await clockAfterLocks(tx);
+            const { versionNo, versionId } = await write(tx, comment, at);
+            changeIds.push(
+              await recordCommentChange(tx, {
+                cardId: scope.cardId,
+                actorUserId: userId,
+                changeType: command === 'comment.edit' ? 'COMMENT_EDITED' : 'COMMENT_DELETED',
+                commentId,
+                commentVersionId: versionId,
+                cardVersion: card.version,
+                at,
+              }),
+            );
+            this.commands.signalAfterCommit(context, [cardSignal(scope.cardId)]);
+            return { status: 'APPLIED', resultRef: { commentId, versionNo } };
           });
-          if (refusal !== null) return refusal;
-          const at = await clockAfterLocks(tx);
-          const { versionNo, versionId } = await write(tx, comment, at);
-          changeIds.push(
-            await recordCommentChange(tx, {
-              cardId: scope.cardId,
-              actorUserId: userId,
-              changeType: command === 'comment.edit' ? 'COMMENT_EDITED' : 'COMMENT_DELETED',
-              commentId,
-              commentVersionId: versionId,
-              cardVersion: card.version,
-              at,
-            }),
+          await anchorChanges(
+            tx,
+            input.operationId,
+            changeIds,
+            this.config.values.windowAnchorGraceSeconds,
           );
-          this.commands.signalAfterCommit(context, [cardSignal(scope.cardId)]);
-          return { status: 'APPLIED', resultRef: { commentId, versionNo } };
-        });
-        await anchorChanges(
-          tx,
-          input.operationId,
-          changeIds,
-          this.config.values.windowAnchorGraceSeconds,
-        );
-        return outcome;
-      },
-      commentCommandResultSchema,
+          return outcome;
+        },
+        { applied: commentCommandResultSchema, recorded: commentDisputeRecordedResultSchema },
+      ),
     );
   }
 
@@ -277,6 +346,16 @@ export class CommentsService {
     return inReadOnlySnapshot(this.prisma, async (tx) => {
       await requireWorkspaceMember(tx, (await findCardScope(tx, cardId)).workspace, userId);
       await requireCursor(tx, query, 'comment', cardId);
+      // The card's version and last change sequence in the page's snapshot, and the snapshot's
+      // transaction time as issue time: a token looks older than the view, never younger.
+      const [seen] = await tx.$queryRaw<
+        { version: bigint; lastChangeSequence: bigint; issuedAt: Date }[]
+      >`
+        SELECT c.version, now() AS "issuedAt",
+               COALESCE((SELECT max(ch.sequence) FROM card_changes ch WHERE ch.card_id = c.id), 0)
+                 AS "lastChangeSequence"
+          FROM cards c WHERE c.id = ${cardId}::uuid`;
+      if (seen === undefined) throw new Error('The card of a readable page was not read back.');
       // The cursor's own (created_at, id) is read in SQL: a JavaScript Date would drop the
       // microseconds and repeat or skip comments created in the same millisecond.
       const rows = await tx.$queryRaw<CommentRow[]>`
@@ -292,7 +371,24 @@ export class CommentsService {
                                             WHERE id = ${query.cursor ?? null}::uuid))
          ORDER BY c.created_at, c.id
          LIMIT ${query.limit + 1}`;
-      return toPage(rows, query.limit, (row) => row.id, toCommentItem);
+      return toPage(
+        rows,
+        query.limit,
+        (row) => row.id,
+        (row) =>
+          toCommentItem(row, (versionNo) =>
+            signContext(this.config.env.emailedTokenKeys, {
+              kind: 'COMMENT',
+              actorId: userId,
+              cardId,
+              version: Number(seen.version),
+              lastChangeSequence: seen.lastChangeSequence,
+              issuedAt: seen.issuedAt,
+              commentId: row.id,
+              commentVersionNo: versionNo,
+            }),
+          ),
+      );
     });
   }
 
@@ -344,6 +440,18 @@ async function lockedComment(tx: PolicyDb, commentId: string): Promise<LockedCom
   return row;
 }
 
+/** The text of one version of a comment, or undefined when the comment never had it. */
+async function versionBody(
+  tx: PolicyDb,
+  commentId: string,
+  versionNo: number,
+): Promise<string | undefined> {
+  const [row] = await tx.$queryRaw<{ body: string }[]>`
+    SELECT body FROM comment_versions
+     WHERE comment_id = ${commentId}::uuid AND version_no = ${versionNo}`;
+  return row?.body;
+}
+
 /** 400 on `query.cursor` unless it names a comment of the card, or a version of the comment. */
 async function requireCursor(
   tx: PolicyDb,
@@ -366,13 +474,14 @@ async function requireCursor(
   }
 }
 
-function toCommentItem(row: CommentRow): CommentItem {
+function toCommentItem(row: CommentRow, contextRef: (versionNo: number) => string): CommentItem {
   const edited = row.versionNo > 1;
   return {
     id: row.id,
     author: row.author,
     createdAt: row.createdAt.toISOString(),
     versionNo: row.versionNo,
+    contextRef: contextRef(row.versionNo),
     edited,
     editedAt: edited ? row.versionCreatedAt.toISOString() : null,
     deletedAt: row.deletedAt?.toISOString() ?? null,

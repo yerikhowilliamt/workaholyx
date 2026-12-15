@@ -5,7 +5,7 @@ import { cardCommandResultSchema, successEnvelopeSchema } from '@workaholyx/cont
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { waitUntilBlocked } from '../support/barrier';
-import { insertBoard } from '../support/fixtures';
+import { cardContextRef, insertBoard } from '../support/fixtures';
 import {
   as,
   fixtureClient,
@@ -17,6 +17,7 @@ import {
   testDb,
   uniqueBoardName,
   useBarrier,
+  verifierOf,
   type WorkspaceActor,
   workspaceActorIn,
 } from '../support/governance-app';
@@ -60,10 +61,39 @@ async function newCard(s: Setup): Promise<string> {
   return expectResult(response).cardId;
 }
 
-const start = (s: Setup, cardId: string, operationId = uuidv7()) =>
+const contextRefs = new Map<string, string>();
+
+/**
+ * `body` with the card token its sender would hold: the session's own user, at the version the
+ * body is based on (the server refuses a token for another version). A client that repeats an
+ * operation resends the same body, token included, so the token is made once per operation, user
+ * and version, so a duplicate sent while the first is held is the same request.
+ */
+async function withContext(token: string, cardId: string, body: object): Promise<object> {
+  const { rows } = await fixtureClient().query<{ id: string }>(
+    'SELECT user_id AS id FROM sessions WHERE token_verifier = $1',
+    [verifierOf(token)],
+  );
+  const actorId = rows[0]?.id ?? uuidv7();
+  const { operationId, expectedVersion } = body as {
+    operationId?: unknown;
+    expectedVersion?: unknown;
+  };
+  const version =
+    typeof expectedVersion === 'number' && Number.isInteger(expectedVersion) && expectedVersion >= 0
+      ? expectedVersion
+      : undefined;
+  const key = `${String(operationId)}|${actorId}|${cardId}|${String(version)}`;
+  const contextRef =
+    contextRefs.get(key) ?? (await cardContextRef(fixtureClient(), actorId, cardId, { version }));
+  contextRefs.set(key, contextRef);
+  return { contextRef, ...body };
+}
+
+const start = async (s: Setup, cardId: string, operationId = uuidv7()) =>
   as(s.assignee.token)
     .post(`/cards/${cardId}/start`)
-    .send({ operationId, expectedVersion: 0 })
+    .send(await withContext(s.assignee.token, cardId, { operationId, expectedVersion: 0 }))
     .then((response) => response);
 
 /** The statement a backend runs, to name the row it waits for. */
@@ -139,12 +169,20 @@ describe('V-04: a duplicate card.submit meets the first one before its COMMIT', 
     expectResult(
       await as(assignee.token)
         .post(`/cards/${cardId}/start`)
-        .send({ operationId: uuidv7(), expectedVersion: 0 }),
+        .send(
+          await withContext(assignee.token, cardId, { operationId: uuidv7(), expectedVersion: 0 }),
+        ),
     );
-    const submit = (operationId: string) =>
+    const submit = async (operationId: string) =>
       as(assignee.token)
         .post(`/cards/${cardId}/submit`)
-        .send({ operationId, expectedVersion: 1, workSummary: 'Done' })
+        .send(
+          await withContext(assignee.token, cardId, {
+            operationId,
+            expectedVersion: 1,
+            workSummary: 'Done',
+          }),
+        )
         .then((response) => response);
 
     const barrier = useBarrier();

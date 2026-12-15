@@ -41,6 +41,7 @@ Every raw object of the schema is in this table, by migration, with its full nam
 
 | Migration | Object | Why |
 | --- | --- | --- |
+| `20261213123800_card_change_attachment` | Deferrable FK `card_changes_attachment_id_fkey` | `ON DELETE CASCADE` (Part 1) made `DEFERRABLE INITIALLY DEFERRED` with `ALTER CONSTRAINT`: the file an attachment change is about is a card-subtree FK, so a card is purged in one transaction in any order and a change and its file (which names the change back) are inserted in one transaction in either order (ERD §5.1). |
 | `20261009032951_indexes` | Partial indexes `workspace_memberships_active_user_workspace_idx`, `organization_memberships_active_user_organization_idx` | `(user_id, workspace_id)` and `(user_id, organization_id)` `WHERE status = 'ACTIVE'`: authorize a user in a scope on every request (ERD §5.4 Q-01). |
 | `20261009032951_indexes` | Partial indexes `workspace_memberships_active_owner_workspace_idx`, `organization_memberships_active_owner_organization_idx` | `(workspace_id)` and `(organization_id)` `WHERE status = 'ACTIVE' AND role = 'OWNER'`: count the active owners of a scope (ERD §5.4 Q-02). |
 | `20261009032951_indexes` | Partial index `organization_memberships_ended_latest_idx` | `(organization_id, user_id, ended_at DESC) WHERE status = 'ENDED'`: latest ended organization episode of a user (ERD §5.4 Q-18, D-24). |

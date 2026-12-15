@@ -4,6 +4,10 @@ import {
   boardStatusSchema,
   cardPersonSchema,
   cardPrioritySchema,
+  cardOutcomeSchema,
+  changeFinalitySchema,
+  openCaseSchema,
+  cardDeletionSchema,
 } from './boards.js';
 import { attachmentContentTypeSchema } from './attachments.js';
 import { cardStatusSchema } from './workspaces.js';
@@ -16,6 +20,21 @@ export const cardCommandResultSchema = z.strictObject({
   version: z.number().int().nonnegative(),
 });
 export type CardCommandResult = z.output<typeof cardCommandResultSchema>;
+
+/**
+ * What a card or file command, or a manual dispute, answers with code `DISPUTE_RECORDED` (System
+ * Design §4.8.2 step 4, FR-36): it became an objection of the card's case, because it conflicted
+ * with a change that can still be disputed or because it was a manual dispute. `version` is the
+ * card's current version, unchanged by the command; a comment command answers
+ * `commentDisputeRecordedResultSchema`.
+ */
+export const disputeRecordedResultSchema = z.strictObject({
+  cardId: z.uuid(),
+  version: z.number().int().nonnegative(),
+  caseId: z.uuid(),
+  objectionId: z.uuid(),
+});
+export type DisputeRecordedResult = z.output<typeof disputeRecordedResultSchema>;
 
 /** What a move answers: the board revision after it, since a move gives the card no version. */
 export const cardMoveResultSchema = z.strictObject({
@@ -61,10 +80,18 @@ export const cardDetailSchema = z.strictObject({
   revisionRequested: z.boolean(),
   columnPosition: z.number().int(),
   version: z.number().int().nonnegative(),
+  /** The signed observed context the card's commands carry (System Design §4.8.2). */
+  contextRef: z.string().min(1),
   firstStartedAt: timestampSchema.nullable(),
   effectiveCompletedAt: timestampSchema.nullable(),
   createdAt: timestampSchema,
   heldRoles: z.array(assignmentRoleSchema),
+  /** The card's open case, or null: its commands are frozen while one is open (FR-37). */
+  openCase: openCaseSchema.nullable(),
+  /** The outcome of a finished card, or null (System Design §4.8.1). */
+  outcome: cardOutcomeSchema.nullable(),
+  /** The card's active deletion request, or null (FR-33). */
+  deletion: cardDeletionSchema.nullable(),
   boardStatus: boardStatusSchema,
   /** The active files, oldest first; retained files are reached through the history. */
   attachments: z.array(cardAttachmentSchema),
@@ -108,8 +135,8 @@ export type ReplacementReason = z.output<typeof replacementReasonSchema>;
  * `assignments` the initial assignments and the replacements. `comment` names the comment of a
  * COMMENT_EDITED or COMMENT_DELETED change and the version an edit created (null for a delete); its
  * text is read through the version page, so a page of history stays small. `attachment` names the
- * file of an ATTACHMENT_ADDED or ATTACHMENT_REMOVED change, with its state now. Finality is not
- * shown yet.
+ * file of an ATTACHMENT_ADDED or ATTACHMENT_REMOVED change, with its state now. `finality` is where
+ * the change stands, and `disputeClosesAt` when its window closes.
  */
 export const cardHistoryItemSchema = z.strictObject({
   id: z.uuid(),
@@ -149,5 +176,6 @@ export const cardHistoryItemSchema = z.strictObject({
     .nullable(),
   persistedAt: timestampSchema,
   disputeClosesAt: timestampSchema.nullable(),
+  finality: changeFinalitySchema,
 });
 export type CardHistoryItem = z.output<typeof cardHistoryItemSchema>;

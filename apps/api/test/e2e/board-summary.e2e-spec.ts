@@ -436,11 +436,16 @@ describe('GET /boards/:boardId', () => {
         columnPosition: 1,
         revisionRequested: true,
         version: 7,
+        // Its signed content is proven in context-ref.e2e-spec.ts.
+        contextRef: expect.any(String) as unknown,
         createdAt: '2026-01-02T03:04:05.678Z',
         assignee: { id: assignee.userId, name: names[0] },
         reviewer: { id: reviewer.userId, name: names[1] },
         // Neither user is a member of the workspace (FR-20).
         heldRoles: ['ASSIGNEE', 'REVIEWER'],
+        openCase: null,
+        outcome: null,
+        deletion: null,
       },
     ]);
     expect(summary.columns[0]?.cards).toEqual([

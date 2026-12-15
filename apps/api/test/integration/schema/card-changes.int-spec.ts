@@ -5,10 +5,12 @@
 // card-subtree foreign keys are ON DELETE CASCADE, DEFERRABLE and INITIALLY DEFERRED and every other
 // foreign key is RESTRICT. B1.6 added commentId and commentVersionId with their two foreign keys and
 // two checks (ERD §2.3, §5.1); B1.8 added decisionId with its foreign key and check, so a
-// RESOLUTION_APPLIED row here names a decision of a CLOSED case (ERD §2.3, §3.5 item 50).
+// RESOLUTION_APPLIED row here names a decision of a CLOSED case (ERD §2.3, §3.5 item 50). B10.8
+// added attachmentId with its foreign key and index (ERD §2.3, §3.4 item 84); its check is a later migration.
 // Boards and cards are in cards.int-spec.ts.
 import { uuidv7 } from '../../../src/common/ids/uuidv7';
 import {
+  insertAttachment,
   insertCard,
   insertCardChange,
   insertDisputeCase,
@@ -63,8 +65,9 @@ const WINDOW = new Date('2026-10-15T10:00:00Z');
 
 const INSERT_CHANGE = `INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id,
     work_summary, reason, base_card_version, resulting_card_version, persisted_at,
-    dispute_closes_at, anchor_verified, finality, finalized_at, superseded_by_change_id, decision_id)
-  VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, now(), $8, $9, $10, $11, $12, $13)`;
+    dispute_closes_at, anchor_verified, finality, finalized_at, superseded_by_change_id, decision_id,
+    attachment_id)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, now(), $8, $9, $10, $11, $12, $13, $14)`;
 
 interface Context {
   cardId: string;
@@ -95,6 +98,13 @@ interface ChangeRow {
   supersededByChangeId?: string | null;
   /** Required exactly for `RESOLUTION_APPLIED`; see `decisionOf`. */
   decisionId?: string | null;
+  /** The file an attachment change names; see `fileOf`. */
+  attachmentId?: string | null;
+}
+
+/** A file on a card of its own, for a change that names one (ERD §2.3 `attachmentId`). */
+async function fileOf(): Promise<string> {
+  return (await insertAttachment(schema.client)).attachmentId;
 }
 
 /** A decision of a CLOSED case on the context's card, for a `RESOLUTION_APPLIED` row (ERD §2.3). */
@@ -125,6 +135,7 @@ function changeStatement(c: Context, row: ChangeRow = {}): Statement {
       row.finalizedAt ?? null,
       row.supersededByChangeId ?? null,
       row.decisionId ?? null,
+      row.attachmentId ?? null,
     ],
   ];
 }
@@ -291,6 +302,44 @@ describe.each([
   });
 });
 
+describe('attachmentId names the file of an attachment change (ERD §2.3, §3.4 item 84)', () => {
+  it.each(['ATTACHMENT_ADDED', 'ATTACHMENT_REMOVED'])(
+    'accepts %s that names a file',
+    async (changeType) => {
+      const c = await context();
+      const attachmentId = await fileOf();
+      await accepts(changeStatement(c, { changeType, attachmentId }));
+      expect(
+        await scalar(
+          'SELECT attachment_id FROM card_changes WHERE card_id = $1 AND change_type = $2',
+          [c.cardId, changeType],
+        ),
+      ).toBe(attachmentId);
+    },
+  );
+
+  it('accepts a change of another type without a file', async () => {
+    const c = await context();
+    await accepts(changeStatement(c, { changeType: 'STARTED' }));
+  });
+
+  it.each(['ATTACHMENT_ADDED', 'ATTACHMENT_REMOVED'])(
+    'still accepts %s without a file: the release that is replaced during a deploy inserts it so, and the check that forbids it comes in a later migration',
+    async (changeType) => {
+      const c = await context();
+      await accepts(changeStatement(c, { changeType }));
+    },
+  );
+
+  it('rejects, at COMMIT, a change that names a file that does not exist', async () => {
+    const c = await context();
+    await schema.expectViolation(
+      ...changeStatement(c, { changeType: 'ATTACHMENT_ADDED', attachmentId: uuidv7() }),
+      { code: FOREIGN_KEY_VIOLATION, constraint: 'card_changes_attachment_id_fkey' },
+    );
+  });
+});
+
 describe('Card subtree foreign keys (ERD §5.1, §3.3 items 22, 25, 26, 36, 37)', () => {
   const CASCADING = [
     ['card_changes', 'card_changes_card_id_fkey', 'cards'],
@@ -301,6 +350,8 @@ describe('Card subtree foreign keys (ERD §5.1, §3.3 items 22, 25, 26, 36, 37)'
     ['card_changes', 'card_changes_comment_version_id_fkey', 'comment_versions'],
     // B1.8: the decision a resolution change applied is a subtree foreign key too (ERD §5.1).
     ['card_changes', 'card_changes_decision_id_fkey', 'dispute_decisions'],
+    // B10.8: the file an attachment change is about is a subtree foreign key too (ERD §5.1).
+    ['card_changes', 'card_changes_attachment_id_fkey', 'attachments'],
   ] as const;
 
   it.each(CASCADING)(
@@ -407,7 +458,7 @@ describe('Card subtree foreign keys (ERD §5.1, §3.3 items 22, 25, 26, 36, 37)'
 });
 
 describe('Shape of card_changes (ERD §2.3, §2.8)', () => {
-  it('has the columns of ERD §2.3 up to B1.8, decisionId included', async () => {
+  it('has the columns of ERD §2.3 up to B10.8, attachmentId included', async () => {
     const names = (await schema.columns('card_changes')).map((column) => column.name);
     expect(names).toEqual(
       expect.arrayContaining([
@@ -432,9 +483,10 @@ describe('Shape of card_changes (ERD §2.3, §2.8)', () => {
         'comment_id',
         'comment_version_id',
         'decision_id',
+        'attachment_id',
       ]),
     );
-    expect(names).toHaveLength(21);
+    expect(names).toHaveLength(22);
   });
 
   it('has exactly the twelve card_changes checks of ERD §2.3 (nine of B1.5, two comment checks of B1.6, decisionId of B1.8)', async () => {

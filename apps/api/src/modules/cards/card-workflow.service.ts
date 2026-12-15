@@ -2,12 +2,12 @@ import { Injectable } from '@nestjs/common';
 import type {
   AssignmentRole,
   CardCancelRequest,
-  CardCommandResult,
   CardStatus,
   CardTransitionRequest,
 } from '@workaholyx/contracts';
 import { AppConfig } from '../../common/config/config.module';
 import { ApiException } from '../../common/http/exception.filter';
+import { requireAdmitted, registerConflict } from '../disputes/case-intake';
 import { executeOnce, type Intent, payloadHash } from '../operations/receipts';
 import type { Prisma } from '../../generated/prisma/client';
 import {
@@ -20,7 +20,7 @@ import type { NotificationEvent } from '../../generated/prisma/client';
 import { recordNotifications } from '../notifications/notification-writer';
 import { boardSignals, notifiedSignals } from '../realtime/realtime-publisher';
 import { anchorChanges, recordTransitionChange, type TransitionChange } from './card-changes';
-import { CardCommandsService, refusalOf } from './card-commands.service';
+import { type CardCommandAnswer, CardCommandsService, outcomeOf } from './card-commands.service';
 import { closeGap, endOfColumn } from './card-placement';
 import {
   findCardScope,
@@ -29,7 +29,14 @@ import {
   requireAssigned,
   requireNotHeld,
 } from './card-policy';
-import { COMMAND_WRITE_SETS, refuseStale } from './card-staleness';
+import {
+  classifyStale,
+  COMMAND_WRITE_SETS,
+  invalidatingChange,
+  statusAtBase,
+  statusBefore,
+} from './card-staleness';
+import { verifyCardContext } from './context-ref';
 
 // The workflow transitions of FR-16 (System Design §5.1), in the command order of
 // card-commands.service.ts. Inside the receipt the checks run as step 1 then steps 2 and 3 of
@@ -142,7 +149,7 @@ export class CardWorkflowService {
     userId: string,
     cardId: string,
     input: TransitionInput,
-  ): Promise<CardCommandResult> {
+  ): Promise<CardCommandAnswer> {
     const step = TRANSITIONS[command];
     return this.move(command, userId, cardId, input, step, async (tx, workspace, card) => {
       await requireAssigned(tx, workspace.id, card, step.role, userId);
@@ -152,13 +159,33 @@ export class CardWorkflowService {
       if (step.reviewRequired !== 'either' && step.reviewRequired !== card.reviewRequired) {
         throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');
       }
-      await refuseStale(
+      // Not allowed from the status at its base either: its own refusal below, never a conflict.
+      // A step valid at its base and invalid now conflicts with the change that made it invalid
+      // (System Design §4.8.2 step 4). One that is valid now conflicts with the earliest
+      // overlapping change, although it was not allowed at its base: it overlaps what another wrote.
+      await classifyStale(
         tx,
         cardId,
         card.version,
-        input.expectedVersion,
+        await verifyCardContext(tx, this.config, userId, cardId, input),
         COMMAND_WRITE_SETS[command],
+        {
+          refusedAtBase: (later) =>
+            card.status !== step.from && statusAtBase(card.status, later) !== step.from
+              ? new ApiException('CARD_TRANSITION_NOT_ALLOWED')
+              : null,
+          invalidatedBy: (later) =>
+            card.status === step.from
+              ? undefined
+              : invalidatingChange(
+                  later,
+                  card.status,
+                  statusBefore,
+                  (status) => status === step.from,
+                ),
+        },
       );
+      await requireAdmitted(tx, cardId);
       if (card.status !== step.from) throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');
     });
   }
@@ -170,19 +197,33 @@ export class CardWorkflowService {
    * cleared; `version` and `boardRevision` advance. The dispute window of the cancellation is the
    * change's own.
    */
-  cancel(userId: string, cardId: string, input: CardCancelRequest): Promise<CardCommandResult> {
+  cancel(userId: string, cardId: string, input: CardCancelRequest): Promise<CardCommandAnswer> {
     const step = { changeType: 'CANCELLED', to: 'CANCELLED' } as const;
     return this.move('card.cancel', userId, cardId, input, step, async (tx, workspace, card) => {
       await requireWorkspaceOwner(tx, workspace, userId);
       if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
       if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
-      await refuseStale(
+      await classifyStale(
         tx,
         cardId,
         card.version,
-        input.expectedVersion,
+        await verifyCardContext(tx, this.config, userId, cardId, input),
         COMMAND_WRITE_SETS['card.cancel'],
+        {
+          refusedAtBase: (later) =>
+            !UNFINISHED.includes(card.status) &&
+            !UNFINISHED.includes(statusAtBase(card.status, later))
+              ? new ApiException('CARD_TRANSITION_NOT_ALLOWED')
+              : null,
+          invalidatedBy: (later) =>
+            UNFINISHED.includes(card.status)
+              ? undefined
+              : invalidatingChange(later, card.status, statusBefore, (status) =>
+                  UNFINISHED.includes(status),
+                ),
+        },
       );
+      await requireAdmitted(tx, cardId);
       if (!UNFINISHED.includes(card.status)) throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');
     });
   }
@@ -202,7 +243,7 @@ export class CardWorkflowService {
       workspace: WorkspaceRef,
       card: LockedCard,
     ) => Promise<void>,
-  ): Promise<CardCommandResult> {
+  ): Promise<CardCommandAnswer> {
     const intent: Intent = {
       operationId: input.operationId,
       actorUserId: userId,
@@ -213,7 +254,7 @@ export class CardWorkflowService {
       cardId,
     };
     const target = { operationId: input.operationId, cardId };
-    return this.commands.run(command, userId, target, async (context) => {
+    return this.commands.runRecordable(command, userId, target, async (context) => {
       const { tx } = context;
       const scope = await findCardScope(tx, cardId);
       const card = await lockCard(context, scope);
@@ -221,7 +262,26 @@ export class CardWorkflowService {
 
       const changeIds: string[] = [];
       const outcome = await executeOnce(tx, intent, async () => {
-        const refusal = await refusalOf(() => checks(tx, scope.workspace, card));
+        const refusal = await outcomeOf(
+          () => checks(tx, scope.workspace, card),
+          (found) =>
+            registerConflict(
+              context,
+              (signals) => {
+                this.commands.signalAfterCommit(context, signals);
+              },
+              {
+                cardId,
+                boardId: scope.boardId,
+                workspace: scope.workspace,
+                actorUserId: userId,
+                command,
+                body: input,
+                cardVersion: card.version,
+                found,
+              },
+            ),
+        );
         if (refusal !== null) return refusal;
 
         const at = await clockAfterLocks(tx);

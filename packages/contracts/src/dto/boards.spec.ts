@@ -167,10 +167,14 @@ describe('boardSummarySchema', () => {
     columnPosition: 1,
     revisionRequested: false,
     version: 0,
+    contextRef: 'v1.payload.mac',
     createdAt: TIME,
     assignee: person,
     reviewer: null,
     heldRoles: [],
+    openCase: null,
+    outcome: null,
+    deletion: null,
   };
   const summary = {
     board: {
@@ -186,6 +190,20 @@ describe('boardSummarySchema', () => {
     sortMode: 'MANUAL',
     columns: [{ status: 'IN_REVIEW', label: 'In Review', cards: [card] }],
   };
+
+  it('accepts the deletion of a card in each state, and refuses another state or a missing time', () => {
+    const accept = (deletion: unknown) =>
+      boardSummarySchema.safeParse({
+        ...summary,
+        columns: [{ ...summary.columns[0], cards: [{ ...card, deletion }] }],
+      }).success;
+    for (const state of ['PENDING', 'PURGE_AUTHORIZED']) {
+      expect(accept({ state, earliestDeletionAt: TIME })).toBe(true);
+    }
+    expect(accept({ state: 'REJECTED', earliestDeletionAt: TIME })).toBe(false);
+    expect(accept({ state: 'PENDING' })).toBe(false);
+    expect(accept({ state: 'PENDING', earliestDeletionAt: TIME, extra: 1 })).toBe(false);
+  });
 
   it('accepts a summary, with or without a reviewer and a due time', () => {
     expect(boardSummarySchema.parse(summary)).toEqual(summary);

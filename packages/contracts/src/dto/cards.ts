@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { assignmentRoleSchema, cardPrioritySchema } from '../models/boards.js';
 import { limitedText, TEXT_LIMITS } from '../text.js';
-import { operationIdSchema } from './operations.js';
+import { contextRefSchema, operationIdSchema } from './operations.js';
 import { idParamSchema } from './organizations.js';
 
 // The column allows null; blank text says nothing, so it is stored null.
@@ -52,6 +52,7 @@ const expectedVersionSchema = z.number().int().nonnegative();
 export const cardTransitionRequestSchema = z.strictObject({
   operationId: operationIdSchema,
   expectedVersion: expectedVersionSchema,
+  contextRef: contextRefSchema,
 });
 export type CardTransitionRequest = z.output<typeof cardTransitionRequestSchema>;
 
@@ -75,6 +76,15 @@ export const cardCancelRequestSchema = z.strictObject({
   reason: limitedText(TEXT_LIMITS.cancellationReason).min(1),
 });
 export type CardCancelRequest = z.output<typeof cardCancelRequestSchema>;
+
+/**
+ * `POST /cards/:cardId/request-deletion` (FR-33): the status element's command shape; the
+ * confirmation the UI asks for is its own.
+ */
+export const cardRequestDeletionRequestSchema = z.strictObject({
+  ...cardTransitionRequestSchema.shape,
+});
+export type CardRequestDeletionRequest = z.output<typeof cardRequestDeletionRequestSchema>;
 
 /**
  * `PATCH /cards/:cardId` (FR-15): at least one of the four fields. `description` and `dueAt` take

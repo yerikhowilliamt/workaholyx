@@ -4,7 +4,8 @@
 // FR-41, AC-04, AC-36); every reader of the workspace lists its boards (FR-10). A write takes the
 // organization row FOR SHARE, the workspace row FOR SHARE and, for an update, the board row
 // FOR UPDATE, and reads the caller's authority under them (System Design §4.8.3). An ARCHIVED
-// board is read-only; no metadata write moves `boardRevision`.
+// board is read-only; no metadata write moves `boardRevision`. Archive and restore have their own
+// spec; here they only share the write limit.
 import { boardSchema, errorEnvelopeSchema, paginatedEnvelopeSchema } from '@workaholyx/contracts';
 import type { Client } from 'pg';
 import type { Response } from 'supertest';
@@ -954,6 +955,9 @@ it('shares the 120 workspace writes per account and hour with the settings route
     await as(owner.token).patch(`/workspaces/${workspaceId}`).send({ name: 'One too many' }),
     3600,
   );
+  // Archive and restore draw on the same count (B10.11).
+  expectLimited(await as(owner.token).post(`/boards/${boardId}/archive`), 3600);
+  expectLimited(await as(owner.token).post(`/boards/${boardId}/restore`), 3600);
   expect(await storedBoards(workspaceId)).toEqual(before);
   // Reads have no limit.
   expect(expectPage(await list(owner.token, workspaceId, { limit: '100' })).items).toHaveLength(31);

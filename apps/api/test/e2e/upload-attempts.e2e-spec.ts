@@ -20,9 +20,9 @@ import {
   UploadAttemptsService,
 } from '../../src/modules/discussion/upload-attempts.service';
 import {
+  cardContextRef,
   insertAttachment,
   insertBoard,
-  insertCardChange,
   insertWorkspaceMembership,
 } from '../support/fixtures';
 import {
@@ -337,7 +337,13 @@ async function walk(
     const extra = step === 'submit' ? { workSummary: recordSecret(`Summary ${uuidv7()}`) } : {};
     const response = await as(actor.token)
       .post(`/cards/${cardId}/${step}`)
-      .send({ operationId: uuidv7(), expectedVersion: version, ...extra });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: version,
+        // The server refuses a token issued to another user than the sender.
+        contextRef: await cardContextRef(fixtureClient(), actor.userId, cardId, { version }),
+        ...extra,
+      });
     expect(response.status).toBe(200);
   }
 }
@@ -446,11 +452,7 @@ describe('a stored attempt (FR-22, System Design §5.2)', () => {
     const s = await setup();
     const cardId = await newCard(s);
     for (let index = 0; index < 4; index += 1) await insertAttachment(fixtureClient(), { cardId });
-    const removedChangeId = await insertCardChange(fixtureClient(), {
-      cardId,
-      changeType: 'ATTACHMENT_REMOVED',
-    });
-    await insertAttachment(fixtureClient(), { cardId, state: 'REMOVED', removedChangeId });
+    await insertAttachment(fixtureClient(), { cardId, state: 'REMOVED', withRemoval: true });
     expectStored(await upload(s.assignee.token, cardId, filename('txt'), notes()));
   });
 });
@@ -1076,6 +1078,9 @@ describe('the card, before the body is read', () => {
           .send({
             operationId: uuidv7(),
             expectedVersion: 0,
+            contextRef: await cardContextRef(fixtureClient(), s.owner.userId, cardId, {
+              version: 0,
+            }),
             reason: recordSecret(`R ${uuidv7()}`),
           });
         expect(cancel.status).toBe(200);

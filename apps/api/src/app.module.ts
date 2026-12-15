@@ -11,6 +11,7 @@ import { LoggerModule } from './common/logging/logger.module';
 import { ZodValidationPipe } from './common/validation/zod-validation.pipe';
 import { CardsModule } from './modules/cards/cards.module';
 import { DiscussionModule } from './modules/discussion/discussion.module';
+import { DisputesModule } from './modules/disputes/disputes.module';
 import { IdentityModule } from './modules/identity/identity.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
 import { OperationsModule } from './modules/operations/operations.module';
@@ -34,6 +35,7 @@ import { WorkspacesModule } from './modules/workspaces/workspaces.module';
     OperationsModule,
     CardsModule,
     DiscussionModule,
+    DisputesModule,
     NotificationsModule,
     RealtimeModule,
   ],

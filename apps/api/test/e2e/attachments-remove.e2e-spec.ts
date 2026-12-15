@@ -16,7 +16,7 @@ import {
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { CARD_PATHS } from '../support/card-paths';
-import { insertAttachment, insertBoard, insertCardChange } from '../support/fixtures';
+import { cardContextRef, insertAttachment, insertBoard, objectionOf } from '../support/fixtures';
 import {
   api,
   appGet,
@@ -27,6 +27,7 @@ import {
   expectFields,
   expectLimited,
   expectNoSecretLogged,
+  expectRecorded,
   fixtureClient,
   INFO,
   logged,
@@ -37,6 +38,7 @@ import {
   setupGovernanceApp,
   testDb,
   uniqueBoardName,
+  verifierOf,
   WARN,
   WORKSPACE_ACTOR_STATES,
   type WorkspaceActor,
@@ -137,10 +139,37 @@ async function storedFile(actor: WorkspaceActor, cardId: string): Promise<File> 
   return { attachmentId: uploadEnvelope.parse(uploaded.body).data.uploadAttemptId, bytes, name };
 }
 
-const finalizeAt = (actor: WorkspaceActor, cardId: string, file: File, expectedVersion: number) =>
+/**
+ * A card token for the user behind the session `token`, based on `version` (default the current
+ * one): the server refuses a token issued to another user or for another version than the body's.
+ */
+async function refFor(token: string, cardId: string, version?: number): Promise<string> {
+  const { rows } = await fixtureClient().query<{ userId: string }>(
+    'SELECT user_id AS "userId" FROM sessions WHERE token_verifier = $1',
+    [verifierOf(token)],
+  );
+  return cardContextRef(
+    fixtureClient(),
+    rows[0]?.userId ?? '',
+    cardId,
+    version === undefined || version < 0 ? {} : { version },
+  );
+}
+
+const finalizeAt = async (
+  actor: WorkspaceActor,
+  cardId: string,
+  file: File,
+  expectedVersion: number,
+) =>
   as(actor.token)
     .post(`/cards/${cardId}/attachments`)
-    .send({ operationId: uuidv7(), expectedVersion, uploadAttemptId: file.attachmentId });
+    .send({
+      operationId: uuidv7(),
+      expectedVersion,
+      contextRef: await refFor(actor.token, cardId, expectedVersion),
+      uploadAttemptId: file.attachmentId,
+    });
 
 /** Uploads and finalizes a file as `actor` at the card's current version. */
 async function addFile(actor: WorkspaceActor, cardId: string): Promise<File> {
@@ -152,8 +181,33 @@ async function addFile(actor: WorkspaceActor, cardId: string): Promise<File> {
 
 const removeBody = (expectedVersion: number) => ({ operationId: uuidv7(), expectedVersion });
 
-const remove = (token: string, attachmentId: string, body: object) =>
-  as(token).post(`/attachments/${attachmentId}/remove`).send(body);
+// A retry of a command must carry the token of its first send, as a client resending the same
+// request does: a fresh token is a different request body, which the receipt refuses.
+const sentRefs = new Map<string, string>();
+
+/** The file's card; an unknown or malformed file ID has none, and its token names no card. */
+async function cardOfFile(attachmentId: string): Promise<string> {
+  const { rows } = await fixtureClient().query<{ cardId: string }>(
+    'SELECT card_id AS "cardId" FROM attachments WHERE id::text = $1',
+    [attachmentId],
+  );
+  return rows[0]?.cardId ?? uuidv7();
+}
+
+const remove = async (
+  token: string,
+  attachmentId: string,
+  body: { operationId?: string; expectedVersion?: number; [field: string]: unknown },
+) => {
+  const key = `${token}:${body.operationId ?? ''}`;
+  const contextRef =
+    sentRefs.get(key) ??
+    (await refFor(token, await cardOfFile(attachmentId), body.expectedVersion));
+  sentRefs.set(key, contextRef);
+  return as(token)
+    .post(`/attachments/${attachmentId}/remove`)
+    .send({ ...body, contextRef });
+};
 
 function expectApplied(response: Response): { cardId: string; version: number } {
   // The body of a refusal is part of the failure message.
@@ -227,7 +281,12 @@ async function walk(s: Setup, cardId: string, steps: readonly Step[]): Promise<v
           : {};
     const response = await as((reviewing ? s.reviewer : s.assignee).token)
       .post(`/cards/${cardId}/${step}`)
-      .send({ operationId: uuidv7(), expectedVersion: version, ...extra });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: version,
+        contextRef: await refFor((reviewing ? s.reviewer : s.assignee).token, cardId, version),
+        ...extra,
+      });
     expect(response.status).toBe(200);
   }
 }
@@ -238,6 +297,7 @@ const cancel = async (s: Setup, cardId: string) => {
     .send({
       operationId: uuidv7(),
       expectedVersion: (await cardState(cardId)).version,
+      contextRef: await refFor(s.owner.token, cardId),
       reason: recordSecret(`R ${uuidv7()}`),
     });
   expect(response.status).toBe(200);
@@ -257,7 +317,8 @@ describe('a removed file (FR-22, System Design §5.4.3)', () => {
     const [row] = await testDb().prisma.$queryRaw<Record<string, unknown>[]>`
       SELECT a.state::text AS state, ch.change_type::text AS "changeType",
              ch.actor_user_id AS actor, ch.base_card_version::integer AS base,
-             ch.resulting_card_version::integer AS resulting, a.removed_change_id = ch.id AS named
+             ch.resulting_card_version::integer AS resulting, a.removed_change_id = ch.id AS named,
+             ch.attachment_id = a.id AS "changeNamesFile"
         FROM attachments a JOIN card_changes ch ON ch.id = a.removed_change_id
        WHERE a.id = ${file.attachmentId}::uuid`;
     expect(row).toEqual({
@@ -267,6 +328,7 @@ describe('a removed file (FR-22, System Design §5.4.3)', () => {
       base: before.version,
       resulting: before.version + 1,
       named: true,
+      changeNamesFile: true,
     });
     expect(await cardState(cardId)).toEqual({
       version: before.version + 1,
@@ -445,8 +507,11 @@ describe('every caller of the authorization matrix (FR-10, FR-22)', () => {
     const { version } = await cardState(cardId);
     expectError(await remove(s.owner.token, uuidv7(), removeBody(version)), 'NOT_FOUND', 404);
     const unverified = await account();
+    const contextRef = await refFor(s.owner.token, cardId, version);
     const send = (agent: ReturnType<typeof api>) =>
-      agent.post(`/attachments/${file.attachmentId}/remove`).send(removeBody(version));
+      agent
+        .post(`/attachments/${file.attachmentId}/remove`)
+        .send({ ...removeBody(version), contextRef });
     expectError(await send(api()), 'UNAUTHENTICATED', 401);
     expectError(
       await send(api()).set('Cookie', cookie(unverified.token)),
@@ -566,7 +631,10 @@ describe('the card', () => {
 });
 
 describe('a file that is not active', () => {
-  it('a second removal from the same base answers STALE_REFRESH, from a later base ATTACHMENT_NOT_ACTIVE, both stored', async () => {
+  // System Design §4.8.2 step 4: a second removal from the same base overlaps the first removal,
+  // which is still disputable, so it is recorded as an objection of the card's case. The later base
+  // is judged first here: once a case is open, the freeze answers before the file's own state.
+  it('a second removal from the same base is recorded against the first, from a later base ATTACHMENT_NOT_ACTIVE', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     const file = await addFile(s.assignee, cardId);
@@ -574,15 +642,6 @@ describe('a file that is not active', () => {
     expectApplied(await remove(s.owner.token, file.attachmentId, removeBody(base)));
     const before = await cardState(cardId);
 
-    const sameBase = removeBody(base);
-    await expectStoredRefusal(
-      await remove(s.owner.token, file.attachmentId, sameBase),
-      sameBase,
-      'STALE_REFRESH',
-      409,
-      cardId,
-      before,
-    );
     const laterBase = removeBody(before.version);
     await expectStoredRefusal(
       await remove(s.owner.token, file.attachmentId, laterBase),
@@ -592,19 +651,30 @@ describe('a file that is not active', () => {
       cardId,
       before,
     );
+    const sameBase = removeBody(base);
+    const data = expectRecorded(await remove(s.owner.token, file.attachmentId, sameBase));
+    expect(data).toMatchObject({ cardId, version: before.version });
+    expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
+      kind: 'CONFLICT_PROPOSAL',
+      targetType: 'ATTACHMENT_REMOVED',
+      targetFinality: 'UNDER_CASE',
+      proposed: { command: 'attachment.remove', expectedVersion: base },
+    });
+    // An open case is summary-visible: the board revision advances once (System Design §4.8.3).
+    expect(await cardState(cardId)).toEqual({ ...before, boardRevision: before.boardRevision + 1 });
+    expect(await receiptOf(sameBase.operationId)).toEqual({
+      status: 'DISPUTE_RECORDED',
+      code: 'DISPUTE_RECORDED',
+    });
   });
 
   it('a purged file answers ATTACHMENT_NOT_ACTIVE like a removed one', async () => {
     const s = await setup();
     const cardId = await newCard(s);
-    const removedChangeId = await insertCardChange(fixtureClient(), {
-      cardId,
-      changeType: 'ATTACHMENT_REMOVED',
-    });
     const { attachmentId } = await insertAttachment(fixtureClient(), {
       cardId,
       state: 'PURGED',
-      removedChangeId,
+      withRemoval: true,
       purgedAt: new Date(),
     });
     const before = await cardState(cardId);
@@ -679,14 +749,23 @@ describe('the order of the checks', () => {
     await expectFirst(cardId, s.owner, file.attachmentId, 99, 'STALE_REFRESH', 409);
   });
 
-  it('a base open when the card locked answers STALE_REFRESH: files were allowed at its base', async () => {
+  // Step 4: valid at its base (files allowed) and invalid now only because of the submission that
+  // locked them, so the submission is the change it conflicts with.
+  it('a base open when the card locked is recorded against the status change that locked it', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     const file = await addFile(s.assignee, cardId);
     await walk(s, cardId, ['start']);
     const base = (await cardState(cardId)).version;
     await walk(s, cardId, ['submit']);
-    await expectFirst(cardId, s.owner, file.attachmentId, base, 'STALE_REFRESH', 409);
+    const before = await cardState(cardId);
+    const data = expectRecorded(await remove(s.owner.token, file.attachmentId, removeBody(base)));
+    expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
+      kind: 'CONFLICT_PROPOSAL',
+      targetType: 'SUBMITTED',
+    });
+    // An open case is summary-visible: the board revision advances once (System Design §4.8.3).
+    expect(await cardState(cardId)).toEqual({ ...before, boardRevision: before.boardRevision + 1 });
   });
 
   it('a base already locked, behind a later status change, answers ATTACHMENTS_LOCKED, not STALE_REFRESH', async () => {
@@ -727,13 +806,16 @@ describe('the order of the checks', () => {
     await expectFirst(cardId, s.owner, file.attachmentId, base, 'ATTACHMENTS_LOCKED', 409);
   });
 
-  it('the stale rule before a file that is no longer active: STALE_REFRESH, not ATTACHMENT_NOT_ACTIVE', async () => {
+  it('the classification before a file that is no longer active: recorded, not ATTACHMENT_NOT_ACTIVE', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     const file = await addFile(s.assignee, cardId);
     const base = (await cardState(cardId)).version;
     expectApplied(await remove(s.owner.token, file.attachmentId, removeBody(base)));
-    await expectFirst(cardId, s.owner, file.attachmentId, base, 'STALE_REFRESH', 409);
+    const data = expectRecorded(await remove(s.owner.token, file.attachmentId, removeBody(base)));
+    expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
+      targetType: 'ATTACHMENT_REMOVED',
+    });
   });
 });
 
@@ -745,7 +827,12 @@ describe('step 3 of System Design §4.8.2: the write set is the removed file', (
     const base = (await cardState(cardId)).version;
     const edit = await as(s.owner.token)
       .patch(`/cards/${cardId}`)
-      .send({ operationId: uuidv7(), expectedVersion: base, title: recordSecret(`T ${uuidv7()}`) });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: base,
+        contextRef: await refFor(s.owner.token, cardId, base),
+        title: recordSecret(`T ${uuidv7()}`),
+      });
     expect(edit.status).toBe(200);
     expect(
       expectApplied(await remove(s.assignee.token, file.attachmentId, removeBody(base))),

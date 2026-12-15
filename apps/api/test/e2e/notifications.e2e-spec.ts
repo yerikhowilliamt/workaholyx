@@ -15,6 +15,7 @@ import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import {
   type NotificationEvent,
+  cardContextRef,
   insertBoard,
   insertCard,
   insertNotification,
@@ -700,13 +701,18 @@ describe('every inbox route', () => {
     const cardId = (created.body as { data: { cardId: string } }).data.cardId;
     const started = await as(s.member.token)
       .post(`/cards/${cardId}/start`)
-      .send({ operationId: uuidv7(), expectedVersion: 0 });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 0,
+        contextRef: await cardContextRef(fixtureClient(), s.member.userId, cardId, { version: 0 }),
+      });
     expect(started.status).toBe(200);
     const edited = await as(s.owner.token)
       .patch(`/cards/${cardId}`)
       .send({
         operationId: uuidv7(),
         expectedVersion: 1,
+        contextRef: await cardContextRef(fixtureClient(), s.owner.userId, cardId, { version: 1 }),
         title: recordSecret(`Renamed ${uuidv7()}`),
       });
     expect(edited.status).toBe(200);

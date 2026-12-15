@@ -42,6 +42,47 @@ export type BoardSortMode = z.output<typeof boardSortModeSchema>;
 export const assignmentRoleSchema = z.enum(['ASSIGNEE', 'REVIEWER']);
 export type AssignmentRole = z.output<typeof assignmentRoleSchema>;
 
+/** ERD §2.8 DisputeOrigin: how a case opened. */
+export const disputeOriginSchema = z.enum(['AUTOMATIC_CONFLICT', 'MANUAL']);
+export type DisputeOrigin = z.output<typeof disputeOriginSchema>;
+
+/** The open case of a card (at most one, ERD §5.2); the card's commands are frozen while it lasts. */
+export const openCaseSchema = z.strictObject({ caseId: z.uuid(), origin: disputeOriginSchema });
+export type OpenCase = z.output<typeof openCaseSchema>;
+
+/** ERD §2.8 ChangeFinality: where a challenged change stands. */
+export const changeFinalitySchema = z.enum([
+  'OPEN',
+  'UNDER_CASE',
+  'FINAL',
+  'RESOLVED',
+  'SUPERSEDED',
+  'NOT_APPLICABLE',
+]);
+
+/**
+ * The outcome of a `DONE` or `CANCELLED` card (design.md §5.1): the change that set it and where it
+ * stands. `finalAt` is when the window closes, so a client can show "final in 6 days"; null for
+ * a resolution, which has no window (FR-30).
+ */
+export const cardOutcomeSchema = z.strictObject({
+  changeId: z.uuid(),
+  finality: changeFinalitySchema,
+  finalAt: timestampSchema.nullable(),
+});
+export type CardOutcome = z.output<typeof cardOutcomeSchema>;
+
+/**
+ * The card's active deletion request (FR-33, design.md §5.1): `PENDING` while it waits out its
+ * window, `PURGE_AUTHORIZED` once the irreversible cleanup is authorized (System Design §5.4.2
+ * step 1). `earliestDeletionAt` is the end of the request's window.
+ */
+export const cardDeletionSchema = z.strictObject({
+  state: z.enum(['PENDING', 'PURGE_AUTHORIZED']),
+  earliestDeletionAt: timestampSchema,
+});
+export type CardDeletion = z.output<typeof cardDeletionSchema>;
+
 /** A user a card names: the assignee or the reviewer. */
 export const cardPersonSchema = z.strictObject({ id: z.uuid(), name: z.string().min(1) });
 export type CardPerson = z.output<typeof cardPersonSchema>;
@@ -64,11 +105,19 @@ export const boardCardSchema = z.strictObject({
   columnPosition: z.number().int(),
   revisionRequested: z.boolean(),
   version: z.number().int().nonnegative(),
+  /** The signed observed context the card's commands carry (System Design §4.8.2). */
+  contextRef: z.string().min(1),
   createdAt: timestampSchema,
   assignee: cardPersonSchema,
   reviewer: cardPersonSchema.nullable(),
   /** The assignments on hold (FR-20), derived from the memberships when the summary is read. */
   heldRoles: z.array(assignmentRoleSchema),
+  /** The card's open case, or null (System Design §4.5). */
+  openCase: openCaseSchema.nullable(),
+  /** The outcome of a finished card, or null (System Design §4.8.1). */
+  outcome: cardOutcomeSchema.nullable(),
+  /** The card's active deletion request, or null (FR-33). */
+  deletion: cardDeletionSchema.nullable(),
 });
 export type BoardCard = z.output<typeof boardCardSchema>;
 

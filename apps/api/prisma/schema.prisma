@@ -484,6 +484,7 @@ model CardChange {
   commentId            String?        @map("comment_id") @db.Uuid
   commentVersionId     String?        @unique @map("comment_version_id") @db.Uuid
   decisionId           String?        @map("decision_id") @db.Uuid
+  attachmentId         String?        @map("attachment_id") @db.Uuid
   fromStatus           CardStatus?    @map("from_status")
   toStatus             CardStatus?    @map("to_status")
   workSummary          String?        @map("work_summary")
@@ -512,6 +513,11 @@ model CardChange {
   attachmentsAdded   Attachment[]           @relation("AttachmentAddedChange")
   attachmentsRemoved Attachment[]           @relation("AttachmentRemovedChange")
 
+  // ERD §2.3, §5.1: the file an attachment change is about, set iff the change is an
+  // `ATTACHMENT_ADDED` or `ATTACHMENT_REMOVED` (a CHECK added by a later migration, once the release
+  // that writes the column is live); a subtree FK, so CASCADE.
+  attachment Attachment? @relation("ChangeAttachment", fields: [attachmentId], references: [id], onDelete: Cascade)
+
   // ERD §2.3, §5.1: the decision a resolution change applied is a subtree FK, so CASCADE.
   decision           DisputeDecision?          @relation("ChangeDecision", fields: [decisionId], references: [id], onDelete: Cascade)
   objectionsTargeted DisputeObjection[]        @relation("ObjectionTarget")
@@ -525,6 +531,7 @@ model CardChange {
   // FK indexes for the card-subtree CASCADE keys no unique leads with (ERD §5.4 rule).
   @@index([commentId])
   @@index([decisionId])
+  @@index([attachmentId])
   @@index([supersededByChangeId])
   @@map("card_changes")
 }
@@ -750,6 +757,7 @@ model Attachment {
   uploadAttempt UploadAttempt     @relation(fields: [uploadAttemptId], references: [id], onDelete: Cascade)
   addedChange   CardChange        @relation("AttachmentAddedChange", fields: [addedChangeId], references: [id], onDelete: Cascade)
   removedChange CardChange?       @relation("AttachmentRemovedChange", fields: [removedChangeId], references: [id], onDelete: Cascade)
+  changes       CardChange[]      @relation("ChangeAttachment")
   evidence      DisputeEvidence[]
 
   // FK indexes (ERD §5.4 rule). The partial Q-12 and Q-13 indexes cannot serve a cascade

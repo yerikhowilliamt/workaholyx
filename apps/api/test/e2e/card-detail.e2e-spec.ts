@@ -95,10 +95,15 @@ describe('GET /cards/:cardId', () => {
       revisionRequested: false,
       columnPosition: 0,
       version: 0,
+      // Its signed content is proven in context-ref.e2e-spec.ts.
+      contextRef: expect.any(String) as unknown,
       firstStartedAt: null,
       effectiveCompletedAt: null,
       createdAt: created?.at.toISOString(),
       heldRoles: [],
+      openCase: null,
+      outcome: null,
+      deletion: null,
       boardStatus: 'ACTIVE',
       attachments: [],
     });
