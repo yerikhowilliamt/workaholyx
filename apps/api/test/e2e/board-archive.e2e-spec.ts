@@ -42,6 +42,7 @@ import {
   as,
   expectBoard,
   expectError,
+  expectFields,
   fixtureClient,
   INFO,
   lockWaiterPid,
@@ -195,7 +196,7 @@ describe('who may archive and restore', () => {
     for (const route of [archive, restore]) {
       expectError(await route(s.owner.token, uuidv7()), 'NOT_FOUND', 404);
       expectError(await route(s.owner.token, foreignBoard), 'NOT_FOUND', 404);
-      expectError(await route(s.owner.token, 'not-an-id'), 'VALIDATION_ERROR', 400);
+      expectFields(await route(s.owner.token, 'not-an-id'), ['params.boardId']);
     }
     const boardId = await s.board();
     expectError(await api().post(`/boards/${boardId}/archive`), 'UNAUTHENTICATED', 401);

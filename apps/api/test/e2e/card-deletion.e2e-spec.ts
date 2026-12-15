@@ -4,6 +4,7 @@
 // authorization and what follows it are in deletion-authorization.e2e-spec.ts.
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import {
+  account,
   api,
   as,
   expectError,
@@ -61,7 +62,7 @@ describe('who may ask (FR-33)', () => {
     expect(await requestCount(cardId)).toBe(0);
   });
 
-  it('answers 404 to a person who cannot read the workspace, and 401 to nobody', async () => {
+  it('answers 404 to a person who cannot read the workspace, 401 to nobody, 403 EMAIL_NOT_VERIFIED and 400 for a malformed card ID', async () => {
     const { cardId } = await preparedCard(s);
     const stranger = (await ownedWorkspace()).owner;
     expectError(await requestDeletion(s, cardId, stranger), 'NOT_FOUND', 404);
@@ -69,6 +70,14 @@ describe('who may ask (FR-33)', () => {
       .post(`/cards/${cardId}/request-deletion`)
       .send(await bodyFor(s.owner, cardId));
     expectError(response, 'UNAUTHENTICATED', 401);
+    expectError(await requestDeletion(s, cardId, await account()), 'EMAIL_NOT_VERIFIED', 403);
+    expectFields(
+      await as(s.owner.token)
+        .post('/cards/not-an-id/request-deletion')
+        .send(await bodyFor(s.owner, cardId)),
+      ['params.cardId'],
+    );
+    expect(await requestCount(cardId)).toBe(0);
   });
 
   it('refuses a body that is not exactly the command shape, with the field path', async () => {

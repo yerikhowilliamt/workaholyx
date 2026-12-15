@@ -45,6 +45,8 @@ import {
   versionOf,
 } from '../support/deletion-scene';
 import {
+  account,
+  api,
   appGet,
   as,
   expectCommentRecorded,
@@ -224,8 +226,14 @@ describe('who may preview and confirm (FR-37)', () => {
     },
   );
 
-  it('answers 401 without a session, 404 for an unknown case and 400 for a malformed ID', async () => {
+  it('answers 401 without a session, 403 EMAIL_NOT_VERIFIED, 404 for an unknown case and 400 for a malformed ID', async () => {
     const unknown = uuidv7();
+    for (const route of ['preview', 'resolve']) {
+      expectError(await api().post(`/cases/${unknown}/${route}`).send({}), 'UNAUTHENTICATED', 401);
+    }
+    const unverified = await account();
+    expectError(await previewCase(unverified, unknown, []), 'EMAIL_NOT_VERIFIED', 403);
+    expectError(await resolveCase(unverified, unknown, {}), 'EMAIL_NOT_VERIFIED', 403);
     expectError(await previewCase(s.owner, unknown, []), 'NOT_FOUND', 404);
     expectFields(await previewCase(s.owner, 'not-an-id', []), ['params.caseId']);
     expectFields(

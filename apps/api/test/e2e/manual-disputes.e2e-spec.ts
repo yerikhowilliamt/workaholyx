@@ -6,6 +6,7 @@ import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { RealtimePublisher } from '../../src/modules/realtime/realtime-publisher';
 import {
+  account,
   api,
   appGet,
   as,
@@ -355,7 +356,7 @@ describe('who may file a manual dispute (FR-36, System Design §4.8.2)', () => {
     );
   });
 
-  it('answers 401 without a session', async () => {
+  it('answers 401 without a session, 403 EMAIL_NOT_VERIFIED and 400 for a malformed card ID', async () => {
     const s = await setup();
     const { cardId, started } = await startedCard(s);
     expectError(
@@ -363,6 +364,14 @@ describe('who may file a manual dispute (FR-36, System Design §4.8.2)', () => {
       'UNAUTHENTICATED',
       401,
     );
+    expectError(
+      await dispute(await account(), cardId, disputeBody(started.id)),
+      'EMAIL_NOT_VERIFIED',
+      403,
+    );
+    expectFields(await dispute(s.assignee, 'not-an-id', disputeBody(started.id)), [
+      'params.cardId',
+    ]);
   });
 
   it.each([

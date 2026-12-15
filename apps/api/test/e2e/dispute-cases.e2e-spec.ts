@@ -467,7 +467,7 @@ describe('claim (FR-37, AC-24)', () => {
     },
   );
 
-  it('answers 401, NOT_FOUND for an unknown case and 400 for a malformed ID or body', async () => {
+  it('answers 401, 403 EMAIL_NOT_VERIFIED, NOT_FOUND for an unknown case and 400 for a malformed ID or body', async () => {
     const s = await setup();
     const { caseId } = await caseOf(s);
     expectError(
@@ -475,6 +475,7 @@ describe('claim (FR-37, AC-24)', () => {
       'UNAUTHENTICATED',
       401,
     );
+    expectError(await claim(await account(), caseId), 'EMAIL_NOT_VERIFIED', 403);
     expectError(await claim(s.owner, uuidv7()), 'NOT_FOUND', 404);
     expectFields(await claim(s.owner, 'not-an-id'), ['params.caseId']);
     expectFields(await claim(s.owner, caseId, { operationId: uuidv7(), extra: 1 }), ['body.extra']);
@@ -632,6 +633,17 @@ describe('transfer (FR-37)', () => {
     );
     const { caseId } = await caseOf(s, { handler: s.owner });
     expectFields(await transfer(s.owner, caseId, { operationId: uuidv7() }), ['body.toUserId']);
+  });
+
+  it('answers 401, 403 EMAIL_NOT_VERIFIED, NOT_FOUND for an unknown case and 400 for a malformed ID', async () => {
+    const s = await setup();
+    const { caseId } = await caseOf(s, { handler: s.owner });
+    const body = transferBody(s.otherOwner.userId);
+    expectError(await api().post(`/cases/${caseId}/transfer`).send(body), 'UNAUTHENTICATED', 401);
+    expectError(await transfer(await account(), caseId, body), 'EMAIL_NOT_VERIFIED', 403);
+    expectError(await transfer(s.owner, uuidv7(), body), 'NOT_FOUND', 404);
+    expectFields(await transfer(s.owner, 'not-an-id', body), ['params.caseId']);
+    expect(await caseRow(caseId)).toMatchObject({ handler: s.owner.userId, revision: 0 });
   });
 
   it('lets the new handler transfer it back, and the old one no longer', async () => {
