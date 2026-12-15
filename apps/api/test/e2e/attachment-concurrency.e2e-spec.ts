@@ -8,11 +8,12 @@ import { finalizeAttachmentResultSchema, successEnvelopeSchema } from '@workahol
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { waitUntilBlocked } from '../support/barrier';
-import { insertAttachment, insertBoard } from '../support/fixtures';
+import { cardContextRef, insertAttachment, insertBoard, objectionOf } from '../support/fixtures';
 import {
   appGet,
   as,
   expectError,
+  expectRecorded,
   fixtureClient,
   lockWaiterPid,
   ownedWorkspace,
@@ -78,7 +79,14 @@ async function upload(actor: WorkspaceActor, cardId: string): Promise<string> {
   return (response.body as { data: { uploadAttemptId: string } }).data.uploadAttemptId;
 }
 
-const finalize = (
+/**
+ * A card token for `actor` based on `version`: the server refuses a token issued to another user
+ * or for another version than the body's.
+ */
+const refFor = (actor: WorkspaceActor, cardId: string, version: number) =>
+  cardContextRef(fixtureClient(), actor.userId, cardId, { version });
+
+const finalize = async (
   actor: WorkspaceActor,
   cardId: string,
   uploadAttemptId: string,
@@ -86,7 +94,12 @@ const finalize = (
 ) =>
   as(actor.token)
     .post(`/cards/${cardId}/attachments`)
-    .send({ operationId, expectedVersion: 0, uploadAttemptId })
+    .send({
+      operationId,
+      expectedVersion: 0,
+      contextRef: await refFor(actor, cardId, 0),
+      uploadAttemptId,
+    })
     .then((response: Response) => response);
 
 async function queryOf(pid: number): Promise<string> {
@@ -173,7 +186,12 @@ describe('two finalizations of one attempt', () => {
     const secondOperation = uuidv7();
     const two = as(s.assignee.token)
       .post(`/cards/${s.cardId}/attachments`)
-      .send({ operationId: secondOperation, expectedVersion: 1, uploadAttemptId: attemptId })
+      .send({
+        operationId: secondOperation,
+        expectedVersion: 1,
+        contextRef: await refFor(s.assignee, s.cardId, 1),
+        uploadAttemptId: attemptId,
+      })
       .then((response: Response) => response);
     const waiter = await lockWaiterPid();
     await waitUntilBlocked(testDb().prisma, waiter);
@@ -274,12 +292,15 @@ describe('V-07: access revoked before finalization', () => {
       'UPDATE workspace_memberships SET reviewer_eligible = true WHERE id = $1',
       [replacement.workspaceEpisodeId],
     );
-    const replaced = await as(s.owner.token).post(`/cards/${s.cardId}/replace-assignment`).send({
-      operationId: uuidv7(),
-      expectedVersion: 0,
-      role: 'REVIEWER',
-      newUserId: replacement.userId,
-    });
+    const replaced = await as(s.owner.token)
+      .post(`/cards/${s.cardId}/replace-assignment`)
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 0,
+        contextRef: await refFor(s.owner, s.cardId, 0),
+        role: 'REVIEWER',
+        newUserId: replacement.userId,
+      });
     expect(replaced.status).toBe(200);
     const reactivate = await as(s.owner.token).post(
       `/workspaces/${s.workspaceId}/members/${s.reviewer.workspaceEpisodeId ?? ''}/reactivate`,
@@ -288,7 +309,12 @@ describe('V-07: access revoked before finalization', () => {
     const operationId = uuidv7();
     const refused = await as(s.reviewer.token)
       .post(`/cards/${s.cardId}/attachments`)
-      .send({ operationId, expectedVersion: 1, uploadAttemptId: reviewerAttempt });
+      .send({
+        operationId,
+        expectedVersion: 1,
+        contextRef: await refFor(s.reviewer, s.cardId, 1),
+        uploadAttemptId: reviewerAttempt,
+      });
     expectError(refused, 'FORBIDDEN', 403);
     expect(await receiptOf(operationId)).toEqual({ status: 'REJECTED', code: 'FORBIDDEN' });
     expect(await activeFiles(s.cardId)).toEqual([]);
@@ -298,7 +324,12 @@ describe('V-07: access revoked before finalization', () => {
     // The assignee kept the assignment and still finalizes.
     const kept = await as(s.assignee.token)
       .post(`/cards/${s.cardId}/attachments`)
-      .send({ operationId: uuidv7(), expectedVersion: 1, uploadAttemptId: assigneeAttempt });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 1,
+        contextRef: await refFor(s.assignee, s.cardId, 1),
+        uploadAttemptId: assigneeAttempt,
+      });
     expect(kept.status).toBe(200);
   });
 });
@@ -307,11 +338,18 @@ describe('V-07: access revoked before finalization', () => {
 // FOR SHARE and the card FOR UPDATE). Whatever waits behind it reads the card and the file only
 // after the lock, so it sees the version and the free slot the removal committed.
 describe('a removal holds the card', () => {
-  const remove = (actor: WorkspaceActor, attachmentId: string, operationId = uuidv7()) =>
-    as(actor.token)
+  const remove = async (actor: WorkspaceActor, attachmentId: string, operationId = uuidv7()) => {
+    const [file] = await testDb().prisma.$queryRaw<{ cardId: string }[]>`
+      SELECT card_id::text AS "cardId" FROM attachments WHERE id = ${attachmentId}::uuid`;
+    return as(actor.token)
       .post(`/attachments/${attachmentId}/remove`)
-      .send({ operationId, expectedVersion: 1 })
+      .send({
+        operationId,
+        expectedVersion: 1,
+        contextRef: await refFor(actor, file?.cardId ?? attachmentId, 1),
+      })
       .then((response: Response) => response);
+  };
 
   async function removalChanges(cardId: string): Promise<number> {
     const [row] = await testDb().prisma.$queryRaw<{ count: number }[]>`
@@ -320,7 +358,9 @@ describe('a removal holds the card', () => {
     return row?.count ?? 0;
   }
 
-  it('a second removal of the same file from the same base waits on the card row, then answers STALE_REFRESH, stored', async () => {
+  // System Design §4.8.2 step 4: the second removal overlaps the first, which is still
+  // disputable, so once it has waited and read the committed change it is recorded as an objection.
+  it('a second removal of the same file from the same base waits on the card row, then is recorded against the first', async () => {
     const s = await setup();
     const attemptId = await upload(s.assignee, s.cardId);
     expect((await finalize(s.assignee, s.cardId, attemptId)).status).toBe(200);
@@ -339,10 +379,14 @@ describe('a removal holds the card', () => {
     held.release();
 
     expect((await one).status).toBe(200);
-    expectError(await two, 'STALE_REFRESH', 409);
+    const data = expectRecorded(await two);
+    expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
+      kind: 'CONFLICT_PROPOSAL',
+      targetType: 'ATTACHMENT_REMOVED',
+    });
     expect(await receiptOf(secondOperation)).toEqual({
-      status: 'REJECTED',
-      code: 'STALE_REFRESH',
+      status: 'DISPUTE_RECORDED',
+      code: 'DISPUTE_RECORDED',
     });
     expect(await removalChanges(s.cardId)).toBe(1);
     expect(await activeFiles(s.cardId)).toEqual([]);
@@ -372,7 +416,12 @@ describe('a removal holds the card', () => {
     const operationId = uuidv7();
     const two = as(s.reviewer.token)
       .post(`/cards/${s.cardId}/attachments`)
-      .send({ operationId, expectedVersion: 1, uploadAttemptId: sixth })
+      .send({
+        operationId,
+        expectedVersion: 1,
+        contextRef: await refFor(s.reviewer, s.cardId, 1),
+        uploadAttemptId: sixth,
+      })
       .then((response: Response) => response);
     const waiter = await lockWaiterPid();
     await waitUntilBlocked(testDb().prisma, waiter);

@@ -18,6 +18,8 @@ import {
   insertWorkspace,
 } from '../../../test/support/fixtures';
 import { openSchemaSession, type SchemaSession } from '../../../test/support/schema';
+import { AppConfig, parseEnvironment } from '../../common/config/config.module';
+import { CONFIGURED_VALUES } from '../../common/config/configured-values';
 import type { PrismaService } from '../../common/database/prisma.service';
 import { PrismaClient } from '../../generated/prisma/client';
 import { BoardSummaryService, inReadOnlySnapshot } from './board-summary.service';
@@ -42,7 +44,10 @@ beforeEach(async () => {
 });
 
 const summaries = (prisma: PrismaClient) =>
-  new BoardSummaryService(prisma as unknown as PrismaService);
+  new BoardSummaryService(
+    prisma as unknown as PrismaService,
+    new AppConfig(parseEnvironment(process.env), CONFIGURED_VALUES),
+  );
 
 /** A board of an ACTIVE workspace and a reader of it: the active Organization Owner. */
 async function boardAndReader(): Promise<{ boardId: string; userId: string }> {
@@ -148,9 +153,10 @@ it('runs the same number of queries for a board of 1 card and one of 50', async 
       expect(cardIds(summary)).toHaveLength(size);
       counts.push(queries);
     }
-    // SET TRANSACTION, the board, the Organization Owner check, the cards, the effective members
-    // (the holds of every card), COMMIT; Prisma does not report the BEGIN.
-    expect(counts).toEqual([6, 6]);
+    // SET TRANSACTION, the board, the Organization Owner check, the cards, the deletion requests of
+    // the board's cards, the effective members (the holds of every card), COMMIT; Prisma does not
+    // report the BEGIN.
+    expect(counts).toEqual([7, 7]);
   } finally {
     await counting.$disconnect();
   }

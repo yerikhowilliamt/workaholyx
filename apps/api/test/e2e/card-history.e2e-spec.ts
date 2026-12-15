@@ -16,6 +16,8 @@ import { PrismaClient } from '../../src/generated/prisma/client';
 import { CardHistoryService } from '../../src/modules/cards/card-history.service';
 import { waitUntilBlocked } from '../support/barrier';
 import {
+  cardContextRef,
+  insertAttachment,
   insertBoard,
   insertCard,
   insertCardAssignmentChange,
@@ -37,6 +39,7 @@ import {
   setupGovernanceApp,
   testDb,
   uniqueBoardName,
+  verifierOf,
   WORKSPACE_ACTOR_STATES,
   type WorkspaceActorState,
   workspaceActorIn,
@@ -102,7 +105,20 @@ async function step(
     path === ''
       ? as(token).patch(`/cards/${card.cardId}`)
       : as(token).post(`/cards/${card.cardId}/${path}`);
-  const response = await send.send({ operationId: uuidv7(), expectedVersion: version, ...body });
+  // The token names the session's own user, at the version the command is based on.
+  const { rows } = await fixtureClient().query<{ id: string }>(
+    'SELECT user_id AS id FROM sessions WHERE token_verifier = $1',
+    [verifierOf(token)],
+  );
+  const contextRef = await cardContextRef(fixtureClient(), rows[0]?.id ?? uuidv7(), card.cardId, {
+    version,
+  });
+  const response = await send.send({
+    operationId: uuidv7(),
+    expectedVersion: version,
+    contextRef,
+    ...body,
+  });
   expect(response.status).toBe(200);
   return (response.body as { data: { version: number } }).data.version;
 }
@@ -185,6 +201,7 @@ describe('GET /cards/:cardId/changes', () => {
       assignments: [],
       comment: null,
       attachment: null,
+      finality: 'OPEN',
     };
     const moved = (from: string, to: string) => ({ fromStatus: from, toStatus: to });
     // toEqual ignores the keys set to undefined: the times and IDs are compared with the rows below.
@@ -328,6 +345,37 @@ describe('GET /cards/:cardId/changes', () => {
     );
     expect(third.items.map((item) => item.changeType)).toEqual(['SUBMITTED']);
     expect(third.nextCursor).toBeNull();
+  });
+
+  it("names the file of a removal after a decision restored it: the link is the change's own, not the file's removal pointer", async () => {
+    const card = await createdCard();
+    const { attachmentId, addedChangeId, removedChangeId } = await insertAttachment(
+      fixtureClient(),
+      { cardId: card.cardId, state: 'REMOVED', withRemoval: true, originalFilename: 'plan.txt' },
+    );
+    // What a decision that restores the file does to the row (ERD §2.4): the removal pointer clears.
+    await fixtureClient().query(
+      "UPDATE attachments SET state = 'ACTIVE', removed_change_id = NULL WHERE id = $1",
+      [attachmentId],
+    );
+
+    const page = expectPage(await history(card.owner.token, card.cardId));
+
+    const file = {
+      id: attachmentId,
+      filename: 'plan.txt',
+      sizeBytes: 1024,
+      contentType: 'text/plain',
+      state: 'ACTIVE',
+    };
+    expect(
+      page.items
+        .filter((item) => item.attachment !== null)
+        .map((item) => ({ id: item.id, changeType: item.changeType, attachment: item.attachment })),
+    ).toEqual([
+      { id: addedChangeId, changeType: 'ATTACHMENT_ADDED', attachment: file },
+      { id: removedChangeId, changeType: 'ATTACHMENT_REMOVED', attachment: file },
+    ]);
   });
 
   it('refuses a cursor that is not a change of this card, and a malformed query, with its field path', async () => {

@@ -18,14 +18,29 @@ import {
   createJsonLogger,
   WORKER_SERVICE,
 } from '../../src/common/logging/logger.module';
-import { JOB_HANDLERS, JOB_RUNNER_DEFAULTS, JobRunner } from '../../src/modules/jobs/job-runner';
+import {
+  type ClaimedJob,
+  JOB_HANDLERS,
+  JOB_RUNNER_DEFAULTS,
+  JobRunner,
+} from '../../src/modules/jobs/job-runner';
+import { createFinalizeChangeWindowHandler } from '../../src/modules/jobs/finalize-change-window.handler';
 import { createSendEmailHandler } from '../../src/modules/jobs/send-email.handler';
+import { createVerifyChangeAnchorHandler } from '../../src/modules/jobs/verify-change-anchor.handler';
 import { RealtimePublisher } from '../../src/modules/realtime/realtime-publisher';
 import { RealtimeRevocation } from '../../src/modules/realtime/revocation';
 import { WorkerModule } from '../../src/worker.module';
 import { appGet } from '../support/accounts-app';
 import { type CardPath, type PathKey, PATHS } from '../support/card-paths';
-import { insertBoard, insertCard, insertNotification } from '../support/fixtures';
+import {
+  cardContextRef,
+  commentContextRef,
+  insertBoard,
+  insertCard,
+  insertDisputeCase,
+  insertFinishedCard,
+  insertNotification,
+} from '../support/fixtures';
 import { fakeSubject } from '../support/google-id-tokens';
 import {
   accept,
@@ -145,6 +160,23 @@ async function workspaceOwnerScene() {
     'workspace owner',
   );
   return { ...scene, workspaceOwner };
+}
+
+/** The member scene plus a second Workspace Owner who handles an open case of a card of the board. */
+async function handlerScene() {
+  const scene = await workspaceOwnerScene();
+  const handler = await workspaceActorIn(
+    scene.workspaceId,
+    scene.organizationId,
+    'workspace owner',
+  );
+  const { cardId } = await insertCard(fixtureClient(), {
+    boardId: scene.boardId,
+    createdByUserId: scene.owner.userId,
+    assigneeUserId: scene.member.userId,
+  });
+  await insertDisputeCase(fixtureClient(), { cardId, handlerUserId: handler.userId });
+  return { ...scene, handler };
 }
 
 const organizationMember = (organizationId: string, membershipId: string | null, command: string) =>
@@ -290,17 +322,94 @@ async function cardScene(reviewRequired = true) {
 
 type CardScene = Awaited<ReturnType<typeof cardScene>>;
 
-const command = (
-  token: string,
+/**
+ * A started card and a way for an owner to cancel it from version 0, which conflicts with the
+ * start: the assignee, who made the change, is the target actor, and a second owner is told.
+ */
+async function conflictScene() {
+  const scene = await cardScene();
+  const otherOwner = await workspaceActorIn(
+    scene.workspaceId,
+    scene.organizationId,
+    'workspace owner',
+  );
+  const cardId = await scene.create();
+  await command(scene.assignee, cardId, 'start', 0);
+  const conflict = async (actor: Actor) =>
+    expectStatus(
+      as(actor.token)
+        .post(`/cards/${cardId}/cancel`)
+        .send({
+          operationId: uuidv7(),
+          expectedVersion: 0,
+          contextRef: await refFor(actor, cardId, 0),
+          reason: recordSecret(`Reason ${uuidv7()}`),
+        }),
+      200,
+    );
+  return { ...scene, otherOwner, cardId, conflict };
+}
+
+/**
+ * The conflict scene's started card, disputed by its assignee against the start: the owner and a
+ * second owner are the active Workspace Owners, so both are told, and neither is the submitter.
+ */
+async function disputeScene() {
+  const scene = await conflictScene();
+  const [started] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+    SELECT id FROM card_changes
+     WHERE card_id = ${scene.cardId}::uuid AND change_type = 'STARTED'`;
+  if (started === undefined) throw new Error('The scene has no start change.');
+  const dispute = () =>
+    expectStatus(
+      as(scene.assignee.token)
+        .post(`/cards/${scene.cardId}/disputes`)
+        .send({
+          operationId: uuidv7(),
+          targetChangeId: started.id,
+          reason: recordSecret(`Reason ${uuidv7()}`),
+          expectedOutcome: recordSecret(`Outcome ${uuidv7()}`),
+        }),
+      200,
+    );
+  return { ...scene, dispute };
+}
+
+/** The conflict scene after the owner's cancel opened the case of its card, which nobody handles. */
+async function caseScene() {
+  const scene = await conflictScene();
+  await scene.conflict(scene.owner);
+  const [opened] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+    SELECT id FROM dispute_cases WHERE card_id = ${scene.cardId}::uuid`;
+  if (opened === undefined) throw new Error('The scene has no case.');
+  return { ...scene, caseId: opened.id };
+}
+
+interface Actor {
+  token: string;
+  userId: string;
+}
+
+/** A card token for the sender at the version the body is based on, as the API requires. */
+const refFor = (actor: Actor, cardId: string, version: number) =>
+  cardContextRef(fixtureClient(), actor.userId, cardId, { version });
+
+const command = async (
+  actor: Actor,
   cardId: string,
   name: string,
   expectedVersion: number,
   body: Record<string, unknown> = {},
 ) =>
   expectStatus(
-    as(token)
+    as(actor.token)
       .post(`/cards/${cardId}/${name}`)
-      .send({ operationId: uuidv7(), expectedVersion, ...body }),
+      .send({
+        operationId: uuidv7(),
+        expectedVersion,
+        contextRef: await refFor(actor, cardId, expectedVersion),
+        ...body,
+      }),
     200,
   );
 
@@ -314,9 +423,9 @@ async function cardAt(
   const cardId = await scene.create();
   let version = 0;
   for (const step of steps) {
-    const token = step === 'begin-review' ? scene.reviewer.token : scene.assignee.token;
+    const actor = step === 'begin-review' ? scene.reviewer : scene.assignee;
     const body = step === 'submit' ? SUMMARY() : {};
-    version = Number(dataOf(await command(token, cardId, step, version, body)).version);
+    version = Number(dataOf(await command(actor, cardId, step, version, body)).version);
   }
   return cardId;
 }
@@ -331,16 +440,32 @@ function cardCommand(
   return async (): Promise<Prepared> => {
     const scene = await cardScene(reviewRequired);
     const cardId = await cardAt(scene, steps);
-    const token = scene[actor].token;
+    const sender = scene[actor];
     return {
       boardId: scene.boardId,
-      act: () => command(token, cardId, name, steps.length, body()),
+      act: () => command(sender, cardId, name, steps.length, body()),
     };
   };
 }
 
 // ---------------------------------------------------------------------------------------------
 // Jobs.
+
+function windowJob(
+  type: 'VERIFY_CHANGE_ANCHOR' | 'FINALIZE_CHANGE_WINDOW',
+  changeId: string,
+  cardId: string,
+): ClaimedJob {
+  return { id: uuidv7(), type, payload: { changeId, cardId }, attempts: 1, maxAttempts: 8 };
+}
+
+/** The `CREATED` change of a card: the first change of its history. */
+async function createdChangeOf(cardId: string): Promise<string> {
+  const [row] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+    SELECT id FROM card_changes WHERE card_id = ${cardId}::uuid AND change_type = 'CREATED'`;
+  if (row === undefined) throw new Error('The card has no creation change.');
+  return row.id;
+}
 
 function jobRunner(): JobRunner {
   const environment = parseEnvironment(process.env);
@@ -368,7 +493,7 @@ function jobRunner(): JobRunner {
 }
 
 /** A comment of the assignee at version 1; `send` edits or deletes it as its author. */
-function commentCommand(send: (token: string, commentId: string) => PromiseLike<Response>) {
+function commentCommand(send: (actor: Actor, commentId: string) => PromiseLike<Response>) {
   return async (): Promise<Prepared> => {
     const scene = await cardScene();
     const cardId = await scene.create();
@@ -381,9 +506,100 @@ function commentCommand(send: (token: string, commentId: string) => PromiseLike<
     const commentId = String(dataOf(created).commentId);
     return {
       boardId: scene.boardId,
-      act: () => expectStatus(send(scene.assignee.token, commentId), 200),
+      act: () => expectStatus(send(scene.assignee, commentId), 200),
     };
   };
+}
+
+/**
+ * A comment of the assignee that its author then edits, and a way to send an edit based on the
+ * first version: it overlaps that edit, so it is recorded as an objection.
+ */
+async function commentConflictScene() {
+  const scene = await cardScene();
+  const cardId = await scene.create();
+  const created = await expectStatus(
+    as(scene.assignee.token)
+      .post(`/cards/${cardId}/comments`)
+      .send({ operationId: uuidv7(), body: recordSecret(`Comment ${uuidv7()}`) }),
+    200,
+  );
+  const commentId = String(dataOf(created).commentId);
+  const held = await commentContextRef(fixtureClient(), scene.assignee.userId, commentId, {
+    version: 1,
+  });
+  await expectStatus(
+    as(scene.assignee.token)
+      .patch(`/comments/${commentId}`)
+      .send({
+        operationId: uuidv7(),
+        expectedVersionNo: 1,
+        contextRef: held,
+        body: recordSecret(`Comment ${uuidv7()}`),
+      }),
+    200,
+  );
+  const conflict = () =>
+    expectStatus(
+      as(scene.assignee.token)
+        .patch(`/comments/${commentId}`)
+        .send({
+          operationId: uuidv7(),
+          expectedVersionNo: 1,
+          contextRef: held,
+          body: recordSecret(`Comment ${uuidv7()}`),
+        }),
+      200,
+    );
+  return { ...scene, conflict };
+}
+
+/**
+ * A file the assignee added and then removed, and a way for the owner to send a removal based on
+ * the version before that removal: it overlaps the removal, which the assignee made.
+ */
+async function attachmentConflictScene() {
+  const scene = await cardScene();
+  const cardId = await scene.create();
+  const upload = await expectStatus(
+    as(scene.assignee.token)
+      .post(`/cards/${cardId}/upload-attempts`)
+      .query({ filename: recordSecret(`notes-${uuidv7()}.txt`) })
+      .set('Content-Type', 'application/octet-stream')
+      .send(Buffer.from('Lock path notes\n')),
+    200,
+  );
+  const { uploadAttemptId } = (upload.body as { data: { uploadAttemptId: string } }).data;
+  await expectStatus(
+    as(scene.assignee.token)
+      .post(`/cards/${cardId}/attachments`)
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 0,
+        contextRef: await refFor(scene.assignee, cardId, 0),
+        uploadAttemptId,
+      }),
+    200,
+  );
+  const held = await refFor(scene.owner, cardId, 1);
+  await expectStatus(
+    as(scene.assignee.token)
+      .post(`/attachments/${uploadAttemptId}/remove`)
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 1,
+        contextRef: await refFor(scene.assignee, cardId, 1),
+      }),
+    200,
+  );
+  const conflict = () =>
+    expectStatus(
+      as(scene.owner.token)
+        .post(`/attachments/${uploadAttemptId}/remove`)
+        .send({ operationId: uuidv7(), expectedVersion: 1, contextRef: held }),
+      200,
+    );
+  return { ...scene, conflict };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -410,6 +626,28 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
   'membership.remove (organization)': organizationMembership('remove'),
   'membership.deactivate (organization)': organizationMembership('deactivate'),
   'membership.reactivate (organization)': organizationMembership('reactivate'),
+  'membership.remove (organization, handler)': async () => {
+    const { owner, organizationId, handler } = await handlerScene();
+    return {
+      act: () =>
+        expectStatus(
+          as(owner.token).post(organizationMember(organizationId, handler.episodeId, 'remove')),
+          200,
+        ),
+    };
+  },
+  'membership.remove (workspace, handler)': async () => {
+    const { workspaceId, handler, workspaceOwner } = await handlerScene();
+    return {
+      act: () =>
+        expectStatus(
+          as(workspaceOwner.token).post(
+            workspaceMember(workspaceId, handler.workspaceEpisodeId, 'remove'),
+          ),
+          200,
+        ),
+    };
+  },
   'membership.leave (organization)': async () => {
     const { organizationId, member } = await memberScene();
     return {
@@ -501,6 +739,22 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
           as(owner.token).patch(`/boards/${boardId}`).send({ name: uniqueBoardName() }),
           200,
         ),
+    };
+  },
+  'board.archive': async () => {
+    const { workspaceId, boardId, owner } = await cardScene();
+    await insertFinishedCard(fixtureClient(), { boardId, workspaceId, userId: owner.userId });
+    return {
+      boardId,
+      act: () => expectStatus(as(owner.token).post(`/boards/${boardId}/archive`), 200),
+    };
+  },
+  'board.restore': async () => {
+    const { boardId, owner } = await cardScene();
+    await expectStatus(as(owner.token).post(`/boards/${boardId}/archive`), 200);
+    return {
+      boardId,
+      act: () => expectStatus(as(owner.token).post(`/boards/${boardId}/restore`), 200),
     };
   },
   'board.preference': async () => {
@@ -628,6 +882,79 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
       },
     };
   },
+  'job.VERIFY_CHANGE_ANCHOR': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    const changeId = await createdChangeOf(cardId);
+    return {
+      boardId: scene.boardId,
+      act: async () => {
+        const handler = createVerifyChangeAnchorHandler({ prisma: testDb().prisma });
+        expect(await handler(windowJob('VERIFY_CHANGE_ANCHOR', changeId, cardId))).toEqual({
+          outcome: 'succeeded',
+        });
+      },
+    };
+  },
+  'job.FINALIZE_CHANGE_WINDOW': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    // The cancellation is the card's outcome change: finalizing it moves the board revision.
+    await expectStatus(
+      as(scene.owner.token)
+        .post(`/cards/${cardId}/cancel`)
+        .send({
+          operationId: uuidv7(),
+          expectedVersion: 0,
+          contextRef: await refFor(scene.owner, cardId, 0),
+          reason: recordSecret(`Reason ${uuidv7()}`),
+        }),
+      200,
+    );
+    const [outcome] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+      SELECT id FROM card_changes WHERE card_id = ${cardId}::uuid AND change_type = 'CANCELLED'`;
+    if (outcome === undefined) throw new Error('The card has no cancellation.');
+    await fixtureClient().query(
+      `UPDATE card_changes
+          SET persisted_at = now() - interval '169 hours',
+              dispute_closes_at = now() - interval '1 hour', anchor_verified = true
+        WHERE id = $1`,
+      [outcome.id],
+    );
+    return {
+      boardId: scene.boardId,
+      act: async () => {
+        const handler = createFinalizeChangeWindowHandler({ prisma: testDb().prisma });
+        expect(await handler(windowJob('FINALIZE_CHANGE_WINDOW', outcome.id, cardId))).toEqual({
+          outcome: 'succeeded',
+        });
+      },
+    };
+  },
+  'job.FINALIZE_CHANGE_WINDOW (purge authorization)': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    await command(scene.owner, cardId, 'request-deletion', 0, {});
+    const [request] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+      SELECT change_id AS id FROM card_deletion_requests WHERE card_id = ${cardId}::uuid`;
+    if (request === undefined) throw new Error('The card has no deletion request.');
+    await fixtureClient().query(
+      `UPDATE card_changes
+          SET persisted_at = now() - interval '169 hours',
+              dispute_closes_at = now() - interval '1 hour', anchor_verified = true
+        WHERE id = $1`,
+      [request.id],
+    );
+    return {
+      boardId: scene.boardId,
+      act: async () => {
+        const handler = createFinalizeChangeWindowHandler({ prisma: testDb().prisma });
+        expect(await handler(windowJob('FINALIZE_CHANGE_WINDOW', request.id, cardId))).toEqual({
+          outcome: 'succeeded',
+        });
+      },
+    };
+  },
   'operation.reconcile': async () => {
     const { token } = await verifiedAccount();
     return { act: () => expectStatus(as(token).post(`/operations/${uuidv7()}/reconcile`), 200) };
@@ -669,16 +996,22 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
   'card.cancel': cardCommand('cancel', [], 'owner', () => ({
     reason: recordSecret(`Reason ${uuidv7()}`),
   })),
+  'card.request-deletion': cardCommand('request-deletion', [], 'owner'),
   'card.edit-metadata': async () => {
     const scene = await cardScene();
     const cardId = await scene.create();
     return {
       boardId: scene.boardId,
-      act: () =>
+      act: async () =>
         expectStatus(
           as(scene.owner.token)
             .patch(`/cards/${cardId}`)
-            .send({ operationId: uuidv7(), expectedVersion: 0, priority: 'HIGH' }),
+            .send({
+              operationId: uuidv7(),
+              expectedVersion: 0,
+              contextRef: await refFor(scene.owner, cardId, 0),
+              priority: 'HIGH',
+            }),
           200,
         ),
     };
@@ -699,7 +1032,7 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
     return {
       boardId: scene.boardId,
       act: () =>
-        command(scene.owner.token, cardId, 'replace-assignment', 0, {
+        command(scene.owner, cardId, 'replace-assignment', 0, {
           role: 'ASSIGNEE',
           newUserId: next.userId,
         }),
@@ -726,6 +1059,111 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
         ),
     };
   },
+  'card.conflict.open': async () => {
+    const scene = await conflictScene();
+    return { boardId: scene.boardId, act: () => scene.conflict(scene.owner) };
+  },
+  'card.conflict.join': async () => {
+    const scene = await conflictScene();
+    await scene.conflict(scene.owner);
+    return { boardId: scene.boardId, act: () => scene.conflict(scene.otherOwner) };
+  },
+  'card.dispute': async () => {
+    const scene = await disputeScene();
+    return { boardId: scene.boardId, act: () => scene.dispute() };
+  },
+  'card.dispute (join)': async () => {
+    const scene = await disputeScene();
+    await scene.conflict(scene.owner);
+    return { boardId: scene.boardId, act: () => scene.dispute() };
+  },
+  'case.claim': async () => {
+    const scene = await caseScene();
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        expectStatus(
+          as(scene.otherOwner.token)
+            .post(`/cases/${scene.caseId}/claim`)
+            .send({ operationId: uuidv7() }),
+          200,
+        ),
+    };
+  },
+  'case.transfer': async () => {
+    const scene = await caseScene();
+    await expectStatus(
+      as(scene.owner.token).post(`/cases/${scene.caseId}/claim`).send({ operationId: uuidv7() }),
+      200,
+    );
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        expectStatus(
+          as(scene.owner.token)
+            .post(`/cases/${scene.caseId}/transfer`)
+            .send({ operationId: uuidv7(), toUserId: scene.otherOwner.userId }),
+          200,
+        ),
+    };
+  },
+  'case.resolve': async () => {
+    const scene = await caseScene();
+    await expectStatus(
+      as(scene.owner.token).post(`/cases/${scene.caseId}/claim`).send({ operationId: uuidv7() }),
+      200,
+    );
+    const [objection] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+      SELECT id FROM dispute_objections WHERE case_id = ${scene.caseId}::uuid`;
+    const outcomes = [{ objectionId: objection?.id, outcome: 'PRESERVE_SAVED' }];
+    const preview = dataOf(
+      await expectStatus(
+        as(scene.owner.token).post(`/cases/${scene.caseId}/preview`).send({ outcomes }),
+        200,
+      ),
+    );
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        expectStatus(
+          as(scene.owner.token)
+            .post(`/cases/${scene.caseId}/resolve`)
+            .send({
+              operationId: uuidv7(),
+              caseRevision: preview.caseRevision,
+              outcomes,
+              reason: recordSecret(`Reason ${uuidv7()}`),
+              confirmedImpact: preview.impact,
+            }),
+          200,
+        ),
+    };
+  },
+  'card.replace-assignment (repair)': async () => {
+    const scene = await caseScene();
+    await expectStatus(
+      as(scene.owner.token).post(`/cases/${scene.caseId}/claim`).send({ operationId: uuidv7() }),
+      200,
+    );
+    const next = await workspaceActorIn(
+      scene.workspaceId,
+      scene.organizationId,
+      'workspace member',
+    );
+    await fixtureClient().query(
+      `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'LEFT', ended_at = now()
+        WHERE id = $1`,
+      [scene.assignee.workspaceEpisodeId],
+    );
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        command(scene.owner, scene.cardId, 'replace-assignment', 1, {
+          role: 'ASSIGNEE',
+          newUserId: next.userId,
+        }),
+    };
+  },
   'comment.create': async () => {
     const scene = await cardScene();
     const cardId = await scene.create();
@@ -740,20 +1178,47 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
         ),
     };
   },
-  'comment.edit': commentCommand((token, commentId) =>
-    as(token)
+  'comment.edit': commentCommand(async (actor, commentId) =>
+    as(actor.token)
       .patch(`/comments/${commentId}`)
       .send({
         operationId: uuidv7(),
         expectedVersionNo: 1,
+        contextRef: await commentContextRef(fixtureClient(), actor.userId, commentId, {
+          version: 1,
+        }),
         body: recordSecret(`Comment ${uuidv7()}`),
       }),
   ),
-  'comment.delete': commentCommand((token, commentId) =>
-    as(token)
+  'comment.delete': commentCommand(async (actor, commentId) =>
+    as(actor.token)
       .post(`/comments/${commentId}/delete`)
-      .send({ operationId: uuidv7(), expectedVersionNo: 1 }),
+      .send({
+        operationId: uuidv7(),
+        expectedVersionNo: 1,
+        contextRef: await commentContextRef(fixtureClient(), actor.userId, commentId, {
+          version: 1,
+        }),
+      }),
   ),
+  'comment.conflict.open': async () => {
+    const scene = await commentConflictScene();
+    return { boardId: scene.boardId, act: () => scene.conflict() };
+  },
+  'comment.conflict.join': async () => {
+    const scene = await commentConflictScene();
+    await scene.conflict();
+    return { boardId: scene.boardId, act: () => scene.conflict() };
+  },
+  'attachment.conflict.open': async () => {
+    const scene = await attachmentConflictScene();
+    return { boardId: scene.boardId, act: () => scene.conflict() };
+  },
+  'attachment.conflict.join': async () => {
+    const scene = await attachmentConflictScene();
+    await scene.conflict();
+    return { boardId: scene.boardId, act: () => scene.conflict() };
+  },
   'attachment.upload': async () => {
     const scene = await cardScene();
     const cardId = await scene.create();
@@ -784,11 +1249,16 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
     const { uploadAttemptId } = (upload.body as { data: { uploadAttemptId: string } }).data;
     return {
       boardId: scene.boardId,
-      act: () =>
+      act: async () =>
         expectStatus(
           as(scene.assignee.token)
             .post(`/cards/${cardId}/attachments`)
-            .send({ operationId: uuidv7(), expectedVersion: 0, uploadAttemptId }),
+            .send({
+              operationId: uuidv7(),
+              expectedVersion: 0,
+              contextRef: await refFor(scene.assignee, cardId, 0),
+              uploadAttemptId,
+            }),
           200,
         ),
     };
@@ -808,16 +1278,25 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
     await expectStatus(
       as(scene.assignee.token)
         .post(`/cards/${cardId}/attachments`)
-        .send({ operationId: uuidv7(), expectedVersion: 0, uploadAttemptId }),
+        .send({
+          operationId: uuidv7(),
+          expectedVersion: 0,
+          contextRef: await refFor(scene.assignee, cardId, 0),
+          uploadAttemptId,
+        }),
       200,
     );
     return {
       boardId: scene.boardId,
-      act: () =>
+      act: async () =>
         expectStatus(
           as(scene.assignee.token)
             .post(`/attachments/${uploadAttemptId}/remove`)
-            .send({ operationId: uuidv7(), expectedVersion: 1 }),
+            .send({
+              operationId: uuidv7(),
+              expectedVersion: 1,
+              contextRef: await refFor(scene.assignee, cardId, 1),
+            }),
           200,
         ),
     };
@@ -834,12 +1313,16 @@ const ROUTES: Record<PathKey, string> = {
     'POST /organizations/:organizationId/members/:membershipId/deactivate',
   'membership.reactivate (organization)':
     'POST /organizations/:organizationId/members/:membershipId/reactivate',
+  'membership.remove (organization, handler)':
+    'POST /organizations/:organizationId/members/:membershipId/remove',
   'membership.leave (organization)': 'POST /organizations/:organizationId/leave',
   'membership.remove (workspace)': 'POST /workspaces/:workspaceId/members/:membershipId/remove',
   'membership.deactivate (workspace)':
     'POST /workspaces/:workspaceId/members/:membershipId/deactivate',
   'membership.reactivate (workspace)':
     'POST /workspaces/:workspaceId/members/:membershipId/reactivate',
+  'membership.remove (workspace, handler)':
+    'POST /workspaces/:workspaceId/members/:membershipId/remove',
   'membership.leave (workspace)': 'POST /workspaces/:workspaceId/leave',
   'invitation.create (organization)': 'POST /organizations/:organizationId/invitations',
   'invitation.create (organization, pending)': 'POST /organizations/:organizationId/invitations',
@@ -861,6 +1344,8 @@ const ROUTES: Record<PathKey, string> = {
     'POST /workspaces/:workspaceId/members/:membershipId/revoke-reviewer',
   'board.create': 'POST /workspaces/:workspaceId/boards',
   'board.update': 'PATCH /boards/:boardId',
+  'board.archive': 'POST /boards/:boardId/archive',
+  'board.restore': 'POST /boards/:boardId/restore',
   'board.preference': 'PUT /boards/:boardId/preference',
   'auth.register': 'POST /auth/register',
   'auth.login': 'POST /auth/login',
@@ -877,6 +1362,9 @@ const ROUTES: Record<PathKey, string> = {
   'auth.google (existing account)': 'POST /auth/google',
   'jobs.claim': 'job claim',
   'job.SEND_EMAIL': 'job SEND_EMAIL',
+  'job.VERIFY_CHANGE_ANCHOR': 'job VERIFY_CHANGE_ANCHOR',
+  'job.FINALIZE_CHANGE_WINDOW': 'job FINALIZE_CHANGE_WINDOW',
+  'job.FINALIZE_CHANGE_WINDOW (purge authorization)': 'job FINALIZE_CHANGE_WINDOW',
   'operation.reconcile': 'POST /operations/:operationId/reconcile',
   'notification.read': 'POST /notifications/:notificationId/read',
   'card.create': 'POST /boards/:boardId/cards',
@@ -887,18 +1375,37 @@ const ROUTES: Record<PathKey, string> = {
   'card.request-revision': 'POST /cards/:cardId/request-revision',
   'card.approve': 'POST /cards/:cardId/approve',
   'card.cancel': 'POST /cards/:cardId/cancel',
+  'card.request-deletion': 'POST /cards/:cardId/request-deletion',
   'card.edit-metadata': 'PATCH /cards/:cardId',
   'card.replace-assignment': 'POST /cards/:cardId/replace-assignment',
   'card.move': 'POST /cards/:cardId/move',
+  'card.conflict.open': 'POST /cards/:cardId/cancel',
+  'card.conflict.join': 'POST /cards/:cardId/cancel',
+  'card.dispute': 'POST /cards/:cardId/disputes',
+  'card.dispute (join)': 'POST /cards/:cardId/disputes',
+  'case.claim': 'POST /cases/:caseId/claim',
+  'case.transfer': 'POST /cases/:caseId/transfer',
+  'case.resolve': 'POST /cases/:caseId/resolve',
+  'card.replace-assignment (repair)': 'POST /cards/:cardId/replace-assignment',
   'comment.create': 'POST /cards/:cardId/comments',
   'comment.edit': 'PATCH /comments/:commentId',
   'comment.delete': 'POST /comments/:commentId/delete',
   'attachment.upload': 'POST /cards/:cardId/upload-attempts',
   'attachment.finalize': 'POST /cards/:cardId/attachments',
   'attachment.remove': 'POST /attachments/:attachmentId/remove',
+  'comment.conflict.open': 'PATCH /comments/:commentId',
+  'comment.conflict.join': 'PATCH /comments/:commentId',
+  'attachment.conflict.open': 'POST /attachments/:attachmentId/remove',
+  'attachment.conflict.join': 'POST /attachments/:attachmentId/remove',
 };
 
 type ModuleEntry = { readonly module?: unknown; readonly imports?: unknown[] } | undefined;
+
+/**
+ * POST routes that write nothing, so they take no lock and have no row: the decision's preview
+ * reads one snapshot (System Design §4.5) and is proven by its own spec.
+ */
+const READ_ONLY_POSTS: readonly string[] = ['POST /cases/:caseId/preview'];
 
 /** Every route of the application that is not a GET, as `METHOD /path`, read from Nest's metadata. */
 function writeRoutes(): string[] {
@@ -930,7 +1437,8 @@ function writeRoutes(): string[] {
         const path = Reflect.getMetadata(PATH_METADATA, handler) as string | undefined;
         const method = Reflect.getMetadata(METHOD_METADATA, handler) as RequestMethod | undefined;
         if (path === undefined || method === undefined || method === RequestMethod.GET) continue;
-        routes.push(`${RequestMethod[method]} ${join(prefix, path)}`);
+        const route = `${RequestMethod[method]} ${join(prefix, path)}`;
+        if (!READ_ONLY_POSTS.includes(route)) routes.push(route);
       }
     }
   };
@@ -980,9 +1488,11 @@ describe('the path table', () => {
   });
 
   it.each(KEYS)('%s: its row takes the hierarchy top down (ADR-0002)', (key) => {
-    const tracker = new LockOrderTracker();
-    // One fresh ID per request: the order of levels and modes is what the row states.
+    // One fresh ID per request: the order of levels and modes is what the row states. A row that
+    // lists a rerun starts its second transaction at the organization again.
+    let tracker = new LockOrderTracker();
     for (const lock of PATHS[key].locks) {
+      if (lock.level === 'organization') tracker = new LockOrderTracker();
       expect(() => tracker.admit({ ...lock, ids: [uuidv7()] })).not.toThrow();
     }
   });
@@ -1053,10 +1563,19 @@ async function expectNotified(notifies: CardPath['notifies'], started: Date): Pr
     { event: string; to: string | null; actor: string; assignee: string; reviewer: string | null }[]
   >`
     SELECT n.event_type::text AS event,
-           CASE WHEN n.recipient_user_id = c.assignee_user_id THEN 'assignee'
-                WHEN n.recipient_user_id = c.reviewer_user_id THEN 'reviewer' END AS "to",
+           CASE WHEN n.recipient_user_id = ch.actor_user_id
+                     AND n.event_type IN ('CONFLICT_WARNING', 'CONFLICT_DETECTED') THEN 'target actor'
+                WHEN n.recipient_user_id = c.assignee_user_id THEN 'assignee'
+                WHEN n.recipient_user_id = c.reviewer_user_id THEN 'reviewer'
+                WHEN EXISTS (
+                  SELECT 1 FROM workspace_memberships m JOIN boards b ON b.workspace_id = m.workspace_id
+                   WHERE b.id = c.board_id AND m.user_id = n.recipient_user_id
+                     AND m.role = 'OWNER' AND m.status = 'ACTIVE') THEN 'workspace owner'
+           END AS "to",
            n.actor_user_id AS actor, c.assignee_user_id AS assignee, c.reviewer_user_id AS reviewer
       FROM notifications n JOIN cards c ON c.id = n.card_id
+      LEFT JOIN dispute_objections o ON n.dedupe_key = n.event_type::text || ':' || o.id::text
+      LEFT JOIN card_changes ch ON ch.id = o.target_change_id
      WHERE n.created_at > ${started}`;
   const first = written[0];
   if (first === undefined) {
@@ -1064,7 +1583,10 @@ async function expectNotified(notifies: CardPath['notifies'], started: Date): Pr
     return;
   }
   const holder = { assignee: first.assignee, reviewer: first.reviewer };
-  const expected = notifies.filter(({ to }) => holder[to] !== first.actor);
+  // The owner and target-actor roles are never the actor by how the query labels them.
+  const expected = notifies.filter(
+    ({ to }) => !(to === 'assignee' || to === 'reviewer') || holder[to] !== first.actor,
+  );
   const label = (event: string, to: string | null) => `${event}:${to ?? 'nobody'}`;
   expect(written.map(({ event, to }) => label(event, to)).sort()).toEqual(
     expected.map(({ event, to }) => label(event, to)).sort(),

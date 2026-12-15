@@ -84,23 +84,30 @@ interface Prepared {
   removedChangeId: string;
 }
 
-/** A card with an upload attempt, an `ATTACHMENT_ADDED` change and an `ATTACHMENT_REMOVED` change. */
+/**
+ * A card with an upload attempt, and an `ATTACHMENT_ADDED` and an `ATTACHMENT_REMOVED` change for
+ * the attachments a test inserts. An attachment change names a file (ERD §2.3), so the two
+ * changes belong to one host file on another card: it adds one attachment, one upload attempt and
+ * three changes (its card's CREATED change, the addition and the removal) to the database,
+ * and nothing to `cardId`.
+ */
 async function prepare(): Promise<Prepared> {
   const { cardId } = await insertCard(schema.client);
   const { uploadAttemptId } = await insertUploadAttempt(schema.client, {
     cardId,
     status: 'FINALIZED',
   });
-  const addedChangeId = await insertCardChange(schema.client, {
+  const host = await insertAttachment(schema.client, { state: 'REMOVED', withRemoval: true });
+  return {
     cardId,
-    changeType: 'ATTACHMENT_ADDED',
-  });
-  const removedChangeId = await insertCardChange(schema.client, {
-    cardId,
-    changeType: 'ATTACHMENT_REMOVED',
-  });
-  return { cardId, uploadAttemptId, addedChangeId, removedChangeId };
+    uploadAttemptId,
+    addedChangeId: host.addedChangeId,
+    removedChangeId: host.removedChangeId ?? '',
+  };
 }
+
+/** The rows `prepare` leaves in the database besides the card's own. */
+const HOST = { attachments: '1', uploadAttempts: '1', changes: '3' };
 
 interface Row {
   id?: string;
@@ -153,7 +160,7 @@ describe('Attachment.contentType allowlist (ERD §2.4, FR-22)', () => {
         code: CHECK_VIOLATION,
         constraint: 'attachments_content_type_allowed',
       });
-      expect(await scalar('SELECT count(*) FROM attachments', [])).toBe('0');
+      expect(await scalar('SELECT count(*) FROM attachments', [])).toBe(HOST.attachments);
     },
   );
 
@@ -174,7 +181,7 @@ describe('Attachment.sizeBytes range (ERD §2.4, D-16)', () => {
       code: CHECK_VIOLATION,
       constraint: 'attachments_size_bytes_range',
     });
-    expect(await scalar('SELECT count(*) FROM attachments', [])).toBe('0');
+    expect(await scalar('SELECT count(*) FROM attachments', [])).toBe(HOST.attachments);
   });
 
   it.each([1, 10_000_000])('accepts %i bytes', async (sizeBytes) => {
@@ -410,6 +417,7 @@ describe('Card subtree foreign keys of uploads and attachments (ERD §5.1, §3.4
     const { cardId } = await insertCard(schema.client);
     const attemptId = uuidv7();
     const changeId = uuidv7();
+    const attachmentId = uuidv7();
     const p: Prepared = {
       cardId,
       uploadAttemptId: attemptId,
@@ -419,12 +427,13 @@ describe('Card subtree foreign keys of uploads and attachments (ERD §5.1, §3.4
     await inTransaction(async () => {
       // The attachment points at an attempt and a change that do not exist yet: each reference is
       // checked at COMMIT.
-      await schema.client.query(...statement(p));
+      await schema.client.query(...statement(p, { id: attachmentId }));
       await insertUploadAttempt(schema.client, { id: attemptId, cardId, status: 'FINALIZED' });
       await insertCardChange(schema.client, {
         id: changeId,
         cardId,
         changeType: 'ATTACHMENT_ADDED',
+        attachmentId,
       });
       await schema.client.query('COMMIT');
     });
@@ -440,7 +449,7 @@ describe('Card subtree foreign keys of uploads and attachments (ERD §5.1, §3.4
         constraint: 'attachments_added_change_id_fkey',
       });
     });
-    expect(await scalar('SELECT count(*) FROM attachments', [])).toBe('0');
+    expect(await scalar('SELECT count(*) FROM attachments', [])).toBe(HOST.attachments);
   });
 
   it('deletes a card with its upload attempts and attachments, and keeps the users and the board', async () => {
@@ -458,9 +467,9 @@ describe('Card subtree foreign keys of uploads and attachments (ERD §5.1, §3.4
     const boards = await scalar('SELECT count(*) FROM boards', []);
     const users = await scalar('SELECT count(*) FROM users', []);
     await schema.client.query('DELETE FROM cards WHERE id = $1', [p.cardId]);
-    expect(await scalar('SELECT count(*) FROM attachments', [])).toBe('0');
-    expect(await scalar('SELECT count(*) FROM upload_attempts', [])).toBe('0');
-    expect(await scalar('SELECT count(*) FROM card_changes', [])).toBe('0');
+    expect(await scalar('SELECT count(*) FROM attachments', [])).toBe(HOST.attachments);
+    expect(await scalar('SELECT count(*) FROM upload_attempts', [])).toBe(HOST.uploadAttempts);
+    expect(await scalar('SELECT count(*) FROM card_changes', [])).toBe(HOST.changes);
     expect(await scalar('SELECT count(*) FROM boards', [])).toBe(boards);
     expect(await scalar('SELECT count(*) FROM users', [])).toBe(users);
   });

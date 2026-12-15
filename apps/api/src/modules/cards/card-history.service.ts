@@ -77,13 +77,12 @@ export class CardHistoryService {
                                             'contentType', file.content_type,
                                             'state', file.state)
                     END AS attachment,
-               ch.persisted_at AS "persistedAt", ch.dispute_closes_at AS "disputeClosesAt"
+               ch.persisted_at AS "persistedAt", ch.dispute_closes_at AS "disputeClosesAt",
+               ch.finality::text AS finality
           FROM card_changes ch
           JOIN users actor ON actor.id = ch.actor_user_id
           LEFT JOIN comment_versions cv ON cv.id = ch.comment_version_id
-          LEFT JOIN attachments file
-                 ON ch.change_type IN ('ATTACHMENT_ADDED', 'ATTACHMENT_REMOVED')
-                AND (file.added_change_id = ch.id OR file.removed_change_id = ch.id)
+          LEFT JOIN attachments file ON file.id = ch.attachment_id
          WHERE ch.card_id = ${cardId}::uuid AND ch.sequence > ${after}
          ORDER BY ch.sequence
          LIMIT ${query.limit + 1}`;

@@ -11,7 +11,7 @@ import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { Prisma } from '../../src/generated/prisma/client';
 import { recordNotifications } from '../../src/modules/notifications/notification-writer';
-import { insertBoard } from '../support/fixtures';
+import { cardContextRef, insertBoard } from '../support/fixtures';
 import {
   as,
   expectNoSecretLogged,
@@ -106,9 +106,16 @@ async function step(s: Setup, cardId: string, name: Step): Promise<Response> {
       : name === 'request-revision'
         ? { reason: recordSecret(`Revision ${uuidv7()}`) }
         : {};
-  return as((reviewStep ? s.reviewer : s.assignee).token)
+  const actor = reviewStep ? s.reviewer : s.assignee;
+  const expectedVersion = await versionOf(cardId);
+  return as(actor.token)
     .post(`/cards/${cardId}/${name}`)
-    .send({ operationId: uuidv7(), expectedVersion: await versionOf(cardId), ...text });
+    .send({
+      operationId: uuidv7(),
+      expectedVersion,
+      contextRef: await cardContextRef(fixtureClient(), actor.userId, cardId),
+      ...text,
+    });
 }
 
 async function walk(s: Setup, cardId: string, names: readonly Step[]): Promise<void> {
@@ -157,10 +164,16 @@ const leave = (episodeId: string | null) =>
     [episodeId],
   );
 
-const replace = (s: Setup, cardId: string, newUserId: string, role = 'ASSIGNEE') =>
+const replace = async (s: Setup, cardId: string, newUserId: string, role = 'ASSIGNEE') =>
   as(s.owner.token)
     .post(`/cards/${cardId}/replace-assignment`)
-    .send({ operationId: uuidv7(), expectedVersion: 0, role, newUserId });
+    .send({
+      operationId: uuidv7(),
+      expectedVersion: 0,
+      contextRef: await cardContextRef(fixtureClient(), s.owner.userId, cardId, { version: 0 }),
+      role,
+      newUserId,
+    });
 
 /** The notifications a command added: those past the count before it. */
 async function added(cardId: string, before: number): Promise<Row[]> {
@@ -323,10 +336,15 @@ describe('transitions (FR-16, FR-17, FR-19)', () => {
 });
 
 describe('metadata edit (FR-15)', () => {
-  const edit = (s: Setup, cardId: string, body: object) =>
+  const edit = async (s: Setup, cardId: string, body: object) =>
     as(s.owner.token)
       .patch(`/cards/${cardId}`)
-      .send({ operationId: uuidv7(), expectedVersion: 0, ...body });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 0,
+        contextRef: await cardContextRef(fixtureClient(), s.owner.userId, cardId, { version: 0 }),
+        ...body,
+      });
 
   it('metadata edit notifies assignee and reviewer', async () => {
     const s = await setup();
@@ -369,12 +387,13 @@ describe('metadata edit (FR-15)', () => {
 });
 
 describe('cancellation (FR-32)', () => {
-  const cancel = (s: Setup, cardId: string) =>
+  const cancel = async (s: Setup, cardId: string) =>
     as(s.owner.token)
       .post(`/cards/${cardId}/cancel`)
       .send({
         operationId: uuidv7(),
         expectedVersion: 0,
+        contextRef: await cardContextRef(fixtureClient(), s.owner.userId, cardId, { version: 0 }),
         reason: recordSecret(`Reason ${uuidv7()}`),
       });
 
@@ -429,12 +448,19 @@ describe('refusals and repeats', () => {
       operations.push(operationId);
       await response;
     };
+    const ref = (actor: WorkspaceActor) =>
+      cardContextRef(fixtureClient(), actor.userId, cardId, { version: 0 });
     let id = uuidv7();
     // FORBIDDEN: the reviewer does not hold the assignee's step.
     await send(
       as(s.reviewer.token)
         .post(`/cards/${cardId}/submit`)
-        .send({ operationId: id, expectedVersion: 0, workSummary: 'x' })
+        .send({
+          operationId: id,
+          expectedVersion: 0,
+          contextRef: await ref(s.reviewer),
+          workSummary: 'x',
+        })
         .then((r) => r),
       id,
     );
@@ -443,7 +469,7 @@ describe('refusals and repeats', () => {
     await send(
       as(s.reviewer.token)
         .post(`/cards/${cardId}/approve`)
-        .send({ operationId: id, expectedVersion: 0 })
+        .send({ operationId: id, expectedVersion: 0, contextRef: await ref(s.reviewer) })
         .then((r) => r),
       id,
     );
@@ -454,7 +480,12 @@ describe('refusals and repeats', () => {
     await send(
       as(s.owner.token)
         .patch(`/cards/${cardId}`)
-        .send({ operationId: id, expectedVersion: 0, title: card?.title })
+        .send({
+          operationId: id,
+          expectedVersion: 0,
+          contextRef: await ref(s.owner),
+          title: card?.title,
+        })
         .then((r) => r),
       id,
     );
@@ -470,13 +501,18 @@ describe('refusals and repeats', () => {
   it('a duplicate after commit writes none', async () => {
     const s = await setup();
     const cardId = await newCard(s);
-    const body = { operationId: uuidv7(), expectedVersion: 0 };
+    const body = {
+      operationId: uuidv7(),
+      expectedVersion: 0,
+      contextRef: await cardContextRef(fixtureClient(), s.assignee.userId, cardId, { version: 0 }),
+    };
     const first = expectResult(
       await as(s.assignee.token).post(`/cards/${cardId}/start`).send(body),
     );
     const edit = {
       operationId: uuidv7(),
       expectedVersion: 1,
+      contextRef: await cardContextRef(fixtureClient(), s.owner.userId, cardId, { version: 1 }),
       title: recordSecret(`Edited ${uuidv7()}`),
     };
     expectResult(await as(s.owner.token).patch(`/cards/${cardId}`).send(edit));

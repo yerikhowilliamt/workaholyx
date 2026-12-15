@@ -4,7 +4,9 @@
 // edits or deletes it, while still allowed to comment. A creation records no card change; an edit
 // or a delete is a COMMENT_EDITED or COMMENT_DELETED change with its anchor job that keeps the
 // card version and the board revision (D-22). An edit or a delete names the comment version it
-// was based on; any other version answers STALE_REFRESH (System Design §4.8.2). Every comment text
+// was based on; a version the comment never had answers STALE_REFRESH, and a command based on an
+// older one overlaps the later changes of that comment: it is recorded as an objection (System
+// Design §4.8.2 step 4, comment-conflicts.e2e-spec.ts). Every comment text
 // here is a recorded secret: none may reach a log line, a receipt or a job.
 import {
   cardHistoryItemSchema,
@@ -15,15 +17,16 @@ import {
   paginatedEnvelopeSchema,
   successEnvelopeSchema,
 } from '@workaholyx/contracts';
-import type { Response } from 'supertest';
+import type { Response, Test } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { waitUntilBlocked } from '../support/barrier';
 import { CARD_PATHS } from '../support/card-paths';
-import { insertBoard } from '../support/fixtures';
+import { cardContextRef, commentContextRef, insertBoard, objectionOf } from '../support/fixtures';
 import {
   account,
   api,
   as,
+  expectCommentRecorded,
   expectError,
   expectFields,
   expectLimited,
@@ -40,6 +43,7 @@ import {
   testDb,
   uniqueBoardName,
   useBarrier,
+  verifierOf,
   WARN,
   WORKSPACE_ACTOR_STATES,
   type WorkspaceActor,
@@ -110,10 +114,65 @@ const text = (): string => recordSecret(`Comment ${uuidv7()}`);
 
 const create = (token: string, cardId: string, body: object) =>
   as(token).post(`/cards/${cardId}/comments`).send(body);
+const userOf = async (token: string): Promise<string> => {
+  const { rows } = await fixtureClient().query<{ userId: string }>(
+    'SELECT user_id AS "userId" FROM sessions WHERE token_verifier = $1',
+    [verifierOf(token)],
+  );
+  return rows[0]?.userId ?? '';
+};
+
+/**
+ * A card token for the user behind the session `token`, based on `version` (default the current
+ * one): the server refuses a token issued to another user or for another version than the body's.
+ */
+const cardRef = async (token: string, cardId: string, version?: number) =>
+  cardContextRef(
+    fixtureClient(),
+    await userOf(token),
+    cardId,
+    version === undefined ? {} : { version },
+  );
+
+// A retry of a command must carry the token of its first send, as a client resending the same
+// request does: a fresh token is a different request body, which the receipt refuses.
+const sentRefs = new Map<string, string>();
+
+/** Sends `body` with the comment token of the sender, based on the body's `expectedVersionNo`. */
+async function commentCommand(
+  send: (body: object) => Test,
+  token: string,
+  commentId: string,
+  body: { operationId?: string; expectedVersionNo?: number },
+): Promise<Response> {
+  const key = `${token}:${body.operationId ?? ''}`;
+  const version = body.expectedVersionNo;
+  const contextRef =
+    sentRefs.get(key) ??
+    (await commentContextRef(
+      fixtureClient(),
+      await userOf(token),
+      commentId,
+      version === undefined || version < 1 ? {} : { version },
+    ));
+  sentRefs.set(key, contextRef);
+  return send({ ...body, contextRef });
+}
+
 const edit = (token: string, commentId: string, body: object) =>
-  as(token).patch(`/comments/${commentId}`).send(body);
+  commentCommand(
+    (sent) => as(token).patch(`/comments/${commentId}`).send(sent),
+    token,
+    commentId,
+    body,
+  );
 const remove = (token: string, commentId: string, body: object) =>
-  as(token).post(`/comments/${commentId}/delete`).send(body);
+  commentCommand(
+    (sent) => as(token).post(`/comments/${commentId}/delete`).send(sent),
+    token,
+    commentId,
+    body,
+  );
 
 const createBody = (body = text()) => ({ operationId: uuidv7(), body });
 const editBody = (expectedVersionNo: number, body = text()) => ({
@@ -233,7 +292,12 @@ async function walk(s: Setup, cardId: string, steps: readonly Step[]): Promise<v
     const extra = step === 'submit' ? { workSummary: recordSecret(`Summary ${uuidv7()}`) } : {};
     const response = await as(actor.token)
       .post(`/cards/${cardId}/${step}`)
-      .send({ operationId: uuidv7(), expectedVersion: version, ...extra });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: version,
+        contextRef: await cardRef(actor.token, cardId, version),
+        ...extra,
+      });
     expect(response.status).toBe(200);
   }
 }
@@ -305,7 +369,12 @@ describe('adding a comment (FR-23)', () => {
     const cancelled = await newCard(s);
     const cancel = await as(s.owner.token)
       .post(`/cards/${cancelled}/cancel`)
-      .send({ operationId: uuidv7(), expectedVersion: 0, reason: recordSecret(`R ${uuidv7()}`) });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 0,
+        contextRef: await cardRef(s.owner.token, cancelled, 0),
+        reason: recordSecret(`R ${uuidv7()}`),
+      });
     expect(cancel.status).toBe(200);
     await editThenDelete(s.reviewer, await commentOn(s.reviewer, cancelled));
     await editThenDelete(s.owner, await commentOn(s.owner, cancelled));
@@ -437,9 +506,7 @@ describe('editing and deleting a comment (FR-23)', () => {
 
   describe('the comment version check (System Design §4.8.2, D-22)', () => {
     it.each([
-      ['an edit based on an older version', 'edit', 1],
       ['an edit based on a version the comment never had', 'edit', 3],
-      ['a delete based on an older version', 'delete', 1],
       ['a delete based on a version the comment never had', 'delete', 5],
     ] as const)('%s answers STALE_REFRESH, stored, and changes nothing', async (_, kind, base) => {
       const s = await setup();
@@ -460,6 +527,36 @@ describe('editing and deleting a comment (FR-23)', () => {
       expect(await stateOf(s, cardId)).toEqual(before);
     });
 
+    // System Design §4.8.2 step 4: a command based on an older version overlaps the edit that wrote
+    // the newer one, which can still be disputed, so it is recorded and changes the comment not.
+    it.each([
+      ['an edit based on an older version', 'edit'],
+      ['a delete based on an older version', 'delete'],
+    ] as const)('%s is recorded against the edit that made it stale', async (_, kind) => {
+      const s = await setup();
+      const cardId = await newCard(s);
+      const commentId = await commentOn(s.assignee, cardId);
+      expectResult(await edit(s.assignee.token, commentId, editBody(1)));
+      const before = await commentRow(commentId);
+      const request = kind === 'edit' ? editBody(1) : deleteBody(1);
+      const response =
+        kind === 'edit'
+          ? await edit(s.assignee.token, commentId, request)
+          : await remove(s.assignee.token, commentId, request);
+      const data = expectCommentRecorded(response);
+      expect(data).toMatchObject({ commentId, versionNo: 2 });
+      expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
+        kind: 'CONFLICT_PROPOSAL',
+        targetType: 'COMMENT_EDITED',
+        targetFinality: 'UNDER_CASE',
+      });
+      expect(await receiptOf(request.operationId)).toMatchObject({
+        status: 'DISPUTE_RECORDED',
+        outcomeCode: 'DISPUTE_RECORDED',
+      });
+      expect(await commentRow(commentId)).toEqual(before);
+    });
+
     it('an edit or a delete of a deleted comment at its current version answers STALE_REFRESH', async () => {
       const s = await setup();
       const cardId = await newCard(s);
@@ -478,15 +575,17 @@ describe('editing and deleting a comment (FR-23)', () => {
       expect(await stateOf(s, cardId)).toEqual(before);
     });
 
-    it('checks the version before the text: a stale edit with the current text answers STALE_REFRESH', async () => {
+    it('classifies before the text: a stale edit with the current text is recorded, not COMMENT_UNCHANGED', async () => {
       const s = await setup();
       const cardId = await newCard(s);
       const commentId = await commentOn(s.assignee, cardId);
       const current = editBody(1);
       expectResult(await edit(s.assignee.token, commentId, current));
       const stale = editBody(1, current.body);
-      expectError(await edit(s.assignee.token, commentId, stale), 'STALE_REFRESH', 409);
-      expect(await receiptOf(stale.operationId)).toMatchObject({ outcomeCode: 'STALE_REFRESH' });
+      expectCommentRecorded(await edit(s.assignee.token, commentId, stale));
+      expect(await receiptOf(stale.operationId)).toMatchObject({
+        outcomeCode: 'DISPUTE_RECORDED',
+      });
     });
 
     it('checks the author before the version: another person editing a deleted comment gets 403', async () => {
@@ -498,8 +597,9 @@ describe('editing and deleting a comment (FR-23)', () => {
     });
 
     // Two tabs of one author based on version 1: the second waits on the card row the first holds
-    // FOR UPDATE, proven in pg_stat_activity, then reads the committed version 2 and refreshes.
-    it('two edits from one version: the second waits for the first, then answers STALE_REFRESH', async () => {
+    // FOR UPDATE, proven in pg_stat_activity, then reads the committed version 2 and is recorded as
+    // an objection against the first edit (System Design §4.8.2 step 4).
+    it('two edits from one version: the second waits for the first, then is recorded against it', async () => {
       const s = await setup();
       const cardId = await newCard(s);
       const commentId = await commentOn(s.assignee, cardId);
@@ -516,10 +616,14 @@ describe('editing and deleting a comment (FR-23)', () => {
       expect(wait.waitEventType).toBe('Lock');
       held.release();
       expect(expectResult(await first).versionNo).toBe(2);
-      expectError(await second, 'STALE_REFRESH', 409);
+      const data = expectCommentRecorded(await second);
+      expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
+        kind: 'CONFLICT_PROPOSAL',
+        targetType: 'COMMENT_EDITED',
+      });
       expect(await receiptOf(secondBody.operationId)).toMatchObject({
-        status: 'REJECTED',
-        outcomeCode: 'STALE_REFRESH',
+        status: 'DISPUTE_RECORDED',
+        outcomeCode: 'DISPUTE_RECORDED',
       });
       const comment = await commentRow(commentId);
       expect(comment?.versions.map((version) => version.versionNo)).toEqual([1, 2]);
@@ -593,12 +697,15 @@ describe('editing and deleting a comment (FR-23)', () => {
     const commentId = await commentOn(s.assignee, cardId);
     const next = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace member');
     await setEpisode(s.assignee, 'DEACTIVATED');
-    const replaced = await as(s.owner.token).post(`/cards/${cardId}/replace-assignment`).send({
-      operationId: uuidv7(),
-      expectedVersion: 0,
-      role: 'ASSIGNEE',
-      newUserId: next.userId,
-    });
+    const replaced = await as(s.owner.token)
+      .post(`/cards/${cardId}/replace-assignment`)
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 0,
+        contextRef: await cardRef(s.owner.token, cardId, 0),
+        role: 'ASSIGNEE',
+        newUserId: next.userId,
+      });
     expect(replaced.status).toBe(200);
     await setEpisode(s.assignee, 'ACTIVE');
     const before = await stateOf(s, cardId);
@@ -638,6 +745,7 @@ describe('editing and deleting a comment (FR-23)', () => {
         .send({
           operationId: uuidv7(),
           expectedVersion: 0,
+          contextRef: await cardRef(s.owner.token, cardId, 0),
           role: 'REVIEWER',
           newUserId: next.userId,
         })
@@ -942,6 +1050,7 @@ describe('the comment page and the version page (ERD Q-08, FR-23)', () => {
         editedAt: null,
         deletedAt: null,
         body: bodies[0],
+        contextRef: expect.any(String) as unknown,
       },
       {
         id: ids[1],
@@ -951,6 +1060,7 @@ describe('the comment page and the version page (ERD Q-08, FR-23)', () => {
         editedAt: times?.edited.toISOString(),
         deletedAt: null,
         body: editedBody,
+        contextRef: expect.any(String) as unknown,
       },
       {
         id: ids[2],
@@ -960,6 +1070,7 @@ describe('the comment page and the version page (ERD Q-08, FR-23)', () => {
         editedAt: null,
         deletedAt: times?.deleted.toISOString(),
         body: null,
+        contextRef: expect.any(String) as unknown,
       },
     ]);
     // An edit keeps the creation order.
@@ -1046,6 +1157,7 @@ describe('a card command behind a comment change (System Design §4.8.2 step 3)'
         .send({
           operationId: uuidv7(),
           expectedVersion: 0,
+          contextRef: await cardRef(s.owner.token, cardId, 0),
           description: recordSecret(`D ${uuidv7()}`),
         });
       expect(described.status).toBe(200);
@@ -1058,7 +1170,11 @@ describe('a card command behind a comment change (System Design §4.8.2 step 3)'
       expect((await changesOf(cardId)).at(-1)).toMatchObject({ base: 1, result: 1 });
       const started = await as(s.assignee.token)
         .post(`/cards/${cardId}/start`)
-        .send({ operationId: uuidv7(), expectedVersion: 0 });
+        .send({
+          operationId: uuidv7(),
+          expectedVersion: 0,
+          contextRef: await cardRef(s.assignee.token, cardId, 0),
+        });
       expect(started.status).toBe(200);
       expect(await cardRow(cardId)).toEqual({ version: 2, status: 'IN_PROGRESS' });
     },

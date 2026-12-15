@@ -14,6 +14,7 @@ import { ApiException } from '../../common/http/exception.filter';
 import { uuidv7 } from '../../common/ids/uuidv7';
 import { ApiLogger } from '../../common/logging/logger.module';
 import { Prisma } from '../../generated/prisma/client';
+import { releaseHandlers, type ReleaseReason } from '../disputes/handler-release';
 import { RealtimePublisher, scopeSignal } from '../realtime/realtime-publisher';
 import { RealtimeRevocation } from '../realtime/revocation';
 import {
@@ -44,6 +45,12 @@ type MembershipEvent =
   'membership.remove' | 'membership.deactivate' | 'membership.reactivate' | 'membership.leave';
 
 type Command = 'remove' | 'deactivate' | 'reactivate';
+
+/** The reason a handler is released with, for the two commands that end or suspend an episode. */
+const RELEASE_REASON: Record<Exclude<Command, 'reactivate'>, ReleaseReason> = {
+  remove: 'HANDLER_REMOVED',
+  deactivate: 'HANDLER_DEACTIVATED',
+};
 
 interface MemberRow {
   readonly id: string;
@@ -214,6 +221,7 @@ export class MembershipsService {
       await refuseLastOwner(tx, organizationId, userId);
       await endEpisode(tx, organizationId, episode.id, userId, 'LEFT', userId, at);
       await invalidateInvitations(tx, organizationId, userId, at);
+      await releaseHandlers(context, { organizationId, userId, reason: 'HANDLER_LEFT', at });
       this.signalMembership(context, userId, { organizationId, workspaceIds });
     });
   }
@@ -288,6 +296,12 @@ export class MembershipsService {
             );
           }
           await invalidateInvitations(tx, organizationId, subject.userId, at);
+          await releaseHandlers(context, {
+            organizationId,
+            userId: subject.userId,
+            reason: RELEASE_REASON[command],
+            at,
+          });
         }
         const [row] = await tx.$queryRaw<MemberRow[]>`
           SELECT m.id, m.user_id AS "userId", u.name, u.email::text AS email,
@@ -381,6 +395,13 @@ export class MembershipsService {
       await refuseLastOwner(tx, workspace.organizationId, userId, workspaceId);
       await endWorkspaceEpisode(tx, episode.id, 'LEFT', userId, at);
       await invalidateWorkspaceInvitations(tx, workspace, userId, at);
+      await releaseHandlers(context, {
+        organizationId: workspace.organizationId,
+        workspaceId,
+        userId,
+        reason: 'HANDLER_LEFT',
+        at,
+      });
       this.signalMembership(context, userId, { workspaceIds: [workspaceId] });
     });
   }
@@ -440,6 +461,13 @@ export class MembershipsService {
           );
         }
         await invalidateWorkspaceInvitations(tx, workspace, subject.userId, at);
+        await releaseHandlers(context, {
+          organizationId: workspace.organizationId,
+          workspaceId,
+          userId: subject.userId,
+          reason: RELEASE_REASON[command],
+          at,
+        });
       }
       const [row] = await tx.$queryRaw<WorkspaceMemberRow[]>`
         SELECT ${WORKSPACE_MEMBER_COLUMNS}

@@ -4,7 +4,9 @@
 // what the schema needs; anything else a test cares about is an override or its own SQL.
 import { randomBytes } from 'node:crypto';
 import type { Client } from 'pg';
+import { parseEnvironment } from '../../src/common/config/config.module';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
+import { signContext } from '../../src/modules/cards/context-ref';
 
 type Queryable = Pick<Client, 'query'>;
 
@@ -424,6 +426,12 @@ export interface CardChangeOverrides {
   actorUserId?: string;
   fromStatus?: CardStatus | null;
   toStatus?: CardStatus | null;
+  /**
+   * The file an attachment change names. The file must exist by COMMIT, so a change of that kind
+   * is inserted with its file by `insertAttachment`, not here: this field is for a test that holds
+   * a transaction.
+   */
+  attachmentId?: string | null;
   /** Required exactly for `SUBMITTED` and `COMPLETED`; the fixture does not fill it in. */
   workSummary?: string | null;
   /** Required exactly for `REVISION_REQUESTED` and `CANCELLED`; the fixture does not fill it in. */
@@ -468,8 +476,9 @@ export async function insertCardChange(
   await client.query(
     `INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, from_status,
        to_status, work_summary, reason, base_card_version, resulting_card_version, persisted_at,
-       dispute_closes_at, anchor_verified, finality, finalized_at, superseded_by_change_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+       dispute_closes_at, anchor_verified, finality, finalized_at, superseded_by_change_id,
+       attachment_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
     [
       id,
       cardId,
@@ -488,9 +497,44 @@ export async function insertCardChange(
       overrides.finality ?? 'OPEN',
       overrides.finalizedAt ?? null,
       overrides.supersededByChangeId ?? null,
+      overrides.attachmentId ?? null,
     ],
   );
   return id;
+}
+
+export interface ChangeWindow {
+  readonly disputeClosesAt?: Date;
+  readonly anchorVerified?: boolean;
+  readonly finality?: ChangeFinality;
+}
+
+/**
+ * Moves a change's dispute window or settles it, for a test of what a command does at the edge of
+ * the window (System Design §4.4) or after the change is final. `FINAL` needs a verified anchor,
+ * which the fixture sets too unless the test says otherwise.
+ */
+export async function setChangeWindow(
+  client: Queryable,
+  changeId: string,
+  window: ChangeWindow,
+): Promise<void> {
+  const final = window.finality === 'FINAL';
+  await client.query(
+    `UPDATE card_changes
+        SET dispute_closes_at = COALESCE($2, dispute_closes_at),
+            anchor_verified = COALESCE($3, anchor_verified),
+            finality = COALESCE($4::change_finality, finality),
+            finalized_at = CASE WHEN $4::change_finality IN ('FINAL', 'RESOLVED') THEN now()
+                                ELSE finalized_at END
+      WHERE id = $1`,
+    [
+      changeId,
+      window.disputeClosesAt ?? null,
+      window.anchorVerified ?? (final ? true : null),
+      window.finality ?? null,
+    ],
+  );
 }
 
 export interface CardOverrides {
@@ -574,6 +618,134 @@ export async function insertCard(
     actorUserId: createdByUserId,
   });
   return { cardId: id, changeId };
+}
+
+/**
+ * How the outcome change of a finished card stands. `FINAL` and `RESOLVED` are settled; `RESOLUTION`
+ * is a `RESOLUTION_APPLIED` change, which has no window; the rest are not final: `OPEN` has a
+ * window still running, `OPEN_PAST_VERIFIED` and `OPEN_PAST_UNVERIFIED` a window that has closed
+ * with no finalizer run yet (the second with an anchor that was never verified, V-16), and
+ * `UNDER_CASE` is held by a case.
+ */
+export type OutcomeKind =
+  | 'FINAL'
+  | 'RESOLVED'
+  | 'RESOLUTION'
+  | 'OPEN'
+  | 'OPEN_PAST_VERIFIED'
+  | 'OPEN_PAST_UNVERIFIED'
+  | 'UNDER_CASE';
+
+export interface FinishedCardOverrides {
+  boardId: string;
+  workspaceId: string;
+  /** The assignee, creator and actor of every change. */
+  userId: string;
+  /** Default `CANCELLED`. A `DONE` card is approved. */
+  status?: 'DONE' | 'CANCELLED';
+  /** Default `FINAL`. */
+  outcome?: OutcomeKind;
+}
+
+/**
+ * Inserts a `DONE` or `CANCELLED` card with its `CREATED` change and its outcome change, which the
+ * card names (`outcome_change_id`), in one transaction that this fixture opens and commits: the
+ * client must not be inside one. A `RESOLUTION` outcome also gets the closed case and the decision
+ * its change names. Returns the card and its outcome change.
+ */
+export async function insertFinishedCard(
+  client: Queryable,
+  overrides: FinishedCardOverrides,
+): Promise<{ cardId: string; outcomeChangeId: string }> {
+  const { boardId, workspaceId, userId } = overrides;
+  const status = overrides.status ?? 'CANCELLED';
+  const outcome = overrides.outcome ?? 'FINAL';
+  const cardId = uuidv7();
+  const outcomeChangeId = uuidv7();
+  const day = 24 * 60 * 60 * 1000;
+  const past = new Date(Date.now() - 8 * day);
+  const settled =
+    outcome === 'FINAL' || outcome === 'RESOLVED'
+      ? {
+          persistedAt: past,
+          disputeClosesAt: new Date(Date.now() - day),
+          anchorVerified: outcome === 'FINAL',
+          finality: outcome,
+          finalizedAt: new Date(),
+        }
+      : null;
+  const open = {
+    OPEN: {},
+    OPEN_PAST_VERIFIED: {
+      persistedAt: past,
+      disputeClosesAt: new Date(Date.now() - day),
+      anchorVerified: true,
+    },
+    OPEN_PAST_UNVERIFIED: { persistedAt: past, disputeClosesAt: new Date(Date.now() - day) },
+    UNDER_CASE: { finality: 'UNDER_CASE' as const },
+  } as const;
+  await client.query('BEGIN');
+  try {
+    const position = await client.query<{ next: number }>(
+      `SELECT COALESCE(MAX(column_position), 0) + 1 AS next
+         FROM cards WHERE board_id = $1 AND status = $2`,
+      [boardId, status],
+    );
+    await client.query(
+      `INSERT INTO cards (id, board_id, workspace_id, title, status, column_position,
+         effective_completed_at, assignee_user_id, created_by_user_id, outcome_change_id, updated_at)
+       VALUES ($1, $2, $3, 'Test Card', $4, $5, $6, $7, $7, $8, now())`,
+      [
+        cardId,
+        boardId,
+        workspaceId,
+        status,
+        position.rows[0]?.next ?? 1,
+        status === 'DONE' ? new Date() : null,
+        userId,
+        outcomeChangeId,
+      ],
+    );
+    await insertCardChange(client, { cardId, sequence: 1, actorUserId: userId });
+    if (outcome === 'RESOLUTION') {
+      const decisionId = uuidv7();
+      const caseId = uuidv7();
+      await client.query(
+        `INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, decision_id,
+           base_card_version, resulting_card_version, persisted_at, dispute_closes_at, finality)
+         VALUES ($1, $2, 2, 'RESOLUTION_APPLIED', $3, $4, 0, 0, now(), NULL, 'NOT_APPLICABLE')`,
+        [outcomeChangeId, cardId, userId, decisionId],
+      );
+      await insertDisputeCase(client, {
+        id: caseId,
+        cardId,
+        status: 'CLOSED',
+        closedAt: new Date(),
+      });
+      await insertDisputeDecision(client, { id: decisionId, caseId, decidedByUserId: userId });
+    } else {
+      await insertCardChange(client, {
+        id: outcomeChangeId,
+        cardId,
+        sequence: 2,
+        actorUserId: userId,
+        ...(status === 'DONE'
+          ? { changeType: 'APPROVED', fromStatus: 'IN_REVIEW', toStatus: 'DONE' }
+          : {
+              changeType: 'CANCELLED',
+              fromStatus: 'TO_DO',
+              toStatus: 'CANCELLED',
+              reason: 'Fixture',
+            }),
+        ...(settled ?? open[outcome as keyof typeof open]),
+      });
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  }
+  return { cardId, outcomeChangeId };
 }
 
 export type CardField = 'TITLE' | 'DESCRIPTION' | 'DUE_AT' | 'PRIORITY';
@@ -809,10 +981,19 @@ export interface AttachmentOverrides {
   /** The default is `attachments/cards/{cardId}/{attachmentId}` (ERD §2.4). */
   objectKey?: string;
   state?: AttachmentState;
-  /** When absent, an `ATTACHMENT_ADDED` change is inserted for the card. */
+  /**
+   * When absent, an `ATTACHMENT_ADDED` change naming this file is inserted with it, in one
+   * statement: the change and the file point at each other, and a change naming a file that does
+   * not exist yet is refused at COMMIT. A change passed here must already name this file.
+   */
   addedChangeId?: string;
   /** Required exactly when `state` is not `ACTIVE`; the fixture does not fill it in. */
   removedChangeId?: string | null;
+  /**
+   * Inserts an `ATTACHMENT_REMOVED` change naming this file with it and sets `removedChangeId` to
+   * it, for a `REMOVED` or `PURGED` file; the change's ID is returned as `removedChangeId`.
+   */
+  withRemoval?: boolean;
   purgedAt?: Date | null;
 }
 
@@ -825,19 +1006,42 @@ export async function insertAttachment(
   cardId: string;
   uploadAttemptId: string;
   addedChangeId: string;
+  removedChangeId: string | null;
 }> {
   const id = overrides.id ?? uuidv7();
   const cardId = overrides.cardId ?? (await insertCard(client)).cardId;
   const uploadAttemptId =
     overrides.uploadAttemptId ??
     (await insertUploadAttempt(client, { cardId, status: 'FINALIZED' })).uploadAttemptId;
-  const addedChangeId =
-    overrides.addedChangeId ??
-    (await insertCardChange(client, { cardId, changeType: 'ATTACHMENT_ADDED' }));
+  const addedChangeId = overrides.addedChangeId ?? uuidv7();
+  const removedChangeId = overrides.withRemoval ? uuidv7() : (overrides.removedChangeId ?? null);
+  const changes: { id: string; type: string }[] = [];
+  if (overrides.addedChangeId === undefined) {
+    changes.push({ id: addedChangeId, type: 'ATTACHMENT_ADDED' });
+  }
+  if (overrides.withRemoval && removedChangeId !== null) {
+    changes.push({ id: removedChangeId, type: 'ATTACHMENT_REMOVED' });
+  }
+  const next = await client.query<{ next: string }>(
+    'SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM card_changes WHERE card_id = $1',
+    [cardId],
+  );
+  const firstSequence = Number(next.rows[0]?.next ?? 1);
+  const actorUserId = changes.length > 0 ? await insertUser(client) : null;
+  // One statement: the changes name the file and the file names the changes, so each side is
+  // checked at the statement's own COMMIT, whether or not the caller holds a transaction.
   await client.query(
-    `INSERT INTO attachments (id, card_id, upload_attempt_id, original_filename, content_type,
-       size_bytes, object_key, state, added_change_id, removed_change_id, purged_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+    `WITH new_file AS (
+       INSERT INTO attachments (id, card_id, upload_attempt_id, original_filename, content_type,
+         size_bytes, object_key, state, added_change_id, removed_change_id, purged_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)),
+     new_changes AS (
+       INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, attachment_id,
+         base_card_version, resulting_card_version, persisted_at, dispute_closes_at, finality)
+       SELECT change.id, $2, $12::bigint + change.position, change.type::card_change_type, $15,
+              $1, 0, 0, now(), now() + interval '168 hours 60 seconds', 'OPEN'
+         FROM unnest($13::uuid[], $14::text[]) WITH ORDINALITY AS change(id, type, position))
+     SELECT 1`,
     [
       id,
       cardId,
@@ -848,11 +1052,15 @@ export async function insertAttachment(
       overrides.objectKey ?? `attachments/cards/${cardId}/${id}`,
       overrides.state ?? 'ACTIVE',
       addedChangeId,
-      overrides.removedChangeId ?? null,
+      removedChangeId,
       overrides.purgedAt ?? null,
+      firstSequence - 1,
+      changes.map((change) => change.id),
+      changes.map((change) => change.type),
+      actorUserId,
     ],
   );
-  return { attachmentId: id, cardId, uploadAttemptId, addedChangeId };
+  return { attachmentId: id, cardId, uploadAttemptId, addedChangeId, removedChangeId };
 }
 
 export type DisputeOrigin = 'AUTOMATIC_CONFLICT' | 'MANUAL';
@@ -1463,4 +1671,126 @@ export async function insertCardSubtree(client: Queryable): Promise<CardSubtreeF
     await client.query('ROLLBACK');
     throw error;
   }
+}
+
+/**
+ * The objection a recorded answer names (System Design §4.8.2 step 4): its kind, the change it
+ * targets with that change's type and finality, and the command it proposes.
+ */
+export async function objectionOf(
+  client: Queryable,
+  objectionId: string,
+): Promise<{
+  caseId: string;
+  kind: string;
+  status: string;
+  targetId: string;
+  targetType: string;
+  targetFinality: string;
+  proposed: Record<string, unknown> | null;
+}> {
+  const { rows } = await client.query<{
+    caseId: string;
+    kind: string;
+    status: string;
+    targetId: string;
+    targetType: string;
+    targetFinality: string;
+    proposed: Record<string, unknown> | null;
+  }>(
+    `SELECT o.case_id AS "caseId", o.kind::text AS kind, o.status::text AS status,
+            o.target_change_id AS "targetId", ch.change_type::text AS "targetType",
+            ch.finality::text AS "targetFinality", o.proposed_command AS proposed
+       FROM dispute_objections o JOIN card_changes ch ON ch.id = o.target_change_id
+      WHERE o.id = $1`,
+    [objectionId],
+  );
+  return firstRow(rows);
+}
+
+export interface ContextRefOptions {
+  /**
+   * The card version the token says the actor saw; default the card's current version. A token
+   * for an older version carries the change sequence the card had at that version, as a client
+   * that read it then would hold.
+   */
+  readonly version?: number;
+  /** When the token was issued; default the database's `now()`. Set back to make it old. */
+  readonly issuedAt?: Date;
+}
+
+/** The one row a query must return. */
+function firstRow<T>(rows: readonly T[]): T {
+  const row = rows[0];
+  if (row === undefined) throw new Error('The query returned no row.');
+  return row;
+}
+
+const keyRing = () => parseEnvironment(process.env).emailedTokenKeys;
+
+/** A card token as the card detail would issue it to `actorId`, signed with the environment's key ring. */
+export async function cardContextRef(
+  client: Queryable,
+  actorId: string,
+  cardId: string,
+  options: ContextRefOptions = {},
+): Promise<string> {
+  const current = await client.query<{ version: string }>(
+    'SELECT version::text FROM cards WHERE id = $1',
+    [cardId],
+  );
+  const version = options.version ?? Number(current.rows[0]?.version ?? 0);
+  const seen = await client.query<{ now: Date; seq: string }>(
+    `SELECT now() AS now,
+            COALESCE((SELECT max(sequence) FROM card_changes
+                       WHERE card_id = $1 AND resulting_card_version <= $2), 0)::text AS seq`,
+    [cardId, version],
+  );
+  return signContext(keyRing(), {
+    kind: 'CARD',
+    actorId,
+    cardId,
+    version,
+    lastChangeSequence: BigInt(seen.rows[0]?.seq ?? '0'),
+    issuedAt: options.issuedAt ?? firstRow(seen.rows).now,
+  });
+}
+
+/**
+ * A comment token as the comment page would issue it to `actorId`. `version` is the comment's
+ * version number (default its current one). The card's version and sequence are its current ones,
+ * except for an older comment version: then the sequence is the one just before the change that
+ * wrote the next version, as a client that read the comment then would hold.
+ */
+export async function commentContextRef(
+  client: Queryable,
+  actorId: string,
+  commentId: string,
+  options: ContextRefOptions = {},
+): Promise<string> {
+  const comment = await client.query<{ cardId: string; versionNo: number }>(
+    'SELECT card_id AS "cardId", current_version_no AS "versionNo" FROM comments WHERE id = $1',
+    [commentId],
+  );
+  const cardId = comment.rows[0]?.cardId ?? commentId;
+  const seen = await client.query<{ now: Date; version: string; seq: string }>(
+    `SELECT now() AS now, (SELECT version FROM cards WHERE id = $1)::text AS version,
+            COALESCE((SELECT ch.sequence - 1
+                        FROM card_changes ch
+                        JOIN comment_versions v ON v.id = ch.comment_version_id
+                       WHERE v.comment_id = $2 AND v.version_no = $3 + 1),
+                     (SELECT max(sequence) FROM card_changes WHERE card_id = $1),
+                     0)::text AS seq`,
+    [cardId, commentId, options.version ?? comment.rows[0]?.versionNo ?? 1],
+  );
+  return signContext(keyRing(), {
+    kind: 'COMMENT',
+    actorId,
+    cardId,
+    version: Number(seen.rows[0]?.version ?? 0),
+    lastChangeSequence: BigInt(seen.rows[0]?.seq ?? '0'),
+    issuedAt: options.issuedAt ?? firstRow(seen.rows).now,
+    commentId,
+    commentVersionNo: options.version ?? comment.rows[0]?.versionNo ?? 1,
+  });
 }

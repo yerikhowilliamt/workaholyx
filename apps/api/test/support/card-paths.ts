@@ -30,8 +30,13 @@ export interface PathNotification {
     | 'REVISION_REQUESTED'
     | 'APPROVED'
     | 'CARD_INFO_CHANGED'
-    | 'CARD_CANCELLED';
-  readonly to: 'assignee' | 'reviewer';
+    | 'CARD_CANCELLED'
+    | 'CONFLICT_WARNING'
+    | 'CONFLICT_DETECTED'
+    | 'MANUAL_DISPUTE_SUBMITTED'
+    | 'DISPUTE_RESOLVED';
+  /** `target actor` is the person whose change the conflict is against; `workspace owner` is any active owner. */
+  readonly to: 'assignee' | 'reviewer' | 'target actor' | 'workspace owner';
 }
 
 export interface CardPath {
@@ -79,6 +84,26 @@ const CARD_WRITE_LOCKS = [
   { level: 'card', table: 'cards', mode: 'UPDATE' },
 ] as const satisfies readonly PathLock[];
 
+const WINDOW_JOB_LOCKS = [
+  { level: 'board', table: 'boards', mode: 'UPDATE' },
+  { level: 'card', table: 'cards', mode: 'UPDATE' },
+] as const satisfies readonly PathLock[];
+
+const CASE_ROW_UPDATE = {
+  level: 'entity',
+  table: 'dispute_cases',
+  mode: 'UPDATE',
+} as const satisfies PathLock;
+
+/** Claim and transfer (System Design §4.8.3): the board stays shared, then the card and the case. */
+const CASE_HANDLER_LOCKS = [
+  { level: 'organization', table: 'organizations', mode: 'SHARE' },
+  { level: 'workspace', table: 'workspaces', mode: 'SHARE' },
+  { level: 'board', table: 'boards', mode: 'SHARE' },
+  { level: 'card', table: 'cards', mode: 'UPDATE' },
+  CASE_ROW_UPDATE,
+] as const satisfies readonly PathLock[];
+
 /**
  * The lock chain of a comment command and of a finalization: the board stays shared, comments and
  * files are not summary-visible.
@@ -103,6 +128,10 @@ const TRANSITION: CardPath = {
     'BOARD_ARCHIVED',
     'ASSIGNMENT_ON_HOLD',
     'STALE_REFRESH',
+    'STALE_FINAL',
+    'CARD_BEING_DELETED',
+    'CARD_UNDER_CASE',
+    'CARD_DELETION_PENDING',
     'CARD_TRANSITION_NOT_ALLOWED',
   ],
   notifies: [],
@@ -154,12 +183,34 @@ export const CARD_PATHS = {
       'WORKSPACE_NOT_ACTIVE',
       'BOARD_ARCHIVED',
       'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_BEING_DELETED',
+      'CARD_UNDER_CASE',
+      'CARD_DELETION_PENDING',
       'CARD_TRANSITION_NOT_ALLOWED',
     ],
     notifies: [
       { event: 'CARD_CANCELLED', to: 'assignee' },
       { event: 'CARD_CANCELLED', to: 'reviewer' },
     ],
+  },
+  // FR-33: a Workspace Owner asks to delete a card that was never started. The chain is the
+  // workflow's; the request moves the card's version and the board revision, and tells no one.
+  'card.request-deletion': {
+    locks: CARD_WRITE_LOCKS,
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_BEING_DELETED',
+      'CARD_UNDER_CASE',
+      'DELETION_NOT_ALLOWED',
+    ],
+    notifies: [],
   },
   // FR-15. A description-only edit holds the board row FOR UPDATE too and does not advance the
   // revision: the board summary does not show the description.
@@ -173,6 +224,10 @@ export const CARD_PATHS = {
       'BOARD_ARCHIVED',
       'ASSIGNMENT_ON_HOLD',
       'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_BEING_DELETED',
+      'CARD_UNDER_CASE',
+      'CARD_DELETION_PENDING',
       'CARD_FIELDS_LOCKED',
       'CARD_UNCHANGED',
     ],
@@ -192,6 +247,10 @@ export const CARD_PATHS = {
       'WORKSPACE_NOT_ACTIVE',
       'BOARD_ARCHIVED',
       'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_BEING_DELETED',
+      'NOT_CASE_HANDLER',
+      'CARD_DELETION_PENDING',
       'REPLACEMENT_NOT_ALLOWED',
       'ASSIGNMENT_INVALID',
     ],
@@ -207,21 +266,191 @@ export const CARD_PATHS = {
     locks: CARD_WRITE_LOCKS,
     advancesBoardRevision: true,
     invalidates: ['board', 'card'],
-    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'ORDER_STALE'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'CARD_BEING_DELETED',
+      'CARD_UNDER_CASE',
+      'CARD_DELETION_PENDING',
+      'ORDER_STALE',
+    ],
     notifies: [],
+  },
+  // System Design §4.8.2 step 4, §4.8.3 "Objection registration": a command that conflicts with a
+  // change that can still be disputed is recorded in its own transaction, under its own label (a
+  // cancellation here), with the chain of a card write. The card lock keeps a second opener out;
+  // opening the case advances the revision, because an open case is summary-visible.
+  'card.conflict.open': {
+    label: 'card.cancel',
+    locks: CARD_WRITE_LOCKS,
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'CARD_BEING_DELETED'],
+    notifies: [
+      { event: 'CONFLICT_WARNING', to: 'target actor' },
+      { event: 'CONFLICT_DETECTED', to: 'workspace owner' },
+    ],
+  },
+  // Joining the open case adds its row lock after the card's and leaves the revision as it is.
+  'card.conflict.join': {
+    label: 'card.cancel',
+    locks: [...CARD_WRITE_LOCKS, { level: 'entity', table: 'dispute_cases', mode: 'UPDATE' }],
+    advancesBoardRevision: false,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'CARD_BEING_DELETED'],
+    notifies: [
+      { event: 'CONFLICT_WARNING', to: 'target actor' },
+      { event: 'CONFLICT_DETECTED', to: 'workspace owner' },
+    ],
+  },
+  // FR-36, System Design §4.4: a manual dispute takes the chain of a card write and then registers
+  // at the card's gate. It is allowed while the card is under a case, so it has no CARD_UNDER_CASE
+  // check: it opens a MANUAL case or joins the open one. Every active owner is told but the
+  // submitter, who is an assignee or reviewer and may also be an owner.
+  'card.dispute': {
+    locks: CARD_WRITE_LOCKS,
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_FINAL',
+      'CARD_BEING_DELETED',
+    ],
+    // The path's scene has two active owners: each is told once.
+    notifies: [
+      { event: 'MANUAL_DISPUTE_SUBMITTED', to: 'workspace owner' },
+      { event: 'MANUAL_DISPUTE_SUBMITTED', to: 'workspace owner' },
+    ],
+  },
+  'card.dispute (join)': {
+    label: 'card.dispute',
+    locks: [...CARD_WRITE_LOCKS, { level: 'entity', table: 'dispute_cases', mode: 'UPDATE' }],
+    advancesBoardRevision: false,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_FINAL',
+      'CARD_BEING_DELETED',
+    ],
+    // The path's scene has two active owners: each is told once.
+    notifies: [
+      { event: 'MANUAL_DISPUTE_SUBMITTED', to: 'workspace owner' },
+      { event: 'MANUAL_DISPUTE_SUBMITTED', to: 'workspace owner' },
+    ],
+  },
+  // FR-37 (System Design §4.8.3 "Claim, transfer, handler release"): the card FOR UPDATE under a shared board, then the
+  // case row, so the claim waits for a card write and for another claim. The board revision does
+  // not move: the summary shows no handler. Only the case's card is signalled.
+  'case.claim': {
+    locks: CASE_HANDLER_LOCKS,
+    advancesBoardRevision: false,
+    invalidates: ['card'],
+    checks: ['FORBIDDEN', 'CASE_CLOSED', 'CASE_ALREADY_CLAIMED', 'CARD_BEING_DELETED'],
+    notifies: [],
+  },
+  'case.transfer': {
+    locks: CASE_HANDLER_LOCKS,
+    advancesBoardRevision: false,
+    invalidates: ['card'],
+    checks: [
+      'FORBIDDEN',
+      'CASE_CLOSED',
+      'NOT_CASE_HANDLER',
+      'TRANSFER_TARGET_INVALID',
+      'CARD_BEING_DELETED',
+    ],
+    notifies: [],
+  },
+  // FR-30 (System Design §4.8.3 "Objection registration, case closure"): the chain of a card write,
+  // then the case row, so a decision waits for a registration in flight. It closes the case and
+  // settles the challenged changes, which the summary shows, so the board revision moves. The
+  // participants are told but the decider; the scene's decider is the owner who submitted the
+  // conflict, so the assignee and the reviewer are the recipients.
+  'case.resolve': {
+    locks: [...CARD_WRITE_LOCKS, CASE_ROW_UPDATE],
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'CARD_BEING_DELETED',
+      'CASE_CLOSED',
+      'NOT_CASE_HANDLER',
+      'PREVIEW_STALE',
+      'RESOLUTION_NOT_APPLICABLE',
+    ],
+    notifies: [
+      { event: 'DISPUTE_RESOLVED', to: 'assignee' },
+      { event: 'DISPUTE_RESOLVED', to: 'reviewer' },
+    ],
+  },
+  // FR-37: the handler of an open case replaces an invalid assignment. The case row is locked
+  // after the card and takes a revision; the status and the case stay as they were.
+  'card.replace-assignment (repair)': {
+    label: 'card.replace-assignment',
+    locks: [...CARD_WRITE_LOCKS, CASE_ROW_UPDATE],
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_REFRESH',
+      'STALE_FINAL',
+      'NOT_CASE_HANDLER',
+      'REPLACEMENT_NOT_ALLOWED',
+      'ASSIGNMENT_INVALID',
+      'CARD_BEING_DELETED',
+      'CARD_DELETION_PENDING',
+    ],
+    notifies: [{ event: 'ASSIGNED', to: 'assignee' }],
   },
   // FR-23 (System Design §4.8.3 "Comment create"): every level FOR SHARE, the card included, so
   // new comments on one card do not wait for each other. It records no change and is not
   // summary-visible. The hold of an invalid assignment does not stop a comment (FR-20).
+  // B10.6: the worker's two window jobs take the command's chain below the workspace (System
+  // Design §4.8.3 "Finalizer, anchor verification"); the worker sends no realtime signal, and
+  // the board revision moves only when the finalized change is the card's outcome.
+  'job.VERIFY_CHANGE_ANCHOR': {
+    locks: WINDOW_JOB_LOCKS,
+    advancesBoardRevision: false,
+    invalidates: [],
+    checks: [],
+    notifies: [],
+  },
+  'job.FINALIZE_CHANGE_WINDOW': {
+    locks: WINDOW_JOB_LOCKS,
+    advancesBoardRevision: true,
+    invalidates: [],
+    checks: [],
+    notifies: [],
+  },
+  // System Design §5.4.2 step 1, §4.8.3 "Purge authorization and final purge": the finalizer of a
+  // deletion request's window authorizes the purge under the whole chain, and the board's
+  // revision moves with the request's status.
+  'job.FINALIZE_CHANGE_WINDOW (purge authorization)': {
+    label: 'job.FINALIZE_CHANGE_WINDOW',
+    locks: CARD_WRITE_LOCKS,
+    advancesBoardRevision: true,
+    invalidates: [],
+    checks: [],
+    notifies: [],
+  },
   'comment.create': {
     locks: COMMENT_LOCKS('SHARE'),
     advancesBoardRevision: false,
     invalidates: ['card'],
-    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED'],
+    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'CARD_BEING_DELETED'],
     notifies: [],
   },
   // "Comment edit, delete": the card FOR UPDATE, which assigns the change sequence, then the
-  // comment row FOR UPDATE. The comment's own version decides STALE_REFRESH (D-22).
+  // comment row FOR UPDATE. The comment's own changes decide the classification (§4.8.2).
   'comment.edit': {
     locks: [...COMMENT_LOCKS('UPDATE'), COMMENT_ROW],
     advancesBoardRevision: false,
@@ -231,7 +460,9 @@ export const CARD_PATHS = {
       'WORKSPACE_NOT_ACTIVE',
       'BOARD_ARCHIVED',
       'STALE_REFRESH',
+      'STALE_FINAL',
       'COMMENT_UNCHANGED',
+      'CARD_BEING_DELETED',
     ],
     notifies: [],
   },
@@ -239,7 +470,14 @@ export const CARD_PATHS = {
     locks: [...COMMENT_LOCKS('UPDATE'), COMMENT_ROW],
     advancesBoardRevision: false,
     invalidates: ['card'],
-    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'STALE_REFRESH'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_BEING_DELETED',
+    ],
     notifies: [],
   },
   // FR-22, System Design §5.2: the upload attempt reads the card in a READ ONLY snapshot and locks
@@ -273,10 +511,103 @@ export const CARD_PATHS = {
       'ASSIGNMENT_ON_HOLD',
       'ATTACHMENTS_LOCKED',
       'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_BEING_DELETED',
+      'CARD_UNDER_CASE',
+      'CARD_DELETION_PENDING',
       'UPLOAD_ATTEMPT_UNUSABLE',
       'ATTACHMENT_LIMIT_REACHED',
     ],
     notifies: [],
+  },
+  // System Design §4.8.2 step 4, §4.8.3 "Objection registration": a comment edit or delete that
+  // conflicts with a change that can still be disputed. It first runs with the board shared and
+  // finds the conflict; a shared lock cannot be raised, so it rolls back and runs again with the
+  // board FOR UPDATE (the objection chain), where it is classified again. Both runs carry the
+  // label of the command. The proposer is the comment's author, who made the target change too,
+  // so only the owners are told. Opening the case advances the revision; joining does not.
+  'comment.conflict.open': {
+    label: 'comment.edit',
+    locks: [...COMMENT_LOCKS('UPDATE'), COMMENT_ROW, ...CARD_WRITE_LOCKS, COMMENT_ROW],
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_REFRESH',
+      'STALE_FINAL',
+      'COMMENT_UNCHANGED',
+      'CARD_BEING_DELETED',
+    ],
+    notifies: [{ event: 'CONFLICT_DETECTED', to: 'workspace owner' }],
+  },
+  'comment.conflict.join': {
+    label: 'comment.edit',
+    locks: [
+      ...COMMENT_LOCKS('UPDATE'),
+      COMMENT_ROW,
+      ...CARD_WRITE_LOCKS,
+      COMMENT_ROW,
+      { level: 'entity', table: 'dispute_cases', mode: 'UPDATE' },
+    ],
+    advancesBoardRevision: false,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_REFRESH',
+      'STALE_FINAL',
+      'COMMENT_UNCHANGED',
+      'CARD_BEING_DELETED',
+    ],
+    notifies: [{ event: 'CONFLICT_DETECTED', to: 'workspace owner' }],
+  },
+  // The same two runs for a file removal; the file is changed by the assignee and the removal is
+  // the owner's, so the assignee is warned. A card under a case freezes file commands, never
+  // comments (FR-23).
+  'attachment.conflict.open': {
+    label: 'attachment.remove',
+    locks: [...COMMENT_LOCKS('UPDATE'), ...CARD_WRITE_LOCKS],
+    advancesBoardRevision: true,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'ASSIGNMENT_ON_HOLD',
+      'ATTACHMENTS_LOCKED',
+      'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_UNDER_CASE',
+      'ATTACHMENT_NOT_ACTIVE',
+      'CARD_BEING_DELETED',
+    ],
+    notifies: [{ event: 'CONFLICT_WARNING', to: 'target actor' }],
+  },
+  'attachment.conflict.join': {
+    label: 'attachment.remove',
+    locks: [
+      ...COMMENT_LOCKS('UPDATE'),
+      ...CARD_WRITE_LOCKS,
+      { level: 'entity', table: 'dispute_cases', mode: 'UPDATE' },
+    ],
+    advancesBoardRevision: false,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'ASSIGNMENT_ON_HOLD',
+      'ATTACHMENTS_LOCKED',
+      'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_UNDER_CASE',
+      'ATTACHMENT_NOT_ACTIVE',
+      'CARD_BEING_DELETED',
+    ],
+    notifies: [{ event: 'CONFLICT_WARNING', to: 'target actor' }],
   },
   // FR-22: the chain of "Upload finalization" (System Design §4.8.3), because a removal is a card
   // change of the same kind: the board FOR SHARE, the card FOR UPDATE, which takes the change
@@ -292,6 +623,10 @@ export const CARD_PATHS = {
       'ASSIGNMENT_ON_HOLD',
       'ATTACHMENTS_LOCKED',
       'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_BEING_DELETED',
+      'CARD_UNDER_CASE',
+      'CARD_DELETION_PENDING',
       'ATTACHMENT_NOT_ACTIVE',
     ],
     notifies: [],
@@ -405,10 +740,22 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
     label: 'membership.reactivate',
   },
   'membership.leave (organization)': { ...ORGANIZATION_MEMBERSHIP, label: 'membership.leave' },
+  // The release of a handler's open cases (FR-37) is one more lock, taken inside the same
+  // transaction after the episode is written.
+  'membership.remove (organization, handler)': {
+    ...ORGANIZATION_MEMBERSHIP,
+    label: 'membership.remove',
+    locks: [...ORGANIZATION_MEMBERSHIP.locks, CASE_ROW_UPDATE],
+  },
   'membership.remove (workspace)': { ...WORKSPACE_MEMBERSHIP, label: 'membership.remove' },
   'membership.deactivate (workspace)': { ...WORKSPACE_MEMBERSHIP, label: 'membership.deactivate' },
   'membership.reactivate (workspace)': { ...WORKSPACE_MEMBERSHIP, label: 'membership.reactivate' },
   'membership.leave (workspace)': { ...WORKSPACE_MEMBERSHIP, label: 'membership.leave' },
+  'membership.remove (workspace, handler)': {
+    ...WORKSPACE_MEMBERSHIP,
+    label: 'membership.remove',
+    locks: [...WORKSPACE_MEMBERSHIP.locks, CASE_ROW_UPDATE],
+  },
   // A new invitation locks no invitation row; a pending one for the same address, scope and role
   // is locked and returned as it is.
   'invitation.create (organization)': {
@@ -480,6 +827,30 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
     // The workspace's board list shows the name too.
     invalidates: ['board', 'workspace'],
     checks: ['BOARD_ARCHIVED'],
+    notifies: [],
+  },
+  // The eligibility is read under the board lock with every card of the board shared (FR-34, Q-07).
+  'board.archive': {
+    locks: [
+      ORGANIZATION_SHARE,
+      WORKSPACE_SHARE,
+      { level: 'board', table: 'boards', mode: 'UPDATE' },
+      { level: 'card', table: 'cards', mode: 'SHARE' },
+    ],
+    advancesBoardRevision: true,
+    invalidates: ['board', 'workspace'],
+    checks: ['BOARD_ARCHIVED', 'BOARD_NOT_ARCHIVABLE'],
+    notifies: [],
+  },
+  'board.restore': {
+    locks: [
+      ORGANIZATION_SHARE,
+      WORKSPACE_SHARE,
+      { level: 'board', table: 'boards', mode: 'UPDATE' },
+    ],
+    advancesBoardRevision: true,
+    invalidates: ['board', 'workspace'],
+    checks: ['BOARD_NOT_ARCHIVED'],
     notifies: [],
   },
   // The caller's own view setting; no other client shows it.

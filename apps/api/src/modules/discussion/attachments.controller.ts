@@ -13,6 +13,7 @@ import {
 } from '@nestjs/common';
 import {
   type CardCommandResult,
+  type DisputeRecordedResult,
   type FinalizeAttachmentRequest,
   finalizeAttachmentRequestSchema,
   type FinalizeAttachmentResult,
@@ -23,6 +24,7 @@ import {
   uploadAttemptQuerySchema,
   type UploadAttemptResult,
 } from '@workaholyx/contracts';
+import type { Recorded } from '../../common/http/envelope.interceptor';
 import { RateLimit, type RateLimitOptions } from '../../common/http/rate-limit';
 import { CARD_WRITE_LIMIT } from '../cards/cards.controller';
 import { CurrentUser } from '../identity/session.guard';
@@ -89,7 +91,7 @@ export class AttachmentsController {
     @CurrentUser() session: FoundSession,
     @Param('cardId', { schema: idParamSchema }) cardId: string,
     @Body({ schema: finalizeAttachmentRequestSchema }) input: FinalizeAttachmentRequest,
-  ): Promise<FinalizeAttachmentResult> {
+  ): Promise<FinalizeAttachmentResult | Recorded<DisputeRecordedResult>> {
     return this.attachments.finalize(session.userId, cardId, input);
   }
 
@@ -101,7 +103,7 @@ export class AttachmentsController {
     @CurrentUser() session: FoundSession,
     @Param('attachmentId', { schema: idParamSchema }) attachmentId: string,
     @Body({ schema: removeAttachmentRequestSchema }) input: RemoveAttachmentRequest,
-  ): Promise<CardCommandResult> {
+  ): Promise<CardCommandResult | Recorded<DisputeRecordedResult>> {
     return this.attachments.remove(session.userId, attachmentId, input);
   }
 

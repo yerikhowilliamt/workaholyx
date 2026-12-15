@@ -1,7 +1,7 @@
 # ERD: Workaholyx
 
-**Version:** 1.4  
-**Date:** 2026-12-04  
+**Version:** 1.5  
+**Date:** 2026-12-13  
 **Status:** Final — approved data-model baseline. Final means the model is agreed; no migration, schema, or query plan has been implemented or measured.  
 **Baseline:** [PRD v1.2](prd.md) and [System Design v1.5](system-design.md).
 
@@ -21,6 +21,8 @@ Version 1.2 moves the baseline to System Design v1.2, which adds the organizatio
 Version 1.3 moves the baseline to System Design v1.4. System Design v1.3 and v1.4 add rows to the lock matrix (System Design §4.8.3): workspace creation, the personal board preference and operation reconciliation. Section 2.7 now states what a reconciliation tombstone stores. The data model is unchanged.
 
 Version 1.4 moves the baseline to System Design v1.5, which lets a stored refusal name the request field it is about (System Design §4.8.4). Section 2.7 now states what `resultRef` holds for a `REJECTED` receipt. The data model is unchanged.
+
+Version 1.5 adds `CardChange.attachmentId` (set iff the change is `ATTACHMENT_ADDED` or `ATTACHMENT_REMOVED`), its foreign key to `Attachment` and relationship 84. A removal change could name its file only through `Attachment.removedChangeId`, which a decision clears when it restores the file, so after a restore the history and the staleness check could no longer name the file of the removal. The change now names its file itself, and `Attachment.addedChangeId` and `removedChangeId` are unchanged. The migration backfills every existing attachment change. The CHECK below is added by a later migration, shipped in the release after the one that carries the code writing the column, because a deploy applies a migration before it replaces the running API and the previous release inserts attachment changes without `attachmentId` (System Design 6.1, expand → migrate → contract).
 
 ## 1. Scope
 
@@ -321,6 +323,7 @@ Table `card_changes`. Append-only history. Each row except a resolution is also 
 | changeType | CardChangeType | NOT NULL | |
 | actorUserId | uuid | NOT NULL, FK → User | Historical actor; grants no current access. |
 | decisionId | uuid | FK → DisputeDecision | Set iff `changeType = 'RESOLUTION_APPLIED'`. |
+| attachmentId | uuid | FK → Attachment | Set iff `changeType IN ('ATTACHMENT_ADDED','ATTACHMENT_REMOVED')`: the file the change is about. Unlike `Attachment.removedChangeId`, it is never cleared, so the history names the file of a removal after a decision restores it. |
 | commentId | uuid | FK → Comment | Set iff the change concerns one comment: `COMMENT_EDITED`, `COMMENT_DELETED`, or a resolution applied to a comment. |
 | commentVersionId | uuid | FK → CommentVersion, UNIQUE | The version this change created: required for `COMMENT_EDITED`, NULL for `COMMENT_DELETED`, set when a resolution selects a comment edit. |
 | fromStatus | CardStatus | | Set for status transitions. |
@@ -342,6 +345,7 @@ Constraints:
 - CHECK `finality <> 'FINAL' OR anchorVerified`. `RESOLVED` needs no verified anchor, because a decision does not depend on the window's end.
 - CHECK `changeType NOT IN ('COMMENT_EDITED','COMMENT_DELETED') OR commentId IS NOT NULL`.
 - CHECK `changeType <> 'COMMENT_EDITED' OR commentVersionId IS NOT NULL`.
+- CHECK `(changeType IN ('ATTACHMENT_ADDED','ATTACHMENT_REMOVED')) = (attachmentId IS NOT NULL)`, added after the column (see the version 1.5 note).
 
 The cluster runs with `track_commit_timestamp = on`.
 
@@ -440,7 +444,7 @@ Table `attachments`.
 | objectKey | text | NOT NULL, UNIQUE | `attachments/cards/{cardId}/{attachmentId}`. |
 | state | AttachmentState | NOT NULL | **current**. |
 | addedChangeId | uuid | NOT NULL, FK → CardChange | Supplies uploader and upload time (FR-22). |
-| removedChangeId | uuid | FK → CardChange | **current**; set iff `state <> 'ACTIVE'`, cleared if a decision restores the file. |
+| removedChangeId | uuid | FK → CardChange | **current**; set iff `state <> 'ACTIVE'`, cleared if a decision restores the file; the removal change keeps naming the file through `CardChange.attachmentId`. |
 | purgedAt | timestamptz | | Set when the object is confirmed deleted after retention. |
 
 A `REMOVED` attachment is retained until its removal change is `FINAL` or `RESOLVED` **and** the card has no open case (System Design 5.4.3). No retention date is stored. A fixed "removal + 7 days" would end before the removal change's window, which includes the commit grace and any anchor extension, and would miss cases that target the removal change without citing the file.
@@ -710,6 +714,7 @@ Cardinality is written *parent : child*. Every relationship below appears in the
 35. **CardChange → Attachment** (0..1 : 0..N, `Attachment.removedChangeId`): A removed attachment points to the change that removed it.
 36. **Comment → CardChange** (0..1 : 0..N, `CardChange.commentId`): Edits and deletions of a comment, and resolutions applied to it, are card changes (D-22).
 37. **CommentVersion → CardChange** (0..1 : 0..1, `CardChange.commentVersionId`): Every version after the first is created by exactly one change; version 1 comes from comment creation.
+84. **Attachment → CardChange** (0..1 : 0..N, `CardChange.attachmentId`): An attachment change names the file it is about; a file has the change that added it and, once removed, the change that removed it.
 
 ### 3.5 Disputes and deletion
 
@@ -928,6 +933,7 @@ erDiagram
         CardChangeType changeType
         uuid actorUserId FK
         uuid decisionId FK
+        uuid attachmentId FK
         uuid commentId FK
         uuid commentVersionId FK, UK
         uuid supersededByChangeId FK
@@ -966,6 +972,7 @@ erDiagram
     Card ||--o{ Attachment : "files"
     CardChange ||--o{ Attachment : "adds"
     CardChange |o--o{ Attachment : "removes"
+    Attachment |o--o{ CardChange : "named by"
     Comment |o--o{ CardChange : "edited or deleted by"
     CommentVersion |o--o| CardChange : "created by"
     Comment {
@@ -1152,7 +1159,7 @@ erDiagram
 ### 5.1 Foreign key behavior
 
 - Users, organizations, workspaces and boards are never physically deleted in the MVP. Every FK to them is `ON DELETE RESTRICT`.
-- The **card subtree** is purged as a unit by permanent deletion. Every FK from `CardChange`, `CardFieldChange`, `CardAssignmentChange`, `Comment`, `CommentVersion`, `UploadAttempt`, `Attachment`, `DisputeCase`, `DisputeHandlerEvent`, `DisputeObjection`, `DisputeEvidence`, `DisputeDecision`, `DisputeObjectionOutcome`, `CardDeletionRequest` and `Notification` to `Card` or to another member of the subtree is `ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED`, so the cycles (`Card.outcomeChangeId`, `CardChange.decisionId`, `CardChange.supersededByChangeId`) are deleted in one transaction regardless of order.
+- The **card subtree** is purged as a unit by permanent deletion. Every FK from `CardChange`, `CardFieldChange`, `CardAssignmentChange`, `Comment`, `CommentVersion`, `UploadAttempt`, `Attachment`, `DisputeCase`, `DisputeHandlerEvent`, `DisputeObjection`, `DisputeEvidence`, `DisputeDecision`, `DisputeObjectionOutcome`, `CardDeletionRequest` and `Notification` to `Card` or to another member of the subtree is `ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED`, so the cycles (`Card.outcomeChangeId`, `CardChange.decisionId`, `CardChange.supersededByChangeId`, and `CardChange.attachmentId` with `Attachment.addedChangeId` and `Attachment.removedChangeId`) are deleted in one transaction regardless of order.
 - `OperationReceipt.cardId`, `OperationReceipt.targetId`, `CardDeletionRecord.cardId` and job payloads have no FK. The purge deletes receipts and jobs by `cardId` explicitly (System Design 5.4.2 step 5).
 
 ### 5.2 Unique and check constraints requiring raw SQL

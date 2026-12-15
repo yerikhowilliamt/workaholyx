@@ -82,8 +82,8 @@ const OUTSIDE_ROWS: Record<string, number> = {
   card_deletion_records: 1,
 };
 
-/** The size of the schema at B1.10: 83 foreign keys, 34 inside the subtree and 49 outside. */
-const FOREIGN_KEYS = { total: 83, subtree: 34, restrict: 49 };
+/** The size of the schema at B10.8: 84 foreign keys, 35 inside the subtree and 49 outside. */
+const FOREIGN_KEYS = { total: 84, subtree: 35, restrict: 49 };
 
 let db: TestDatabase;
 let schema: SchemaSession;

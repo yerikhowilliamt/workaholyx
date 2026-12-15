@@ -53,16 +53,18 @@ export interface DiscussedCard {
  * organization, workspace and board FOR SHARE (comments are not summary-visible), then the card
  * FOR SHARE for a creation, so new comments do not wait for each other, or FOR UPDATE for an edit
  * or a delete, which takes the card's next change sequence; then the card read under it. 404
- * NOT_FOUND when the card is gone by then.
+ * NOT_FOUND when the card is gone by then. A command that must record a conflict takes the board
+ * FOR UPDATE (`boardMode`, "Objection registration"), in a second attempt (case-intake.ts).
  */
 export async function lockDiscussedCard(
   { tx, lockRows }: TransactionContext,
   scope: CardScope,
   cardMode: 'SHARE' | 'UPDATE',
+  boardMode: 'SHARE' | 'UPDATE' = 'SHARE',
 ): Promise<DiscussedCard> {
   await lockRows('organization', 'organizations', [scope.workspace.organizationId], 'SHARE');
   await lockRows('workspace', 'workspaces', [scope.workspace.id], 'SHARE');
-  await lockRows('board', 'boards', [scope.boardId], 'SHARE');
+  await lockRows('board', 'boards', [scope.boardId], boardMode);
   await lockRows('card', 'cards', [scope.cardId], cardMode);
   const [card] = await tx.$queryRaw<DiscussedCard[]>`
     SELECT c.version::integer AS version, c.assignee_user_id AS "assigneeUserId",
@@ -158,11 +160,12 @@ const TAKES_FILES: readonly CardStatus[] = ['TO_DO', 'IN_PROGRESS'];
 export const takesFiles = (status: CardStatus): boolean => TAKES_FILES.includes(status);
 
 /**
- * The rules a file command meets after the person's authority (requireCommenter: FR-22 names the
- * same people as FR-23), in this order: an active workspace and board, no assignment on hold (a
- * file is card data, held as a metadata edit is), and a status that takes files.
+ * The first rules a file command meets after the person's authority (requireCommenter: FR-22
+ * names the same people as FR-23), in this order: an active workspace and board, and no
+ * assignment on hold (a file is card data, held as a metadata edit is). They do not depend on
+ * what the caller saw, so a command judges them before its observed context.
  */
-export async function requireAttachable(
+export async function requireFilesOpen(
   db: PolicyDb,
   workspaceId: string,
   card: AttachableCard,
@@ -173,6 +176,15 @@ export async function requireAttachable(
   if (heldRolesOf(members, card.reviewRequired, card).length > 0) {
     throw new ApiException('ASSIGNMENT_ON_HOLD');
   }
+}
+
+/** Every rule a file command meets after the person's authority: `requireFilesOpen`, then the status. */
+export async function requireAttachable(
+  db: PolicyDb,
+  workspaceId: string,
+  card: AttachableCard,
+): Promise<void> {
+  await requireFilesOpen(db, workspaceId, card);
   if (!takesFiles(card.status)) throw new ApiException('ATTACHMENTS_LOCKED');
 }
 

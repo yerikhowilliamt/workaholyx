@@ -10,8 +10,12 @@ import {
   cardReplaceAssignmentRequestSchema,
   cardRevisionRequestSchema,
   cardSubmissionRequestSchema,
+  cardRequestDeletionRequestSchema,
   cardTransitionRequestSchema,
+  commandEnvelopeSchema,
   createCardRequestSchema,
+  disputeRecordedResultSchema,
+  openCaseSchema,
   pageQuerySchema,
   TEXT_LIMITS,
 } from '../index.js';
@@ -134,10 +138,14 @@ const detail = {
   revisionRequested: false,
   columnPosition: 0,
   version: 0,
+  contextRef: 'v1.payload.mac',
   firstStartedAt: null,
   effectiveCompletedAt: null,
   createdAt: '2026-12-04T10:00:00.000Z',
   heldRoles: [],
+  openCase: null,
+  outcome: null,
+  deletion: null,
   boardStatus: 'ACTIVE',
   attachments: [
     {
@@ -152,7 +160,7 @@ const detail = {
 };
 
 describe('transition request bodies (FR-16 to FR-19, System Design §4.8.2)', () => {
-  const base = { operationId: OPERATION, expectedVersion: 3 };
+  const base = { operationId: OPERATION, expectedVersion: 3, contextRef: 'v1.payload.mac' };
   const TEXTS = [
     ['submission', cardSubmissionRequestSchema, 'workSummary', TEXT_LIMITS.workSummary],
     ['revision', cardRevisionRequestSchema, 'reason', TEXT_LIMITS.revisionReason],
@@ -170,6 +178,15 @@ describe('transition request bodies (FR-16 to FR-19, System Design §4.8.2)', ()
     );
   });
 
+  it('accepts the deletion request with the operation ID, the version and the context, and nothing else', () => {
+    expect(cardRequestDeletionRequestSchema.parse(base)).toEqual(base);
+    expect(cardRequestDeletionRequestSchema.safeParse({ ...base, reason: 'x' }).success).toBe(
+      false,
+    );
+    const without = { operationId: base.operationId, expectedVersion: base.expectedVersion };
+    expect(cardRequestDeletionRequestSchema.safeParse(without).success).toBe(false);
+  });
+
   it.each([undefined, -1, 1.5, '3', null, Number.MAX_SAFE_INTEGER + 1])(
     'refuses the expected version %p',
     (expectedVersion) => {
@@ -180,7 +197,17 @@ describe('transition request bodies (FR-16 to FR-19, System Design §4.8.2)', ()
   );
 
   it('refuses a body without an operation ID', () => {
-    expect(cardTransitionRequestSchema.safeParse({ expectedVersion: 3 }).success).toBe(false);
+    expect(
+      cardTransitionRequestSchema.safeParse({ expectedVersion: 3, contextRef: 'v1.payload.mac' })
+        .success,
+    ).toBe(false);
+  });
+
+  it.each([undefined, '', 'x'.repeat(513), 3, null])('refuses the context %p', (contextRef) => {
+    expect(cardTransitionRequestSchema.safeParse({ ...base, contextRef }).success).toBe(false);
+    expect(
+      cardSubmissionRequestSchema.safeParse({ ...base, workSummary: 'x', contextRef }).success,
+    ).toBe(false);
   });
 
   it.each(TEXTS)('the %s body trims its text and refuses an unknown field', (_, schema, key) => {
@@ -204,7 +231,7 @@ describe('transition request bodies (FR-16 to FR-19, System Design §4.8.2)', ()
 });
 
 describe('cardMetadataEditRequestSchema (FR-15, System Design §6.2)', () => {
-  const base = { operationId: OPERATION, expectedVersion: 2 };
+  const base = { operationId: OPERATION, expectedVersion: 2, contextRef: 'v1.payload.mac' };
 
   it.each([
     { title: 'New title' },
@@ -345,6 +372,39 @@ describe('card response models', () => {
     );
   });
 
+  it('the recorded result holds the card, its version, the case and the objection', () => {
+    const recorded = { cardId: USER, version: 3, caseId: OPERATION, objectionId: OPERATION };
+    expect(disputeRecordedResultSchema.safeParse(recorded).success).toBe(true);
+    expect(disputeRecordedResultSchema.safeParse({ ...recorded, x: 1 }).success).toBe(false);
+    expect(disputeRecordedResultSchema.safeParse({ cardId: USER, version: 3 }).success).toBe(false);
+  });
+
+  it('an open case names its case and its origin, and nothing else', () => {
+    expect(openCaseSchema.safeParse({ caseId: OPERATION, origin: 'MANUAL' }).success).toBe(true);
+    expect(
+      openCaseSchema.safeParse({ caseId: OPERATION, origin: 'AUTOMATIC_CONFLICT' }).success,
+    ).toBe(true);
+    expect(openCaseSchema.safeParse({ caseId: OPERATION, origin: 'OTHER' }).success).toBe(false);
+    expect(openCaseSchema.safeParse({ caseId: OPERATION, origin: 'MANUAL', x: 1 }).success).toBe(
+      false,
+    );
+  });
+
+  it('a command envelope is a result, a recorded dispute, or an error; code and data go together', () => {
+    const envelope = commandEnvelopeSchema(cardCommandResultSchema, disputeRecordedResultSchema);
+    const applied = { data: { cardId: USER, version: 1 }, errors: null, code: 'OK', status: 200 };
+    const recorded = {
+      data: { cardId: USER, version: 1, caseId: OPERATION, objectionId: OPERATION },
+      errors: null,
+      code: 'DISPUTE_RECORDED',
+      status: 200,
+    };
+    expect(envelope.safeParse(applied).success).toBe(true);
+    expect(envelope.safeParse(recorded).success).toBe(true);
+    expect(envelope.safeParse({ ...recorded, code: 'OK' }).success).toBe(false);
+    expect(envelope.safeParse({ ...applied, code: 'DISPUTE_RECORDED' }).success).toBe(false);
+  });
+
   it('the move result accepts only its listed fields', () => {
     expect(cardMoveResultSchema.safeParse({ cardId: USER, boardRevision: 0 }).success).toBe(true);
     expect(cardMoveResultSchema.safeParse({ cardId: USER, version: 0 }).success).toBe(false);
@@ -352,7 +412,7 @@ describe('card response models', () => {
 
   it('the card detail accepts its listed fields and refuses an unknown one', () => {
     expect(cardDetailSchema.safeParse(detail).success).toBe(true);
-    expect(cardDetailSchema.safeParse({ ...detail, contextRef: 'x' }).success).toBe(false);
+    expect(cardDetailSchema.safeParse({ ...detail, unknownField: 'x' }).success).toBe(false);
   });
 
   it('a file of the detail is refused with an unknown format or field', () => {
@@ -386,11 +446,14 @@ describe('card history (FR-24)', () => {
     attachment: null,
     persistedAt: '2026-12-05T03:00:00.000Z',
     disputeClosesAt: '2026-12-12T03:01:00.000Z',
+    finality: 'OPEN',
   };
 
   it('an item accepts its listed fields and refuses an unknown one, also in a row', () => {
     expect(cardHistoryItemSchema.safeParse(item).success).toBe(true);
-    expect(cardHistoryItemSchema.safeParse({ ...item, finality: 'OPEN' }).success).toBe(false);
+    expect(cardHistoryItemSchema.safeParse({ ...item, x: 1 }).success).toBe(false);
+    // `finality` is a listed field since B10.6, so an item without it is refused.
+    expect(cardHistoryItemSchema.safeParse({ ...item, finality: undefined }).success).toBe(false);
     const field = { ...item.fields[0], x: 1 };
     expect(cardHistoryItemSchema.safeParse({ ...item, fields: [field] }).success).toBe(false);
     const row = { ...item.assignments[0], x: 1 };
@@ -453,7 +516,13 @@ describe('card history (FR-24)', () => {
 });
 
 describe('cardReplaceAssignmentRequestSchema (FR-20)', () => {
-  const base = { operationId: OPERATION, expectedVersion: 1, role: 'REVIEWER', newUserId: USER };
+  const base = {
+    operationId: OPERATION,
+    expectedVersion: 1,
+    contextRef: 'v1.payload.mac',
+    role: 'REVIEWER',
+    newUserId: USER,
+  };
 
   it('accepts either role and lower-cases the new user ID', () => {
     expect(cardReplaceAssignmentRequestSchema.parse(base)).toEqual(base);

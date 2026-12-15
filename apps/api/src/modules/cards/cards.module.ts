@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { RealtimeModule } from '../realtime/realtime.module';
 import { CardAssignmentsService } from './card-assignments.service';
 import { CardCommandsService } from './card-commands.service';
+import { CardDeletionService } from './card-deletion.service';
 import { CardHistoryService } from './card-history.service';
 import { CardMetadataService } from './card-metadata.service';
 import { CardReadsService } from './card-reads.service';
@@ -16,6 +17,7 @@ import { CardsController } from './cards.controller';
   providers: [
     CardAssignmentsService,
     CardCommandsService,
+    CardDeletionService,
     CardHistoryService,
     CardMetadataService,
     CardReadsService,

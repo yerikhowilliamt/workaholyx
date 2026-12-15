@@ -19,10 +19,11 @@ import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { StorageService } from '../../src/common/storage/storage.service';
 import { CARD_PATHS } from '../support/card-paths';
 import {
+  cardContextRef,
   insertAttachment,
   insertBoard,
-  insertCardChange,
   insertUploadAttempt,
+  objectionOf,
 } from '../support/fixtures';
 import {
   api,
@@ -34,6 +35,7 @@ import {
   expectFields,
   expectLimited,
   expectNoSecretLogged,
+  expectRecorded,
   fixtureClient,
   INFO,
   logged,
@@ -45,6 +47,7 @@ import {
   testDb,
   uniqueBoardName,
   useTransactionHooks,
+  verifierOf,
   WARN,
   WORKSPACE_ACTOR_STATES,
   type WorkspaceActor,
@@ -152,8 +155,39 @@ const finalizeBody = (uploadAttemptId: string, expectedVersion = 0) => ({
   uploadAttemptId,
 });
 
-const finalize = (token: string, cardId: string, body: object) =>
-  as(token).post(`/cards/${cardId}/attachments`).send(body);
+/**
+ * A card token for the user behind the session `token`, based on `version` (default the current
+ * one): the server refuses a token issued to another user or for another version than the body's.
+ */
+async function refFor(token: string, cardId: string, version?: number): Promise<string> {
+  const { rows } = await fixtureClient().query<{ userId: string }>(
+    'SELECT user_id AS "userId" FROM sessions WHERE token_verifier = $1',
+    [verifierOf(token)],
+  );
+  return cardContextRef(
+    fixtureClient(),
+    rows[0]?.userId ?? '',
+    cardId,
+    version === undefined || version < 0 ? {} : { version },
+  );
+}
+
+// A retry of a command must carry the token of its first send, as a client resending the same
+// request does: a fresh token is a different request body, which the receipt refuses.
+const sentRefs = new Map<string, string>();
+
+const finalize = async (
+  token: string,
+  cardId: string,
+  body: { operationId?: string; expectedVersion?: number; [field: string]: unknown },
+) => {
+  const key = `${token}:${body.operationId ?? ''}`;
+  const contextRef = sentRefs.get(key) ?? (await refFor(token, cardId, body.expectedVersion));
+  sentRefs.set(key, contextRef);
+  return as(token)
+    .post(`/cards/${cardId}/attachments`)
+    .send({ ...body, contextRef });
+};
 
 function expectApplied(response: Response): {
   cardId: string;
@@ -247,7 +281,12 @@ async function walk(
           : {};
     const response = await as((reviewing ? s.reviewer : s.assignee).token)
       .post(`/cards/${cardId}/${step}`)
-      .send({ operationId: uuidv7(), expectedVersion: version, ...extra });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: version,
+        contextRef: await refFor((reviewing ? s.reviewer : s.assignee).token, cardId, version),
+        ...extra,
+      });
     expect(response.status).toBe(200);
   }
 }
@@ -271,7 +310,8 @@ describe('a finalized file (FR-22, System Design §5.2)', () => {
                a.object_key AS "objectKey", a.state::text AS state,
                ch.change_type::text AS "changeType", ch.actor_user_id AS actor,
                ch.base_card_version::integer AS base,
-               ch.resulting_card_version::integer AS resulting
+               ch.resulting_card_version::integer AS resulting,
+               ch.attachment_id = a.id AS "changeNamesFile"
           FROM attachments a JOIN card_changes ch ON ch.id = a.added_change_id
          WHERE a.card_id = ${cardId}::uuid`;
       expect(file).toEqual({
@@ -286,6 +326,7 @@ describe('a finalized file (FR-22, System Design §5.2)', () => {
         actor: s[who].userId,
         base: 0,
         resulting: 1,
+        changeNamesFile: true,
       });
       expect(await attemptStatus(attemptId)).toBe('FINALIZED');
       expect(await cardState(cardId)).toEqual({
@@ -391,11 +432,11 @@ describe('a finalized file (FR-22, System Design §5.2)', () => {
     expectApplied(await finalize(s.assignee.token, cardId, finalizeBody(attemptId)));
     const { attachmentId, removedChangeId } = await (async () => {
       const [change] = await testDb().prisma.$queryRaw<{ id: string }[]>`
-        INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id,
+        INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id, attachment_id,
                                   base_card_version, resulting_card_version, persisted_at,
                                   dispute_closes_at, finality)
         VALUES (${uuidv7()}::uuid, ${cardId}::uuid, 3, 'ATTACHMENT_REMOVED',
-                ${s.owner.userId}::uuid, 1, 2, now(), now(), 'OPEN')
+                ${s.owner.userId}::uuid, ${attemptId}::uuid, 1, 2, now(), now(), 'OPEN')
         RETURNING id`;
       return { attachmentId: attemptId, removedChangeId: change?.id ?? '' };
     })();
@@ -469,8 +510,9 @@ describe('every caller of the authorization matrix (FR-10, FR-22)', () => {
       404,
     );
     const unverified = await account();
+    const contextRef = await refFor(s.assignee.token, cardId);
     const send = (agent: ReturnType<typeof api>) =>
-      agent.post(`/cards/${cardId}/attachments`).send(finalizeBody(attemptId));
+      agent.post(`/cards/${cardId}/attachments`).send({ ...finalizeBody(attemptId), contextRef });
     expectError(await send(api()), 'UNAUTHENTICATED', 401);
     expectError(
       await send(api()).set('Cookie', cookie(unverified.token)),
@@ -552,16 +594,15 @@ describe('the attempt', () => {
       cardId,
       after,
     );
-    // From a base before its own finalization, the stale rule answers first: that change wrote
-    // this file.
+    // From a base before its own finalization, the classification answers first: that change
+    // wrote this file, so the command is recorded against it (System Design §4.8.2 step 4). The
+    // attempt is not unusable for the objection, which proposes the finalization.
     const behind = finalizeBody(attemptId, 0);
-    await expectStoredRefusal(
-      await finalize(s.assignee.token, cardId, behind),
-      behind,
-      'STALE_REFRESH',
-      cardId,
-      after,
-    );
+    const recorded = expectRecorded(await finalize(s.assignee.token, cardId, behind));
+    expect(await objectionOf(fixtureClient(), recorded.objectionId)).toMatchObject({
+      kind: 'CONFLICT_PROPOSAL',
+      targetType: 'ATTACHMENT_ADDED',
+    });
     expect(await keysUnder(`attachments/cards/${cardId}/`)).toEqual([finalKey(cardId, attemptId)]);
   });
 
@@ -649,6 +690,7 @@ describe('the card', () => {
           .send({
             operationId: uuidv7(),
             expectedVersion: 0,
+            contextRef: await refFor(s.owner.token, cardId, 0),
             reason: recordSecret(`R ${uuidv7()}`),
           });
         expect(cancel.status).toBe(200);
@@ -756,11 +798,7 @@ describe('the card', () => {
     const attemptId = await storedAttempt(s.assignee.userId, cardId);
     for (let index = 0; index < 4; index += 1) await insertAttachment(fixtureClient(), { cardId });
     for (let index = 0; index < 2; index += 1) {
-      const removedChangeId = await insertCardChange(fixtureClient(), {
-        cardId,
-        changeType: 'ATTACHMENT_REMOVED',
-      });
-      await insertAttachment(fixtureClient(), { cardId, state: 'REMOVED', removedChangeId });
+      await insertAttachment(fixtureClient(), { cardId, state: 'REMOVED', withRemoval: true });
     }
     expectApplied(await finalize(s.assignee.token, cardId, finalizeBody(attemptId)));
     expect(await cardState(cardId)).toMatchObject({ active: 5 });
@@ -798,7 +836,12 @@ describe('the order of the checks', () => {
   const cancel = async (s: Setup, cardId: string) => {
     const response = await as(s.owner.token)
       .post(`/cards/${cardId}/cancel`)
-      .send({ operationId: uuidv7(), expectedVersion: 0, reason: recordSecret(`R ${uuidv7()}`) });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 0,
+        contextRef: await refFor(s.owner.token, cardId, 0),
+        reason: recordSecret(`R ${uuidv7()}`),
+      });
     expect(response.status).toBe(200);
   };
   const expired = { expiresAt: new Date(Date.now() - 1000) };
@@ -904,7 +947,12 @@ describe('step 3 of System Design §4.8.2: the write set is the new file', () =>
     const attemptId = await storedAttempt(s.assignee.userId, cardId);
     const edit = await as(s.owner.token)
       .patch(`/cards/${cardId}`)
-      .send({ operationId: uuidv7(), expectedVersion: 0, title: recordSecret(`T ${uuidv7()}`) });
+      .send({
+        operationId: uuidv7(),
+        expectedVersion: 0,
+        contextRef: await refFor(s.owner.token, cardId, 0),
+        title: recordSecret(`T ${uuidv7()}`),
+      });
     expect(edit.status).toBe(200);
     expect(
       expectApplied(await finalize(s.assignee.token, cardId, finalizeBody(attemptId, 0))),
@@ -915,7 +963,9 @@ describe('step 3 of System Design §4.8.2: the write set is the new file', () =>
     expect(change).toEqual({ base: 0, resulting: 2 });
   });
 
-  it('a finalization based before a submit answers STALE_REFRESH: files were allowed at its base', async () => {
+  // Step 4: valid at its base (files allowed) and invalid now only because of the submission that
+  // locked them, so the submission is the change it conflicts with. The attempt stays stored.
+  it('a finalization based before a submit is recorded against the submission', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     const attemptId = await storedAttempt(s.assignee.userId, cardId);
@@ -923,14 +973,16 @@ describe('step 3 of System Design §4.8.2: the write set is the new file', () =>
     const base = (await cardState(cardId)).version;
     await walk(s, cardId, ['submit']);
     const before = await cardState(cardId);
-    const body = finalizeBody(attemptId, base);
-    await expectStoredRefusal(
-      await finalize(s.assignee.token, cardId, body),
-      body,
-      'STALE_REFRESH',
-      cardId,
-      before,
+    const data = expectRecorded(
+      await finalize(s.assignee.token, cardId, finalizeBody(attemptId, base)),
     );
+    expect(await objectionOf(fixtureClient(), data.objectionId)).toMatchObject({
+      kind: 'CONFLICT_PROPOSAL',
+      targetType: 'SUBMITTED',
+      proposed: { command: 'attachment.finalize', uploadAttemptId: attemptId },
+    });
+    // An open case is summary-visible: the board revision advances once (System Design §4.8.3).
+    expect(await cardState(cardId)).toEqual({ ...before, boardRevision: before.boardRevision + 1 });
   });
 
   it('a version the card never had answers STALE_REFRESH', async () => {

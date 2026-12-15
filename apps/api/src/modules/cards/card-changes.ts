@@ -9,14 +9,14 @@
 //   await anchorChanges(tx, intent.operationId, changeIds, graceSeconds);  // the last statement
 //
 // Every change gets its VERIFY_CHANGE_ANCHOR job in the same transaction. Its handler belongs to
-// the dispute module; until it exists the jobs stay PENDING.
+// the job runner (verify-change-anchor.handler.ts).
 import type { AssignmentRole, CardStatus } from '@workaholyx/contracts';
 import { uuidv7 } from '../../common/ids/uuidv7';
 import type { Prisma, ReplacementReason } from '../../generated/prisma/client';
 import { enqueueJob } from '../jobs/job-queue';
 
 /** The seven-day dispute window as exactly 168 elapsed hours (System Design §4.4). */
-const DISPUTE_WINDOW_HOURS = 168;
+export const DISPUTE_WINDOW_HOURS = 168;
 
 /** How often anchor verification may run before it is DEAD, as SEND_EMAIL. */
 export const VERIFY_CHANGE_ANCHOR_MAX_ATTEMPTS = 8;
@@ -171,6 +171,8 @@ export interface ReplacementChange {
   readonly baseVersion: number;
   /** The card's current version plus one. */
   readonly resultingVersion: number;
+  /** The open case a handler's repair was made during (FR-37); absent for an ordinary replacement. */
+  readonly duringCaseId?: string;
   /** The write time, read after the last lock; replaced by the anchor. */
   readonly at: Prisma.Sql;
 }
@@ -195,9 +197,48 @@ export async function recordReplacementChange(
       FROM card_changes WHERE card_id = ${change.cardId}::uuid`;
   await tx.$executeRaw`
     INSERT INTO card_assignment_changes (change_id, role, previous_user_id, new_user_id, reason,
-                                         created_at)
+                                         during_case_id, created_at)
     VALUES (${changeId}::uuid, ${change.role}::assignment_role, ${change.previousUserId}::uuid,
-            ${change.newUserId}::uuid, ${change.reason}::replacement_reason, ${change.at})`;
+            ${change.newUserId}::uuid, ${change.reason}::replacement_reason,
+            ${change.duringCaseId ?? null}::uuid, ${change.at})`;
+  await enqueueAnchorJob(tx, changeId, change.cardId);
+  return changeId;
+}
+
+/** A deletion request (FR-33): the change that starts its window, and the request row it owns. */
+export interface DeletionRequestChange {
+  readonly cardId: string;
+  readonly actorUserId: string;
+  /** The command's `expectedVersion` (ERD §2.3). */
+  readonly baseVersion: number;
+  /** The card's current version plus one. */
+  readonly resultingVersion: number;
+  /** The write time, read after the last lock; replaced by the anchor. */
+  readonly at: Prisma.Sql;
+}
+
+/**
+ * Records a DELETION_REQUESTED change as the card's next change, with its `PENDING` request, and
+ * enqueues its anchor job. The change moves no status (it shares the status element for
+ * classification only), so it names no from and to status. The caller holds the card row FOR
+ * UPDATE. Returns the change ID.
+ */
+export async function recordDeletionRequestChange(
+  tx: Prisma.TransactionClient,
+  change: DeletionRequestChange,
+): Promise<string> {
+  const changeId = uuidv7();
+  await tx.$executeRaw`
+    INSERT INTO card_changes (id, card_id, sequence, change_type, actor_user_id,
+                              base_card_version, resulting_card_version, persisted_at,
+                              dispute_closes_at, finality, created_at)
+    SELECT ${changeId}::uuid, ${change.cardId}::uuid, MAX(sequence) + 1, 'DELETION_REQUESTED',
+           ${change.actorUserId}::uuid, ${change.baseVersion}, ${change.resultingVersion},
+           ${change.at}, ${change.at}, 'OPEN', ${change.at}
+      FROM card_changes WHERE card_id = ${change.cardId}::uuid`;
+  await tx.$executeRaw`
+    INSERT INTO card_deletion_requests (id, card_id, change_id, status, created_at)
+    VALUES (${uuidv7()}::uuid, ${change.cardId}::uuid, ${changeId}::uuid, 'PENDING', ${change.at})`;
   await enqueueAnchorJob(tx, changeId, change.cardId);
   return changeId;
 }

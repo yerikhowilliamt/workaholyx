@@ -15,12 +15,13 @@ import {
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { CARD_PATHS, type PathLock } from '../support/card-paths';
-import { insertBoard } from '../support/fixtures';
+import { cardContextRef, insertBoard } from '../support/fixtures';
 import {
   account,
   api,
   as,
   expectError,
+  expectRecorded,
   expectFields,
   expectLimited,
   expectNoSecretLogged,
@@ -35,6 +36,7 @@ import {
   testDb,
   uniqueBoardName,
   useTransactionHooks,
+  verifierOf,
   WARN,
   WORKSPACE_ACTOR_STATES,
   type WorkspaceActor,
@@ -112,8 +114,39 @@ const editBody = (expectedVersion: number, fields: object): Record<string, unkno
   ...fields,
 });
 
-const edit = (token: string, cardId: string, body: object) =>
-  as(token).patch(`/cards/${cardId}`).send(body);
+const contextRefs = new Map<string, string>();
+
+/**
+ * `body` with the card token its sender would hold: the session's own user, at the version the
+ * body is based on (the server refuses a token for another version). A client that repeats an
+ * operation resends the same body, token included, so the token is made once per operation, user
+ * and version.
+ */
+async function withContext(token: string, cardId: string, body: object): Promise<object> {
+  const { rows } = await fixtureClient().query<{ id: string }>(
+    'SELECT user_id AS id FROM sessions WHERE token_verifier = $1',
+    [verifierOf(token)],
+  );
+  const actorId = rows[0]?.id ?? uuidv7();
+  const { operationId, expectedVersion } = body as {
+    operationId?: unknown;
+    expectedVersion?: unknown;
+  };
+  const version =
+    typeof expectedVersion === 'number' && Number.isInteger(expectedVersion) && expectedVersion >= 0
+      ? expectedVersion
+      : undefined;
+  const key = `${String(operationId)}|${actorId}|${cardId}|${String(version)}`;
+  const contextRef =
+    contextRefs.get(key) ?? (await cardContextRef(fixtureClient(), actorId, cardId, { version }));
+  contextRefs.set(key, contextRef);
+  return { contextRef, ...body };
+}
+
+const edit = async (token: string, cardId: string, body: object) =>
+  as(token)
+    .patch(`/cards/${cardId}`)
+    .send(await withContext(token, cardId, body));
 
 /** Takes FR-16 steps in order, each by the holder of its assignment, at the current version. */
 async function walk(s: Setup, cardId: string, steps: readonly Step[], assignee = s.assignee) {
@@ -126,10 +159,17 @@ async function walk(s: Setup, cardId: string, steps: readonly Step[], assignee =
         : step === 'request-revision'
           ? { reason: recordSecret(`Revision ${uuidv7()}`) }
           : {};
+    const actor = reviewStep ? s.reviewer : assignee;
     expectResult(
-      await as((reviewStep ? s.reviewer : assignee).token)
+      await as(actor.token)
         .post(`/cards/${cardId}/${step}`)
-        .send({ operationId: uuidv7(), expectedVersion: version, ...text }),
+        .send(
+          await withContext(actor.token, cardId, {
+            operationId: uuidv7(),
+            expectedVersion: version,
+            ...text,
+          }),
+        ),
     );
   }
 }
@@ -484,11 +524,13 @@ describe('the field lock (FR-15, AC-12)', () => {
     expectResult(
       await as(s.owner.token)
         .post(`/cards/${cardId}/cancel`)
-        .send({
-          operationId: uuidv7(),
-          expectedVersion: 0,
-          reason: recordSecret(`Stop ${uuidv7()}`),
-        }),
+        .send(
+          await withContext(s.owner.token, cardId, {
+            operationId: uuidv7(),
+            expectedVersion: 0,
+            reason: recordSecret(`Stop ${uuidv7()}`),
+          }),
+        ),
     );
     expectError(
       await edit(s.owner.token, cardId, editBody(1, { priority: 'HIGH' })),
@@ -520,8 +562,9 @@ describe('the field lock (FR-15, AC-12)', () => {
   });
 });
 
+// An overlap with a change that can still be disputed is recorded, not refreshed (step 4).
 describe('an edit based on an older version (System Design §4.8.2)', () => {
-  it('a title edit applies after a priority edit and refreshes after a title edit', async () => {
+  it('a title edit applies after a priority edit and is recorded after a title edit', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     expectResult(await edit(s.owner.token, cardId, editBody(0, { priority: 'HIGH' })));
@@ -529,33 +572,31 @@ describe('an edit based on an older version (System Design §4.8.2)', () => {
     expect((await changesOf(cardId)).at(-1)).toMatchObject({ base: 0, result: 2 });
     expect(await cardRow(cardId)).toMatchObject({ title: 'From base 0', priority: 'HIGH' });
 
-    const before = await stateOf(s, cardId);
+    const before = (await stateOf(s, cardId)) as { revision: number };
     const body = editBody(1, { title: 'Overlaps' });
-    expectError(await edit(s.owner.token, cardId, body), 'STALE_REFRESH', 409);
-    expect(await receiptOf(body.operationId)).toMatchObject({ outcomeCode: 'STALE_REFRESH' });
-    expect(await stateOf(s, cardId)).toEqual(before);
+    expectRecorded(await edit(s.owner.token, cardId, body));
+    expect(await receiptOf(body.operationId)).toMatchObject({ outcomeCode: 'DISPUTE_RECORDED' });
+    expect(await stateOf(s, cardId)).toEqual({ ...before, revision: before.revision + 1 });
   });
 
-  it('refreshes a field it names even when it sends that field unchanged', async () => {
+  it('records a field it names even when it sends that field unchanged', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     expectResult(await edit(s.owner.token, cardId, editBody(0, { title: 'Other' })));
-    expectError(
+    expectRecorded(
       await edit(s.owner.token, cardId, editBody(0, { title: 'Other', priority: 'HIGH' })),
-      'STALE_REFRESH',
-      409,
     );
   });
 
-  it('an edit based before a submission refreshes: the submission locked the fields', async () => {
+  it('an edit based before a submission is recorded: the submission locked the fields', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     await walk(s, cardId, ['start', 'submit']);
-    const before = await stateOf(s, cardId);
+    const before = (await stateOf(s, cardId)) as { revision: number };
     const body = editBody(1, { title: 'Too late' });
-    expectError(await edit(s.owner.token, cardId, body), 'STALE_REFRESH', 409);
-    expect(await receiptOf(body.operationId)).toMatchObject({ outcomeCode: 'STALE_REFRESH' });
-    expect(await stateOf(s, cardId)).toEqual(before);
+    expectRecorded(await edit(s.owner.token, cardId, body));
+    expect(await receiptOf(body.operationId)).toMatchObject({ outcomeCode: 'DISPUTE_RECORDED' });
+    expect(await stateOf(s, cardId)).toEqual({ ...before, revision: before.revision + 1 });
   });
 
   // The submission's change writes the status only, so once a revision request unlocks the fields
@@ -652,21 +693,21 @@ describe('an edit based on an older version (System Design §4.8.2)', () => {
     );
   });
 
-  it('a submission based before a title edit refreshes: it locks what the edit wrote', async () => {
+  it('a submission based before a title edit is recorded: it locks what the edit wrote', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     await walk(s, cardId, ['start']);
     expectResult(await edit(s.owner.token, cardId, editBody(1, { title: 'Edited' })));
-    expectError(
+    expectRecorded(
       await as(s.assignee.token)
         .post(`/cards/${cardId}/submit`)
-        .send({
-          operationId: uuidv7(),
-          expectedVersion: 1,
-          workSummary: recordSecret(`Work ${uuidv7()}`),
-        }),
-      'STALE_REFRESH',
-      409,
+        .send(
+          await withContext(s.assignee.token, cardId, {
+            operationId: uuidv7(),
+            expectedVersion: 1,
+            workSummary: recordSecret(`Work ${uuidv7()}`),
+          }),
+        ),
     );
     expect((await cardRow(cardId)).status).toBe('IN_PROGRESS');
   });
@@ -702,15 +743,11 @@ describe('an edit based on an older version (System Design §4.8.2)', () => {
     );
   });
 
-  it('checks the version before the change: an unchanged edit that overlaps refreshes', async () => {
+  it('checks the version before the change: an unchanged edit that overlaps is recorded', async () => {
     const s = await setup();
     const cardId = await newCard(s);
     expectResult(await edit(s.owner.token, cardId, editBody(0, { title: 'Other' })));
-    expectError(
-      await edit(s.owner.token, cardId, editBody(0, { title: 'Other' })),
-      'STALE_REFRESH',
-      409,
-    );
+    expectRecorded(await edit(s.owner.token, cardId, editBody(0, { title: 'Other' })));
   });
 });
 
