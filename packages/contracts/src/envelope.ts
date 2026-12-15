@@ -6,7 +6,8 @@ import { cursorMetaSchema } from './pagination.js';
  * Every HTTP response body except file downloads is an envelope
  * `{ data, meta, errors, code, status }`:
  * - `status` repeats the HTTP status code;
- * - `code` is `OK` on success, otherwise an error code;
+ * - `code` is `OK` on success, `RECORDED_CODE` for a command recorded as an objection, otherwise an
+ *   error code;
  * - `errors` is null on success; on failure it lists the errors and `data` is null;
  * - `meta` is present only on cursor-paginated lists.
  * The request ID travels in a response header, never in the envelope.

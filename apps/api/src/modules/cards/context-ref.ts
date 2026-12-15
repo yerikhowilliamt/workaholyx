@@ -8,7 +8,8 @@
 // so a rotation does not break a token that is still alive (its life is 15 minutes).
 //
 // The claims JSON is signed as sent, so no canonical form is needed. The format is permanent only
-// for the token lifetime: nothing stores a token.
+// for the token lifetime: a read stores no token, and a command recorded as a conflict keeps the one
+// it carried on its objection as evidence, which nothing verifies again.
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import type { AppConfig } from '../../common/config/config.module';
