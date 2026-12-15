@@ -129,8 +129,7 @@ function resolutionWriteSet(effects: readonly string[]): readonly WriteElement[]
   if (effects.length === 0) return EVERY_ELEMENT;
   const written = new Set<WriteElement>();
   for (const element of effects) {
-    if (element === 'REVISION_REQUESTED') continue;
-    if (element === 'DELETION_REQUEST') written.add('STATUS');
+    if (element === 'DELETION_REQUEST' || element === 'REVISION_REQUESTED') written.add('STATUS');
     else if (isWriteElement(element)) written.add(element);
     else return EVERY_ELEMENT;
   }

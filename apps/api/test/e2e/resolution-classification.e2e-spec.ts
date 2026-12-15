@@ -3,7 +3,9 @@
 // applied on the current state; one that writes an element the decision wrote is refused with
 // STALE_REFRESH (step 5: a resolution cannot be disputed). The cases go through the real routes
 // and the decisions through the real decision routes, so the write set under test is the one a
-// decision records, not a fixture.
+// decision records, not a fixture. A decision's own plan reads the same write sets: a correction
+// is refused only for a later change that wrote the same element and is settled, and a later
+// resolution that wrote it counts (FR-30, System Design §4.5).
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import {
   type Actor,
@@ -12,6 +14,7 @@ import {
   expectOk,
   manualDispute,
   post,
+  previewCase,
   readyToResolve,
   resolveCase,
 } from '../support/case-scene';
@@ -27,6 +30,7 @@ import { commentContextRef } from '../support/fixtures';
 import {
   as,
   expectCommentRecorded,
+  expectError,
   fixtureClient,
   recordSecret,
   setupGovernanceApp,
@@ -164,5 +168,63 @@ describe('a decision that selects a competing edit of a comment', () => {
     expect(response.status).toBe(200);
     expect(codeOf(response)).toBe('OK');
     expect((await columns(cardId)).priority).toBe('HIGH');
+  });
+});
+
+describe('a correction of an older change after a decision', () => {
+  const edit = async (cardId: string, fields: Record<string, unknown>) =>
+    expectOk(await patchCard(s.owner, cardId, await bodyFor(s.owner, cardId, fields)));
+
+  const grantOf = async (cardId: string, targetChangeId: string) => {
+    const { caseId, objectionId } = await manualDispute(s.assignee, cardId, targetChangeId);
+    await claimCase(s.otherOwner, caseId);
+    return { caseId, outcomes: [{ objectionId, outcome: 'GRANT_CORRECTION' }] };
+  };
+
+  /** The ids of the card's first two metadata edits, oldest first. */
+  async function changeIdsOf(cardId: string): Promise<[string, string]> {
+    const rows = await testDb().prisma.$queryRaw<{ id: string }[]>`
+      SELECT id FROM card_changes
+       WHERE card_id = ${cardId}::uuid AND change_type = 'METADATA_EDITED'::card_change_type
+       ORDER BY sequence LIMIT 2`;
+    const [first, second] = rows;
+    if (first === undefined || second === undefined) throw new Error('Two edits were expected.');
+    return [first.id, second.id];
+  }
+
+  it('is granted when the decision before it wrote another element', async () => {
+    const cardId = await createCard(s);
+    const before = await columns(cardId);
+    await edit(cardId, { priority: 'HIGH' });
+    await edit(cardId, { title: recordSecret(`Edited ${uuidv7()}`) });
+    const [priorityEdit, titleEdit] = await changeIdsOf(cardId);
+    const first = await grantOf(cardId, titleEdit);
+    const firstBody = (await readyToResolve(s.otherOwner, first.caseId, first.outcomes)).body;
+    expectOk(await resolveCase(s.otherOwner, first.caseId, firstBody));
+
+    const second = await grantOf(cardId, priorityEdit);
+    const { body } = await readyToResolve(s.otherOwner, second.caseId, second.outcomes);
+    expectOk(await resolveCase(s.otherOwner, second.caseId, body));
+    expect(await columns(cardId)).toEqual(before);
+  });
+
+  it('is refused when the decision before it wrote the same element, and writes no decision', async () => {
+    const cardId = await createCard(s);
+    await edit(cardId, { title: recordSecret(`Edited ${uuidv7()}`) });
+    await edit(cardId, { title: recordSecret(`Again ${uuidv7()}`) });
+    const [firstEdit, secondEdit] = await changeIdsOf(cardId);
+    const first = await grantOf(cardId, secondEdit);
+    const firstBody = (await readyToResolve(s.otherOwner, first.caseId, first.outcomes)).body;
+    expectOk(await resolveCase(s.otherOwner, first.caseId, firstBody));
+
+    const second = await grantOf(cardId, firstEdit);
+    expectError(
+      await previewCase(s.otherOwner, second.caseId, second.outcomes),
+      'RESOLUTION_NOT_APPLICABLE',
+      409,
+    );
+    const [decisions] = await testDb().prisma.$queryRaw<{ n: number }[]>`
+      SELECT count(*)::integer AS n FROM dispute_decisions WHERE case_id = ${second.caseId}::uuid`;
+    expect(decisions?.n).toBe(0);
   });
 });

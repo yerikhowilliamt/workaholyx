@@ -126,6 +126,10 @@ describe('writeSetOf: the elements a recorded change wrote', () => {
       expect(writeSetOf(resolution('STATUS', 'REVISION_REQUESTED'))).toEqual(['STATUS']);
     });
 
+    it('the revision indicator alone is the status: it never gives an empty set', () => {
+      expect(writeSetOf(resolution('REVISION_REQUESTED'))).toEqual(['STATUS']);
+    });
+
     it('rejecting a request for deletion writes what the request wrote: the status', () => {
       expect(writeSetOf(resolution('DELETION_REQUEST'))).toEqual(['STATUS']);
     });
