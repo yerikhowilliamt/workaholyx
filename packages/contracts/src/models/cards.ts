@@ -22,9 +22,11 @@ export const cardCommandResultSchema = z.strictObject({
 export type CardCommandResult = z.output<typeof cardCommandResultSchema>;
 
 /**
- * What a command answers with code `DISPUTE_RECORDED` (System Design §4.8.2 step 4): it conflicted
- * with a change that can still be disputed, so it became an objection of the card's case. `version`
- * is the card's current version, unchanged by the command.
+ * What a card or file command, or a manual dispute, answers with code `DISPUTE_RECORDED` (System
+ * Design §4.8.2 step 4, FR-36): it became an objection of the card's case, because it conflicted
+ * with a change that can still be disputed or because it was a manual dispute. `version` is the
+ * card's current version, unchanged by the command; a comment command answers
+ * `commentDisputeRecordedResultSchema`.
  */
 export const disputeRecordedResultSchema = z.strictObject({
   cardId: z.uuid(),

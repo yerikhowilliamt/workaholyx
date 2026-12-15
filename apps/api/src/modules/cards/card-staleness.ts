@@ -75,14 +75,22 @@ export interface LaterChange {
   readonly attachmentId: string | null;
   /** The comment a comment change edited or deleted; else null. */
   readonly commentId: string | null;
+  /**
+   * For a resolution, the elements of the effects of the outcomes that made it, as the decision
+   * confirmed them (the resolution names no field, role or file of its own); empty for any other
+   * change, and for a resolution no outcome names.
+   */
+  readonly resolutionWrites: readonly string[];
 }
 
 /**
  * The elements a recorded change wrote. Every workflow transition, cancellation and deletion
  * request writes the status; a metadata edit writes the fields of its rows; a replacement the
  * roles of its rows; an attachment change the file it added or removed; a comment change its
- * comment. A resolution, and any type not listed, counts as writing every element, so an unknown
- * change can only refuse, never let a command through.
+ * comment. A resolution writes the elements its decision named, so a command that writes others
+ * is not stale because of it (step 3, V-03); a resolution no outcome names, and any type not
+ * listed, counts as writing every element, so an unknown change can only refuse, never let a
+ * command through.
  */
 export function writeSetOf(change: LaterChange): readonly WriteElement[] {
   switch (change.changeType) {
@@ -105,9 +113,36 @@ export function writeSetOf(change: LaterChange): readonly WriteElement[] {
     case 'COMMENT_EDITED':
     case 'COMMENT_DELETED':
       return change.commentId === null ? [] : [commentElement(change.commentId)];
+    case 'RESOLUTION_APPLIED':
+      return resolutionWriteSet(change.resolutionWrites);
     default:
       return EVERY_ELEMENT;
   }
+}
+
+/**
+ * The write set of a resolution from the elements of its outcomes' effects. The revision indicator
+ * is part of the status, and rejecting a request for deletion writes what the request wrote, the
+ * status. An element it does not know widens the set to every element.
+ */
+function resolutionWriteSet(effects: readonly string[]): readonly WriteElement[] {
+  if (effects.length === 0) return EVERY_ELEMENT;
+  const written = new Set<WriteElement>();
+  for (const element of effects) {
+    if (element === 'REVISION_REQUESTED') continue;
+    if (element === 'DELETION_REQUEST') written.add('STATUS');
+    else if (isWriteElement(element)) written.add(element);
+    else return EVERY_ELEMENT;
+  }
+  return [...written];
+}
+
+function isWriteElement(element: string): element is WriteElement {
+  return (
+    EVERY_ELEMENT.includes(element as WriteElement) ||
+    element.startsWith('ATTACHMENT:') ||
+    element.startsWith('COMMENT:')
+  );
 }
 
 /**
@@ -292,7 +327,14 @@ export async function readChanges(
                       WHERE a.change_id = ch.id AND a.previous_user_id IS NOT NULL),
                     '[]'::jsonb) AS "replaced",
            ch.attachment_id AS "attachmentId",
-           ch.comment_id AS "commentId"
+           ch.comment_id AS "commentId",
+           ARRAY(SELECT DISTINCT effect ->> 'element'
+                   FROM dispute_objection_outcomes o
+                   JOIN dispute_decisions d ON d.id = o.decision_id,
+                        jsonb_array_elements(d.confirmed_impact -> 'outcomes') AS item,
+                        jsonb_array_elements(item -> 'resultingChange' -> 'effects') AS effect
+                  WHERE o.resulting_change_id = ch.id
+                    AND item ->> 'objectionId' = o.objection_id::text) AS "resolutionWrites"
       FROM card_changes ch
      WHERE ${where}
      ORDER BY ch.sequence`;

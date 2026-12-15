@@ -41,8 +41,10 @@ export type ResultRef = Readonly<Record<string, string | number>>;
 /**
  * An outcome a command stores and answers again for a duplicate. A refusal about one input names
  * its path (`body.reviewerUserId`), so a duplicate answers the same `errors[].field`.
- * DISPUTE_RECORDED is a command that conflicted and became an objection (System Design §4.8.2
- * step 4): its `resultRef` holds the card, its version, the case and the objection.
+ * DISPUTE_RECORDED is a command recorded as an objection, because it conflicted (System Design
+ * §4.8.2 step 4) or as a manual dispute (FR-36): its `resultRef` holds the case and the objection,
+ * and the card and its version for a card or file command, or the comment and its version number
+ * for a comment command.
  */
 export type Outcome =
   | { readonly status: 'APPLIED'; readonly resultRef: ResultRef }

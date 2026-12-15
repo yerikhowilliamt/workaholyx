@@ -39,6 +39,7 @@ const change = (
   replaced: [],
   attachmentId,
   commentId,
+  resolutionWrites: [],
 });
 const FILE_A = '01936f0e-6a4b-7c3d-8e9f-0a1b2c3d4e5f';
 const FILE_B = '01936f0e-6a4b-7c3d-8e9f-0a1b2c3d4e60';
@@ -106,6 +107,39 @@ describe('writeSetOf: the elements a recorded change wrote', () => {
 
   it('a type it does not know counts as writing every element', () => {
     expect(writeSetOf(change('SOMETHING_NEW'))).toEqual(EVERY);
+  });
+
+  describe('a resolution writes the elements its decision named (step 3: disjoint writes apply)', () => {
+    const resolution = (...resolutionWrites: string[]): LaterChange => ({
+      ...change('RESOLUTION_APPLIED'),
+      resolutionWrites,
+    });
+
+    it('is the elements of the effects of the outcomes that made it', () => {
+      expect(writeSetOf(resolution('TITLE', 'PRIORITY'))).toEqual(['TITLE', 'PRIORITY']);
+      expect(writeSetOf(resolution('REVIEWER'))).toEqual(['REVIEWER']);
+      expect(writeSetOf(resolution(attachmentElement(FILE_A)))).toEqual([`ATTACHMENT:${FILE_A}`]);
+      expect(writeSetOf(resolution(commentElement(COMMENT_A)))).toEqual([`COMMENT:${COMMENT_A}`]);
+    });
+
+    it('a status revert writes the status, and the revision indicator is part of it', () => {
+      expect(writeSetOf(resolution('STATUS', 'REVISION_REQUESTED'))).toEqual(['STATUS']);
+    });
+
+    it('rejecting a request for deletion writes what the request wrote: the status', () => {
+      expect(writeSetOf(resolution('DELETION_REQUEST'))).toEqual(['STATUS']);
+    });
+
+    it('counts as writing every element when no outcome names one, or one is not known', () => {
+      expect(writeSetOf(resolution())).toEqual(EVERY);
+      expect(writeSetOf(resolution('TITLE', 'SOMETHING_NEW'))).toEqual(EVERY);
+    });
+
+    it('overlaps a command only on an element it wrote', () => {
+      const later = [resolution('PRIORITY')];
+      expect(overlappingChanges(later, ['TITLE'])).toEqual([]);
+      expect(overlappingChanges(later, ['PRIORITY'])).toEqual(later);
+    });
   });
 });
 
