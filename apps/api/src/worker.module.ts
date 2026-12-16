@@ -21,6 +21,11 @@ import {
 import { createFinalizeChangeWindowHandler } from './modules/jobs/finalize-change-window.handler';
 import { createSendEmailHandler } from './modules/jobs/send-email.handler';
 import { createVerifyChangeAnchorHandler } from './modules/jobs/verify-change-anchor.handler';
+import {
+  MAINTENANCE_TICK_DEFAULTS,
+  MAINTENANCE_TICK_OPTIONS,
+  MaintenanceTick,
+} from './modules/retention/maintenance-tick';
 
 // Nest 12 exports this options type only from '@nestjs/common/internal', so it is taken
 // from the public factory signature instead.
@@ -32,7 +37,8 @@ type WorkerContextOptions = Parameters<typeof NestFactory.createApplicationConte
 // the database answers. The two dispute-window handlers are always registered. SEND_EMAIL is
 // registered only when SMTP_URL is set: without it the worker sends no email and claims no
 // SEND_EMAIL job, so those jobs wait as PENDING, as do the types that have no handler yet. The
-// runner's poll timer keeps the worker process alive, also with an empty map.
+// runner's poll timer keeps the worker process alive, also with an empty map. MaintenanceTick
+// runs the periodic retention deletes, one worker at a time, and stops with the worker.
 //
 // HealthModule brings its HTTP controller, which has no route in an application context but
 // still needs ApiLogger for injection, hence LoggerModule. The readiness checks themselves
@@ -76,6 +82,8 @@ type WorkerContextOptions = Parameters<typeof NestFactory.createApplicationConte
       },
     },
     { provide: JOB_RUNNER_OPTIONS, useValue: JOB_RUNNER_DEFAULTS },
+    MaintenanceTick,
+    { provide: MAINTENANCE_TICK_OPTIONS, useValue: MAINTENANCE_TICK_DEFAULTS },
   ],
 })
 export class WorkerModule {}
