@@ -41,7 +41,6 @@ import { connectTestDatabase, type TestDatabase } from './database';
 
 jest.setTimeout(30_000);
 
-const INTERVAL = MAINTENANCE_TICK_DEFAULTS.intervalMs;
 const HOUR_MS = 60 * 60 * 1000;
 /** Text of a thrown error: it must never reach a log line. */
 const ERROR_TEXT = 'fake-error-text-that-must-not-leak';
@@ -250,14 +249,18 @@ async function insertAuthToken(
   return id;
 }
 
-async function insertJob(status: string, completedDaysAgo: number): Promise<string> {
+async function insertJob(
+  status: string,
+  completedDaysAgo: number,
+  createdDaysAgo = completedDaysAgo,
+): Promise<string> {
   const id = uuidv7();
   await schema.client.query(
     `INSERT INTO jobs (id, type, payload, status, idempotency_key, run_after, max_attempts,
        completed_at, created_at)
      VALUES ($1, 'SEND_EMAIL', '{}', $2::job_status, $3, now(), 3,
-             now() - $4::integer * interval '1 day', now() - $4::integer * interval '1 day')`,
-    [id, status, `test:${id}`, completedDaysAgo],
+             now() - $4::integer * interval '1 day', now() - $5::integer * interval '1 day')`,
+    [id, status, `test:${id}`, completedDaysAgo, createdDaysAgo],
   );
   return id;
 }
@@ -269,8 +272,8 @@ describe('retention deletes (ERD §5.5)', () => {
     userId = await insertUser(schema.client);
   });
 
-  it('deletes a receipt registered over seven days ago whose ID time is over 24 hours old', async () => {
-    const old = await insertReceipt(userId, -25 * HOUR_MS, 8);
+  it('deletes a receipt registered over seven days ago whose ID time is over 25 hours old', async () => {
+    const old = await insertReceipt(userId, -26 * HOUR_MS, 8);
     const { tick } = createTick();
 
     await expect(tick.runRound()).resolves.toEqual({
@@ -294,14 +297,21 @@ describe('retention deletes (ERD §5.5)', () => {
     expect(await remaining('operation_receipts', [futureId])).toEqual([futureId]);
   });
 
+  it('keeps a receipt whose ID time is 24 to 25 hours old: the one-hour replay margin', async () => {
+    // A command whose ID passed the 24-hour check just before can still be waiting for its locks.
+    const inMargin = await insertReceipt(userId, -24.5 * HOUR_MS, 8, true);
+    await createTick().tick.runRound();
+    expect(await remaining('operation_receipts', [inMargin])).toEqual([inMargin]);
+  });
+
   it('keeps a receipt registered under seven days ago', async () => {
-    const young = await insertReceipt(userId, -25 * HOUR_MS, 6);
+    const young = await insertReceipt(userId, -26 * HOUR_MS, 6);
     await createTick().tick.runRound();
     expect(await remaining('operation_receipts', [young])).toEqual([young]);
   });
 
   it('applies the same rule to a NOT_APPLIED tombstone', async () => {
-    const expired = await insertReceipt(userId, -25 * HOUR_MS, 8, true);
+    const expired = await insertReceipt(userId, -26 * HOUR_MS, 8, true);
     const future = await insertReceipt(userId, 48 * HOUR_MS, 8, true);
     await createTick().tick.runRound();
     expect(await remaining('operation_receipts', [expired, future])).toEqual([future]);
@@ -311,6 +321,8 @@ describe('retention deletes (ERD §5.5)', () => {
     // Idle expiry is seven days after lastSeenAt, so lastSeenAt 38 days ago ended it 31 days ago.
     const gone = [
       await insertSession(userId, { revoked: -31 }),
+      // Revoked after it had expired: the earlier expiry decides (logout also revokes expired sessions).
+      await insertSession(userId, { expires: -31, revoked: -5 }),
       await insertSession(userId, { expires: -31 }),
       await insertSession(userId, { lastSeen: -38 }),
     ];
@@ -340,6 +352,8 @@ describe('retention deletes (ERD §5.5)', () => {
     const gone = await insertJob('SUCCEEDED', 8);
     const kept = [
       await insertJob('SUCCEEDED', 6),
+      // The seven days run from completion, not from creation.
+      await insertJob('SUCCEEDED', 6, 30),
       await insertJob('DEAD', 30),
       await insertJob('PENDING', 30),
       await insertJob('RUNNING', 30),
@@ -436,7 +450,7 @@ describe('the maintenance tick', () => {
 
   it('lets one worker run a round while another skips it', async () => {
     const userId = await insertUser(schema.client);
-    const receipt = await insertReceipt(userId, -25 * HOUR_MS, 8);
+    const receipt = await insertReceipt(userId, -26 * HOUR_MS, 8);
     const a = createTick();
     const b = createTick();
     barrier = installBarrier();
@@ -483,6 +497,33 @@ describe('the maintenance tick', () => {
     // The interval wait ended with the stop; no other round started.
     expect(delays.requests).toBe(1);
     expect(log.events('retention.swept')).toHaveLength(1);
+  });
+
+  it('still logs the counts when the holder transaction fails after the sweep', async () => {
+    const userId = await insertUser(schema.client);
+    const session = await insertSession(userId, { revoked: -31 });
+    // The holder is the only transaction given a time limit; it fails as a timed-out holder would.
+    const holderFails = new Proxy(prisma, {
+      get(target, key) {
+        if (key === '$transaction') {
+          return async (work: never, options?: { timeout?: number }) => {
+            const result: unknown = await target.$transaction(work, options);
+            if (options?.timeout !== undefined) throw new Error(ERROR_TEXT);
+            return result;
+          };
+        }
+        const value: unknown = Reflect.get(target, key);
+        return typeof value === 'function' ? (value as () => unknown).bind(target) : value;
+      },
+    });
+    const { tick, log } = createTick({}, holderFails);
+
+    await expect(tick.runRound()).resolves.toBe('failed');
+
+    expect(await remaining('sessions', [session])).toEqual([]);
+    expect(log.events('retention.swept')).toMatchObject([{ sessions: 1 }]);
+    expect(log.events('retention.failed')).toMatchObject([{ errorType: 'Error' }]);
+    expect(log.text()).not.toContain(ERROR_TEXT);
   });
 
   it('logs a failed round and runs the next one', async () => {
@@ -533,6 +574,6 @@ describe('the maintenance tick', () => {
     expect(log.events('retention.swept')).toMatchObject([{ sessions: 1 }]);
     expect(await remaining('sessions', [session])).toEqual([]);
     await delays.requested(2);
-    expect(INTERVAL).toBe(300_000);
+    expect(MAINTENANCE_TICK_DEFAULTS).toMatchObject({ intervalMs: 300_000, batchSize: 1_000 });
   });
 });

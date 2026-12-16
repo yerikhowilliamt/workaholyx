@@ -79,17 +79,19 @@ export class MaintenanceTick implements OnApplicationBootstrap, OnModuleDestroy 
   /** One round, or `skipped` when another worker holds the lock. Never rejects. */
   async runRound(): Promise<RoundResult> {
     const { intervalMs, batchSize, logger } = this.options;
-    let result: RetentionCounts | 'skipped';
     try {
-      result = await this.prisma.$transaction(
+      return await this.prisma.$transaction(
         async (tx) => {
           const [row] = await tx.$queryRaw<{ locked: boolean }[]>`
             SELECT pg_try_advisory_xact_lock(${MAINTENANCE_LOCK_KEY}::bigint) AS locked`;
           if (row?.locked !== true) return 'skipped' as const;
-          return sweepRetention(this.prisma, this.config.values, {
+          const counts = await sweepRetention(this.prisma, this.config.values, {
             batchSize,
             signal: this.stop.signal,
           });
+          // Logged here: the deletes are committed even if the holder then fails (its time limit).
+          logger.write('info', { event: 'retention.swept', ...counts }, 'Retention sweep finished');
+          return counts;
         },
         {
           isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
@@ -105,9 +107,5 @@ export class MaintenanceTick implements OnApplicationBootstrap, OnModuleDestroy 
       );
       return 'failed';
     }
-    if (result !== 'skipped') {
-      logger.write('info', { event: 'retention.swept', ...result }, 'Retention sweep finished');
-    }
-    return result;
   }
 }

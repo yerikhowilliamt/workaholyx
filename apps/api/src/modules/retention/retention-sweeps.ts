@@ -11,6 +11,11 @@ const DAY_SECONDS = 24 * 60 * 60;
 const SESSION_AND_TOKEN_RETENTION_SECONDS = 30 * DAY_SECONDS;
 /** ERD §5.5: succeeded jobs are kept seven days; dead jobs until handled. */
 const SUCCEEDED_JOB_RETENTION_SECONDS = 7 * DAY_SECONDS;
+/**
+ * Added to the 24-hour horizon before a receipt may go: the API checks an ID's age before its
+ * transaction, so a command that passed the check can still be waiting for its locks.
+ */
+const REPLAY_MARGIN_SECONDS = 60 * 60;
 
 export interface RetentionCounts {
   readonly receipts: number;
@@ -67,7 +72,7 @@ export async function sweepRetention(
     (limit) => Prisma.sql`
       SELECT id FROM operation_receipts
        WHERE created_at < ${ago(receiptRetentionSeconds)}
-         AND uuid_extract_timestamp(id) < ${ago(maxAgeSeconds)}
+         AND uuid_extract_timestamp(id) < ${ago(maxAgeSeconds + REPLAY_MARGIN_SECONDS)}
        LIMIT ${limit}::integer`,
     'operation_receipts',
   );
