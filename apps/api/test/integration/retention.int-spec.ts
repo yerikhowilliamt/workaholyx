@@ -1,8 +1,8 @@
 // The worker's maintenance tick and the retention deletes of ERD §5.5 on real PostgreSQL.
 //
 // Every age is set by SQL in database time (now() minus an interval), never by a faked clock; a
-// receipt's ID time comes from the application's UUIDv7 generator with a shifted clock, an hour
-// or more away from each boundary. The tick's waits go through an injected `delay` the test
+// receipt's ID time comes from the application's UUIDv7 generator with a shifted clock, at least
+// five minutes away from each boundary. The tick's waits go through an injected `delay` the test
 // fires, and "one worker at a time" is held with the test barrier and read from pg_locks.
 import { randomBytes, randomFillSync } from 'node:crypto';
 import fsp from 'node:fs/promises';
@@ -297,11 +297,13 @@ describe('retention deletes (ERD §5.5)', () => {
     expect(await remaining('operation_receipts', [futureId])).toEqual([futureId]);
   });
 
-  it('keeps a receipt whose ID time is 24 to 25 hours old: the one-hour replay margin', async () => {
+  it('keeps a receipt until its ID time is 25 hours old: the one-hour replay margin', async () => {
     // A command whose ID passed the 24-hour check just before can still be waiting for its locks.
-    const inMargin = await insertReceipt(userId, -24.5 * HOUR_MS, 8, true);
+    const FIVE_MINUTES_MS = 5 * 60 * 1000;
+    const inMargin = await insertReceipt(userId, -(25 * HOUR_MS - FIVE_MINUTES_MS), 8, true);
+    const pastMargin = await insertReceipt(userId, -(25 * HOUR_MS + FIVE_MINUTES_MS), 8, true);
     await createTick().tick.runRound();
-    expect(await remaining('operation_receipts', [inMargin])).toEqual([inMargin]);
+    expect(await remaining('operation_receipts', [inMargin, pastMargin])).toEqual([inMargin]);
   });
 
   it('keeps a receipt registered under seven days ago', async () => {
@@ -321,7 +323,7 @@ describe('retention deletes (ERD §5.5)', () => {
     // Idle expiry is seven days after lastSeenAt, so lastSeenAt 38 days ago ended it 31 days ago.
     const gone = [
       await insertSession(userId, { revoked: -31 }),
-      // Revoked after it had expired: the earlier expiry decides (logout also revokes expired sessions).
+      // Revoked after it had expired: the earlier expiry decides (a password change or reset revokes expired sessions too).
       await insertSession(userId, { expires: -31, revoked: -5 }),
       await insertSession(userId, { expires: -31 }),
       await insertSession(userId, { lastSeen: -38 }),
