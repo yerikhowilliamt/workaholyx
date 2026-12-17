@@ -52,6 +52,9 @@ export const JOB_RUNNER_OPTIONS = Symbol('JOB_RUNNER_OPTIONS');
 
 export const JOB_ERROR_CODE = /^[A-Z][A-Z0-9_]{0,39}$/;
 
+/** The job types whose handler needs storage: not claimed while the worker is `degraded`. */
+const NEEDS_STORAGE: readonly JobType[] = ['CLEAN_UPLOAD_ATTEMPT'];
+
 /** The runner's own last_error codes; handlers add theirs. */
 export const HANDLER_ERROR = 'HANDLER_ERROR';
 export const HANDLER_TIMEOUT = 'HANDLER_TIMEOUT';
@@ -269,9 +272,11 @@ export class JobRunner implements OnApplicationBootstrap, OnModuleDestroy {
   /** The job types that may be claimed now; none while the database does not answer. */
   private claimableTypes(): JobType[] {
     const state = this.readiness.current();
-    // `degraded` is storage down, database up. A job type that needs storage adds its rule here.
+    // `degraded` is storage down, database up: a job type that needs storage is in NEEDS_STORAGE,
+    // because every run of it would fail while storage is down and use up its attempts.
     if (state !== 'ready' && state !== 'degraded') return [];
-    return this.handledTypes();
+    const types = this.handledTypes();
+    return state === 'degraded' ? types.filter((type) => !NEEDS_STORAGE.includes(type)) : types;
   }
 
   private handledTypes(): JobType[] {

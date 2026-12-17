@@ -14,8 +14,10 @@ import type { JobHandler } from './job-runner';
 /**
  * How long after `expiresAt` an attempt's temporary object may still be written: the bytes travel
  * through the API, a request may last Node's 300 s timeout, then the put's 10 s limit, plus slack.
- * Not a System Design 6.2 value. The purge waits the same margin before it deletes a card's
- * uploads.
+ * Not a System Design 6.2 value. A request that passed the upload route's checks just before a
+ * purge authorization writes its object, and only then its attempt row, up to this long after
+ * that authorization; so the purge waits this margin after every attempt's `expiresAt` and after
+ * the authorization itself before it deletes a card's uploads.
  */
 export const UPLOAD_DRAIN_MARGIN_SECONDS = 360;
 

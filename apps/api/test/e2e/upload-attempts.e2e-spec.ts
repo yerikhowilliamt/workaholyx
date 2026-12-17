@@ -1179,6 +1179,28 @@ describe('the card, before the body is read', () => {
     expect(await objectsOf(card.cardId)).toEqual(objects);
   });
 
+  it('a card being deleted answers its hold and its status first, and CARD_BEING_DELETED before a full card', async () => {
+    const d = await deletionScene();
+    const card = await preparedCard(d);
+    expect((await requestDeletion(d, card.cardId)).status).toBe(200);
+    await authorizePurge(card.cardId);
+    // The prepared card holds one active file: four more fill it.
+    for (let index = 0; index < 4; index += 1) {
+      await insertAttachment(fixtureClient(), { cardId: card.cardId });
+    }
+    expectRawError(await refusedEarly(d.assignee.token, card.cardId), 'CARD_BEING_DELETED', 409);
+
+    await makeEligible(d.reviewer, false);
+    expectRawError(await refusedEarly(d.owner.token, card.cardId), 'ASSIGNMENT_ON_HOLD', 409);
+    await makeEligible(d.reviewer);
+
+    // Written directly: no command passes a card whose purge is authorized.
+    await fixtureClient().query(`UPDATE cards SET status = 'AWAITING_REVIEW' WHERE id = $1`, [
+      card.cardId,
+    ]);
+    expectRawError(await refusedEarly(d.owner.token, card.cardId), 'ATTACHMENTS_LOCKED', 409);
+  });
+
   it('a card whose deletion is only pending still takes a new attempt; finalization holds it', async () => {
     const d = await deletionScene();
     const card = await preparedCard(d);

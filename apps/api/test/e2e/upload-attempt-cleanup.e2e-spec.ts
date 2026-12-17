@@ -241,6 +241,24 @@ describe('the tick enqueues the cleanup after the drain margin', () => {
     for (const id of [inside, ...others]) expect(await cleanupJobOf(id)).toEqual([]);
   });
 
+  it('logs the jobs it created: two for two newly drained attempts, then none', async () => {
+    // A first round gives every attempt other specs left drained its job, so only these count.
+    await tick().tick.runRound();
+    const s = await setup();
+    const ids = [await upload(s), await upload(s)];
+    for (const id of ids) await expiredFor(id, 7);
+    const first = tick();
+    const second = tick();
+
+    await first.tick.runRound();
+    await second.tick.runRound();
+
+    const enqueued = (lines: Record<string, unknown>[]) =>
+      lines.filter((line) => line.event === 'upload_attempts.enqueued').map((line) => line.jobs);
+    expect(enqueued(first.lines())).toEqual([2]);
+    expect(enqueued(second.lines())).toEqual([0]);
+  });
+
   it('enqueues across batches when more attempts are due than one batch holds', async () => {
     const s = await setup();
     const ids = [await upload(s), await upload(s), await upload(s)];
@@ -310,6 +328,43 @@ describe('the cleanup job', () => {
 
     expect(await handler()(job(id, s.cardId))).toEqual({ outcome: 'succeeded' });
     expect((await attemptOf(id))?.status).toBe('EXPIRED');
+  });
+
+  it('takes the drain margin as 360 s: an attempt 350 s past its expiry waits, one 370 s past it is cleaned', async () => {
+    const s = await setup();
+    const [inside, past] = [await upload(s), await upload(s)];
+    const secondsAgo = (id: string, seconds: number) =>
+      fixtureClient().query(
+        `UPDATE upload_attempts SET expires_at = now() - $2::integer * interval '1 second'
+          WHERE id = $1`,
+        [id, seconds],
+      );
+    await secondsAgo(inside, 350);
+    await secondsAgo(past, 370);
+
+    await tick().tick.runRound();
+
+    expect(await cleanupJobOf(inside)).toEqual([]);
+    expect(await cleanupJobOf(past)).toHaveLength(1);
+    expect(await handler()(job(inside, s.cardId))).toEqual({
+      outcome: 'retry',
+      code: CLEAN_UPLOAD_CODE.NOT_DRAINED,
+    });
+    expect(await handler()(job(past, s.cardId))).toEqual({ outcome: 'succeeded' });
+    expect((await attemptOf(inside))?.status).toBe('STORED');
+    expect((await attemptOf(past))?.status).toBe('EXPIRED');
+  });
+
+  it('keeps the row of a REJECTED attempt', async () => {
+    const s = await setup();
+    const id = await upload(s);
+    await setStatus(id, 'REJECTED');
+    await expiredFor(id, 7);
+    const before = await attemptOf(id);
+
+    expect(await handler()(job(id, s.cardId))).toEqual({ outcome: 'succeeded' });
+
+    expect(await attemptOf(id)).toEqual(before);
   });
 
   it('does not touch an attempt inside the drain margin: retry, row and object kept', async () => {

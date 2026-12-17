@@ -95,7 +95,9 @@ export class UploadAttemptsService {
       await requireCommenter(tx, scope.workspace.id, card, userId);
       await requireAttachable(tx, scope.workspace.id, card);
       // The purge drains the card's attempts, then deletes their objects (System Design §5.4.2
-      // steps 3 and 4): an attempt after the authorization could write behind that drain. A
+      // steps 3 and 4): an attempt after the authorization could write behind that drain. Read
+      // in this snapshot without the card's lock, so an upload that passed just before the
+      // authorization still stores; the purge's drain covers it (UPLOAD_DRAIN_MARGIN_SECONDS). A
       // pending request does not refuse here; finalization holds it.
       await requireNotBeingDeleted(tx, cardId);
       requireFreeSlot(card, this.config.values.attachments.maxActiveFilesPerCard);

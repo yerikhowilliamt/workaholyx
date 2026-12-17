@@ -711,6 +711,24 @@ describe('JobRunner: claim and run', () => {
     expect(await job(id)).toMatchObject({ status: 'SUCCEEDED', attempts: 1, generation: 1 });
   });
 
+  it('with readiness degraded it claims no CLEAN_UPLOAD_ATTEMPT job, which needs storage, so a storage outage uses up none of its attempts', async () => {
+    const cleanup = await addJob({
+      type: 'CLEAN_UPLOAD_ATTEMPT',
+      payload: { uploadAttemptId: uuidv7(), cardId: uuidv7() },
+    });
+    const work = answering(SUCCEEDED);
+    const created = createRunner({ CLEAN_UPLOAD_ATTEMPT: work.handler });
+    created.readiness = 'degraded';
+
+    expect(await created.runner.runOnce()).toBe(0);
+    expect(work.calls).toEqual([]);
+    expect(await job(cleanup)).toMatchObject(UNTOUCHED);
+
+    created.readiness = 'ready';
+    expect(await created.runner.runOnce()).toBe(1);
+    expect(await job(cleanup)).toMatchObject({ status: 'SUCCEEDED', attempts: 1 });
+  });
+
   it('claims nothing and sends no query without handlers', async () => {
     const id = await addJob();
     // A client that cannot connect: a claim attempt would fail and be logged.
