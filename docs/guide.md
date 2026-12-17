@@ -200,6 +200,7 @@ The API and the worker validate the environment at startup with the same schema.
 | `DATABASE_URL` | Yes | | PostgreSQL URL (`postgres://` or `postgresql://`) |
 | `S3_REGION` | Yes | | S3 region |
 | `S3_BUCKET_ATTACHMENTS` | Yes | | Name of the private attachments bucket |
+| `S3_BUCKET_OPERATIONS` | Yes | | Name of the operations bucket (versioned, Object Lock): deletion journal, security journal, backups |
 | `S3_ENDPOINT` | No | provider default | Set locally to MinIO; absent in deployed environments |
 | `S3_FORCE_PATH_STYLE` | No | `false` | `true` for MinIO |
 | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | No | | Local MinIO credentials. Set both or neither. Deployed environments use role credentials and set neither. |

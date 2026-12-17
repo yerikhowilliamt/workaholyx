@@ -1,6 +1,6 @@
 # System Design: Workaholyx
 
-**Version:** 1.6  
+**Version:** 1.7  
 **Date:** 2026-12-17  
 **Status:** Final — approved design baseline. Final means the design decisions are agreed; it does not claim implementation, passed verification, load testing, a recovery drill, or deployment.  
 **Product baseline:** [PRD v1.2](prd.md), dated 2026-09-24.
@@ -16,6 +16,8 @@ Version 1.4 adds the operation reconciliation path (Section 4.8.4) to the lock m
 Version 1.5 lets a stored refusal name the request field it is about (Section 4.8.4). A refusal decided under the locks, such as an invalid assignment, is stored as the operation's outcome, and a duplicate answers the stored outcome; without the field's path a duplicate could not say which field to correct. The receipt stores the path (`body.reviewerUserId`), never the field's value, so it still holds no card text.
 
 Version 1.6 lets a file removed by a resolution be purged (Section 5.4.3). A decision that corrects a change can remove a file through a `RESOLUTION_APPLIED` change, which has no dispute window and is never `FINAL` or `RESOLVED` (FR-30), so under the old rule such a file was kept until its card was deleted. A resolution cannot be disputed, so nothing waits on the file once the card has no open case. The retention row of the configured values in Section 6.2 states the same rule.
+
+Version 1.7 adds the requesting user's ID to the content of the deletion journal's intent entry (Section 5.4.1). A restore that has lost the deletion request, because the backup was taken before it, can then still write the card's deletion record with its requester (Section 5.4.4 step 4). The entry stays IDs and times only: no title, no content.
 
 ## 1. Overview
 
@@ -464,7 +466,7 @@ This section resolves design gates R-04 and R-05.
 | --- | --- | --- |
 | `attachments/cards/{cardId}/…` | Active and retained attachment objects. | Application role: read, write, delete. |
 | `uploads/cards/{cardId}/{attemptId}` | Temporary upload objects. | Application role: write via bounded presigned PUT or backend stream; delete by cleanup. |
-| `deletion-journal/{cardId}/intent`, `…/complete` | Deletion journal entries: card ID, workspace ID, authorization time, job ID; completion time. No titles or contents. | Worker: write-only. Recovery role: read. S3 Object Lock in governance mode for 30 days (proposed). |
+| `deletion-journal/{cardId}/intent`, `…/complete` | Deletion journal entries: card ID, workspace ID, requesting user ID, authorization time, job ID; completion time. No titles or contents. | Worker: write-only. Recovery role: read. S3 Object Lock in governance mode for 30 days (proposed). |
 | `security-journal/{yyyy-mm-dd}/{eventId}` | Security events (Section 5.4.4). No secrets or hashes. | API and worker: write-only. Recovery role: read. |
 | `backups/…` | Database dumps (D-12). | Backup role: write-only. Recovery role: read. |
 

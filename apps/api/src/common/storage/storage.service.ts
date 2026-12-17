@@ -16,15 +16,18 @@ import {
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
+  ListObjectVersionsCommand,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
-import { Inject, Injectable } from '@nestjs/common';
-import { AppConfig } from '../config/config.module';
 import { ApiException } from '../http/exception.filter';
 import { ApiLogger } from '../logging/logger.module';
 
 export const STORAGE_TIME_LIMITS = Symbol('STORAGE_TIME_LIMITS');
+
+/** S3's own maximum for the keys one list call answers. */
+const MAX_LIST_PAGE = 1000;
 
 /**
  * Milliseconds each call may take; for a get, until the first byte (the response headers). A head
@@ -53,7 +56,7 @@ export class StorageUnavailable extends ApiException {
   }
 }
 
-type Operation = 'put' | 'copy' | 'get' | 'head' | 'delete';
+type Operation = 'put' | 'copy' | 'get' | 'head' | 'delete' | 'list';
 
 /** An S3 error code is a short identifier (`AccessDenied`); anything else is not logged. */
 const PROVIDER_CODE = /^[A-Za-z][A-Za-z0-9.]{0,63}$/;
@@ -67,21 +70,34 @@ export interface StoredObject {
   readonly contentRange: string | undefined;
 }
 
-@Injectable()
-export class StorageService {
-  private readonly bucket: string;
+/** One version of an object, or a delete marker, as a versioned bucket lists it. */
+export interface ObjectVersion {
+  readonly key: string;
+  readonly versionId: string;
+  readonly isDeleteMarker: boolean;
+}
 
+export class StorageService {
   constructor(
     private readonly s3: S3Client,
-    config: AppConfig,
-    @Inject(STORAGE_TIME_LIMITS) private readonly limits: StorageTimeLimits,
+    private readonly bucket: string,
+    private readonly limits: StorageTimeLimits,
     private readonly logger: ApiLogger,
-  ) {
-    this.bucket = config.env.s3.bucket;
-  }
+  ) {}
 
-  /** Writes `body` at `key` with its exact length and the given content type. */
-  async put(key: string, body: Buffer, contentType: string): Promise<void> {
+  /**
+   * Writes `body` at `key` with its exact length and the given content type. With `retainUntil`
+   * the stored version is locked in governance mode until that time (S3 Object Lock): without the
+   * bypass permission, nobody can delete that version before then. The bucket must have Object
+   * Lock enabled, or the provider refuses the put.
+   */
+  async put(
+    key: string,
+    body: Buffer,
+    contentType: string,
+    options: { readonly retainUntil?: Date } = {},
+  ): Promise<void> {
+    const { retainUntil } = options;
     await this.call('put', this.limits.putMs, (abortSignal) =>
       this.s3.send(
         new PutObjectCommand({
@@ -90,10 +106,90 @@ export class StorageService {
           Body: body,
           ContentLength: body.length,
           ContentType: contentType,
+          ObjectLockMode: retainUntil === undefined ? undefined : 'GOVERNANCE',
+          ObjectLockRetainUntilDate: retainUntil,
         }),
         { abortSignal },
       ),
     );
+  }
+
+  /**
+   * Every key that starts with `prefix`, across all pages, in S3's order. `pageSize` is S3's
+   * page limit (at most 1000); a smaller one only makes a listing of a few keys span pages.
+   * A failure on any page is a StorageUnavailable: a partial listing is never returned, because
+   * a caller that checks "the prefix is empty" must not read a failed page as empty.
+   */
+  async list(prefix: string, pageSize: number = MAX_LIST_PAGE): Promise<string[]> {
+    const keys: string[] = [];
+    let token: string | undefined;
+    do {
+      const page = await this.call('list', this.limits.getFirstByteMs, (abortSignal) =>
+        this.s3.send(
+          new ListObjectsV2Command({
+            Bucket: this.bucket,
+            Prefix: prefix,
+            MaxKeys: Math.min(pageSize, MAX_LIST_PAGE),
+            ContinuationToken: token,
+          }),
+          { abortSignal },
+        ),
+      );
+      for (const object of page.Contents ?? []) {
+        if (object.Key !== undefined) keys.push(object.Key);
+      }
+      token = page.IsTruncated === true ? page.NextContinuationToken : undefined;
+    } while (token !== undefined);
+    return keys;
+  }
+
+  /**
+   * Every version and delete marker under `prefix`, across all pages. In a bucket that is not
+   * versioned each key answers one entry with the version ID `null`. Same failure rule as `list`.
+   */
+  async listVersions(prefix: string, pageSize: number = MAX_LIST_PAGE): Promise<ObjectVersion[]> {
+    const found: ObjectVersion[] = [];
+    let keyMarker: string | undefined;
+    let versionIdMarker: string | undefined;
+    for (;;) {
+      const page = await this.call('list', this.limits.getFirstByteMs, (abortSignal) =>
+        this.s3.send(
+          new ListObjectVersionsCommand({
+            Bucket: this.bucket,
+            Prefix: prefix,
+            MaxKeys: Math.min(pageSize, MAX_LIST_PAGE),
+            KeyMarker: keyMarker,
+            VersionIdMarker: versionIdMarker,
+          }),
+          { abortSignal },
+        ),
+      );
+      for (const version of page.Versions ?? []) {
+        if (version.Key !== undefined) {
+          found.push({
+            key: version.Key,
+            versionId: version.VersionId ?? 'null',
+            isDeleteMarker: false,
+          });
+        }
+      }
+      for (const marker of page.DeleteMarkers ?? []) {
+        if (marker.Key !== undefined) {
+          found.push({
+            key: marker.Key,
+            versionId: marker.VersionId ?? 'null',
+            isDeleteMarker: true,
+          });
+        }
+      }
+      if (page.IsTruncated !== true) return found;
+      keyMarker = page.NextKeyMarker;
+      versionIdMarker = page.NextVersionIdMarker;
+      // A truncated answer with no marker would repeat the same page for ever.
+      if (keyMarker === undefined) {
+        throw new StorageUnavailable('FAILED');
+      }
+    }
   }
 
   /** Copies the object at `from` to `to` in the same bucket; a retry writes the same key again. */
@@ -231,3 +327,10 @@ export class StorageService {
     );
   }
 }
+
+/**
+ * The storage adapter over the operations bucket (deletion and security journals, backups). A
+ * class of its own, so a consumer asks for it by type and can never receive the attachments
+ * adapter by mistake.
+ */
+export class OperationsStorage extends StorageService {}

@@ -13,6 +13,7 @@ const FAKE_DATABASE_URL = 'postgresql://test-user:fake-password-not-secret@127.0
 const FAKE_S3_ENV = {
   S3_REGION: 'us-east-1',
   S3_BUCKET_ATTACHMENTS: 'fake-attachments-bucket',
+  S3_BUCKET_OPERATIONS: 'fake-operations-bucket',
 };
 /** base64url of readable fake text, so a key that leaked into a message would be easy to spot. */
 const fakeKey = (text: string): string => Buffer.from(text).toString('base64url');
@@ -153,6 +154,7 @@ describe('environment validation', () => {
       s3: {
         region: 'us-east-1',
         bucket: 'fake-attachments-bucket',
+        operationsBucket: 'fake-operations-bucket',
         endpoint: undefined,
         forcePathStyle: false,
         credentials: undefined,
@@ -217,6 +219,7 @@ describe('S3 settings', () => {
     expect(s3).toEqual({
       region: 'us-east-1',
       bucket: 'fake-attachments-bucket',
+      operationsBucket: 'fake-operations-bucket',
       endpoint: 'http://127.0.0.1:9000',
       forcePathStyle: true,
       credentials: { accessKeyId: 'fake-access-key-id', secretAccessKey: 'fake-secret-access-key' },
@@ -228,6 +231,24 @@ describe('S3 settings', () => {
 
     expect(run).toThrow(/S3_REGION \(missing\)/);
     expect(run).toThrow(/S3_BUCKET_ATTACHMENTS \(missing\)/);
+    expect(run).toThrow(/S3_BUCKET_OPERATIONS \(missing\)/);
+  });
+
+  it('requires the operations bucket: missing or empty stops startup and names only the variable', async () => {
+    const withoutIt: Record<string, string> = { ...BASE_ENV };
+    delete withoutIt.S3_BUCKET_OPERATIONS;
+    const missing = (): Environment => parseEnvironment(withoutIt);
+    const empty = (): Environment => parseEnvironment({ ...BASE_ENV, S3_BUCKET_OPERATIONS: '' });
+
+    expect(missing).toThrow('Invalid environment: S3_BUCKET_OPERATIONS (missing)');
+    // An empty value is invalid, not absent: the variable is not one of the optional ones.
+    expect(empty).toThrow(/^Invalid environment: S3_BUCKET_OPERATIONS \(invalid: [^)]+\)$/);
+
+    // The module path of the API: a StartupError that the logger prints, as for DATABASE_URL.
+    delete process.env.S3_BUCKET_OPERATIONS;
+    const startup = compileConfig();
+    await expect(startup).rejects.toThrow('Invalid environment: S3_BUCKET_OPERATIONS (missing)');
+    await expect(startup).rejects.toBeInstanceOf(StartupError);
   });
 
   it('requires the credential pair together and never prints a value', () => {
