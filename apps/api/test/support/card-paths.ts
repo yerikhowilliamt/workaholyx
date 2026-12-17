@@ -442,6 +442,15 @@ export const CARD_PATHS = {
     checks: [],
     notifies: [],
   },
+  // FR-22, System Design §5.2: the upload cleanup locks only the attempt row, which a finalization
+  // locks with its UPDATE to FINALIZED; no client shows an attempt, so nothing is signalled.
+  'job.CLEAN_UPLOAD_ATTEMPT': {
+    locks: [{ level: 'entity', table: 'upload_attempts', mode: 'UPDATE' }],
+    advancesBoardRevision: false,
+    invalidates: [],
+    checks: [],
+    notifies: [],
+  },
   'comment.create': {
     locks: COMMENT_LOCKS('SHARE'),
     advancesBoardRevision: false,
@@ -493,6 +502,7 @@ export const CARD_PATHS = {
       'BOARD_ARCHIVED',
       'ASSIGNMENT_ON_HOLD',
       'ATTACHMENTS_LOCKED',
+      'CARD_BEING_DELETED',
       'ATTACHMENT_LIMIT_REACHED',
     ],
     notifies: [],

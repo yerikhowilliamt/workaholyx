@@ -136,7 +136,10 @@ export function invitationEmailJob(invitationId: string): EnqueueJobInput {
   };
 }
 
-/** How often FINALIZE_CHANGE_WINDOW and CLEAN_RETAINED_FILE may run before they are DEAD. */
+/**
+ * How often FINALIZE_CHANGE_WINDOW, CLEAN_RETAINED_FILE, CLEAN_UPLOAD_ATTEMPT and PURGE_CARD may run
+ * before they are DEAD.
+ */
 export const CHANGE_JOB_MAX_ATTEMPTS = 8;
 
 /**
@@ -175,6 +178,20 @@ export function finalizeAfterCaseJob(
     type: 'FINALIZE_CHANGE_WINDOW',
     payload: { changeId, cardId },
     idempotencyKey: `FINALIZE_CHANGE_WINDOW:${changeId}:case:${caseId}`,
+    maxAttempts: CHANGE_JOB_MAX_ATTEMPTS,
+  };
+}
+
+/**
+ * The job that expires the upload attempt `uploadAttemptId` of the card `cardId` and deletes its
+ * temporary object, enqueued by the maintenance tick once the attempt's drain margin has passed.
+ * The card is in the payload so that the card's purge finds the job.
+ */
+export function cleanUploadAttemptJob(uploadAttemptId: string, cardId: string): EnqueueJobInput {
+  return {
+    type: 'CLEAN_UPLOAD_ATTEMPT',
+    payload: { uploadAttemptId, cardId },
+    idempotencyKey: `CLEAN_UPLOAD_ATTEMPT:${uploadAttemptId}`,
     maxAttempts: CHANGE_JOB_MAX_ATTEMPTS,
   };
 }

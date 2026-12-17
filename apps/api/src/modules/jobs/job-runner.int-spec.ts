@@ -1546,9 +1546,10 @@ describe('JobRunner in the worker module', () => {
     await delays.requested(IDLE, 2);
 
     expect(log.events('email.disabled')).toMatchObject([{ level: 40 }]);
-    // The window handlers need no SMTP (System Design 4.8.1: the anchor job is a post-commit job).
+    // The window handlers need no SMTP (System Design 4.8.1: the anchor job is a post-commit job),
+    // nor does the upload cleanup (System Design 5.2).
     expect(log.events('job.runner_started')).toMatchObject([
-      { types: ['VERIFY_CHANGE_ANCHOR', 'FINALIZE_CHANGE_WINDOW'] },
+      { types: ['VERIFY_CHANGE_ANCHOR', 'FINALIZE_CHANGE_WINDOW', 'CLEAN_UPLOAD_ATTEMPT'] },
     ]);
     expect(await job(id)).toMatchObject(UNTOUCHED);
     await expect(module.close()).resolves.toBeUndefined();
@@ -1566,7 +1567,14 @@ describe('JobRunner in the worker module', () => {
 
     expect(log.events('email.disabled')).toEqual([]);
     expect(log.events('job.runner_started')).toMatchObject([
-      { types: ['VERIFY_CHANGE_ANCHOR', 'FINALIZE_CHANGE_WINDOW', 'SEND_EMAIL'] },
+      {
+        types: [
+          'VERIFY_CHANGE_ANCHOR',
+          'FINALIZE_CHANGE_WINDOW',
+          'CLEAN_UPLOAD_ATTEMPT',
+          'SEND_EMAIL',
+        ],
+      },
     ]);
     await expect(module.close()).resolves.toBeUndefined();
   });

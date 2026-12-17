@@ -10,6 +10,9 @@ import {
   WorkerReadiness,
 } from './common/health/worker-readiness';
 import { LoggerModule, workerLogger } from './common/logging/logger.module';
+import { StorageModule } from './common/storage/storage.module';
+import { StorageService } from './common/storage/storage.service';
+import { createCleanUploadAttemptHandler } from './modules/jobs/clean-upload-attempt.handler';
 import {
   JOB_HANDLERS,
   JOB_RUNNER_DEFAULTS,
@@ -34,34 +37,37 @@ type WorkerContextOptions = Parameters<typeof NestFactory.createApplicationConte
 // The worker's root module. It shares domain code with the API but has no HTTP or
 // Socket.IO layer (System Design §3, ADR-0001). JobRunner claims and runs the durable jobs of
 // the types that have a handler in JOB_HANDLERS, while WorkerReadiness.current() reports that
-// the database answers. The two dispute-window handlers are always registered. SEND_EMAIL is
-// registered only when SMTP_URL is set: without it the worker sends no email and claims no
-// SEND_EMAIL job, so those jobs wait as PENDING, as do the types that have no handler yet. The
-// runner's poll timer keeps the worker process alive, also with an empty map. MaintenanceTick
-// runs the periodic retention deletes, one worker at a time, and stops with the worker.
+// the database answers. The two dispute-window handlers and the upload cleanup are always
+// registered. SEND_EMAIL is registered only when SMTP_URL is set: without it the worker sends no
+// email and claims no SEND_EMAIL job, so those jobs wait as PENDING, as do the types that have no
+// handler yet. The runner's poll timer keeps the worker process alive, also with an empty map.
+// MaintenanceTick runs the periodic retention deletes and enqueues the upload cleanup, one worker
+// at a time, and stops with the worker.
 //
 // HealthModule brings its HTTP controller, which has no route in an application context but
 // still needs ApiLogger for injection, hence LoggerModule. The readiness checks themselves
 // log through the worker's own logger (label `workaholyx-worker`), set in the options.
 @Module({
-  imports: [LoggerModule, ConfigModule, DatabaseModule, HealthModule],
+  imports: [LoggerModule, ConfigModule, DatabaseModule, HealthModule, StorageModule],
   providers: [
     WorkerReadiness,
     { provide: WORKER_READINESS_OPTIONS, useValue: DEFAULT_WORKER_READINESS_OPTIONS },
     JobRunner,
     {
       provide: JOB_HANDLERS,
-      inject: [AppConfig, PrismaService, JOB_RUNNER_OPTIONS],
+      inject: [AppConfig, PrismaService, JOB_RUNNER_OPTIONS, StorageService],
       useFactory: (
         config: AppConfig,
         prisma: PrismaService,
         { logger }: JobRunnerOptions,
+        storage: StorageService,
       ): JobHandlers => {
         const { email } = config.env;
-        // The window handlers need no outside service, so they run with or without SMTP.
+        // These need no SMTP, so they run with or without it.
         const windowHandlers: JobHandlers = {
           VERIFY_CHANGE_ANCHOR: createVerifyChangeAnchorHandler({ prisma }),
           FINALIZE_CHANGE_WINDOW: createFinalizeChangeWindowHandler({ prisma }),
+          CLEAN_UPLOAD_ATTEMPT: createCleanUploadAttemptHandler({ prisma, storage }),
         };
         if (email === undefined) {
           logger.write(

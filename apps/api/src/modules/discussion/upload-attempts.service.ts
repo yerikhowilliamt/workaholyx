@@ -9,6 +9,7 @@ import { ApiLogger } from '../../common/logging/logger.module';
 import { StorageService } from '../../common/storage/storage.service';
 import { RequestValidationException } from '../../common/validation/zod-validation.pipe';
 import { findCardScope } from '../cards/card-policy';
+import { requireNotBeingDeleted } from '../disputes/case-intake';
 import { requireWorkspaceMember } from '../organizations/access';
 import { inReadOnlySnapshot } from '../workspaces/board-summary.service';
 import {
@@ -93,6 +94,10 @@ export class UploadAttemptsService {
       const card = await readAttachableCard(tx, cardId);
       await requireCommenter(tx, scope.workspace.id, card, userId);
       await requireAttachable(tx, scope.workspace.id, card);
+      // The purge drains the card's attempts, then deletes their objects (System Design §5.4.2
+      // steps 3 and 4): an attempt after the authorization could write behind that drain. A
+      // pending request does not refuse here; finalization holds it.
+      await requireNotBeingDeleted(tx, cardId);
       requireFreeSlot(card, this.config.values.attachments.maxActiveFilesPerCard);
     });
     if (this.inFlight >= UPLOAD_BODY_SLOTS) throw new ApiException('UPLOAD_CAPACITY_REACHED');

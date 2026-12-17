@@ -24,6 +24,8 @@ import {
   JOB_RUNNER_DEFAULTS,
   JobRunner,
 } from '../../src/modules/jobs/job-runner';
+import { StorageService } from '../../src/common/storage/storage.service';
+import { createCleanUploadAttemptHandler } from '../../src/modules/jobs/clean-upload-attempt.handler';
 import { createFinalizeChangeWindowHandler } from '../../src/modules/jobs/finalize-change-window.handler';
 import { createSendEmailHandler } from '../../src/modules/jobs/send-email.handler';
 import { createVerifyChangeAnchorHandler } from '../../src/modules/jobs/verify-change-anchor.handler';
@@ -955,6 +957,41 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
       },
     };
   },
+  'job.CLEAN_UPLOAD_ATTEMPT': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    const upload = await expectStatus(
+      as(scene.assignee.token)
+        .post(`/cards/${cardId}/upload-attempts`)
+        .query({ filename: recordSecret(`notes-${uuidv7()}.txt`) })
+        .set('Content-Type', 'application/octet-stream')
+        .send(Buffer.from('Lock path notes\n')),
+      200,
+    );
+    const { uploadAttemptId } = (upload.body as { data: { uploadAttemptId: string } }).data;
+    // Past its expiry and the drain margin, so the run expires it.
+    await fixtureClient().query(
+      `UPDATE upload_attempts SET expires_at = now() - interval '7 minutes' WHERE id = $1`,
+      [uploadAttemptId],
+    );
+    return {
+      boardId: scene.boardId,
+      act: async () => {
+        const handler = createCleanUploadAttemptHandler({
+          prisma: testDb().prisma,
+          storage: appGet(StorageService),
+        });
+        const job: ClaimedJob = {
+          id: uuidv7(),
+          type: 'CLEAN_UPLOAD_ATTEMPT',
+          payload: { uploadAttemptId, cardId },
+          attempts: 1,
+          maxAttempts: 8,
+        };
+        expect(await handler(job)).toEqual({ outcome: 'succeeded' });
+      },
+    };
+  },
   'operation.reconcile': async () => {
     const { token } = await verifiedAccount();
     return { act: () => expectStatus(as(token).post(`/operations/${uuidv7()}/reconcile`), 200) };
@@ -1365,6 +1402,7 @@ const ROUTES: Record<PathKey, string> = {
   'job.VERIFY_CHANGE_ANCHOR': 'job VERIFY_CHANGE_ANCHOR',
   'job.FINALIZE_CHANGE_WINDOW': 'job FINALIZE_CHANGE_WINDOW',
   'job.FINALIZE_CHANGE_WINDOW (purge authorization)': 'job FINALIZE_CHANGE_WINDOW',
+  'job.CLEAN_UPLOAD_ATTEMPT': 'job CLEAN_UPLOAD_ATTEMPT',
   'operation.reconcile': 'POST /operations/:operationId/reconcile',
   'notification.read': 'POST /notifications/:notificationId/read',
   'card.create': 'POST /boards/:boardId/cards',

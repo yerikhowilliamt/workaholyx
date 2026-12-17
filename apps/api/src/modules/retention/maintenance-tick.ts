@@ -9,6 +9,8 @@ import { AppConfig } from '../../common/config/config.module';
 import { PrismaService } from '../../common/database/prisma.service';
 import { type ApiLogger, exceptionDetails, workerLogger } from '../../common/logging/logger.module';
 import { Prisma, type PrismaClient } from '../../generated/prisma/client';
+import { UPLOAD_DRAIN_MARGIN_SECONDS } from '../jobs/clean-upload-attempt.handler';
+import { cleanUploadAttemptJob, enqueueJob } from '../jobs/job-queue';
 import { type RetentionCounts, sweepRetention } from './retention-sweeps';
 
 // The worker's periodic maintenance: one round per interval, run by one worker at a time. A
@@ -42,6 +44,42 @@ export const MAINTENANCE_TICK_DEFAULTS: MaintenanceTickOptions = Object.freeze({
 export const MAINTENANCE_LOCK_KEY = 1_101_002;
 
 export type RoundResult = RetentionCounts | 'skipped' | 'failed';
+
+/**
+ * Enqueues CLEAN_UPLOAD_ATTEMPT for every ISSUED or STORED attempt whose drain margin has passed,
+ * `batchSize` attempts per transaction, in ID order; stops between batches once `signal` aborts.
+ * An attempt keeps its status until its job runs, so later rounds find it again and the job's key
+ * keeps it to one job. Runs on `prisma`, never in the holder transaction. Returns the jobs created.
+ */
+export async function enqueueDrainedAttempts(
+  prisma: PrismaClient,
+  batchSize: number,
+  signal: AbortSignal,
+): Promise<number> {
+  let created = 0;
+  // The smallest UUID: every attempt ID sorts after it.
+  let after = '00000000-0000-0000-0000-000000000000';
+  while (!signal.aborted) {
+    const { rows, jobs } = await prisma.$transaction(async (tx) => {
+      const found = await tx.$queryRaw<{ id: string; cardId: string }[]>`
+        SELECT id, card_id AS "cardId" FROM upload_attempts
+         WHERE status IN ('ISSUED', 'STORED') AND id > ${after}::uuid
+           AND expires_at + make_interval(secs => ${UPLOAD_DRAIN_MARGIN_SECONDS}) < clock_timestamp()
+         ORDER BY id LIMIT ${batchSize}`;
+      let enqueued = 0;
+      for (const row of found) {
+        if ((await enqueueJob(tx, cleanUploadAttemptJob(row.id, row.cardId))).created)
+          enqueued += 1;
+      }
+      return { rows: found, jobs: enqueued };
+    });
+    created += jobs;
+    const last = rows.at(-1);
+    if (last === undefined || rows.length < batchSize) break;
+    after = last.id;
+  }
+  return created;
+}
 
 @Injectable()
 export class MaintenanceTick implements OnApplicationBootstrap, OnModuleDestroy {
@@ -91,6 +129,12 @@ export class MaintenanceTick implements OnApplicationBootstrap, OnModuleDestroy 
           });
           // Logged here: the deletes are committed even if the holder then fails (its time limit).
           logger.write('info', { event: 'retention.swept', ...counts }, 'Retention sweep finished');
+          const jobs = await enqueueDrainedAttempts(this.prisma, batchSize, this.stop.signal);
+          logger.write(
+            'info',
+            { event: 'upload_attempts.enqueued', jobs },
+            'Upload cleanup enqueued',
+          );
           return counts;
         },
         {

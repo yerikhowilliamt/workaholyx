@@ -20,6 +20,12 @@ import {
   UploadAttemptsService,
 } from '../../src/modules/discussion/upload-attempts.service';
 import {
+  authorizePurge,
+  deletionScene,
+  preparedCard,
+  requestDeletion,
+} from '../support/deletion-scene';
+import {
   cardContextRef,
   insertAttachment,
   insertBoard,
@@ -1138,6 +1144,53 @@ describe('the card, before the body is read', () => {
     expectRawError(await refusedEarly(s.assignee.token, cardId), 'ATTACHMENT_LIMIT_REACHED', 409);
     expect(await attemptsOf(cardId)).toEqual(before);
     expect(await objectsOf(cardId)).toEqual([]);
+  });
+
+  // The purge drains the card's attempts before it deletes their objects
+  // (System Design §5.4.2 steps 3 and 4), so no attempt may start after the authorization.
+  it('a card whose purge is authorized answers CARD_BEING_DELETED to the owner and the assignee before any byte of the body, after the authority', async () => {
+    const d = await deletionScene();
+    const card = await preparedCard(d);
+    expect((await requestDeletion(d, card.cardId)).status).toBe(200);
+    await authorizePurge(card.cardId);
+    const attempts = await attemptsOf(card.cardId);
+    const objects = await objectsOf(card.cardId);
+
+    for (const actor of [d.owner, d.assignee]) {
+      // Headers only: the answer arrives although none of the declared body was sent.
+      const { socket, response } = rawUpload(actor.token, card.cardId, filename('txt'), [
+        'Content-Length: 100',
+      ]);
+      // Bounded: an API that waited for the body would never answer, and the open socket would
+      // keep the application from closing.
+      const timer = setTimeout(() => socket.destroy(), 5_000);
+      const answer = await response.finally(() => {
+        clearTimeout(timer);
+        socket.destroy();
+      });
+      expectRawError(answer, 'CARD_BEING_DELETED', 409);
+      expect(answer.headers.connection).toBe('close');
+    }
+    expect(bodiesInFlight()).toBe(0);
+    // A member who may not upload to the card does not learn that it is being deleted.
+    const member = await workspaceActorIn(d.workspaceId, d.organizationId, 'workspace member');
+    expectRawError(await refusedEarly(member.token, card.cardId), 'FORBIDDEN', 403);
+    expect(await attemptsOf(card.cardId)).toEqual(attempts);
+    expect(await objectsOf(card.cardId)).toEqual(objects);
+  });
+
+  it('a card whose deletion is only pending still takes a new attempt; finalization holds it', async () => {
+    const d = await deletionScene();
+    const card = await preparedCard(d);
+    expect((await requestDeletion(d, card.cardId)).status).toBe(200);
+
+    const stored = expectStored(
+      await upload(d.assignee.token, card.cardId, filename('txt'), notes()),
+    );
+
+    expect(await objectsOf(card.cardId)).toContain(
+      `uploads/cards/${card.cardId}/${stored.uploadAttemptId}`,
+    );
   });
 });
 
