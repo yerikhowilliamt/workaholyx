@@ -23,8 +23,10 @@ import {
   HANDLER_ERROR,
   JOB_RUNNER_DEFAULTS,
   JobRunner,
+  LEASE_EXPIRED,
 } from '../../src/modules/jobs/job-runner';
 import {
+  enqueueUnfinishedPurges,
   MAINTENANCE_TICK_DEFAULTS,
   MaintenanceTick,
 } from '../../src/modules/retention/maintenance-tick';
@@ -225,7 +227,10 @@ async function endDead(key: string): Promise<string> {
 }
 
 /** A tick that runs a round only when the test calls runRound, and whose log lines it keeps. */
-function tick(): { round: () => Promise<unknown>; lines: () => string[] } {
+function tick(batchSize = MAINTENANCE_TICK_DEFAULTS.batchSize): {
+  round: () => Promise<unknown>;
+  lines: () => string[];
+} {
   const raw: string[] = [];
   const logger = new ApiLogger(
     createJsonLogger({ write: (line) => void raw.push(line) }, WORKER_SERVICE),
@@ -233,6 +238,7 @@ function tick(): { round: () => Promise<unknown>; lines: () => string[] } {
   const instance = new MaintenanceTick(testDb().prisma, appGet(AppConfig), {
     ...MAINTENANCE_TICK_DEFAULTS,
     logger,
+    batchSize,
     delay: () => new Promise<void>(() => undefined),
   });
   return { round: () => instance.runRound(), lines: () => raw };
@@ -635,6 +641,78 @@ describe('a cleanup job that died after the purge decision (System Design §5.4.
     expect((await cleanupJobs(finished.cardId)).map((row) => row.status)).toEqual(['DEAD']);
     expect(await cleanupJobs(malformedCard)).toHaveLength(1);
     await expectKept(held);
+  });
+});
+
+describe('which dead jobs the tick replaces', () => {
+  it('replaces a job that died of an expired lease, not only of a storage failure', async () => {
+    const file = await interruptedPurge();
+    const first = `CLEAN_RETAINED_FILE:${file.attachmentId}:${file.removalId}`;
+    // The worker that held the last attempt stopped: its lease ran out with no attempts left.
+    await testDb().prisma.$executeRaw`
+      UPDATE jobs SET status = 'RUNNING', attempts = max_attempts, lease_owner = 'gone',
+                      lease_expires_at = now() - interval '1 second'
+       WHERE idempotency_key = ${first}`;
+    await drain(failing);
+    const [dead] = await testDb().prisma.$queryRaw<{ id: string; lastError: string }[]>`
+      SELECT id, last_error AS "lastError" FROM jobs
+       WHERE idempotency_key = ${first} AND status = 'DEAD'`;
+    if (dead === undefined) throw new Error('The job did not end DEAD.');
+    expect(dead.lastError).toBe(LEASE_EXPIRED);
+
+    await tick().round();
+
+    expect(await cleanupJobs(file.cardId)).toEqual([
+      { key: first, status: 'DEAD' },
+      { key: `CLEAN_RETAINED_FILE:${file.attachmentId}:${dead.id}`, status: 'PENDING' },
+    ]);
+    await drain();
+    await expectPurged(file);
+  });
+
+  it.each(['FAILED_RETRYABLE', 'PENDING', 'RUNNING'] as const)(
+    'gives no job while the file’s job is %s',
+    async (status) => {
+      const file = await interruptedPurge();
+      const first = `CLEAN_RETAINED_FILE:${file.attachmentId}:${file.removalId}`;
+      await testDb().prisma.$executeRaw`
+        UPDATE jobs SET status = ${status}::job_status, run_after = now() + interval '1 hour',
+                        lease_expires_at = CASE WHEN ${status} = 'RUNNING'
+                                                THEN now() + interval '1 hour' END
+         WHERE idempotency_key = ${first}`;
+
+      await tick().round();
+
+      expect(await cleanupJobs(file.cardId)).toEqual([{ key: first, status }]);
+    },
+  );
+
+  it('replaces every dead job when there are more files than one batch holds', async () => {
+    const files: Removed[] = [];
+    for (let n = 0; n < 3; n += 1) {
+      const file = await interruptedPurge();
+      await endDead(`CLEAN_RETAINED_FILE:${file.attachmentId}:${file.removalId}`);
+      files.push(file);
+    }
+
+    await tick(2).round();
+
+    for (const file of files)
+      expect((await cleanupJobs(file.cardId)).map((row) => row.status)).toEqual([
+        'DEAD',
+        'PENDING',
+      ]);
+  });
+
+  it('enqueues nothing once shutdown began', async () => {
+    const file = await interruptedPurge();
+    await endDead(`CLEAN_RETAINED_FILE:${file.attachmentId}:${file.removalId}`);
+    const stop = new AbortController();
+    stop.abort();
+
+    expect(await enqueueUnfinishedPurges(testDb().prisma, 1_000, stop.signal)).toBe(0);
+
+    expect((await cleanupJobs(file.cardId)).map((row) => row.status)).toEqual(['DEAD']);
   });
 });
 
