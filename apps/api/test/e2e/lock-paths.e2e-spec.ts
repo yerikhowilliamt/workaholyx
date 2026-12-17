@@ -25,6 +25,7 @@ import {
   JobRunner,
 } from '../../src/modules/jobs/job-runner';
 import { StorageService } from '../../src/common/storage/storage.service';
+import { createPurgeCardHandler } from '../../src/modules/jobs/purge-card.handler';
 import { createCleanRetainedFileHandler } from '../../src/modules/jobs/clean-retained-file.handler';
 import { createCleanUploadAttemptHandler } from '../../src/modules/jobs/clean-upload-attempt.handler';
 import { createFinalizeChangeWindowHandler } from '../../src/modules/jobs/finalize-change-window.handler';
@@ -46,6 +47,7 @@ import {
   insertNotification,
   setChangeWindow,
 } from '../support/fixtures';
+import { claimPurgeJob, moveAuthorization } from '../support/deletion-scene';
 import { fakeSubject } from '../support/google-id-tokens';
 import {
   accept,
@@ -461,7 +463,14 @@ function windowJob(
   changeId: string,
   cardId: string,
 ): ClaimedJob {
-  return { id: uuidv7(), type, payload: { changeId, cardId }, attempts: 1, maxAttempts: 8 };
+  return {
+    id: uuidv7(),
+    type,
+    payload: { changeId, cardId },
+    attempts: 1,
+    maxAttempts: 8,
+    leaseGeneration: 1n,
+  };
 }
 
 /** The `CREATED` change of a card: the first change of its history. */
@@ -960,6 +969,41 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
       },
     };
   },
+  'job.PURGE_CARD': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    await command(scene.owner, cardId, 'request-deletion', 0, {});
+    const [request] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+      SELECT change_id AS id FROM card_deletion_requests WHERE card_id = ${cardId}::uuid`;
+    if (request === undefined) throw new Error('The card has no deletion request.');
+    await fixtureClient().query(
+      `UPDATE card_changes
+          SET persisted_at = now() - interval '169 hours',
+              dispute_closes_at = now() - interval '1 hour', anchor_verified = true
+        WHERE id = $1`,
+      [request.id],
+    );
+    const finalizer = createFinalizeChangeWindowHandler({ prisma: testDb().prisma });
+    expect(await finalizer(windowJob('FINALIZE_CHANGE_WINDOW', request.id, cardId))).toEqual({
+      outcome: 'succeeded',
+    });
+    await moveAuthorization(cardId, 7);
+    const claimed = await claimPurgeJob(cardId);
+    return {
+      boardId: scene.boardId,
+      act: async () => {
+        // The journal is a stub here: this table is about locks, and a real put would leave a
+        // locked object in the operations bucket for 30 days.
+        const handler = createPurgeCardHandler({
+          prisma: testDb().prisma,
+          storage: appGet(StorageService),
+          operations: { put: () => Promise.resolve() },
+          journal: CONFIGURED_VALUES.deletionJournal,
+        });
+        expect(await handler(claimed)).toEqual({ outcome: 'succeeded' });
+      },
+    };
+  },
   'job.CLEAN_UPLOAD_ATTEMPT': async () => {
     const scene = await cardScene();
     const cardId = await scene.create();
@@ -990,6 +1034,7 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
           payload: { uploadAttemptId, cardId },
           attempts: 1,
           maxAttempts: 8,
+          leaseGeneration: 1n,
         };
         expect(await handler(job)).toEqual({ outcome: 'succeeded' });
       },
@@ -1018,6 +1063,7 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
           payload: { attachmentId, cardId },
           attempts: 1,
           maxAttempts: 8,
+          leaseGeneration: 1n,
         };
         expect(await handler(job)).toEqual({ outcome: 'succeeded' });
         const [file] = await testDb().prisma.$queryRaw<{ state: string }[]>`
@@ -1438,6 +1484,7 @@ const ROUTES: Record<PathKey, string> = {
   'job.FINALIZE_CHANGE_WINDOW (purge authorization)': 'job FINALIZE_CHANGE_WINDOW',
   'job.CLEAN_UPLOAD_ATTEMPT': 'job CLEAN_UPLOAD_ATTEMPT',
   'job.CLEAN_RETAINED_FILE': 'job CLEAN_RETAINED_FILE',
+  'job.PURGE_CARD': 'job PURGE_CARD',
   'operation.reconcile': 'POST /operations/:operationId/reconcile',
   'notification.read': 'POST /notifications/:notificationId/read',
   'card.create': 'POST /boards/:boardId/cards',

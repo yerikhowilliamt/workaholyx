@@ -75,6 +75,7 @@ const claimed = (type: JobType, payload: unknown): ClaimedJob => ({
   payload,
   attempts: 1,
   maxAttempts: 8,
+  leaseGeneration: 1n,
 });
 const runVerify = (changeId: string, cardId: string): Promise<JobResult> =>
   verify()(claimed('VERIFY_CHANGE_ANCHOR', { changeId, cardId }));

@@ -11,7 +11,7 @@ import {
 } from './common/health/worker-readiness';
 import { LoggerModule, workerLogger } from './common/logging/logger.module';
 import { StorageModule } from './common/storage/storage.module';
-import { StorageService } from './common/storage/storage.service';
+import { OperationsStorage, StorageService } from './common/storage/storage.service';
 import { createCleanRetainedFileHandler } from './modules/jobs/clean-retained-file.handler';
 import { createCleanUploadAttemptHandler } from './modules/jobs/clean-upload-attempt.handler';
 import {
@@ -23,6 +23,7 @@ import {
   type JobRunnerOptions,
 } from './modules/jobs/job-runner';
 import { createFinalizeChangeWindowHandler } from './modules/jobs/finalize-change-window.handler';
+import { createPurgeCardHandler } from './modules/jobs/purge-card.handler';
 import { createSendEmailHandler } from './modules/jobs/send-email.handler';
 import { createVerifyChangeAnchorHandler } from './modules/jobs/verify-change-anchor.handler';
 import {
@@ -38,10 +39,10 @@ type WorkerContextOptions = Parameters<typeof NestFactory.createApplicationConte
 // The worker's root module. It shares domain code with the API but has no HTTP or
 // Socket.IO layer (System Design §3, ADR-0001). JobRunner claims and runs the durable jobs of
 // the types that have a handler in JOB_HANDLERS, while WorkerReadiness.current() reports that
-// the database answers. The two dispute-window handlers and the two cleanups (upload attempts,
-// retained files) are always registered. SEND_EMAIL is registered only when SMTP_URL is set: without it the worker sends no
-// email and claims no SEND_EMAIL job, so those jobs wait as PENDING, as do the types that have no
-// handler yet. The runner's poll timer keeps the worker process alive, also with an empty map.
+// the database answers. The two dispute-window handlers, the two cleanups (upload attempts,
+// retained files) and the card purge are always registered. SEND_EMAIL is registered only when
+// SMTP_URL is set: without it the worker sends no email and claims no SEND_EMAIL job, so those
+// jobs wait as PENDING, as do the types that have no handler yet. The runner's poll timer keeps the worker process alive, also with an empty map.
 // MaintenanceTick runs the periodic retention deletes and enqueues the upload cleanup, one worker
 // at a time, and stops with the worker.
 //
@@ -56,12 +57,13 @@ type WorkerContextOptions = Parameters<typeof NestFactory.createApplicationConte
     JobRunner,
     {
       provide: JOB_HANDLERS,
-      inject: [AppConfig, PrismaService, JOB_RUNNER_OPTIONS, StorageService],
+      inject: [AppConfig, PrismaService, JOB_RUNNER_OPTIONS, StorageService, OperationsStorage],
       useFactory: (
         config: AppConfig,
         prisma: PrismaService,
         { logger }: JobRunnerOptions,
         storage: StorageService,
+        operations: OperationsStorage,
       ): JobHandlers => {
         const { email } = config.env;
         // These need no SMTP, so they run with or without it.
@@ -70,6 +72,12 @@ type WorkerContextOptions = Parameters<typeof NestFactory.createApplicationConte
           FINALIZE_CHANGE_WINDOW: createFinalizeChangeWindowHandler({ prisma }),
           CLEAN_UPLOAD_ATTEMPT: createCleanUploadAttemptHandler({ prisma, storage }),
           CLEAN_RETAINED_FILE: createCleanRetainedFileHandler({ prisma, storage }),
+          PURGE_CARD: createPurgeCardHandler({
+            prisma,
+            storage,
+            operations,
+            journal: config.values.deletionJournal,
+          }),
         };
         if (email === undefined) {
           logger.write(

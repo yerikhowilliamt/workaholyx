@@ -219,7 +219,7 @@ export function cleanRetainedFileJob(
 
 /**
  * The job that purges the card `cardId` (System Design 5.4.2), enqueued by the purge authorization
- * and waiting for its handler, which is B11's. The payload holds the ID only: a job never carries
+ * and run by the worker's PURGE_CARD handler. The payload holds the ID only: a job never carries
  * the card's contents.
  */
 export function purgeCardJob(cardId: string): EnqueueJobInput {

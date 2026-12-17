@@ -159,6 +159,7 @@ const job = (uploadAttemptId: string, cardId: string): ClaimedJob => ({
   payload: { uploadAttemptId, cardId },
   attempts: 1,
   maxAttempts: 8,
+  leaseGeneration: 1n,
 });
 
 const handler = (storage: Pick<StorageService, 'delete'> = appGet(StorageService)) =>

@@ -442,6 +442,16 @@ export const CARD_PATHS = {
     checks: [],
     notifies: [],
   },
+  // System Design §5.4.2 step 5, §4.8.3 "Purge authorization and final purge": the purge takes
+  // the whole chain and then the job's own row, which it checks for the lease it claimed (the
+  // fence). It deletes the card, so the board's revision moves; the worker sends no signal.
+  'job.PURGE_CARD': {
+    locks: [...CARD_WRITE_LOCKS, { level: 'entity', table: 'jobs', mode: 'UPDATE' }],
+    advancesBoardRevision: true,
+    invalidates: [],
+    checks: [],
+    notifies: [],
+  },
   // FR-22, System Design §5.2: the upload cleanup locks only the attempt row, which a finalization
   // locks with its UPDATE to FINALIZED; no client shows an attempt, so nothing is signalled.
   'job.CLEAN_UPLOAD_ATTEMPT': {

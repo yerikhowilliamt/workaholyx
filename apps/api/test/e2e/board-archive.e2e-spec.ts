@@ -453,6 +453,7 @@ describe('an archive and a finalizer or a card create on the board wait for one 
       payload: { changeId, cardId },
       attempts: 1,
       maxAttempts: 8,
+      leaseGeneration: 1n,
     });
 
   it('waits for a finalizer that holds the board, then sees the card final', async () => {
