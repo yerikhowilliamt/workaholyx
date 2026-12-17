@@ -156,7 +156,9 @@ describe('a put with retainUntil', () => {
   it('locks the stored version in governance mode until that time', async () => {
     const key = `deletion-journal/${uuidv7()}/retention-test`;
     const retainUntil = new Date(Date.now() + 90_000);
-    await operations().put(key, BYTES, 'application/pdf', { retainUntil });
+    await operations().put(key, BYTES, 'application/pdf', {
+      lock: { mode: 'GOVERNANCE', retainUntil },
+    });
     const [version] = await operations().listVersions(key);
     const s3 = appGet(S3Client);
 

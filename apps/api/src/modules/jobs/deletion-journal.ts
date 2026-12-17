@@ -1,12 +1,13 @@
+import type { ConfiguredValues } from '../../common/config/configured-values';
 import type { StorageService } from '../../common/storage/storage.service';
 
 // The deletion journal (System Design §5.4.1, §5.4.2 steps 2 and 6): two small entries per card in
 // the operations bucket, written with `OperationsStorage`. The intent comes before any object or
-// row of the card is destroyed; the completion after the card's rows are gone. Each is locked in
-// governance mode for `deletionJournal.retentionSeconds` (System Design §6.2) from the moment it
-// is written, so the proof that a card was deleted outlives an accidental or hostile delete.
+// row of the card is destroyed; the completion after the card's rows are gone. Each is locked with
+// the `deletionJournal` values of System Design §6.2 (governance mode, 30 days) from the moment
+// it is written, so the proof that a card was deleted outlives an accidental or hostile delete.
 //
-//   await putDeletionIntent(operations, retentionSeconds, { cardId, workspaceId, ... });
+//   await putDeletionIntent(operations, config.values.deletionJournal, { cardId, workspaceId, ... });
 //
 // An entry holds IDs and times only: never a title, a file name or any text of the card (§7.4).
 // A failed put is a StorageUnavailable that the caller answers with `retry`; a retry puts the
@@ -27,6 +28,9 @@ export interface DeletionCompletion {
   readonly completedAt: Date;
 }
 
+/** The lock a journal entry is written with: the `deletionJournal` values of System Design §6.2. */
+export type JournalRetention = ConfiguredValues['deletionJournal'];
+
 /** The only operations the journal needs from the storage adapter. */
 type JournalStorage = Pick<StorageService, 'put'>;
 
@@ -38,23 +42,23 @@ export const deletionCompletionKey = (cardId: string): string =>
 
 async function putEntry(
   storage: JournalStorage,
-  retentionSeconds: number,
+  retention: JournalRetention,
   key: string,
   body: Readonly<Record<string, string>>,
 ): Promise<void> {
-  const retainUntil = new Date(Date.now() + retentionSeconds * SECOND_MS);
+  const retainUntil = new Date(Date.now() + retention.retentionSeconds * SECOND_MS);
   await storage.put(key, Buffer.from(JSON.stringify(body), 'utf8'), 'application/json', {
-    retainUntil,
+    lock: { mode: retention.objectLockMode, retainUntil },
   });
 }
 
 /** Writes `deletion-journal/{cardId}/intent`; resolves once the provider confirmed the put. */
 export function putDeletionIntent(
   storage: JournalStorage,
-  retentionSeconds: number,
+  retention: JournalRetention,
   intent: DeletionIntent,
 ): Promise<void> {
-  return putEntry(storage, retentionSeconds, deletionIntentKey(intent.cardId), {
+  return putEntry(storage, retention, deletionIntentKey(intent.cardId), {
     cardId: intent.cardId,
     workspaceId: intent.workspaceId,
     requestedByUserId: intent.requestedByUserId,
@@ -66,10 +70,10 @@ export function putDeletionIntent(
 /** Writes `deletion-journal/{cardId}/complete`; resolves once the provider confirmed the put. */
 export function putDeletionCompletion(
   storage: JournalStorage,
-  retentionSeconds: number,
+  retention: JournalRetention,
   completion: DeletionCompletion,
 ): Promise<void> {
-  return putEntry(storage, retentionSeconds, deletionCompletionKey(completion.cardId), {
+  return putEntry(storage, retention, deletionCompletionKey(completion.cardId), {
     cardId: completion.cardId,
     completedAt: completion.completedAt.toISOString(),
   });

@@ -13,6 +13,7 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
+import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
 import { ApiLogger } from '../../src/common/logging/logger.module';
 import {
   DEFAULT_STORAGE_TIME_LIMITS,
@@ -31,7 +32,9 @@ import { appGet, linesSince, logged, logMark, setupGovernanceApp } from '../supp
 setupGovernanceApp();
 
 const BUCKET = process.env.S3_BUCKET_OPERATIONS ?? '';
-const RETENTION_SECONDS = 30 * 24 * 3600;
+// The configured value (System Design 6.2), so a change of it reaches the journal.
+const RETENTION = CONFIGURED_VALUES.deletionJournal;
+const RETENTION_SECONDS = RETENTION.retentionSeconds;
 const operations = (): OperationsStorage => appGet(OperationsStorage);
 const s3 = (): S3Client => appGet(S3Client);
 const written: { key: string; versionId: string }[] = [];
@@ -82,7 +85,7 @@ describe('the intent entry', () => {
   it('holds the IDs and times of the design and nothing else, at the key of the card', async () => {
     const entry = { ...ids(), authorizedAt: new Date('2026-12-17T08:30:15.250Z') };
 
-    await putDeletionIntent(operations(), RETENTION_SECONDS, entry);
+    await putDeletionIntent(operations(), RETENTION, entry);
 
     const key = `deletion-journal/${entry.cardId}/intent`;
     expect(deletionIntentKey(entry.cardId)).toBe(key);
@@ -102,7 +105,7 @@ describe('the intent entry', () => {
   it('is locked in governance mode until about now plus the retention', async () => {
     const entry = { ...ids(), authorizedAt: new Date() };
     const before = Date.now();
-    await putDeletionIntent(operations(), RETENTION_SECONDS, entry);
+    await putDeletionIntent(operations(), RETENTION, entry);
     const after = Date.now();
 
     const key = deletionIntentKey(entry.cardId);
@@ -118,9 +121,29 @@ describe('the intent entry', () => {
     expect(until).toBeLessThanOrEqual(after + RETENTION_SECONDS * 1000 + 1000);
   });
 
+  it('takes the retention from the value it is given, not from a constant', async () => {
+    const entry = { ...ids(), authorizedAt: new Date() };
+    const before = Date.now();
+    await putDeletionIntent(
+      operations(),
+      { retentionSeconds: 90, objectLockMode: RETENTION.objectLockMode },
+      entry,
+    );
+
+    const key = deletionIntentKey(entry.cardId);
+    const [version] = await versionsOf(key);
+    const { Retention } = await s3().send(
+      new GetObjectRetentionCommand({ Bucket: BUCKET, Key: key, VersionId: version?.versionId }),
+    );
+
+    const until = Retention?.RetainUntilDate?.getTime() ?? 0;
+    expect(until).toBeGreaterThanOrEqual(before + 90_000 - 1000);
+    expect(until).toBeLessThanOrEqual(Date.now() + 90_000 + 1000);
+  });
+
   it('cannot be deleted without the bypass header: the provider refuses the version', async () => {
     const entry = { ...ids(), authorizedAt: new Date() };
-    await putDeletionIntent(operations(), RETENTION_SECONDS, entry);
+    await putDeletionIntent(operations(), RETENTION, entry);
     const key = deletionIntentKey(entry.cardId);
     const [version] = await versionsOf(key);
 
@@ -137,8 +160,8 @@ describe('the intent entry', () => {
   it('a retry puts the same body again, as a second version', async () => {
     const entry = { ...ids(), authorizedAt: new Date('2026-12-17T01:02:03.004Z') };
 
-    await putDeletionIntent(operations(), RETENTION_SECONDS, entry);
-    await putDeletionIntent(operations(), RETENTION_SECONDS, entry);
+    await putDeletionIntent(operations(), RETENTION, entry);
+    await putDeletionIntent(operations(), RETENTION, entry);
 
     const key = deletionIntentKey(entry.cardId);
     const versions = await versionsOf(key);
@@ -149,7 +172,7 @@ describe('the intent entry', () => {
 
   it('is written to the operations bucket, never the attachments bucket', async () => {
     const entry = { ...ids(), authorizedAt: new Date() };
-    await putDeletionIntent(operations(), RETENTION_SECONDS, entry);
+    await putDeletionIntent(operations(), RETENTION, entry);
     await versionsOf(deletionIntentKey(entry.cardId));
 
     // The attachments adapter finds no such object, so the entry is not in its bucket.
@@ -162,7 +185,7 @@ describe('the intent entry', () => {
 describe('the completion entry', () => {
   it('holds the card ID and the completion time, locked like the intent', async () => {
     const cardId = uuidv7();
-    await putDeletionCompletion(operations(), RETENTION_SECONDS, {
+    await putDeletionCompletion(operations(), RETENTION, {
       cardId,
       completedAt: new Date('2026-12-17T09:00:00.500Z'),
     });
@@ -204,7 +227,7 @@ describe('a put that fails', () => {
     const entry = { ...ids(), authorizedAt: new Date() };
     const mark = logMark();
 
-    await expect(putDeletionIntent(failing, RETENTION_SECONDS, entry)).rejects.toBeInstanceOf(
+    await expect(putDeletionIntent(failing, RETENTION, entry)).rejects.toBeInstanceOf(
       StorageUnavailable,
     );
 

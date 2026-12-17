@@ -18,6 +18,7 @@ import {
   HeadObjectCommand,
   ListObjectsV2Command,
   ListObjectVersionsCommand,
+  type ObjectLockMode,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
@@ -58,6 +59,18 @@ export class StorageUnavailable extends ApiException {
 
 type Operation = 'put' | 'copy' | 'get' | 'head' | 'delete' | 'list';
 
+/**
+ * A list page marked truncated with nothing to continue from: asking again would repeat the page
+ * for ever, and stopping would hand the caller part of the listing. The provider did answer, so
+ * its status is logged, as for a get without a length.
+ */
+function incompletePage(metadata: unknown): Error {
+  return Object.assign(new Error('incomplete response'), {
+    name: 'IncompleteResponse',
+    $metadata: metadata,
+  });
+}
+
 /** An S3 error code is a short identifier (`AccessDenied`); anything else is not logged. */
 const PROVIDER_CODE = /^[A-Za-z][A-Za-z0-9.]{0,63}$/;
 
@@ -86,18 +99,18 @@ export class StorageService {
   ) {}
 
   /**
-   * Writes `body` at `key` with its exact length and the given content type. With `retainUntil`
-   * the stored version is locked in governance mode until that time (S3 Object Lock): without the
-   * bypass permission, nobody can delete that version before then. The bucket must have Object
-   * Lock enabled, or the provider refuses the put.
+   * Writes `body` at `key` with its exact length and the given content type. With `lock` the
+   * stored version is locked in that Object Lock mode until `retainUntil`: in governance mode,
+   * nobody without the bypass permission can delete that version before then. The bucket must
+   * have Object Lock enabled, or the provider refuses the put.
    */
   async put(
     key: string,
     body: Buffer,
     contentType: string,
-    options: { readonly retainUntil?: Date } = {},
+    options: { readonly lock?: { readonly mode: ObjectLockMode; readonly retainUntil: Date } } = {},
   ): Promise<void> {
-    const { retainUntil } = options;
+    const { lock } = options;
     await this.call('put', this.limits.putMs, (abortSignal) =>
       this.s3.send(
         new PutObjectCommand({
@@ -106,8 +119,8 @@ export class StorageService {
           Body: body,
           ContentLength: body.length,
           ContentType: contentType,
-          ObjectLockMode: retainUntil === undefined ? undefined : 'GOVERNANCE',
-          ObjectLockRetainUntilDate: retainUntil,
+          ObjectLockMode: lock?.mode,
+          ObjectLockRetainUntilDate: lock?.retainUntil,
         }),
         { abortSignal },
       ),
@@ -117,15 +130,16 @@ export class StorageService {
   /**
    * Every key that starts with `prefix`, across all pages, in S3's order. `pageSize` is S3's
    * page limit (at most 1000); a smaller one only makes a listing of a few keys span pages.
-   * A failure on any page is a StorageUnavailable: a partial listing is never returned, because
-   * a caller that checks "the prefix is empty" must not read a failed page as empty.
+   * A failure on any page, and a page that says there is more but names no token to ask for it,
+   * is a StorageUnavailable: a partial listing is never returned, because a caller that checks
+   * "the prefix is empty" must not read a failed page as empty.
    */
   async list(prefix: string, pageSize: number = MAX_LIST_PAGE): Promise<string[]> {
     const keys: string[] = [];
     let token: string | undefined;
     do {
-      const page = await this.call('list', this.limits.getFirstByteMs, (abortSignal) =>
-        this.s3.send(
+      const page = await this.call('list', this.limits.getFirstByteMs, async (abortSignal) => {
+        const answer = await this.s3.send(
           new ListObjectsV2Command({
             Bucket: this.bucket,
             Prefix: prefix,
@@ -133,8 +147,12 @@ export class StorageService {
             ContinuationToken: token,
           }),
           { abortSignal },
-        ),
-      );
+        );
+        if (answer.IsTruncated === true && answer.NextContinuationToken === undefined) {
+          throw incompletePage(answer.$metadata);
+        }
+        return answer;
+      });
       for (const object of page.Contents ?? []) {
         if (object.Key !== undefined) keys.push(object.Key);
       }
@@ -152,8 +170,8 @@ export class StorageService {
     let keyMarker: string | undefined;
     let versionIdMarker: string | undefined;
     for (;;) {
-      const page = await this.call('list', this.limits.getFirstByteMs, (abortSignal) =>
-        this.s3.send(
+      const page = await this.call('list', this.limits.getFirstByteMs, async (abortSignal) => {
+        const answer = await this.s3.send(
           new ListObjectVersionsCommand({
             Bucket: this.bucket,
             Prefix: prefix,
@@ -162,8 +180,12 @@ export class StorageService {
             VersionIdMarker: versionIdMarker,
           }),
           { abortSignal },
-        ),
-      );
+        );
+        if (answer.IsTruncated === true && answer.NextKeyMarker === undefined) {
+          throw incompletePage(answer.$metadata);
+        }
+        return answer;
+      });
       for (const version of page.Versions ?? []) {
         if (version.Key !== undefined) {
           found.push({
@@ -185,10 +207,6 @@ export class StorageService {
       if (page.IsTruncated !== true) return found;
       keyMarker = page.NextKeyMarker;
       versionIdMarker = page.NextVersionIdMarker;
-      // A truncated answer with no marker would repeat the same page for ever.
-      if (keyMarker === undefined) {
-        throw new StorageUnavailable('FAILED');
-      }
     }
   }
 

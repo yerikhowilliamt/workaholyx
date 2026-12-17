@@ -58,7 +58,9 @@ const ROUTE_SLACK_MS = 2_000;
  * without Content-Length; open-no-length: the same, its body never ending; broken-body: two of
  * four bytes, then the connection closed; open-body: two bytes of a long body that never ends;
  * copy-only: a copy succeeds and every other request fails as `fail`; delete-fails: a copy and a
- * head succeed and a delete fails as `fail`.
+ * head succeed and a delete fails as `fail`; truncated: a list answers one entry and says there are
+ * more, with no token to ask for them; page-two-fails: a list answers one entry and a token, and
+ * every request that carries the token fails as `fail`.
  */
 type Mode =
   | 'fail'
@@ -70,7 +72,9 @@ type Mode =
   | 'broken-body'
   | 'open-body'
   | 'copy-only'
-  | 'delete-fails';
+  | 'delete-fails'
+  | 'truncated'
+  | 'page-two-fails';
 
 interface Stub {
   mode: Mode;
@@ -95,7 +99,26 @@ beforeAll(async () => {
     });
     req.resume();
     const copying = req.headers['x-amz-copy-source'] !== undefined;
-    if (stub.mode === 'delete-fails' && req.method === 'HEAD') {
+    const query = new URL(req.url ?? '/', 'http://stub').searchParams;
+    const versions = query.has('versions');
+    const nextPage = query.has('continuation-token') || query.has('key-marker');
+    const listPage = (more: boolean): string =>
+      '<?xml version="1.0" encoding="UTF-8"?>' +
+      (versions
+        ? '<ListVersionsResult><Name>stub</Name><IsTruncated>true</IsTruncated>' +
+          '<Version><Key>stub-key</Key><VersionId>stub-version</VersionId><IsLatest>true</IsLatest></Version>' +
+          (more
+            ? '<NextKeyMarker>stub-key</NextKeyMarker><NextVersionIdMarker>stub-version</NextVersionIdMarker>'
+            : '') +
+          '</ListVersionsResult>'
+        : '<ListBucketResult><Name>stub</Name><KeyCount>1</KeyCount><IsTruncated>true</IsTruncated>' +
+          '<Contents><Key>stub-key</Key></Contents>' +
+          (more ? '<NextContinuationToken>stub-token</NextContinuationToken>' : '') +
+          '</ListBucketResult>');
+    if (stub.mode === 'truncated' || (stub.mode === 'page-two-fails' && !nextPage)) {
+      res.writeHead(200, { 'Content-Type': 'application/xml' });
+      res.end(listPage(stub.mode === 'page-two-fails'));
+    } else if (stub.mode === 'delete-fails' && req.method === 'HEAD') {
       res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': '4' });
       res.end();
     } else if ((stub.mode === 'copy-only' || stub.mode === 'delete-fails') && copying) {
@@ -104,7 +127,12 @@ beforeAll(async () => {
         '<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult><ETag>"stub"</ETag>' +
           '<LastModified>2026-12-06T00:00:00.000Z</LastModified></CopyObjectResult>',
       );
-    } else if (stub.mode === 'fail' || stub.mode === 'copy-only' || stub.mode === 'delete-fails') {
+    } else if (
+      stub.mode === 'fail' ||
+      stub.mode === 'copy-only' ||
+      stub.mode === 'delete-fails' ||
+      stub.mode === 'page-two-fails'
+    ) {
       res.writeHead(500, { 'Content-Type': 'application/xml' });
       res.end(
         '<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code>' +
@@ -208,6 +236,13 @@ const OPERATIONS: [string, string, number, () => Promise<unknown>][] = [
   ],
   ['head', 'head', LIMITS.getFirstByteMs, () => storage().head(KEY)],
   ['delete', 'delete', LIMITS.deleteMs, () => storage().delete(KEY)],
+  ['list', 'list', LIMITS.getFirstByteMs, () => storage().list('attachments/cards/')],
+  [
+    'listVersions',
+    'list',
+    LIMITS.getFirstByteMs,
+    () => storage().listVersions('attachments/cards/'),
+  ],
 ];
 
 /**
@@ -267,6 +302,46 @@ describe('the storage adapter', () => {
       expect(line?.durationMs).toBeGreaterThanOrEqual(limit - 10);
     },
     10_000,
+  );
+
+  // A listing that a caller reads as "the prefix is empty" must never be a part of the truth.
+  it.each([
+    ['list', () => storage().list('attachments/cards/')],
+    ['listVersions', () => storage().listVersions('attachments/cards/')],
+  ] as const)(
+    '%s: a page that says there is more but names no way to ask for it is StorageUnavailable FAILED, not a partial listing',
+    async (_name, call) => {
+      stub.mode = 'truncated';
+      const mark = logMark();
+      const { error } = await failureOf(call);
+      expect(error).toBeInstanceOf(StorageUnavailable);
+      expect(error).toMatchObject({ reason: 'FAILED' });
+      expect(failureLines(mark)).toMatchObject([
+        {
+          operation: 'list',
+          reason: 'FAILED',
+          providerStatus: 200,
+          providerCode: 'IncompleteResponse',
+        },
+      ]);
+    },
+  );
+
+  it.each([
+    ['list', () => storage().list('attachments/cards/')],
+    ['listVersions', () => storage().listVersions('attachments/cards/')],
+  ] as const)(
+    '%s: a failure on the second page is StorageUnavailable FAILED, and the first page is not returned',
+    async (_name, call) => {
+      stub.mode = 'page-two-fails';
+      const mark = logMark();
+      const { error } = await failureOf(call);
+      expect(error).toBeInstanceOf(StorageUnavailable);
+      expect(stub.requests).toHaveLength(2);
+      expect(failureLines(mark)).toMatchObject([
+        { operation: 'list', reason: 'FAILED', providerStatus: 500, providerCode: 'InternalError' },
+      ]);
+    },
   );
 
   it('a provider code that is no short identifier is logged as null', async () => {

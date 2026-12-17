@@ -90,7 +90,7 @@ describe('worker context', () => {
     );
   });
 
-  // P10: no purge may run without a place for its journal, so a worker without the operations
+  // No purge may run without a place for its journal, so a worker without the operations
   // bucket must not start at all.
   it('fails to boot without S3_BUCKET_OPERATIONS, naming the variable', async () => {
     delete process.env.S3_BUCKET_OPERATIONS;
