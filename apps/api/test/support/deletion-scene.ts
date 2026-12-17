@@ -13,7 +13,7 @@
 //
 //   const subject = await purgeReadyCard(s);
 //   const claimed = await claimPurgeJob(subject.cardId);   // RUNNING, the lease of this run
-import { DeleteObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { OperationsStorage, StorageService } from '../../src/common/storage/storage.service';
@@ -347,14 +347,18 @@ const OPERATIONS_BUCKET = process.env.S3_BUCKET_OPERATIONS ?? '';
  * temporary object) whose deletion was requested and whose purge is authorized, plus a removed
  * file with its object, a closed case, a notification, two receipts and one other job that name
  * it. The authorization and the upload attempts are moved into the past, so the drain margin has
- * passed; pass `drained: false` to keep the real times.
+ * passed; pass `drained: false` to keep the real times. The deletion is requested by `requester`,
+ * the card's creator by default.
  */
 export async function purgeReadyCard(
   s: DeletionScene,
-  options: { readonly drained?: boolean } = {},
+  options: {
+    readonly drained?: boolean;
+    readonly requester?: { readonly token: string; readonly userId: string };
+  } = {},
 ): Promise<PurgeSubject> {
   const card = await preparedCard(s);
-  expect((await requestDeletion(s, card.cardId)).status).toBe(200);
+  expect((await requestDeletion(s, card.cardId, options.requester)).status).toBe(200);
   await authorizePurge(card.cardId);
   const { cardId } = card;
   const removed = await insertAttachment(fixtureClient(), {
@@ -419,16 +423,20 @@ export async function moveAuthorization(cardId: string, minutes: number): Promis
 
 /**
  * Claims the card's PURGE_CARD job as the runner would: RUNNING, one more attempt, one more lease
- * generation. The handler is then called with the returned job.
+ * generation. The handler is then called with the returned job. `idempotencyKey` names a
+ * replacement job; the default is the job the purge authorization enqueued.
  */
-export async function claimPurgeJob(cardId: string): Promise<ClaimedJob> {
+export async function claimPurgeJob(
+  cardId: string,
+  idempotencyKey = `PURGE_CARD:${cardId}`,
+): Promise<ClaimedJob> {
   const [row] = await testDb().prisma.$queryRaw<
     { id: string; attempts: number; maxAttempts: number; leaseGeneration: bigint }[]
   >`
     UPDATE jobs
        SET status = 'RUNNING', attempts = attempts + 1, lease_generation = lease_generation + 1,
            lease_owner = 'test', lease_expires_at = now() + interval '60 seconds'
-     WHERE idempotency_key = ${`PURGE_CARD:${cardId}`}
+     WHERE idempotency_key = ${idempotencyKey}
     RETURNING id, attempts, max_attempts AS "maxAttempts", lease_generation AS "leaseGeneration"`;
   if (row === undefined) throw new Error('The card has no purge job.');
   return {
@@ -448,6 +456,14 @@ export async function cardObjects(cardId: string): Promise<string[]> {
     ...(await storage.list(`attachments/cards/${cardId}/`)),
     ...(await storage.list(`uploads/cards/${cardId}/`)),
   ].sort();
+}
+
+/** The JSON body of one entry of the deletion journal. */
+export async function journalBody(key: string): Promise<Record<string, unknown>> {
+  const answer = await appGet(S3Client).send(
+    new GetObjectCommand({ Bucket: OPERATIONS_BUCKET, Key: key }),
+  );
+  return JSON.parse((await answer.Body?.transformToString()) ?? '{}') as Record<string, unknown>;
 }
 
 /** Removes every version of a card's journal entries, with the bypass permission a test has. */

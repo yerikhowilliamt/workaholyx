@@ -1,6 +1,6 @@
 # System Design: Workaholyx
 
-**Version:** 1.7  
+**Version:** 1.8  
 **Date:** 2026-12-17  
 **Status:** Final — approved design baseline. Final means the design decisions are agreed; it does not claim implementation, passed verification, load testing, a recovery drill, or deployment.  
 **Product baseline:** [PRD v1.2](prd.md), dated 2026-09-24.
@@ -18,6 +18,8 @@ Version 1.5 lets a stored refusal name the request field it is about (Section 4.
 Version 1.6 lets a file removed by a resolution be purged (Section 5.4.3). A decision that corrects a change can remove a file through a `RESOLUTION_APPLIED` change, which has no dispute window and is never `FINAL` or `RESOLVED` (FR-30), so under the old rule such a file was kept until its card was deleted. A resolution cannot be disputed, so nothing waits on the file once the card has no open case. The retention row of the configured values in Section 6.2 states the same rule.
 
 Version 1.7 adds the requesting user's ID to the content of the deletion journal's intent entry (Section 5.4.1). A restore that has lost the deletion request, because the backup was taken before it, can then still write the card's deletion record with its requester (Section 5.4.4 step 4). The entry stays IDs and times only: no title, no content.
+
+Version 1.8 states in Section 5.4.2 how the purge works once built. Progress is not stored on the `PURGE_CARD` job: every run of the job executes steps 2 to 6 and reads where it stands from durable state (the intent entry, the upload attempts, the listings, the card or its deletion record, the completion entry). The drain of step 3 waits for the later of the purge authorization and the latest upload-attempt expiry, plus a margin of 360 seconds, because upload bytes pass through the API and a request in flight can store its temporary object after the attempt expired. Step 5 fences the job's own row, so a run whose lease was claimed again commits nothing, and the runner, not the purge, marks the job done. Section 5.4.1 now says that the purge deletes the keys that a listing finds, so enabling versioning on the attachments bucket first requires changing step 4. A purge job that ends dead is enqueued again by the maintenance tick.
 
 ## 1. Overview
 
@@ -470,17 +472,17 @@ This section resolves design gates R-04 and R-05.
 | `security-journal/{yyyy-mm-dd}/{eventId}` | Security events (Section 5.4.4). No secrets or hashes. | API and worker: write-only. Recovery role: read. |
 | `backups/…` | Database dumps (D-12). | Backup role: write-only. Recovery role: read. |
 
-Grouping every object of a card under a card prefix lets the purge verify emptiness by listing one prefix. Bucket versioning stays disabled for attachments (proposed), so a delete removes the only copy; if versioning is ever enabled, the purge must delete every version and the verification must list versions.
+Grouping every object of a card under a card prefix lets the purge verify emptiness by listing one prefix. Bucket versioning stays disabled for attachments (proposed), so a delete removes the only copy. The purge deletes the keys that a listing of the prefix returns and verifies by listing both objects and versions; if versioning is ever enabled, step 4 must first be changed to delete every version and delete marker, because until then a purge on a versioned bucket never reports completion (the verification stays non-empty).
 
 #### 5.4.2 Purge protocol
 
-Each step is idempotent and recorded in the `PURGE_CARD` job's progress, so a crash resumes at the first unfinished step.
+Each step is idempotent, and every run of the `PURGE_CARD` job executes steps 2 to 6 and reads where it stands from durable state (the intent entry, the upload attempts, the listings, the card or its deletion record, the completion entry), so a crash resumes at the first unfinished step. No progress is stored on the job. A job that ends dead is enqueued again by the maintenance tick for a card whose purge is authorized, or whose deletion record exists, so a purge that failed for a long time still finishes.
 
 1. **Authorize (database).** Under the card gate, verify eligibility (FR-33, Section 4.4) and set `purge_authorized_at`. From this commit onward, every admitting command for the card is rejected: workflow, metadata, comments, objections and upload finalization.
 2. **Journal intent (S3).** Write `deletion-journal/{cardId}/intent`. The job does not continue until the write is confirmed; an uncertain write is retried with the same key. *No data is destroyed before this entry exists.*
-3. **Drain uploads.** Wait until every upload attempt for the card has passed `expires_at` (at most 15 minutes, Section 6.2). Presigned PUT URLs are issued with the same expiry, so no temporary object can be created after this point.
+3. **Drain uploads.** Wait until the later of the purge authorization and the latest `expires_at` of any upload attempt of the card (at most 15 minutes, Section 6.2) has passed by a margin of 360 seconds. Upload bytes pass through the API, so a request that was in flight when its attempt expired, or when the purge was authorized, can still store its temporary object for as long as a request may run (about 5 minutes). After the margin no temporary object can be created.
 4. **Delete objects.** Delete everything under `attachments/cards/{cardId}/` and `uploads/cards/{cardId}/`, then list both prefixes and require them to be empty. A non-empty listing repeats the step.
-5. **Purge database (one transaction).** Delete receipts, jobs (except this one) and notifications that reference the card, delete the card row (cascading to all card-owned tables), insert the `card_deletion_records` row with the actual completion time, and mark the job done.
+5. **Purge database (one transaction).** Delete receipts, jobs (except this one) and notifications that reference the card, delete the card row (cascading to all card-owned tables), and insert the `card_deletion_records` row with the actual completion time. The transaction first locks the job's own row and commits only if the job is still running under the lease generation this run claimed, so a run whose lease was claimed again commits nothing. The runner marks the job done after step 6.
 6. **Journal completion (S3).** Write `deletion-journal/{cardId}/complete`.
 
 Only after step 5 commits does the UI report permanent deletion as complete. Before that it shows "cleanup in progress" without exposing partially deleted content.

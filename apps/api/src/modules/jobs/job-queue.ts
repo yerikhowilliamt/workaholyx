@@ -220,13 +220,16 @@ export function cleanRetainedFileJob(
 /**
  * The job that purges the card `cardId` (System Design 5.4.2), enqueued by the purge authorization
  * and run by the worker's PURGE_CARD handler. The payload holds the ID only: a job never carries
- * the card's contents.
+ * the card's contents. The maintenance tick enqueues it again for a job that ended DEAD, with that
+ * job's ID in `deadJobId`: the plain key of a dead job would make the new one a no-op, and the
+ * dead job's ID gives each replacement a key of its own.
  */
-export function purgeCardJob(cardId: string): EnqueueJobInput {
+export function purgeCardJob(cardId: string, deadJobId?: string): EnqueueJobInput {
   return {
     type: 'PURGE_CARD',
     payload: { cardId },
-    idempotencyKey: `PURGE_CARD:${cardId}`,
+    idempotencyKey:
+      deadJobId === undefined ? `PURGE_CARD:${cardId}` : `PURGE_CARD:${cardId}:after:${deadJobId}`,
     maxAttempts: CHANGE_JOB_MAX_ATTEMPTS,
   };
 }

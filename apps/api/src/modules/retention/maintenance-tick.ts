@@ -10,7 +10,12 @@ import { PrismaService } from '../../common/database/prisma.service';
 import { type ApiLogger, exceptionDetails, workerLogger } from '../../common/logging/logger.module';
 import { Prisma, type PrismaClient } from '../../generated/prisma/client';
 import { UPLOAD_DRAIN_MARGIN_SECONDS } from '../jobs/clean-upload-attempt.handler';
-import { cleanRetainedFileJob, cleanUploadAttemptJob, enqueueJob } from '../jobs/job-queue';
+import {
+  cleanRetainedFileJob,
+  cleanUploadAttemptJob,
+  enqueueJob,
+  purgeCardJob,
+} from '../jobs/job-queue';
 import { type RetentionCounts, sweepRetention } from './retention-sweeps';
 
 // The worker's periodic maintenance: one round per interval, run by one worker at a time. A
@@ -125,6 +130,51 @@ export async function enqueueUnfinishedPurges(
   return created;
 }
 
+/**
+ * Enqueues PURGE_CARD again for every card whose purge job ended DEAD and that still needs it:
+ * its purge is authorized and the card exists, or the card is gone and has its deletion record,
+ * so that only the journal's completion entry may be missing (System Design 5.4.2). A dead job is
+ * never claimed again and the key of the first job is taken, so without this the card would stay
+ * in cleanup for good. The key names the newest dead job, so a dead job gets one replacement and a
+ * replacement that dies gets its own. A job that ended dead because the card was never authorized
+ * or never existed is left alone. `batchSize` cards per transaction, in ID order. Returns the jobs
+ * created.
+ */
+export async function enqueueDeadPurges(
+  prisma: PrismaClient,
+  batchSize: number,
+  signal: AbortSignal,
+): Promise<number> {
+  let created = 0;
+  let after = '00000000-0000-0000-0000-000000000000';
+  while (!signal.aborted) {
+    const { rows, jobs } = await prisma.$transaction(async (tx) => {
+      // CASE, not a WHERE filter, keeps a dead job's malformed ID from ever reaching the cast.
+      const found = await tx.$queryRaw<{ cardId: string; deadJobId: string }[]>`
+        SELECT DISTINCT ON (d."cardId") d."cardId", d."deadJobId"
+          FROM (SELECT CASE WHEN j.payload ->> 'cardId' ~* ${UUID_PATTERN}
+                            THEN (j.payload ->> 'cardId')::uuid END AS "cardId",
+                       j.id AS "deadJobId"
+                  FROM jobs j WHERE j.type = 'PURGE_CARD' AND j.status = 'DEAD') d
+         WHERE d."cardId" > ${after}::uuid
+           AND (EXISTS (SELECT 1 FROM card_deletion_requests r
+                         WHERE r.card_id = d."cardId" AND r.status = 'PURGE_AUTHORIZED')
+                OR EXISTS (SELECT 1 FROM card_deletion_records x WHERE x.card_id = d."cardId"))
+         ORDER BY d."cardId", d."deadJobId" DESC LIMIT ${batchSize}`;
+      let enqueued = 0;
+      for (const row of found) {
+        if ((await enqueueJob(tx, purgeCardJob(row.cardId, row.deadJobId))).created) enqueued += 1;
+      }
+      return { rows: found, jobs: enqueued };
+    });
+    created += jobs;
+    const last = rows.at(-1);
+    if (last === undefined || rows.length < batchSize) break;
+    after = last.cardId;
+  }
+  return created;
+}
+
 @Injectable()
 export class MaintenanceTick implements OnApplicationBootstrap, OnModuleDestroy {
   /** Aborted when shutdown begins: the wait ends, and no batch or round starts after it. */
@@ -184,6 +234,12 @@ export class MaintenanceTick implements OnApplicationBootstrap, OnModuleDestroy 
             'info',
             { event: 'retained_files.enqueued', jobs: files },
             'Retained-file cleanup enqueued again',
+          );
+          const purges = await enqueueDeadPurges(this.prisma, batchSize, this.stop.signal);
+          logger.write(
+            'info',
+            { event: 'card_purges.enqueued', jobs: purges },
+            'Card purge enqueued again',
           );
           return counts;
         },

@@ -16,6 +16,7 @@ import {
   cardObjects,
   claimPurgeJob,
   deletionScene,
+  journalBody,
   purgeReadyCard,
   removeJournal,
   type DeletionScene,
@@ -225,6 +226,11 @@ describe('a run that stops, then a run that finishes', () => {
         SELECT deleted_at AS "deletedAt" FROM card_deletion_records
          WHERE card_id = ${card.cardId}::uuid`;
       expect(again?.deletedAt).toEqual(record?.deletedAt);
+      // The completion the resuming run writes carries the record's time, not the time it ran.
+      expect(await journalBody(completion(card))).toEqual({
+        cardId: card.cardId,
+        completedAt: record?.deletedAt.toISOString(),
+      });
     },
   );
 });

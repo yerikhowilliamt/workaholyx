@@ -4,9 +4,14 @@
 // completion entries into the operations bucket. A claimed job is made by the harness, a drain
 // margin is passed by writing the rows in database time (never a faked clock), a storage failure is
 // injected at the adapter, and a stale lease is made by raising the job's generation.
-import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { AppConfig } from '../../src/common/config/config.module';
 import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
+import {
+  ApiLogger,
+  createJsonLogger,
+  WORKER_SERVICE,
+} from '../../src/common/logging/logger.module';
 import {
   OperationsStorage,
   StorageService,
@@ -15,9 +20,15 @@ import {
 import { UPLOAD_DRAIN_MARGIN_SECONDS } from '../../src/modules/jobs/clean-upload-attempt.handler';
 import { createPurgeCardHandler, PURGE_CODE } from '../../src/modules/jobs/purge-card.handler';
 import {
+  enqueueDeadPurges,
+  MAINTENANCE_TICK_DEFAULTS,
+  MaintenanceTick,
+} from '../../src/modules/retention/maintenance-tick';
+import {
   claimPurgeJob,
   cardObjects,
   deletionScene,
+  journalBody,
   moveAuthorization,
   preparedCard,
   purgeReadyCard,
@@ -27,13 +38,18 @@ import {
   type PurgeSubject,
 } from '../support/deletion-scene';
 import { insertUploadAttempt } from '../support/fixtures';
-import { appGet, fixtureClient, setupGovernanceApp, testDb } from '../support/governance-app';
+import {
+  appGet,
+  fixtureClient,
+  setupGovernanceApp,
+  testDb,
+  useTransactionHooks,
+} from '../support/governance-app';
 
 jest.setTimeout(60_000);
 
 setupGovernanceApp();
 
-const OPERATIONS_BUCKET = process.env.S3_BUCKET_OPERATIONS ?? '';
 const touched: string[] = [];
 let scene: DeletionScene;
 
@@ -58,7 +74,7 @@ const handler = (overrides: Partial<Deps> = {}) =>
   });
 
 /** A subject whose journal entries the run removes afterwards. */
-async function subject(options: { drained?: boolean } = {}): Promise<PurgeSubject> {
+async function subject(options: Parameters<typeof purgeReadyCard>[1] = {}): Promise<PurgeSubject> {
   const card = await purgeReadyCard(scene, options);
   touched.push(card.cardId);
   return card;
@@ -124,13 +140,6 @@ async function boardRevision(boardId: string): Promise<number> {
 const journalKeys = async (cardId: string): Promise<string[]> =>
   (await appGet(OperationsStorage).list(`deletion-journal/${cardId}/`)).sort();
 
-async function journalBody(key: string): Promise<Record<string, unknown>> {
-  const answer = await appGet(S3Client).send(
-    new GetObjectCommand({ Bucket: OPERATIONS_BUCKET, Key: key }),
-  );
-  return JSON.parse((await answer.Body?.transformToString()) ?? '{}') as Record<string, unknown>;
-}
-
 async function versionsUnder(cardId: string): Promise<string[]> {
   const storage = appGet(StorageService);
   const found = [
@@ -156,7 +165,9 @@ async function databaseNow(): Promise<number> {
 
 describe('the purge of an authorized card', () => {
   it('removes every row, object and reference of the card, writes its record and both journal entries', async () => {
-    const card = await subject();
+    // The requester is an owner other than the card's creator, so a record or an intent that
+    // names the creator instead is told apart.
+    const card = await subject({ requester: scene.otherOwner });
     const claimed = await claimPurgeJob(card.cardId);
     const objectsBefore = await cardObjects(card.cardId);
     const revisionBefore = await boardRevision(card.boardId);
@@ -197,7 +208,8 @@ describe('the purge of an authorized card', () => {
       workspaceId: card.workspaceId,
       deletedBy: card.requesterUserId,
     });
-    expect(card.requesterUserId).toBe(scene.owner.userId);
+    expect(card.requesterUserId).toBe(scene.otherOwner.userId);
+    expect(card.requesterUserId).not.toBe(scene.owner.userId);
     expect(record?.deletedAt.getTime()).toBeGreaterThanOrEqual(startedAt);
     expect(record?.deletedAt.getTime()).toBeLessThanOrEqual(finishedAt);
     // The journal: the intent as of the authorization, the completion as of the record.
@@ -422,6 +434,47 @@ describe('the fence of step 5', () => {
   });
 });
 
+describe('the fence of step 5 is read under the lock of the job row', () => {
+  it('commits nothing when the job is claimed again after the run locked the card', async () => {
+    const card = await subject();
+    const claimed = await claimPurgeJob(card.cardId);
+    const rowsBefore = await subtreeRows(card.cardId);
+    // The claim lands between the card's lock and the job row's lock, where only a fence read
+    // inside the transaction sees it.
+    useTransactionHooks({
+      afterLock: async ({ label, table }) => {
+        if (label === 'job.PURGE_CARD' && table === 'cards') await claimPurgeJob(card.cardId);
+      },
+    });
+
+    expect(await handler()(claimed)).toEqual({ outcome: 'retry', code: PURGE_CODE.LEASE_LOST });
+
+    expect(await subtreeRows(card.cardId)).toEqual(rowsBefore);
+    expect(await recordsOf(card.cardId)).toEqual([]);
+  });
+
+  it('keeps the job row locked while step 5 is open, so the runner cannot claim it', async () => {
+    const card = await subject();
+    const claimed = await claimPurgeJob(card.cardId);
+    // The claim of the runner is a FOR UPDATE SKIP LOCKED read of the due jobs.
+    let claimable: number | undefined;
+    useTransactionHooks({
+      beforeCommit: async ({ label }) => {
+        if (label !== 'job.PURGE_CARD') return;
+        const { rows } = await fixtureClient().query(
+          'SELECT id FROM jobs WHERE id = $1 FOR UPDATE SKIP LOCKED',
+          [claimed.id],
+        );
+        claimable = rows.length;
+      },
+    });
+
+    expect(await handler()(claimed)).toEqual({ outcome: 'succeeded' });
+
+    expect(claimable).toBe(0);
+  });
+});
+
 describe('the emptiness check of step 4', () => {
   const ghost = (prefix: string) => `${prefix}ghost`;
 
@@ -462,6 +515,51 @@ describe('the emptiness check of step 4', () => {
     };
 
     expect(await handler({ storage: kept })(await claimPurgeJob(card.cardId))).toEqual({
+      outcome: 'retry',
+      code: PURGE_CODE.OBJECTS_REMAIN,
+    });
+
+    expect(await recordsOf(card.cardId)).toEqual([]);
+    expect(await subtreeRows(card.cardId)).toMatchObject({ cards: 1 });
+  });
+
+  it('retries when only the uploads prefix shows an object after the deletes', async () => {
+    const card = await subject();
+    const real = appGet(StorageService);
+    const lists = new Map<string, number>();
+    const onlyUploads: Storage = {
+      delete: (key) => real.delete(key),
+      listVersions: (prefix) => real.listVersions(prefix),
+      list: async (prefix) => {
+        const call = (lists.get(prefix) ?? 0) + 1;
+        lists.set(prefix, call);
+        const keys = await real.list(prefix);
+        return call > 1 && prefix.startsWith('uploads/') ? [...keys, ghost(prefix)] : keys;
+      },
+    };
+
+    expect(await handler({ storage: onlyUploads })(await claimPurgeJob(card.cardId))).toEqual({
+      outcome: 'retry',
+      code: PURGE_CODE.OBJECTS_REMAIN,
+    });
+
+    expect(await recordsOf(card.cardId)).toEqual([]);
+    expect(await subtreeRows(card.cardId)).toMatchObject({ cards: 1 });
+  });
+
+  it('retries when only the uploads prefix still lists a version', async () => {
+    const card = await subject();
+    const real = appGet(StorageService);
+    const onlyUploads: Storage = {
+      delete: (key) => real.delete(key),
+      list: (prefix) => real.list(prefix),
+      listVersions: (prefix) =>
+        prefix.startsWith('uploads/')
+          ? Promise.resolve([{ key: ghost(prefix), versionId: 'v1', isDeleteMarker: false }])
+          : real.listVersions(prefix),
+    };
+
+    expect(await handler({ storage: onlyUploads })(await claimPurgeJob(card.cardId))).toEqual({
       outcome: 'retry',
       code: PURGE_CODE.OBJECTS_REMAIN,
     });
@@ -592,5 +690,207 @@ describe('a card that may not be purged', () => {
         leaseGeneration: 1n,
       }),
     ).toEqual({ outcome: 'dead', code: PURGE_CODE.PAYLOAD_INVALID });
+  });
+});
+
+interface PurgeJobRow {
+  readonly key: string;
+  readonly status: string;
+}
+
+async function purgeJobsOf(cardId: string): Promise<PurgeJobRow[]> {
+  return testDb().prisma.$queryRaw<PurgeJobRow[]>`
+    SELECT idempotency_key AS key, status::text AS status FROM jobs
+     WHERE type = 'PURGE_CARD' AND payload ->> 'cardId' = ${cardId} ORDER BY idempotency_key`;
+}
+
+/** Ends the job with `key` as the runner ends one that used its last attempt; returns its ID. */
+async function endDead(key: string): Promise<string> {
+  const [row] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+    UPDATE jobs SET status = 'DEAD', attempts = max_attempts, completed_at = now(),
+                    last_error = ${PURGE_CODE.STORAGE_UNAVAILABLE}
+     WHERE idempotency_key = ${key} RETURNING id`;
+  if (row === undefined) throw new Error('No such job.');
+  return row.id;
+}
+
+/** A tick that runs a round only when the test calls runRound, and whose log lines it keeps. */
+function tick(batchSize = MAINTENANCE_TICK_DEFAULTS.batchSize): {
+  round: () => Promise<unknown>;
+  lines: () => string[];
+} {
+  const raw: string[] = [];
+  const logger = new ApiLogger(
+    createJsonLogger({ write: (line) => void raw.push(line) }, WORKER_SERVICE),
+  );
+  const instance = new MaintenanceTick(testDb().prisma, appGet(AppConfig), {
+    ...MAINTENANCE_TICK_DEFAULTS,
+    logger,
+    batchSize,
+    delay: () => new Promise<void>(() => undefined),
+  });
+  return { round: () => instance.runRound(), lines: () => raw };
+}
+
+const keyOf = (cardId: string) => `PURGE_CARD:${cardId}`;
+
+describe('a purge job that died (System Design §5.4.2)', () => {
+  it('is replaced by the maintenance tick, and the replacement finishes the purge; the log line holds a count only', async () => {
+    const card = await subject();
+    const dead = await endDead(keyOf(card.cardId));
+    const replacement = `${keyOf(card.cardId)}:after:${dead}`;
+    const { round, lines } = tick();
+
+    await round();
+
+    expect(await purgeJobsOf(card.cardId)).toEqual([
+      { key: keyOf(card.cardId), status: 'DEAD' },
+      { key: replacement, status: 'PENDING' },
+    ]);
+    const enqueued = lines()
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((line) => line.event === 'card_purges.enqueued');
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]?.jobs as number).toBeGreaterThanOrEqual(1);
+    for (const id of [card.cardId, dead]) expect(lines().join('')).not.toContain(id);
+
+    expect(await handler()(await claimPurgeJob(card.cardId, replacement))).toEqual({
+      outcome: 'succeeded',
+    });
+    expect(nonEmpty(await subtreeRows(card.cardId))).toEqual([]);
+    expect(await recordsOf(card.cardId)).toHaveLength(1);
+    expect(await journalKeys(card.cardId)).toEqual([
+      `deletion-journal/${card.cardId}/complete`,
+      `deletion-journal/${card.cardId}/intent`,
+    ]);
+  });
+
+  it('gets one replacement over two rounds, and a replacement that dies gets its own', async () => {
+    const card = await subject();
+    const first = keyOf(card.cardId);
+    const dead = await endDead(first);
+    const second = `${first}:after:${dead}`;
+
+    await tick().round();
+    await tick().round();
+    expect((await purgeJobsOf(card.cardId)).map((row) => row.key)).toEqual([first, second]);
+
+    const deadAgain = await endDead(second);
+    await tick().round();
+
+    expect(await purgeJobsOf(card.cardId)).toEqual([
+      { key: first, status: 'DEAD' },
+      { key: second, status: 'DEAD' },
+      { key: `${first}:after:${deadAgain}`, status: 'PENDING' },
+    ]);
+  });
+
+  it('is replaced for a card whose database purge committed and whose completion entry is missing', async () => {
+    const card = await subject();
+    const real = appGet(OperationsStorage);
+    const failing: Deps['operations'] = {
+      put: (key, body, type, options) =>
+        key.endsWith('/complete')
+          ? Promise.reject(new StorageUnavailable('FAILED'))
+          : real.put(key, body, type, options),
+    };
+    expect(await handler({ operations: failing })(await claimPurgeJob(card.cardId))).toEqual({
+      outcome: 'retry',
+      code: PURGE_CODE.STORAGE_UNAVAILABLE,
+    });
+    expect(await recordsOf(card.cardId)).toHaveLength(1);
+    const dead = await endDead(keyOf(card.cardId));
+    const replacement = `${keyOf(card.cardId)}:after:${dead}`;
+
+    await tick().round();
+
+    expect((await purgeJobsOf(card.cardId)).map((row) => row.key)).toEqual([
+      keyOf(card.cardId),
+      replacement,
+    ]);
+    expect(await handler()(await claimPurgeJob(card.cardId, replacement))).toEqual({
+      outcome: 'succeeded',
+    });
+    expect(await journalKeys(card.cardId)).toEqual([
+      `deletion-journal/${card.cardId}/complete`,
+      `deletion-journal/${card.cardId}/intent`,
+    ]);
+  });
+
+  it.each(['FAILED_RETRYABLE', 'PENDING', 'RUNNING'] as const)(
+    'gets no job while the card’s job is %s',
+    async (status) => {
+      const card = await subject();
+      await testDb().prisma.$executeRaw`
+        UPDATE jobs SET status = ${status}::job_status, run_after = now() + interval '1 hour',
+                        lease_expires_at = CASE WHEN ${status} = 'RUNNING'
+                                                THEN now() + interval '1 hour' END
+         WHERE idempotency_key = ${keyOf(card.cardId)}`;
+
+      await tick().round();
+
+      expect(await purgeJobsOf(card.cardId)).toEqual([{ key: keyOf(card.cardId), status }]);
+    },
+  );
+
+  it('gets no job when the card was never authorized, never existed or the payload names none, in a round that replaces another', async () => {
+    const insertDead = (cardId: string, payload: Record<string, string>) =>
+      testDb().prisma.$executeRaw`
+        INSERT INTO jobs (id, type, payload, status, idempotency_key, run_after, max_attempts,
+                          completed_at, last_error)
+        VALUES (${uuidv7()}::uuid, 'PURGE_CARD', ${JSON.stringify(payload)}::jsonb, 'DEAD',
+                ${keyOf(cardId)}, now(), 8, now(), ${PURGE_CODE.NOT_AUTHORIZED})`;
+    const pending = await preparedCard(scene);
+    touched.push(pending.cardId);
+    expect((await requestDeletion(scene, pending.cardId)).status).toBe(200);
+    await insertDead(pending.cardId, { cardId: pending.cardId });
+    const missing = uuidv7();
+    await insertDead(missing, { cardId: missing });
+    await insertDead(uuidv7(), { cardId: 'x' });
+    // A card the round must replace a job for, so it reads the dead jobs in the same pass.
+    const stuck = await subject();
+    const stuckDead = await endDead(keyOf(stuck.cardId));
+
+    expect(await tick().round()).not.toBe('failed');
+
+    expect((await purgeJobsOf(stuck.cardId)).map((row) => row.key)).toEqual([
+      keyOf(stuck.cardId),
+      `${keyOf(stuck.cardId)}:after:${stuckDead}`,
+    ]);
+    expect((await purgeJobsOf(pending.cardId)).map((row) => row.status)).toEqual(['DEAD']);
+    expect((await purgeJobsOf(missing)).map((row) => row.status)).toEqual(['DEAD']);
+    expect(
+      await testDb().prisma.$queryRaw<{ n: number }[]>`
+        SELECT count(*)::integer AS n FROM jobs
+         WHERE type = 'PURGE_CARD' AND payload ->> 'cardId' = 'x'`,
+    ).toEqual([{ n: 1 }]);
+  });
+
+  it('replaces every dead job when there are more cards than one batch holds', async () => {
+    const cards: PurgeSubject[] = [];
+    for (let n = 0; n < 3; n += 1) {
+      const card = await subject();
+      await endDead(keyOf(card.cardId));
+      cards.push(card);
+    }
+
+    await tick(2).round();
+
+    for (const card of cards)
+      expect((await purgeJobsOf(card.cardId)).map((row) => row.status)).toEqual([
+        'DEAD',
+        'PENDING',
+      ]);
+  });
+
+  it('enqueues nothing once shutdown began', async () => {
+    const card = await subject();
+    await endDead(keyOf(card.cardId));
+    const stop = new AbortController();
+    stop.abort();
+
+    expect(await enqueueDeadPurges(testDb().prisma, 1_000, stop.signal)).toBe(0);
+
+    expect((await purgeJobsOf(card.cardId)).map((row) => row.status)).toEqual(['DEAD']);
   });
 });

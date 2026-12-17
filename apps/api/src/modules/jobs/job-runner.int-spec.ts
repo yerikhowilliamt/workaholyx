@@ -1149,6 +1149,7 @@ describe('JobRunner: failures', () => {
 
   it.each([
     ['an earlier time than the backoff gives', () => new Date(Date.now() - 3_600_000)],
+    ['a time that is ahead but before the backoff ends', () => new Date(Date.now() + 1_000)],
     ['a date that is not valid', () => new Date(Number.NaN)],
   ])('keeps the backoff when runAfter is %s', async (_case, runAfter) => {
     const id = await addJob({ maxAttempts: 3 });
@@ -1158,7 +1159,7 @@ describe('JobRunner: failures', () => {
     await runner.runOnce();
 
     const waiting = await job(id);
-    expect(waiting.runAfterSeconds).toBeGreaterThan(0);
+    expect(waiting.runAfterSeconds).toBeGreaterThan(25);
     expect(waiting.runAfterSeconds).toBeLessThanOrEqual(30);
   });
 
