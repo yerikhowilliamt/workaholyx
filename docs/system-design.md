@@ -15,7 +15,7 @@ Version 1.4 adds the operation reconciliation path (Section 4.8.4) to the lock m
 
 Version 1.5 lets a stored refusal name the request field it is about (Section 4.8.4). A refusal decided under the locks, such as an invalid assignment, is stored as the operation's outcome, and a duplicate answers the stored outcome; without the field's path a duplicate could not say which field to correct. The receipt stores the path (`body.reviewerUserId`), never the field's value, so it still holds no card text.
 
-Version 1.6 lets a file removed by a resolution be purged (Section 5.4.3). A decision that corrects a change can remove a file through a `RESOLUTION_APPLIED` change, which has no dispute window and is never `FINAL` or `RESOLVED` (FR-30), so under the old rule such a file was kept until its card was deleted. A resolution cannot be disputed, so nothing waits on the file once the card has no open case.
+Version 1.6 lets a file removed by a resolution be purged (Section 5.4.3). A decision that corrects a change can remove a file through a `RESOLUTION_APPLIED` change, which has no dispute window and is never `FINAL` or `RESOLVED` (FR-30), so under the old rule such a file was kept until its card was deleted. A resolution cannot be disputed, so nothing waits on the file once the card has no open case. The retention row of the configured values in Section 6.2 states the same rule.
 
 ## 1. Overview
 
@@ -572,7 +572,7 @@ Values marked **Accepted** come from Section 1.2; values marked **Proposed** wer
 | New card placement | End of the `To Do` column (`max(position) + 1`). | Proposed |
 | Status transition placement | End of the target column; the source column is compacted in the same transaction. | Proposed |
 | Reorder | Payload: card ID, target neighbor IDs from the complete column, and `board_revision`. Neighbors are resolved in the full authorized column, so cards hidden by filters keep their relative order. A revision mismatch or missing neighbor is rejected with refreshed state; never disputable. A moved card with an open case or pending deletion, or on an archived board, is rejected (FR-39). | Accepted (D-17) + proposed payload |
-| Retained attachment | Until its removal change is `FINAL` or `RESOLVED` and the card has no open case (Section 5.4.3). | Accepted (v1.1) |
+| Retained attachment | Until its removal change is `FINAL`, `RESOLVED` or a `RESOLUTION_APPLIED` change (FR-30), and the card has no open case (Section 5.4.3). | Accepted (v1.1) |
 | Personal sort | Priority High → Normal → Low, due time ascending with no due time last, then card creation time, then card ID. | Proposed tie-breakers |
 | Deletion journal retention | 30 days; Object Lock governance mode. | Proposed |
 | Backup retention | 7 days. | Accepted (D-12) |

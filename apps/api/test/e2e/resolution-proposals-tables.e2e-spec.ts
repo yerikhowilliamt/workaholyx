@@ -541,7 +541,7 @@ describe('selecting the removal of a file', () => {
     });
     // The change names no file (ERD §2.3), and a resolution has no window to wait for.
     expect(resolution).toMatchObject({ attachmentId: null, closesAt: null });
-    // System Design §5.4.3: the key names the closure, so a cleanup run before it cannot block it.
+    // The key names the closure, so a cleanup run before it cannot block it.
     expect(await cleanupKeys(cardId)).toEqual([
       { key: `CLEAN_RETAINED_FILE:${attachmentId}:${found.caseId}` },
     ]);

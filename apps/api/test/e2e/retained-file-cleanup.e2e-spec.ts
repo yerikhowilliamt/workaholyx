@@ -5,6 +5,7 @@
 // faked clock. A storage failure is injected at the storage adapter, and the race with an
 // objection registration is held with the barrier and read from PostgreSQL.
 import { ListObjectsV2Command, S3Client } from '@aws-sdk/client-s3';
+import { AppConfig } from '../../src/common/config/config.module';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import {
   ApiLogger,
@@ -17,7 +18,16 @@ import {
   createCleanRetainedFileHandler,
 } from '../../src/modules/jobs/clean-retained-file.handler';
 import { createFinalizeChangeWindowHandler } from '../../src/modules/jobs/finalize-change-window.handler';
-import { type ClaimedJob, JOB_RUNNER_DEFAULTS, JobRunner } from '../../src/modules/jobs/job-runner';
+import {
+  type ClaimedJob,
+  HANDLER_ERROR,
+  JOB_RUNNER_DEFAULTS,
+  JobRunner,
+} from '../../src/modules/jobs/job-runner';
+import {
+  MAINTENANCE_TICK_DEFAULTS,
+  MaintenanceTick,
+} from '../../src/modules/retention/maintenance-tick';
 import { waitUntilBlocked } from '../support/barrier';
 import {
   claimCase,
@@ -148,7 +158,9 @@ const handler = (storage: Pick<StorageService, 'delete'> = appGet(StorageService
 const runnerLines: string[] = [];
 
 /** Runs the finalizer and the cleanup, as the worker registers them, until nothing is due. */
-async function drain(): Promise<void> {
+async function drain(
+  storage: Pick<StorageService, 'delete'> = appGet(StorageService),
+): Promise<void> {
   const logger = new ApiLogger(
     createJsonLogger({ write: (line) => void runnerLines.push(line) }, WORKER_SERVICE),
   );
@@ -158,7 +170,7 @@ async function drain(): Promise<void> {
     { current: () => 'ready' },
     {
       FINALIZE_CHANGE_WINDOW: createFinalizeChangeWindowHandler({ prisma }),
-      CLEAN_RETAINED_FILE: handler(),
+      CLEAN_RETAINED_FILE: handler(storage),
     },
     { ...JOB_RUNNER_DEFAULTS, logger },
   );
@@ -185,6 +197,45 @@ async function closeCase(caseId: string): Promise<void> {
   await claimCase(s.owner, caseId);
   const { body } = await readyToResolve(s.owner, caseId);
   expectOk(await resolveCase(s.owner, caseId, body));
+}
+
+const failing = { delete: () => Promise.reject(new StorageUnavailable('FAILED')) };
+
+/** A run that decided the purge and then found storage down: PURGED, no purgedAt, object kept. */
+async function interruptedPurge(): Promise<Removed> {
+  const file = await removedFile();
+  await settle(file);
+  expect(await handler(failing)(job(file.attachmentId, file.cardId))).toEqual({
+    outcome: 'retry',
+    code: CLEAN_RETAINED_CODE.STORAGE_UNAVAILABLE,
+  });
+  expect(await fileOf(file.attachmentId)).toMatchObject({ state: 'PURGED', purgedAt: null });
+  expect(await objectsOf(file.cardId)).toEqual([file.key]);
+  return file;
+}
+
+/** Ends the job with `key` as the runner ends one that used its last attempt; returns its ID. */
+async function endDead(key: string): Promise<string> {
+  const [row] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+    UPDATE jobs SET status = 'DEAD', attempts = max_attempts, completed_at = now(),
+                    last_error = ${CLEAN_RETAINED_CODE.STORAGE_UNAVAILABLE}
+     WHERE idempotency_key = ${key} RETURNING id`;
+  if (row === undefined) throw new Error('No such job.');
+  return row.id;
+}
+
+/** A tick that runs a round only when the test calls runRound, and whose log lines it keeps. */
+function tick(): { round: () => Promise<unknown>; lines: () => string[] } {
+  const raw: string[] = [];
+  const logger = new ApiLogger(
+    createJsonLogger({ write: (line) => void raw.push(line) }, WORKER_SERVICE),
+  );
+  const instance = new MaintenanceTick(testDb().prisma, appGet(AppConfig), {
+    ...MAINTENANCE_TICK_DEFAULTS,
+    logger,
+    delay: () => new Promise<void>(() => undefined),
+  });
+  return { round: () => instance.runRound(), lines: () => raw };
 }
 
 const createdChangeOf = async (cardId: string): Promise<string> => {
@@ -294,6 +345,27 @@ describe('a file a matter could still need is kept', () => {
     const file = await removedFile();
     await manualDispute(s.reviewer, file.cardId, file.removalId);
     expect(await finalityOf(file.removalId)).toBe('UNDER_CASE');
+
+    expect(await handler()(job(file.attachmentId, file.cardId))).toEqual({
+      outcome: 'succeeded',
+    });
+
+    await expectKept(file);
+  });
+
+  it('keeps a file whose removal change is UNDER_CASE even with no open case (row fixture)', async () => {
+    const file = await removedFile();
+    await setChangeWindow(fixtureClient(), file.removalId, {
+      disputeClosesAt: new Date(Date.now() - 60_000),
+      anchorVerified: true,
+    });
+    await fixtureClient().query(`UPDATE card_changes SET finality = 'UNDER_CASE' WHERE id = $1`, [
+      file.removalId,
+    ]);
+    const cases = await fixtureClient().query('SELECT 1 FROM dispute_cases WHERE card_id = $1', [
+      file.cardId,
+    ]);
+    expect(cases.rowCount).toBe(0);
 
     expect(await handler()(job(file.attachmentId, file.cardId))).toEqual({
       outcome: 'succeeded',
@@ -422,7 +494,6 @@ describe('a run interrupted after the decision', () => {
   it('on a storage failure answers retry with the file PURGED, no purgedAt and the object kept; the next run deletes it and sets purgedAt', async () => {
     const file = await removedFile();
     await settle(file);
-    const failing = { delete: () => Promise.reject(new StorageUnavailable('FAILED')) };
 
     expect(await handler(failing)(job(file.attachmentId, file.cardId))).toEqual({
       outcome: 'retry',
@@ -435,6 +506,135 @@ describe('a run interrupted after the decision', () => {
       outcome: 'succeeded',
     });
     await expectPurged(file);
+  });
+
+  it('finishes an interrupted purge although a case opened on the card in between', async () => {
+    const file = await interruptedPurge();
+    await conflictCase(s, file.cardId);
+
+    expect(await handler()(job(file.attachmentId, file.cardId))).toEqual({
+      outcome: 'succeeded',
+    });
+
+    await expectPurged(file);
+  });
+
+  it('finishes when the object is already gone', async () => {
+    const file = await interruptedPurge();
+    await appGet(StorageService).delete(file.key);
+    expect(await objectsOf(file.cardId)).toEqual([]);
+
+    expect(await handler()(job(file.attachmentId, file.cardId))).toEqual({
+      outcome: 'succeeded',
+    });
+
+    await expectPurged(file);
+  });
+
+  it('retries on an error that is not a storage failure, and the next run purges', async () => {
+    const file = await removedFile();
+    await settle(file);
+    const key = `CLEAN_RETAINED_FILE:${file.attachmentId}:${file.removalId}`;
+
+    await drain({ delete: () => Promise.reject(new Error('broken')) });
+
+    const [failed] = await testDb().prisma.$queryRaw<{ status: string; lastError: string }[]>`
+      SELECT status::text AS status, last_error AS "lastError" FROM jobs
+       WHERE idempotency_key = ${key}`;
+    expect(failed).toEqual({ status: 'FAILED_RETRYABLE', lastError: HANDLER_ERROR });
+    expect(await fileOf(file.attachmentId)).toMatchObject({ state: 'PURGED', purgedAt: null });
+    expect(await objectsOf(file.cardId)).toEqual([file.key]);
+
+    await testDb().prisma.$executeRaw`
+      UPDATE jobs SET run_after = now() WHERE idempotency_key = ${key}`;
+    await drain();
+
+    await expectPurged(file);
+  });
+});
+
+describe('a cleanup job that died after the purge decision (System Design §5.4.3)', () => {
+  it('is replaced by the maintenance tick, and the replacement finishes the purge; the log line holds a count only', async () => {
+    const file = await interruptedPurge();
+    const first = `CLEAN_RETAINED_FILE:${file.attachmentId}:${file.removalId}`;
+    const dead = await endDead(first);
+    const { round, lines } = tick();
+
+    await round();
+
+    expect(await cleanupJobs(file.cardId)).toEqual([
+      { key: first, status: 'DEAD' },
+      { key: `CLEAN_RETAINED_FILE:${file.attachmentId}:${dead}`, status: 'PENDING' },
+    ]);
+    const enqueued = lines()
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((line) => line.event === 'retained_files.enqueued');
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]?.jobs as number).toBeGreaterThanOrEqual(1);
+    for (const id of [file.attachmentId, file.cardId, file.key, dead])
+      expect(lines().join('')).not.toContain(id);
+
+    await drain();
+    await expectPurged(file);
+  });
+
+  it('gives a dead job one replacement over two rounds, and a replacement that dies gets its own', async () => {
+    const file = await interruptedPurge();
+    const first = `CLEAN_RETAINED_FILE:${file.attachmentId}:${file.removalId}`;
+    const dead = await endDead(first);
+    const second = `CLEAN_RETAINED_FILE:${file.attachmentId}:${dead}`;
+
+    await tick().round();
+    await tick().round();
+    expect((await cleanupJobs(file.cardId)).map((row) => row.key)).toEqual([first, second]);
+
+    const deadAgain = await endDead(second);
+    await tick().round();
+
+    expect(await cleanupJobs(file.cardId)).toEqual([
+      { key: first, status: 'DEAD' },
+      { key: second, status: 'DEAD' },
+      { key: `CLEAN_RETAINED_FILE:${file.attachmentId}:${deadAgain}`, status: 'PENDING' },
+    ]);
+    await drain();
+    await expectPurged(file);
+  });
+
+  it('gives no job to a dead job whose file is still REMOVED or already finished, or whose payload names no file, in a round that replaces another', async () => {
+    const held = await removedFile();
+    await settle(held);
+    await endDead(`CLEAN_RETAINED_FILE:${held.attachmentId}:${held.removalId}`);
+
+    const finished = await removedFile();
+    await settle(finished);
+    await drain();
+    await expectPurged(finished);
+    await endDead(`CLEAN_RETAINED_FILE:${finished.attachmentId}:${finished.removalId}`);
+
+    const malformedCard = uuidv7();
+    await testDb().prisma.$executeRaw`
+      INSERT INTO jobs (id, type, payload, status, idempotency_key, run_after, max_attempts,
+                        completed_at, last_error)
+      VALUES (${uuidv7()}::uuid, 'CLEAN_RETAINED_FILE',
+              ${JSON.stringify({ attachmentId: 'file', cardId: malformedCard })}::jsonb, 'DEAD',
+              ${`CLEAN_RETAINED_FILE:file:${uuidv7()}`}, now(), 8, now(),
+              ${CLEAN_RETAINED_CODE.PAYLOAD_INVALID})`;
+
+    // A file the round must replace a job for, so it reads the dead jobs in the same pass.
+    const stuck = await interruptedPurge();
+    const stuckDead = await endDead(`CLEAN_RETAINED_FILE:${stuck.attachmentId}:${stuck.removalId}`);
+
+    expect(await tick().round()).not.toBe('failed');
+
+    expect((await cleanupJobs(stuck.cardId)).map((row) => row.key)).toEqual([
+      `CLEAN_RETAINED_FILE:${stuck.attachmentId}:${stuck.removalId}`,
+      `CLEAN_RETAINED_FILE:${stuck.attachmentId}:${stuckDead}`,
+    ]);
+
+    expect((await cleanupJobs(held.cardId)).map((row) => row.status)).toEqual(['DEAD']);
+    expect((await cleanupJobs(finished.cardId)).map((row) => row.status)).toEqual(['DEAD']);
+    expect(await cleanupJobs(malformedCard)).toHaveLength(1);
+    await expectKept(held);
   });
 });
 

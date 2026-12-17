@@ -407,7 +407,7 @@ describe('the finalizer', () => {
     expect(cleanups).toHaveLength(1);
     expect(cleanups[0]).toMatchObject({
       status: 'PENDING',
-      // System Design §5.4.3: the key names the removal change; a case closure enqueues its own.
+      // The key names the removal change; a case closure enqueues its own.
       key: `CLEAN_RETAINED_FILE:${withoutCase.attachmentId}:${withoutCase.removalId}`,
       payload: { attachmentId: withoutCase.attachmentId, cardId: withoutCase.cardId },
     });

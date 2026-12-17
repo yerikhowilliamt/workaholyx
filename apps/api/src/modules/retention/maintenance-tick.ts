@@ -10,7 +10,7 @@ import { PrismaService } from '../../common/database/prisma.service';
 import { type ApiLogger, exceptionDetails, workerLogger } from '../../common/logging/logger.module';
 import { Prisma, type PrismaClient } from '../../generated/prisma/client';
 import { UPLOAD_DRAIN_MARGIN_SECONDS } from '../jobs/clean-upload-attempt.handler';
-import { cleanUploadAttemptJob, enqueueJob } from '../jobs/job-queue';
+import { cleanRetainedFileJob, cleanUploadAttemptJob, enqueueJob } from '../jobs/job-queue';
 import { type RetentionCounts, sweepRetention } from './retention-sweeps';
 
 // The worker's periodic maintenance: one round per interval, run by one worker at a time. A
@@ -81,6 +81,50 @@ export async function enqueueDrainedAttempts(
   return created;
 }
 
+const UUID_PATTERN = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
+
+/**
+ * Enqueues CLEAN_RETAINED_FILE again for every file whose cleanup decided the purge and whose job
+ * then ended DEAD: the file is PURGED without purgedAt, and its object may still be stored (System
+ * Design 5.4.3). The key names the newest dead job, so a dead job gets one replacement and a
+ * replacement that dies gets its own. The search starts from the dead jobs, which are few, because
+ * no index finds such files; a file whose dead job was deleted by hand is not found. `batchSize`
+ * files per transaction, in ID order. Returns the jobs created.
+ */
+export async function enqueueUnfinishedPurges(
+  prisma: PrismaClient,
+  batchSize: number,
+  signal: AbortSignal,
+): Promise<number> {
+  let created = 0;
+  let after = '00000000-0000-0000-0000-000000000000';
+  while (!signal.aborted) {
+    const { rows, jobs } = await prisma.$transaction(async (tx) => {
+      // CASE, not a WHERE filter, keeps a dead job's malformed ID from ever reaching the cast.
+      const found = await tx.$queryRaw<{ id: string; cardId: string; deadJobId: string }[]>`
+        SELECT DISTINCT ON (a.id) a.id, a.card_id AS "cardId", j.id AS "deadJobId"
+          FROM jobs j
+          JOIN attachments a
+            ON a.id = CASE WHEN j.payload ->> 'attachmentId' ~* ${UUID_PATTERN}
+                           THEN (j.payload ->> 'attachmentId')::uuid END
+         WHERE j.type = 'CLEAN_RETAINED_FILE' AND j.status = 'DEAD'
+           AND a.state = 'PURGED' AND a.purged_at IS NULL AND a.id > ${after}::uuid
+         ORDER BY a.id, j.id DESC LIMIT ${batchSize}`;
+      let enqueued = 0;
+      for (const row of found) {
+        if ((await enqueueJob(tx, cleanRetainedFileJob(row.id, row.cardId, row.deadJobId))).created)
+          enqueued += 1;
+      }
+      return { rows: found, jobs: enqueued };
+    });
+    created += jobs;
+    const last = rows.at(-1);
+    if (last === undefined || rows.length < batchSize) break;
+    after = last.id;
+  }
+  return created;
+}
+
 @Injectable()
 export class MaintenanceTick implements OnApplicationBootstrap, OnModuleDestroy {
   /** Aborted when shutdown begins: the wait ends, and no batch or round starts after it. */
@@ -134,6 +178,12 @@ export class MaintenanceTick implements OnApplicationBootstrap, OnModuleDestroy 
             'info',
             { event: 'upload_attempts.enqueued', jobs },
             'Upload cleanup enqueued',
+          );
+          const files = await enqueueUnfinishedPurges(this.prisma, batchSize, this.stop.signal);
+          logger.write(
+            'info',
+            { event: 'retained_files.enqueued', jobs: files },
+            'Retained-file cleanup enqueued again',
           );
           return counts;
         },

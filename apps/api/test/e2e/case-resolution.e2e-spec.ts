@@ -673,7 +673,7 @@ describe('what a closure queues', () => {
     expectOk(await resolveCase(s.owner, scene.caseId, body));
 
     const jobs = await jobsOf('CLEAN_RETAINED_FILE', card.cardId);
-    // System Design §5.4.3: the key names the closure, so a cleanup run before it cannot block it.
+    // The key names the closure, so a cleanup run before it cannot block it.
     expect(jobs).toEqual([
       {
         status: 'PENDING',
@@ -820,7 +820,7 @@ describe('what a closure leaves to the later jobs', () => {
     expect((await changeOf(upheld.change)).finality).toBe('RESOLVED');
     expect((await changeOf(open.change)).finality).toBe('OPEN');
 
-    // System Design §5.4.3: the key names the closure, so a cleanup run before it cannot block it.
+    // The key names the closure, so a cleanup run before it cannot block it.
     expect(await jobsOf('CLEAN_RETAINED_FILE', card.cardId)).toEqual([
       {
         status: 'PENDING',

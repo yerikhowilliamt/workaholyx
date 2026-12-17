@@ -26,7 +26,7 @@ Version 1.5 adds `CardChange.attachmentId` (set iff the change is `ATTACHMENT_AD
 
 Version 1.6 changes when an `OperationReceipt` is deleted: once seven days have passed since `createdAt` **and** at least 24 hours have passed since the time inside its UUIDv7 ID (Section 2.7, Section 5.5). A reconciliation tombstone fences any ID, also one whose time lies in the future (System Design 4.8.4). Deleted seven days after registration alone, such a tombstone could be gone while its ID is still inside the 24-hour horizon, and a command sent with that ID could then apply after the client was told `NOT_APPLIED`. The data model is unchanged.
 
-Version 1.7 moves the baseline to System Design v1.6, which lets a file removed by a resolution be purged (System Design 5.4.3). The `Attachment` note now names a `RESOLUTION_APPLIED` removal change as settled: it has no window and cannot be disputed (FR-30). The data model is unchanged.
+Version 1.7 moves the baseline to System Design v1.6, which lets a file removed by a resolution be purged (System Design 5.4.3). The `Attachment` note now names a `RESOLUTION_APPLIED` removal change as settled: it has no window and cannot be disputed (FR-30). The invariant table of Section 5.3 and the retention table of Section 5.5 state the same rule. The data model is unchanged.
 
 ## 1. Scope
 
@@ -1196,7 +1196,7 @@ These rules span rows or depend on current membership, so no single constraint c
 | Deletion only for never-started To Do cards on active boards | FR-33 | `firstStartedAt IS NULL`, `status = 'TO_DO'`, board `ACTIVE`, no open case. |
 | No admission after purge authorization | FR-33 | Every admitting command checks `purgeAuthorizedAt` under the card lock. |
 | Archive only when every card is final | FR-34 | Query Q-07 under the board lock: every outcome change is `FINAL` (anchor verified by CHECK), `RESOLVED`, or a `RESOLUTION_APPLIED` change; no open case. |
-| Retained file purged only after its matter is settled | FR-22, FR-35 | Removal change `FINAL`/`RESOLVED` and no open case on the card, under the card lock (System Design 5.4.3). |
+| Retained file purged only after its matter is settled | FR-22, FR-35 | Removal change `FINAL`, `RESOLVED` or `RESOLUTION_APPLIED` (FR-30), and no open case on the card, under the card lock (System Design 5.4.3). |
 | Promotion only for an active member of the same scope | FR-07, D-20 | At invitation acceptance under the organization (and workspace) lock. |
 | Readmission after removal only by an Organization Owner | FR-02, D-24 | At invitation issue and acceptance under the organization lock: with no current organization episode, a latest `ENDED` episode (Q-18) with `REMOVED` requires an active OWNER organization episode for the inviter. |
 | Cited evidence belongs to the same card | FR-23 | Validated when inserting `DisputeEvidence`. |
@@ -1235,7 +1235,7 @@ Partial-index predicates must match the query's `WHERE` clause for the planner t
 | Users, organizations, workspaces, boards, membership episodes and events, invitations | Indefinitely in the MVP. |
 | Sessions and auth tokens | 30 days after expiry, revocation or consumption. |
 | Card subtree | Until permanent deletion (System Design 5.4.2). |
-| Removed attachment bytes | Until the removal change is `FINAL` or `RESOLVED` and the card has no open case. |
+| Removed attachment bytes | Until the removal change is `FINAL`, `RESOLVED` or a `RESOLUTION_APPLIED` change, and the card has no open case. |
 | `CardDeletionRecord` | Lifetime of the workspace. |
 | `OperationReceipt` | Seven days after `createdAt`, and at least 24 hours after the time inside its ID. |
 | `Job` | Succeeded: seven days. Dead: until handled. |

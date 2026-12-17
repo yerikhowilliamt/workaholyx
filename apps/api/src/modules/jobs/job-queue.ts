@@ -198,10 +198,11 @@ export function cleanUploadAttemptJob(uploadAttemptId: string, cardId: string): 
 
 /**
  * The job that purges the retained file `attachmentId` once it is settled (System Design 5.4.3),
- * enqueued by `sourceId`: the removal change that became final, or the case whose closure may
- * have released the file. The key names the source because a run that found the file still held
- * succeeds with no effect; a later closure must still get a job of its own, which the same key
- * would make a no-op.
+ * enqueued by `sourceId`: the removal change that became final, the case whose closure may have
+ * released the file, or the dead job of a purge left unfinished, which the maintenance tick
+ * replaces. The key names the source because a run that found the file still held succeeds with
+ * no effect; a later closure must still get a job of its own, which the same key would make a
+ * no-op.
  */
 export function cleanRetainedFileJob(
   attachmentId: string,
