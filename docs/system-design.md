@@ -1,7 +1,7 @@
 # System Design: Workaholyx
 
-**Version:** 1.5  
-**Date:** 2026-12-04  
+**Version:** 1.6  
+**Date:** 2026-12-17  
 **Status:** Final — approved design baseline. Final means the design decisions are agreed; it does not claim implementation, passed verification, load testing, a recovery drill, or deployment.  
 **Product baseline:** [PRD v1.2](prd.md), dated 2026-09-24.
 
@@ -14,6 +14,8 @@ Version 1.3 adds two paths that had no row in the lock matrix of Section 4.8.3, 
 Version 1.4 adds the operation reconciliation path (Section 4.8.4) to the lock matrix of Section 4.8.3, so that it too follows a documented lock order (Section 4.2). It takes no row lock: it inserts a `NOT_APPLIED` tombstone on the receipt's primary key, or reads the receipt that is already stored. The insert waits only for an in-flight transaction that holds the same operation ID, and a path that holds no other lock cannot join a lock cycle.
 
 Version 1.5 lets a stored refusal name the request field it is about (Section 4.8.4). A refusal decided under the locks, such as an invalid assignment, is stored as the operation's outcome, and a duplicate answers the stored outcome; without the field's path a duplicate could not say which field to correct. The receipt stores the path (`body.reviewerUserId`), never the field's value, so it still holds no card text.
+
+Version 1.6 lets a file removed by a resolution be purged (Section 5.4.3). A decision that corrects a change can remove a file through a `RESOLUTION_APPLIED` change, which has no dispute window and is never `FINAL` or `RESOLVED` (FR-30), so under the old rule such a file was kept until its card was deleted. A resolution cannot be disputed, so nothing waits on the file once the card has no open case.
 
 ## 1. Overview
 
@@ -491,7 +493,7 @@ Only after step 5 commits does the UI report permanent deletion as complete. Bef
 
 A removed attachment (FR-22) may be purged only when both of the following hold:
 
-1. Its removal change is `FINAL` (window elapsed with a verified anchor, Section 4.8.1) or `RESOLVED`. Retention is therefore never shorter than the removal change's own dispute window, grace included. A fixed "removal time + 7 days" would be shorter.
+1. Its removal change is `FINAL` (window elapsed with a verified anchor, Section 4.8.1) or `RESOLVED`, or is a `RESOLUTION_APPLIED` change, which has no window and cannot be disputed (FR-30). Retention is therefore never shorter than the removal change's own dispute window, grace included. A fixed "removal time + 7 days" would be shorter.
 2. The card has no open case. This is deliberately conservative: an open case may target the removal change, cite the file, or carry a proposal involving it, and any of these must retain the file until resolution. Unresolved cases extend retention, as the PRD accepts.
 
 When a removal change becomes `FINAL` or `RESOLVED`, the finalizer enqueues `CLEAN_RETAINED_FILE`. Case closure does the same for every removed file on its card. The job rechecks both conditions under the card lock in shared mode, which excludes concurrent objection registration. It sets `state = 'PURGED'` in that transaction, so history stops offering the file, then deletes the object idempotently and records `purgedAt`. If a decision restores the file, it becomes `ACTIVE` again and is not purged.

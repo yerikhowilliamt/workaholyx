@@ -12,6 +12,7 @@ import {
 import { LoggerModule, workerLogger } from './common/logging/logger.module';
 import { StorageModule } from './common/storage/storage.module';
 import { StorageService } from './common/storage/storage.service';
+import { createCleanRetainedFileHandler } from './modules/jobs/clean-retained-file.handler';
 import { createCleanUploadAttemptHandler } from './modules/jobs/clean-upload-attempt.handler';
 import {
   JOB_HANDLERS,
@@ -37,8 +38,8 @@ type WorkerContextOptions = Parameters<typeof NestFactory.createApplicationConte
 // The worker's root module. It shares domain code with the API but has no HTTP or
 // Socket.IO layer (System Design §3, ADR-0001). JobRunner claims and runs the durable jobs of
 // the types that have a handler in JOB_HANDLERS, while WorkerReadiness.current() reports that
-// the database answers. The two dispute-window handlers and the upload cleanup are always
-// registered. SEND_EMAIL is registered only when SMTP_URL is set: without it the worker sends no
+// the database answers. The two dispute-window handlers and the two cleanups (upload attempts,
+// retained files) are always registered. SEND_EMAIL is registered only when SMTP_URL is set: without it the worker sends no
 // email and claims no SEND_EMAIL job, so those jobs wait as PENDING, as do the types that have no
 // handler yet. The runner's poll timer keeps the worker process alive, also with an empty map.
 // MaintenanceTick runs the periodic retention deletes and enqueues the upload cleanup, one worker
@@ -68,6 +69,7 @@ type WorkerContextOptions = Parameters<typeof NestFactory.createApplicationConte
           VERIFY_CHANGE_ANCHOR: createVerifyChangeAnchorHandler({ prisma }),
           FINALIZE_CHANGE_WINDOW: createFinalizeChangeWindowHandler({ prisma }),
           CLEAN_UPLOAD_ATTEMPT: createCleanUploadAttemptHandler({ prisma, storage }),
+          CLEAN_RETAINED_FILE: createCleanRetainedFileHandler({ prisma, storage }),
         };
         if (email === undefined) {
           logger.write(

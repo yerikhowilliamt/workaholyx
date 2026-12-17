@@ -25,6 +25,7 @@ import {
   JobRunner,
 } from '../../src/modules/jobs/job-runner';
 import { StorageService } from '../../src/common/storage/storage.service';
+import { createCleanRetainedFileHandler } from '../../src/modules/jobs/clean-retained-file.handler';
 import { createCleanUploadAttemptHandler } from '../../src/modules/jobs/clean-upload-attempt.handler';
 import { createFinalizeChangeWindowHandler } from '../../src/modules/jobs/finalize-change-window.handler';
 import { createSendEmailHandler } from '../../src/modules/jobs/send-email.handler';
@@ -37,11 +38,13 @@ import { type CardPath, type PathKey, PATHS } from '../support/card-paths';
 import {
   cardContextRef,
   commentContextRef,
+  insertAttachment,
   insertBoard,
   insertCard,
   insertDisputeCase,
   insertFinishedCard,
   insertNotification,
+  setChangeWindow,
 } from '../support/fixtures';
 import { fakeSubject } from '../support/google-id-tokens';
 import {
@@ -992,6 +995,37 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
       },
     };
   },
+  'job.CLEAN_RETAINED_FILE': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    // A removed file whose removal is final, on a card with no case: the run purges it.
+    const { attachmentId, removedChangeId } = await insertAttachment(fixtureClient(), {
+      cardId,
+      state: 'REMOVED',
+      withRemoval: true,
+    });
+    await setChangeWindow(fixtureClient(), removedChangeId ?? '', { finality: 'FINAL' });
+    return {
+      boardId: scene.boardId,
+      act: async () => {
+        const handler = createCleanRetainedFileHandler({
+          prisma: testDb().prisma,
+          storage: appGet(StorageService),
+        });
+        const job: ClaimedJob = {
+          id: uuidv7(),
+          type: 'CLEAN_RETAINED_FILE',
+          payload: { attachmentId, cardId },
+          attempts: 1,
+          maxAttempts: 8,
+        };
+        expect(await handler(job)).toEqual({ outcome: 'succeeded' });
+        const [file] = await testDb().prisma.$queryRaw<{ state: string }[]>`
+          SELECT state::text AS state FROM attachments WHERE id = ${attachmentId}::uuid`;
+        expect(file?.state).toBe('PURGED');
+      },
+    };
+  },
   'operation.reconcile': async () => {
     const { token } = await verifiedAccount();
     return { act: () => expectStatus(as(token).post(`/operations/${uuidv7()}/reconcile`), 200) };
@@ -1403,6 +1437,7 @@ const ROUTES: Record<PathKey, string> = {
   'job.FINALIZE_CHANGE_WINDOW': 'job FINALIZE_CHANGE_WINDOW',
   'job.FINALIZE_CHANGE_WINDOW (purge authorization)': 'job FINALIZE_CHANGE_WINDOW',
   'job.CLEAN_UPLOAD_ATTEMPT': 'job CLEAN_UPLOAD_ATTEMPT',
+  'job.CLEAN_RETAINED_FILE': 'job CLEAN_RETAINED_FILE',
   'operation.reconcile': 'POST /operations/:operationId/reconcile',
   'notification.read': 'POST /notifications/:notificationId/read',
   'card.create': 'POST /boards/:boardId/cards',

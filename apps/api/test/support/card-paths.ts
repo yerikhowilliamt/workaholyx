@@ -451,6 +451,19 @@ export const CARD_PATHS = {
     checks: [],
     notifies: [],
   },
+  // System Design §4.8.3 "Retained-file cleanup": the card FOR SHARE, which an objection
+  // registration holds FOR UPDATE, then the file; the history shows the file's state, but the
+  // worker sends no signal.
+  'job.CLEAN_RETAINED_FILE': {
+    locks: [
+      { level: 'card', table: 'cards', mode: 'SHARE' },
+      { level: 'entity', table: 'attachments', mode: 'UPDATE' },
+    ],
+    advancesBoardRevision: false,
+    invalidates: [],
+    checks: [],
+    notifies: [],
+  },
   'comment.create': {
     locks: COMMENT_LOCKS('SHARE'),
     advancesBoardRevision: false,

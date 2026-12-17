@@ -407,10 +407,11 @@ describe('the finalizer', () => {
     expect(cleanups).toHaveLength(1);
     expect(cleanups[0]).toMatchObject({
       status: 'PENDING',
-      key: `CLEAN_RETAINED_FILE:${withoutCase.attachmentId}`,
+      // System Design §5.4.3: the key names the removal change; a case closure enqueues its own.
+      key: `CLEAN_RETAINED_FILE:${withoutCase.attachmentId}:${withoutCase.removalId}`,
       payload: { attachmentId: withoutCase.attachmentId, cardId: withoutCase.cardId },
     });
-    // No handler is registered for it: the runner claims nothing of that type.
+    // This runner has no handler for it: it claims nothing of that type.
     expect(await runner().runOnce()).toBe(0);
     expect((await jobsOf('CLEAN_RETAINED_FILE'))[0]?.status).toBe('PENDING');
   });
@@ -482,7 +483,7 @@ describe('the gate (V-05)', () => {
   });
 });
 
-/** The runner of the real handlers, as the worker builds it. */
+/** A runner of the two real window handlers only, built as the worker builds its runner. */
 function runner(): JobRunner {
   const logger = new ApiLogger(createJsonLogger({ write: () => undefined }, WORKER_SERVICE));
   return new JobRunner(
@@ -500,7 +501,7 @@ describe('the anchor backlog the worker left pending before it handled this type
     for (let n = 0; n < 12; n += 1) changes.push(await plainCard());
     await runInTransaction(testDb().prisma, async ({ tx }) => {
       for (const { cardId, changeId } of changes) await enqueueAnchorJob(tx, changeId, cardId);
-      await enqueueJob(tx, cleanRetainedFileJob(uuidv7(), changes[0]?.cardId ?? ''));
+      await enqueueJob(tx, cleanRetainedFileJob(uuidv7(), changes[0]?.cardId ?? '', uuidv7()));
       await enqueueJob(tx, finalizeChangeWindowJob(uuidv7(), uuidv7(), new Date()));
     });
 

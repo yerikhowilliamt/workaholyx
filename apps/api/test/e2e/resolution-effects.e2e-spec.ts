@@ -527,15 +527,16 @@ describe('a granted correction on a file (FR-22)', () => {
   it('removes an added file again, and queues the cleanup of the copy it retains', async () => {
     const card = await preparedCard(s);
     const added = await changeIdOf(card.cardId, 'ATTACHMENT_ADDED');
-    const { resultingChangeId } = await grant(s, card.cardId, added, s.reviewer);
+    const { caseId, resultingChangeId } = await grant(s, card.cardId, added, s.reviewer);
 
     expect(await fileOf(card.attachmentId)).toEqual({
       state: 'REMOVED',
       removedChangeId: resultingChangeId,
     });
     // A resolution has no window, so nothing is left to wait for (FR-30).
+    // System Design §5.4.3: the key names the closure, so a cleanup run before it cannot block it.
     expect(await cleanupKeys(card.cardId)).toEqual([
-      { key: `CLEAN_RETAINED_FILE:${card.attachmentId}` },
+      { key: `CLEAN_RETAINED_FILE:${card.attachmentId}:${caseId}` },
     ]);
   });
 

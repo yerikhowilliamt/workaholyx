@@ -711,23 +711,26 @@ describe('JobRunner: claim and run', () => {
     expect(await job(id)).toMatchObject({ status: 'SUCCEEDED', attempts: 1, generation: 1 });
   });
 
-  it('with readiness degraded it claims no CLEAN_UPLOAD_ATTEMPT job, which needs storage, so a storage outage uses up none of its attempts', async () => {
-    const cleanup = await addJob({
-      type: 'CLEAN_UPLOAD_ATTEMPT',
-      payload: { uploadAttemptId: uuidv7(), cardId: uuidv7() },
-    });
-    const work = answering(SUCCEEDED);
-    const created = createRunner({ CLEAN_UPLOAD_ATTEMPT: work.handler });
-    created.readiness = 'degraded';
+  it.each([
+    ['CLEAN_UPLOAD_ATTEMPT', { uploadAttemptId: uuidv7(), cardId: uuidv7() }],
+    ['CLEAN_RETAINED_FILE', { attachmentId: uuidv7(), cardId: uuidv7() }],
+  ] as const)(
+    'with readiness degraded it claims no %s job, which needs storage, so a storage outage uses up none of its attempts',
+    async (type, payload) => {
+      const cleanup = await addJob({ type, payload });
+      const work = answering(SUCCEEDED);
+      const created = createRunner({ [type]: work.handler });
+      created.readiness = 'degraded';
 
-    expect(await created.runner.runOnce()).toBe(0);
-    expect(work.calls).toEqual([]);
-    expect(await job(cleanup)).toMatchObject(UNTOUCHED);
+      expect(await created.runner.runOnce()).toBe(0);
+      expect(work.calls).toEqual([]);
+      expect(await job(cleanup)).toMatchObject(UNTOUCHED);
 
-    created.readiness = 'ready';
-    expect(await created.runner.runOnce()).toBe(1);
-    expect(await job(cleanup)).toMatchObject({ status: 'SUCCEEDED', attempts: 1 });
-  });
+      created.readiness = 'ready';
+      expect(await created.runner.runOnce()).toBe(1);
+      expect(await job(cleanup)).toMatchObject({ status: 'SUCCEEDED', attempts: 1 });
+    },
+  );
 
   it('claims nothing and sends no query without handlers', async () => {
     const id = await addJob();
@@ -1565,9 +1568,16 @@ describe('JobRunner in the worker module', () => {
 
     expect(log.events('email.disabled')).toMatchObject([{ level: 40 }]);
     // The window handlers need no SMTP (System Design 4.8.1: the anchor job is a post-commit job),
-    // nor does the upload cleanup (System Design 5.2).
+    // nor do the upload and retained-file cleanups (System Design 5.2, 5.4.3).
     expect(log.events('job.runner_started')).toMatchObject([
-      { types: ['VERIFY_CHANGE_ANCHOR', 'FINALIZE_CHANGE_WINDOW', 'CLEAN_UPLOAD_ATTEMPT'] },
+      {
+        types: [
+          'VERIFY_CHANGE_ANCHOR',
+          'FINALIZE_CHANGE_WINDOW',
+          'CLEAN_UPLOAD_ATTEMPT',
+          'CLEAN_RETAINED_FILE',
+        ],
+      },
     ]);
     expect(await job(id)).toMatchObject(UNTOUCHED);
     await expect(module.close()).resolves.toBeUndefined();
@@ -1590,6 +1600,7 @@ describe('JobRunner in the worker module', () => {
           'VERIFY_CHANGE_ANCHOR',
           'FINALIZE_CHANGE_WINDOW',
           'CLEAN_UPLOAD_ATTEMPT',
+          'CLEAN_RETAINED_FILE',
           'SEND_EMAIL',
         ],
       },

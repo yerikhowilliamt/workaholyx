@@ -53,7 +53,7 @@ export const JOB_RUNNER_OPTIONS = Symbol('JOB_RUNNER_OPTIONS');
 export const JOB_ERROR_CODE = /^[A-Z][A-Z0-9_]{0,39}$/;
 
 /** The job types whose handler needs storage: not claimed while the worker is `degraded`. */
-const NEEDS_STORAGE: readonly JobType[] = ['CLEAN_UPLOAD_ATTEMPT'];
+const NEEDS_STORAGE: readonly JobType[] = ['CLEAN_UPLOAD_ATTEMPT', 'CLEAN_RETAINED_FILE'];
 
 /** The runner's own last_error codes; handlers add theirs. */
 export const HANDLER_ERROR = 'HANDLER_ERROR';
