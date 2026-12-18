@@ -281,10 +281,16 @@ export class StorageService {
   }
 
   /**
-   * Whether an object is stored at `key`, by a head. A 404 is `false`, and so is a 403: S3 answers
-   * 403 for a missing key to a caller without list permission, which is how the worker reads the
-   * operations bucket (System Design §5.4.1), so a permission mistake reads as missing too. Any
-   * other failure is a StorageUnavailable.
+   * Whether a 403 to a head means a missing key. S3 answers 403 for a missing key to a caller
+   * without list permission, which is how the worker reads the operations bucket (System Design
+   * §5.4.1); the application may list the attachments bucket, so there a 403 is a real refusal.
+   */
+  protected readonly forbiddenIsMissing: boolean = false;
+
+  /**
+   * Whether an object is stored at `key`, by a head. A 404 is `false`; a 403 is `false` only in
+   * the operations bucket (`forbiddenIsMissing`), where a permission mistake reads as missing too.
+   * Any other failure is a StorageUnavailable.
    */
   async exists(key: string): Promise<boolean> {
     return this.call('head', this.limits.getFirstByteMs, async (abortSignal) => {
@@ -296,7 +302,7 @@ export class StorageService {
       } catch (error: unknown) {
         const status = (error as { $metadata?: { httpStatusCode?: unknown } } | null)?.$metadata
           ?.httpStatusCode;
-        if (status === 404 || status === 403) return false;
+        if (status === 404 || (status === 403 && this.forbiddenIsMissing)) return false;
         throw error;
       }
     });
@@ -377,4 +383,6 @@ export class StorageService {
  * class of its own, so a consumer asks for it by type and can never receive the attachments
  * adapter by mistake.
  */
-export class OperationsStorage extends StorageService {}
+export class OperationsStorage extends StorageService {
+  protected override readonly forbiddenIsMissing: boolean = true;
+}

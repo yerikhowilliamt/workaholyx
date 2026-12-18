@@ -1,7 +1,7 @@
 import type { TransactionContext } from '../../common/database/transaction';
 import { Prisma } from '../../generated/prisma/client';
 import { releaseHandlers, type ReleaseReason } from '../disputes/handler-release';
-import type { JournalEntry } from './journal-reader';
+import { HANDLING, type JournalEntry } from './journal-reader';
 
 // Step 2 of the restore reconciliation (System Design §5.4.4): each revocation of the security
 // journal is applied again to the restored rows, by the episode ID it names, in the caller's
@@ -70,9 +70,7 @@ export async function replayRevocations(
 ): Promise<ReplayCounts> {
   const { tx, lockRows } = context;
   const revocations = entries
-    .filter((entry): entry is Membership =>
-      ['MEMBERSHIP_ENDED', 'MEMBERSHIP_DEACTIVATED', 'REVIEWER_REVOKED'].includes(entry.type),
-    )
+    .filter((entry): entry is Membership => HANDLING[entry.type] === 'replay')
     .sort(byTime);
   if (revocations.length === 0) return { ended: 0, deactivated: 0, reviewerRevoked: 0 };
 

@@ -1,12 +1,20 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../common/database/prisma.service';
 import { runInTransaction } from '../../common/database/transaction';
+import { AppConfig } from '../../common/config/config.module';
 import { ApiLogger } from '../../common/logging/logger.module';
-import { OperationsStorage } from '../../common/storage/storage.service';
-import { JournalUnreadable, readJournals, type JournalEntry } from './journal-reader';
+import {
+  OperationsStorage,
+  StorageService,
+  StorageUnavailable,
+} from '../../common/storage/storage.service';
+import { AttachmentsMissing, verifyAttachments } from './attachment-verification';
+import { ObjectsRemain, purgeJournaledCards } from './card-deletions';
+import { HANDLING, JournalUnreadable, readJournals, type JournalEntry } from './journal-reader';
 import { OwnerStop, replayRevocations } from './security-replay';
+import { applySnapshotRule } from './snapshot-anchors';
 
-// The restore reconciliation's step list (System Design §5.3 steps 5 and 6, §5.4.4), run once by
+// The restore reconciliation's step list (System Design §5.3 steps 4 to 6, §5.4.4), run once by
 // `node dist/restore.js` after a database restore, with the API and the worker stopped.
 // Each stop has its own exit code; the runbook starts the API and the worker only after exit 0.
 // Every step is idempotent, so the operator runs the tool again after fixing a stop:
@@ -17,18 +25,26 @@ import { OwnerStop, replayRevocations } from './security-replay';
 //      still send (RUNNING too: its lease expires and it is claimed again) DEAD;
 //   2  the revocations replayed (security-replay.ts), exit 3 if a scope would lose its owner;
 //   3  in the same transaction as 2, the password of each person with a password event in the
-//      window requires a reset, so the old password cannot sign in.
+//      window requires a reset, so the old password cannot sign in;
+//   4  every journaled card the database still holds is purged again (card-deletions.ts);
+//   5  the file rows are verified against the bucket, exit 4 if an active file has no object
+//      (attachment-verification.ts);
+//   7  every unverified dispute anchor gets the snapshot-time rule (snapshot-anchors.ts).
+//
+// §5.4.4 step 6 (operation receipts) needs no action. Any other failure, in any step, is thrown
+// and ends the process with exit 1; it never ends as done.
 //
 // The window starts one hour before the snapshot's finish time (§5.4.4 step 2), which covers the
 // drift between the process clock that stamps an entry and the database clock of the backup.
 // Logs hold counts, codes, times and IDs only.
 
-/** The tool's exit codes, the contract with the runbook. 4 is reserved for step 4 (attachments). */
+/** The tool's exit codes, the contract with the runbook. */
 export const EXIT = {
   DONE: 0,
   FAILED: 1,
   JOURNAL_UNREADABLE: 2,
   OWNER_STOP: 3,
+  ATTACHMENT_MISSING: 4,
 } as const;
 export type ExitCode = (typeof EXIT)[keyof typeof EXIT];
 
@@ -61,10 +77,12 @@ export class RestoreSteps {
   constructor(
     private readonly prisma: PrismaService,
     private readonly operations: OperationsStorage,
+    private readonly storage: StorageService,
+    private readonly config: AppConfig,
     private readonly logger: ApiLogger,
   ) {}
 
-  /** Runs steps 0 to 3 for a backup whose snapshot finished at `snapshotFinishedAt`. */
+  /** Runs every step for a backup whose snapshot finished at `snapshotFinishedAt`. */
   async run(snapshotFinishedAt: Date): Promise<ExitCode> {
     const [clock] = await this.prisma.$queryRaw<{ now: Date }[]>`SELECT clock_timestamp() AS now`;
     if (clock === undefined || snapshotFinishedAt > clock.now) {
@@ -78,9 +96,11 @@ export class RestoreSteps {
     });
 
     let entries: readonly JournalEntry[];
+    let deletionKeys: readonly string[];
     try {
       const journals = await readJournals(this.operations, replayFrom);
       entries = journals.security;
+      deletionKeys = journals.deletionKeys;
       this.log('info', 'restore.journals_read', {
         securityEntries: entries.length,
         deletionEntries: journals.deletionKeys.length,
@@ -118,6 +138,52 @@ export class RestoreSteps {
       });
       return EXIT.OWNER_STOP;
     }
+    return this.reconcileData(snapshotFinishedAt, deletionKeys);
+  }
+
+  /** Steps 4, 5 and 7, after the security steps committed. */
+  private async reconcileData(
+    snapshotFinishedAt: Date,
+    deletionKeys: readonly string[],
+  ): Promise<ExitCode> {
+    try {
+      const purged = await purgeJournaledCards(
+        {
+          prisma: this.prisma,
+          storage: this.storage,
+          operations: this.operations,
+          journal: this.config.values.deletionJournal,
+        },
+        deletionKeys,
+      );
+      this.log('info', 'restore.cards_purged', { purged });
+      this.log('info', 'restore.attachments_verified', {
+        ...(await verifyAttachments(this.prisma, this.storage)),
+      });
+    } catch (error: unknown) {
+      if (error instanceof JournalUnreadable) {
+        this.log('error', 'restore.stopped', { code: 'JOURNAL_UNREADABLE', reason: error.reason });
+        return EXIT.JOURNAL_UNREADABLE;
+      }
+      if (error instanceof AttachmentsMissing) {
+        this.log('error', 'restore.stopped', {
+          code: 'ATTACHMENT_MISSING',
+          attachmentIds: error.attachmentIds,
+        });
+        return EXIT.ATTACHMENT_MISSING;
+      }
+      if (error instanceof ObjectsRemain) {
+        this.log('error', 'restore.stopped', { code: 'OBJECTS_REMAIN', cardIds: [error.cardId] });
+        return EXIT.FAILED;
+      }
+      if (error instanceof StorageUnavailable) {
+        this.log('error', 'restore.stopped', { code: 'STORAGE_UNAVAILABLE' });
+        return EXIT.FAILED;
+      }
+      throw error;
+    }
+    const anchors = await applySnapshotRule(this.prisma, snapshotFinishedAt);
+    this.log('info', 'restore.anchors_verified', { anchors });
     this.log('info', 'restore.finished', {});
     return EXIT.DONE;
   }
@@ -155,7 +221,7 @@ function passwordUsers(entries: readonly JournalEntry[]): string[] {
   return [
     ...new Set(
       entries
-        .filter((entry) => entry.type === 'PASSWORD_CHANGED' || entry.type === 'PASSWORD_RESET')
+        .filter((entry) => HANDLING[entry.type] === 'password reset')
         .map((entry) => entry.userId),
     ),
   ];

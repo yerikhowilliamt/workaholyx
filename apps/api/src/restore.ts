@@ -11,7 +11,8 @@ import { RestoreModule, restoreLogger } from './modules/restore/restore.module';
 // The time is the second one in the backup's key (its finish time, no earlier than any commit in
 // the dump), in that basic form or as extended ISO 8601 in UTC. The tool never reads `backups/`:
 // the operator chooses the backup and passes its time. Exit codes: 0 done, 1 refused or failed,
-// 2 a journal cannot be read, 3 a scope would lose its last owner (restore-steps.ts).
+// 2 a journal cannot be read, 3 a scope would lose its last owner, 4 an active file has no object
+// (restore-steps.ts).
 
 const OPTION = '--snapshot-finished-at';
 

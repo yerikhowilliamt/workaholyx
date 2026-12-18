@@ -1,7 +1,7 @@
 import type { CardStatus } from '@workaholyx/contracts';
 import { runInTransaction } from '../../common/database/transaction';
 import { StorageUnavailable, type StorageService } from '../../common/storage/storage.service';
-import type { PrismaClient } from '../../generated/prisma/client';
+import type { Prisma, PrismaClient } from '../../generated/prisma/client';
 import { closeGap } from '../cards/card-placement';
 import { UPLOAD_DRAIN_MARGIN_SECONDS } from './clean-upload-attempt.handler';
 import {
@@ -71,6 +71,74 @@ type Step5 =
   | { readonly kind: 'lease lost' }
   | { readonly kind: 'not authorized' }
   | { readonly kind: 'not found' };
+
+/**
+ * Step 4 of System Design §5.4.2: deletes every key under the card's two prefixes, then lists both
+ * again, versions and delete markers included (a delete marker is not a deletion). True when both
+ * are empty. A failed delete or listing is a StorageUnavailable; nothing of the card's rows is
+ * touched here. The restore tool calls it too (§5.4.4 step 4).
+ */
+export async function deleteCardObjects(
+  storage: Pick<StorageService, 'list' | 'listVersions' | 'delete'>,
+  cardId: string,
+): Promise<boolean> {
+  const prefixes = cardPrefixes(cardId);
+  for (const prefix of prefixes) {
+    for (const key of await storage.list(prefix)) await storage.delete(key);
+  }
+  for (const prefix of prefixes) {
+    if ((await storage.list(prefix)).length > 0) return false;
+    if ((await storage.listVersions(prefix)).length > 0) return false;
+  }
+  return true;
+}
+
+/** The card as step 5 removes it: where it sits and who asked for its deletion. */
+export interface CardRowsPurge {
+  readonly cardId: string;
+  readonly boardId: string;
+  readonly workspaceId: string;
+  /** The deletion record's person: the request's actor, or the intent's after a restore. */
+  readonly requestedByUserId: string;
+  readonly status: CardStatus;
+  readonly position: number;
+  /** A job that names the card and stays: the purge job whose result the runner records. */
+  readonly keepJobId?: string;
+}
+
+/**
+ * The writes of step 5 of System Design §5.4.2, in the caller's transaction, which already holds
+ * the board and the card FOR UPDATE: receipts and jobs that name the card, the card with
+ * everything it owns, its gap in the column, then the deletion record and one board revision.
+ * Returns the record's time.
+ */
+export async function purgeCardRows(
+  tx: Prisma.TransactionClient,
+  purge: CardRowsPurge,
+): Promise<Date> {
+  const { cardId } = purge;
+  await tx.$executeRaw`
+    DELETE FROM operation_receipts
+     WHERE card_id = ${cardId}::uuid
+        OR (target_type = 'card' AND target_id = ${cardId}::uuid)`;
+  // Jobs name the card in their payload (ERD §5.1: no FK).
+  await tx.$executeRaw`
+    DELETE FROM jobs
+     WHERE payload ->> 'cardId' = ${cardId}
+       AND id IS DISTINCT FROM ${purge.keepJobId ?? null}::uuid`;
+  // Everything the card owns, notifications included, goes with it (deferred FKs, ERD §5.1).
+  await tx.$executeRaw`DELETE FROM cards WHERE id = ${cardId}::uuid`;
+  await closeGap(tx, purge.boardId, purge.status, purge.position);
+  const [record] = await tx.$queryRaw<{ deletedAt: Date }[]>`
+    INSERT INTO card_deletion_records (card_id, workspace_id, deleted_by_user_id, deleted_at)
+    VALUES (${cardId}::uuid, ${purge.workspaceId}::uuid,
+            ${purge.requestedByUserId}::uuid, clock_timestamp())
+    RETURNING deleted_at AS "deletedAt"`;
+  await tx.$executeRaw`
+    UPDATE boards SET board_revision = board_revision + 1 WHERE id = ${purge.boardId}::uuid`;
+  if (record === undefined) throw new Error('The deletion record was not written.');
+  return record.deletedAt;
+}
 
 /**
  * Purges one authorized card. A card that is not in PURGE_AUTHORIZED is never touched. A card that
@@ -150,13 +218,14 @@ export function createPurgeCardHandler(deps: {
     ) {
       return { outcome: 'dead', code: PURGE_CODE.NOT_AUTHORIZED };
     }
+    const { requestedByUserId } = card;
 
     // Step 2: no object or row is destroyed before this entry is confirmed.
     try {
       await putDeletionIntent(operations, journal, {
         cardId,
         workspaceId: card.workspaceId,
-        requestedByUserId: card.requestedByUserId,
+        requestedByUserId,
         authorizedAt: card.authorizedAt,
         jobId,
       });
@@ -178,20 +247,10 @@ export function createPurgeCardHandler(deps: {
       };
     }
 
-    // Step 4: delete every key, then require both prefixes to be empty, versions and delete
-    // markers included (a delete marker is not a deletion).
+    // Step 4.
     try {
-      const prefixes = cardPrefixes(cardId);
-      for (const prefix of prefixes) {
-        for (const key of await storage.list(prefix)) await storage.delete(key);
-      }
-      for (const prefix of prefixes) {
-        if ((await storage.list(prefix)).length > 0) {
-          return { outcome: 'retry', code: PURGE_CODE.OBJECTS_REMAIN };
-        }
-        if ((await storage.listVersions(prefix)).length > 0) {
-          return { outcome: 'retry', code: PURGE_CODE.OBJECTS_REMAIN };
-        }
+      if (!(await deleteCardObjects(storage, cardId))) {
+        return { outcome: 'retry', code: PURGE_CODE.OBJECTS_REMAIN };
       }
     } catch (error: unknown) {
       if (error instanceof StorageUnavailable) {
@@ -235,28 +294,16 @@ export function createPurgeCardHandler(deps: {
            WHERE card_id = ${cardId}::uuid AND status = 'PURGE_AUTHORIZED'`;
         if (request === undefined) return { kind: 'not authorized' };
 
-        await tx.$executeRaw`
-          DELETE FROM operation_receipts
-           WHERE card_id = ${cardId}::uuid
-              OR (target_type = 'card' AND target_id = ${cardId}::uuid)`;
-        // Jobs name the card in their payload (ERD §5.1: no FK). This job stays: the runner
-        // records its result on the row.
-        await tx.$executeRaw`
-          DELETE FROM jobs
-           WHERE payload ->> 'cardId' = ${cardId} AND id <> ${jobId}::uuid`;
-        // Everything the card owns, notifications included, goes with it (deferred FKs, ERD §5.1).
-        await tx.$executeRaw`DELETE FROM cards WHERE id = ${cardId}::uuid`;
-        await closeGap(tx, card.boardId, placed.status as CardStatus, placed.position);
-        const [record] = await tx.$queryRaw<{ deletedAt: Date }[]>`
-          INSERT INTO card_deletion_records (card_id, workspace_id, deleted_by_user_id, deleted_at)
-          VALUES (${cardId}::uuid, ${card.workspaceId}::uuid,
-                  ${card.requestedByUserId}::uuid, clock_timestamp())
-          RETURNING deleted_at AS "deletedAt"`;
-        await tx.$executeRaw`
-          UPDATE boards SET board_revision = board_revision + 1
-           WHERE id = ${card.boardId}::uuid`;
-        if (record === undefined) throw new Error('The deletion record was not written.');
-        return { kind: 'purged', deletedAt: record.deletedAt };
+        const deletedAt = await purgeCardRows(tx, {
+          cardId,
+          boardId: card.boardId,
+          workspaceId: card.workspaceId,
+          requestedByUserId,
+          status: placed.status as CardStatus,
+          position: placed.position,
+          keepJobId: jobId,
+        });
+        return { kind: 'purged', deletedAt };
       },
       { label: 'job.PURGE_CARD' },
     );

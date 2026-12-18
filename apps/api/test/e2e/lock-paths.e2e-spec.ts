@@ -4,6 +4,7 @@
 // Each runner prepares its path without the hooks, then `act` runs the path alone with them. The
 // table is complete when every non-GET route of the application and every job type the worker
 // handles is the route or the job of a row (ROUTES).
+import { Readable } from 'node:stream';
 import { RequestMethod } from '@nestjs/common';
 import { METHOD_METADATA, MODULE_METADATA, PATH_METADATA } from '@nestjs/common/constants.js';
 import type { Response } from 'supertest';
@@ -34,7 +35,9 @@ import { createSendEmailHandler } from '../../src/modules/jobs/send-email.handle
 import { createVerifyChangeAnchorHandler } from '../../src/modules/jobs/verify-change-anchor.handler';
 import { RealtimePublisher } from '../../src/modules/realtime/realtime-publisher';
 import { RealtimeRevocation } from '../../src/modules/realtime/revocation';
+import { purgeJournaledCards } from '../../src/modules/restore/card-deletions';
 import { replayRevocations } from '../../src/modules/restore/security-replay';
+import { applySnapshotRule } from '../../src/modules/restore/snapshot-anchors';
 import { WorkerModule } from '../../src/worker.module';
 import { appGet } from '../support/accounts-app';
 import { type CardPath, type PathKey, PATHS } from '../support/card-paths';
@@ -1012,6 +1015,51 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
         }),
     };
   },
+  'restore.purge': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    const intent = JSON.stringify({
+      cardId,
+      workspaceId: uuidv7(),
+      requestedByUserId: scene.owner.userId,
+      authorizedAt: new Date().toISOString(),
+      jobId: uuidv7(),
+    });
+    return {
+      boardId: scene.boardId,
+      act: async () => {
+        // The journal is a stub here, as in the purge job's row.
+        const purged = await purgeJournaledCards(
+          {
+            prisma: testDb().prisma,
+            storage: appGet(StorageService),
+            operations: {
+              get: () =>
+                Promise.resolve({
+                  body: Readable.from([Buffer.from(intent)]),
+                  contentLength: intent.length,
+                  contentType: 'application/json',
+                  contentRange: undefined,
+                }),
+              put: () => Promise.resolve(),
+            },
+            journal: CONFIGURED_VALUES.deletionJournal,
+          },
+          [`deletion-journal/${cardId}/intent`],
+        );
+        expect(purged).toBe(1);
+      },
+    };
+  },
+  'restore.anchors': async () => {
+    const scene = await cardScene();
+    await scene.create();
+    return {
+      act: async () => {
+        expect(await applySnapshotRule(testDb().prisma, new Date())).toBeGreaterThan(0);
+      },
+    };
+  },
   'job.PURGE_CARD': async () => {
     const scene = await cardScene();
     const cardId = await scene.create();
@@ -1530,6 +1578,8 @@ const ROUTES: Record<PathKey, string> = {
   'job.PURGE_CARD': 'job PURGE_CARD',
   'job.CHECK_DELETION_JOURNAL': 'job CHECK_DELETION_JOURNAL',
   'restore.replay': 'tool restore',
+  'restore.purge': 'tool restore',
+  'restore.anchors': 'tool restore',
   'operation.reconcile': 'POST /operations/:operationId/reconcile',
   'notification.read': 'POST /notifications/:notificationId/read',
   'card.create': 'POST /boards/:boardId/cards',

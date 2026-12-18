@@ -17,6 +17,7 @@ import { errorEnvelopeSchema } from '@workaholyx/contracts';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import {
   DEFAULT_STORAGE_TIME_LIMITS,
+  OperationsStorage,
   STORAGE_TIME_LIMITS,
   StorageService,
   type StoredObject,
@@ -313,13 +314,20 @@ describe('the storage adapter', () => {
     10_000,
   );
 
-  it('exists: a 403 is false, not a failure, and is not logged; a head still fails on it', async () => {
+  it('exists: in the operations bucket a 403 is false, not a failure, and is not logged; a head still fails on it', async () => {
     stub.mode = 'forbidden';
     const mark = logMark();
-    await expect(storage().exists(KEY)).resolves.toBe(false);
+    await expect(appGet(OperationsStorage).exists(KEY)).resolves.toBe(false);
     expect(stub.requests).toEqual(['HEAD']);
     expect(failureLines(mark)).toEqual([]);
-    await expect(storage().head(KEY)).rejects.toBeInstanceOf(StorageUnavailable);
+    await expect(appGet(OperationsStorage).head(KEY)).rejects.toBeInstanceOf(StorageUnavailable);
+  });
+
+  it('exists: in the attachments bucket a 403 is a logged StorageUnavailable, never a missing object', async () => {
+    stub.mode = 'forbidden';
+    const mark = logMark();
+    await expect(storage().exists(KEY)).rejects.toBeInstanceOf(StorageUnavailable);
+    expect(failureLines(mark)).toMatchObject([{ operation: 'head', providerStatus: 403 }]);
   });
 
   // A listing that a caller reads as "the prefix is empty" must never be a part of the truth.

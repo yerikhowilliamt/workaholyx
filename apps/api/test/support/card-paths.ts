@@ -925,6 +925,24 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
       CASE_ROW_UPDATE,
     ],
   },
+  // B11.11: step 4 of the restore tool purges a journaled card under the chain of the purge job,
+  // without the job's own row: the tool has no job, and the worker is stopped while it runs.
+  'restore.purge': {
+    locks: CARD_WRITE_LOCKS,
+    advancesBoardRevision: true,
+    invalidates: [],
+    checks: [],
+    notifies: [],
+  },
+  // B11.11: step 7 of the restore tool takes the anchor job's chain for every unverified change at
+  // once, one request per level; a deadline does not move the board revision.
+  'restore.anchors': {
+    locks: WINDOW_JOB_LOCKS,
+    advancesBoardRevision: false,
+    invalidates: [],
+    checks: [],
+    notifies: [],
+  },
   // B5: one autocommit INSERT ... ON CONFLICT of the receipt row.
   'operation.reconcile': UNLOCKED,
   // B8: one autocommit UPDATE of the caller's own notification; it takes no lock of the hierarchy.

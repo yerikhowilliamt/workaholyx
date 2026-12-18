@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { SecurityEventType } from '../../common/storage/security-journal';
-import type { OperationsStorage } from '../../common/storage/storage.service';
+import type { OperationsStorage, StorageService } from '../../common/storage/storage.service';
 
 // Step 0 of the restore reconciliation (System Design §5.4.4): list both journals of the operations
 // bucket and read the security events from the replay window on. The tool runs with credentials
@@ -25,25 +25,26 @@ export class JournalUnreadable extends Error {
   }
 }
 
-// A record over the writer's union, so a type the writer gains and the reader lacks fails the
-// typecheck instead of stopping every restore with exit 2.
-const KNOWN_TYPES: Record<SecurityEventType, true> = {
-  MEMBERSHIP_ENDED: true,
-  MEMBERSHIP_DEACTIVATED: true,
-  REVIEWER_REVOKED: true,
-  PASSWORD_CHANGED: true,
-  PASSWORD_RESET: true,
-  GOOGLE_LINKED: true,
-  SESSION_REVOKED: true,
-};
-const TYPES = Object.keys(KNOWN_TYPES) as [SecurityEventType, ...SecurityEventType[]];
+/** What the tool does with an entry of each type of the security journal. */
+export type Handling = 'replay' | 'password reset' | 'nothing more';
 
-/** The three types the replay applies; each names its episode and organization. */
-const MEMBERSHIP_TYPES: readonly SecurityEventType[] = [
-  'MEMBERSHIP_ENDED',
-  'MEMBERSHIP_DEACTIVATED',
-  'REVIEWER_REVOKED',
-];
+// A record over the writer's union: a type the writer gains fails the typecheck until its handling
+// is decided here, and the steps choose their entries by this value, never by a list of their own.
+export const HANDLING: Record<SecurityEventType, Handling> = {
+  MEMBERSHIP_ENDED: 'replay',
+  MEMBERSHIP_DEACTIVATED: 'replay',
+  REVIEWER_REVOKED: 'replay',
+  PASSWORD_CHANGED: 'password reset',
+  PASSWORD_RESET: 'password reset',
+  // Step 1 ends every session and link of everyone; a link made after the snapshot is a grant,
+  // which is never replayed.
+  GOOGLE_LINKED: 'nothing more',
+  SESSION_REVOKED: 'nothing more',
+};
+const TYPES = Object.keys(HANDLING) as [SecurityEventType, ...SecurityEventType[]];
+
+/** The membership revocations of step 2; each names its episode and organization. */
+const MEMBERSHIP_TYPES = TYPES.filter((type) => HANDLING[type] === 'replay');
 
 const entrySchema = z
   .object({
@@ -71,7 +72,7 @@ export type JournalEntry = Omit<z.infer<typeof entrySchema>, 'occurredAt'> & {
 export interface Journals {
   /** The security events at or after the window's start, in no particular order. */
   readonly security: readonly JournalEntry[];
-  /** Every key under the deletion journal; step 4 of System Design §5.4.4 reads them. */
+  /** Every key under the deletion journal; step 4 reads the intents among them. */
   readonly deletionKeys: readonly string[];
 }
 
@@ -101,7 +102,14 @@ async function list(operations: OperationsStorage, prefix: string): Promise<stri
   }
 }
 
-async function read(operations: OperationsStorage, key: string): Promise<JournalEntry> {
+/**
+ * The JSON of one journal entry. A failed GET is READ_FAILED and text that is not JSON is
+ * INVALID_ENTRY; the deletion intents of step 4 are read through it too.
+ */
+export async function readJournalJson(
+  operations: Pick<StorageService, 'get'>,
+  key: string,
+): Promise<unknown> {
   let text: string;
   try {
     const { body } = await operations.get(key);
@@ -111,11 +119,15 @@ async function read(operations: OperationsStorage, key: string): Promise<Journal
   } catch {
     throw new JournalUnreadable('READ_FAILED');
   }
-  let parsed: z.infer<typeof entrySchema>;
   try {
-    parsed = entrySchema.parse(JSON.parse(text));
+    return JSON.parse(text) as unknown;
   } catch {
     throw new JournalUnreadable('INVALID_ENTRY');
   }
-  return { ...parsed, occurredAt: new Date(parsed.occurredAt) };
+}
+
+async function read(operations: OperationsStorage, key: string): Promise<JournalEntry> {
+  const parsed = entrySchema.safeParse(await readJournalJson(operations, key));
+  if (!parsed.success) throw new JournalUnreadable('INVALID_ENTRY');
+  return { ...parsed.data, occurredAt: new Date(parsed.data.occurredAt) };
 }

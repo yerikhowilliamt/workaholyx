@@ -4,9 +4,7 @@
 // database clock and each entry's time relative to it, so the replay window (the snapshot minus
 // one hour) is exact to the minute. Every rule is read back from committed rows, and through the
 // API where a person would notice it: an old session, a reset link, a password sign-in.
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
-import path from 'node:path';
+import { Client } from 'pg';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { OperationsStorage, StorageUnavailable } from '../../src/common/storage/storage.service';
 import { EXIT, parseSnapshotTime } from '../../src/modules/restore/restore-steps';
@@ -54,10 +52,10 @@ import {
   putText,
   removeEntry,
   restoreSnapshot,
+  runBuiltTool,
   runRestore,
   setupRestoreTool,
   type TestEntry,
-  toolBucket,
   toolGet,
 } from '../support/restore';
 
@@ -1030,32 +1028,7 @@ describe('the built tool', () => {
 
   const FAKE_DATABASE_PASSWORD = 'fake-restore-password';
 
-  async function runBuilt(args: string[], env: Record<string, string | undefined> = {}) {
-    const child = spawn(process.execPath, ['dist/restore.js', ...args], {
-      cwd: path.resolve(__dirname, '../..'),
-      env: {
-        ...process.env,
-        NODE_OPTIONS: undefined,
-        NODE_ENV: undefined,
-        DATABASE_URL: testDb().url,
-        S3_BUCKET_OPERATIONS: toolBucket(),
-        ...env,
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const output: string[] = [];
-    child.stdout.on('data', (chunk: Buffer) => output.push(chunk.toString()));
-    child.stderr.on('data', (chunk: Buffer) => output.push(chunk.toString()));
-    // 'close' waits for the streams as well as the exit, so no line is lost.
-    const [code] = (await once(child, 'close')) as [number | null];
-    const text = output.join('');
-    const events = text
-      .split('\n')
-      .filter((line) => line.startsWith('{'))
-      .map((line) => (JSON.parse(line) as { event?: string }).event)
-      .filter((event) => event !== undefined);
-    return { code, events, text };
-  }
+  const runBuilt = runBuiltTool;
 
   const at = async () => ['--snapshot-finished-at', (await snapshotTime()).toISOString()];
 
@@ -1069,9 +1042,57 @@ describe('the built tool', () => {
         'restore.journals_read',
         'restore.invalidated',
         'restore.replayed',
+        'restore.cards_purged',
+        'restore.attachments_verified',
+        'restore.anchors_verified',
         'restore.finished',
       ],
     });
+  });
+
+  it('exits 1 when a step fails in the database, with the replay rolled back and step 1 kept', async () => {
+    // A real failure inside the replay's transaction: the tool's connections wait at most one
+    // second for a lock (lock_timeout through the connection's options), and another connection
+    // holds the password row that step 3 updates, after step 2 has written its episode.
+    const { owner, organizationId } = await organizationScene();
+    const member = await actorIn(organizationId, 'member');
+    expect(await liveSessions(member.userId)).toBeGreaterThan(0);
+    const args = await at();
+    const occurredAt = minutesFrom(new Date(args[1] ?? ''), -5);
+    const keys = [
+      await putEntry({
+        type: 'MEMBERSHIP_ENDED',
+        occurredAt,
+        userId: member.userId,
+        organizationId,
+        membershipId: String(member.episodeId),
+      }),
+      await putEntry({ type: 'PASSWORD_CHANGED', occurredAt, userId: owner.userId }),
+    ];
+    const holder = new Client({ connectionString: testDb().url });
+    await holder.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT 1 FROM password_credentials WHERE user_id = $1 FOR UPDATE', [
+        owner.userId,
+      ]);
+      const url = new URL(testDb().url);
+      url.searchParams.set('options', '-c lock_timeout=1000');
+
+      const { code, events } = await runBuilt(args, { DATABASE_URL: url.toString() });
+
+      expect(code).toBe(1);
+      expect(events).toContain('restore.invalidated');
+      expect(events).not.toContain('restore.replayed');
+      expect(events).not.toContain('restore.finished');
+      expect(await organizationEpisode(member.episodeId)).toMatchObject(ACTIVE);
+      expect(await credentialOf(owner.userId)).toMatchObject({ requiresReset: false });
+      expect(await liveSessions(member.userId)).toBe(0);
+    } finally {
+      await holder.query('ROLLBACK');
+      await holder.end();
+      await Promise.all(keys.map(removeEntry));
+    }
   });
 
   it.each([
@@ -1113,6 +1134,23 @@ describe('the built tool', () => {
     // fall anywhere among the tool's own.
     expect(events.filter((event) => event !== 'storage.failed')).toEqual([
       'restore.started',
+      'restore.stopped',
+    ]);
+    expect(events).toContain('storage.failed');
+  });
+
+  it('exits 1 after the security steps when the attachments bucket cannot be listed', async () => {
+    const { code, events } = await runBuilt(await at(), {
+      S3_BUCKET_ATTACHMENTS: `workaholyx-test-missing-${uuidv7()}`,
+    });
+
+    expect(code).toBe(1);
+    expect(events.filter((event) => event !== 'storage.failed')).toEqual([
+      'restore.started',
+      'restore.journals_read',
+      'restore.invalidated',
+      'restore.replayed',
+      'restore.cards_purged',
       'restore.stopped',
     ]);
     expect(events).toContain('storage.failed');
