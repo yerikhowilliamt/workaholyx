@@ -25,15 +25,18 @@ export class JournalUnreadable extends Error {
   }
 }
 
-const TYPES = [
-  'MEMBERSHIP_ENDED',
-  'MEMBERSHIP_DEACTIVATED',
-  'REVIEWER_REVOKED',
-  'PASSWORD_CHANGED',
-  'PASSWORD_RESET',
-  'GOOGLE_LINKED',
-  'SESSION_REVOKED',
-] as const satisfies readonly SecurityEventType[];
+// A record over the writer's union, so a type the writer gains and the reader lacks fails the
+// typecheck instead of stopping every restore with exit 2.
+const KNOWN_TYPES: Record<SecurityEventType, true> = {
+  MEMBERSHIP_ENDED: true,
+  MEMBERSHIP_DEACTIVATED: true,
+  REVIEWER_REVOKED: true,
+  PASSWORD_CHANGED: true,
+  PASSWORD_RESET: true,
+  GOOGLE_LINKED: true,
+  SESSION_REVOKED: true,
+};
+const TYPES = Object.keys(KNOWN_TYPES) as [SecurityEventType, ...SecurityEventType[]];
 
 /** The three types the replay applies; each names its episode and organization. */
 const MEMBERSHIP_TYPES: readonly SecurityEventType[] = [

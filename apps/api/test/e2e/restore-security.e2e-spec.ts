@@ -27,6 +27,8 @@ import {
   expectUser,
   fakeEmail,
   fixtureClient,
+  gmailAddress,
+  googleIdToken,
   googleOnlyUser,
   latestToken,
   liveSessions,
@@ -36,6 +38,7 @@ import {
   NEW_PASSWORD,
   ownedOrganization,
   PASSWORD,
+  recordSecret,
   setupGovernanceApp,
   signIn,
   testDb,
@@ -60,7 +63,7 @@ import {
 
 jest.setTimeout(60_000);
 
-setupGovernanceApp();
+setupGovernanceApp({ google: true });
 setupRestoreTool();
 
 /** A snapshot that finished ten minutes ago, so an entry up to ten minutes after it is in the past. */
@@ -507,10 +510,11 @@ describe('step 2: revocations replayed from the window on', () => {
     await stored.cleanUp();
   });
 
-  it('ends or deactivates the episode a workspace entry names, and releases the cases its person handles', async () => {
+  it('ends or deactivates the episode an entry names, without a membership event, and releases the cases its person handles', async () => {
     const { owner, organizationId, workspaceId, workspaceOwner } = await organizationScene();
     const removed = await workspaceActorIn(workspaceId, organizationId, 'workspace owner');
     const deactivated = await workspaceActorIn(workspaceId, organizationId, 'workspace owner');
+    const suspended = await workspaceActorIn(workspaceId, organizationId, 'workspace owner');
     const member = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
     const boardId = await insertBoard(fixtureClient(), {
       workspaceId,
@@ -527,6 +531,7 @@ describe('step 2: revocations replayed from the window on', () => {
     };
     const removedCase = await caseOf(removed);
     const deactivatedCase = await caseOf(deactivated);
+    const suspendedCase = await caseOf(suspended);
     const snapshot = await snapshotTime();
     const at = minutesFrom(snapshot, -20);
     const stored = entries();
@@ -539,8 +544,24 @@ describe('step 2: revocations replayed from the window on', () => {
     });
     await stored.put({ type: 'MEMBERSHIP_ENDED', ...ofWorkspace(removed) });
     await stored.put({ type: 'MEMBERSHIP_DEACTIVATED', ...ofWorkspace(deactivated) });
+    // An organization deactivation: the person's workspace episode stays, their access ends.
+    await stored.put({
+      type: 'MEMBERSHIP_DEACTIVATED',
+      occurredAt: at,
+      userId: suspended.userId,
+      organizationId,
+      membershipId: String(suspended.episodeId),
+    });
+    const eventsBefore = await membershipEvents();
 
     expect(await runRestore(snapshot)).toBe(EXIT.DONE);
+
+    expect(await membershipEvents()).toBe(eventsBefore);
+    expect(await organizationEpisode(suspended.episodeId)).toMatchObject({
+      status: 'DEACTIVATED',
+      deactivatedAt: at,
+    });
+    expect(await workspaceEpisode(suspended.workspaceEpisodeId)).toMatchObject(ACTIVE);
 
     expect(await workspaceEpisode(removed.workspaceEpisodeId)).toEqual({
       status: 'ENDED',
@@ -553,13 +574,14 @@ describe('step 2: revocations replayed from the window on', () => {
       status: 'DEACTIVATED',
       deactivatedAt: at,
     });
-    // The organization episodes are not the entries' scope.
+    // The organization episodes are not the workspace entries' scope.
     expect(await organizationEpisode(removed.episodeId)).toMatchObject(ACTIVE);
     expect(await organizationEpisode(deactivated.episodeId)).toMatchObject(ACTIVE);
     expect(await workspaceEpisode(workspaceOwner.workspaceEpisodeId)).toMatchObject(ACTIVE);
     for (const [caseId, handler, reason] of [
       [removedCase, removed, 'HANDLER_REMOVED'],
       [deactivatedCase, deactivated, 'HANDLER_DEACTIVATED'],
+      [suspendedCase, suspended, 'HANDLER_DEACTIVATED'],
     ] as const) {
       expect(
         await testDb().prisma.$queryRaw`
@@ -583,17 +605,19 @@ describe('step 2: revocations replayed from the window on', () => {
     await stored.cleanUp();
   });
 
-  it('reads a window that starts on the UTC day before the snapshot, from exactly one hour before it', async () => {
+  it('reads a window from exactly one hour before the snapshot, on the UTC day before it and every day after', async () => {
     const { organizationId } = await organizationScene();
-    const [onEdge, justBefore, earlierDay] = [
+    const [onEdge, justBefore, earlierDay, snapshotDay, today] = [
+      await actorIn(organizationId, 'member'),
+      await actorIn(organizationId, 'member'),
       await actorIn(organizationId, 'member'),
       await actorIn(organizationId, 'member'),
       await actorIn(organizationId, 'member'),
     ];
     // A backup that finished half an hour after midnight UTC yesterday, as the 00:00 run does.
-    const today = await databaseNow();
+    const now = await databaseNow();
     const midnight = new Date(
-      Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - 1),
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1),
     );
     const snapshot = minutesFrom(midnight, 30);
     const edge = minutesFrom(snapshot, -60);
@@ -602,6 +626,8 @@ describe('step 2: revocations replayed from the window on', () => {
       [onEdge, edge],
       [justBefore, new Date(edge.getTime() - 1)],
       [earlierDay, minutesFrom(midnight, -15)],
+      [snapshotDay, minutesFrom(midnight, 10)],
+      [today, minutesFrom(now, -1)],
     ] as const) {
       await stored.put({
         type: 'MEMBERSHIP_ENDED',
@@ -619,7 +645,10 @@ describe('step 2: revocations replayed from the window on', () => {
       endedAt: edge,
     });
     expect(await organizationEpisode(justBefore.episodeId)).toMatchObject(ACTIVE);
-    expect(await organizationEpisode(earlierDay.episodeId)).toMatchObject({ status: 'ENDED' });
+    // Each of the three UTC days of the window is read: its first, the snapshot's and today.
+    for (const actor of [earlierDay, snapshotDay, today]) {
+      expect(await organizationEpisode(actor.episodeId)).toMatchObject({ status: 'ENDED' });
+    }
     await stored.cleanUp();
   });
 
@@ -628,6 +657,7 @@ describe('step 2: revocations replayed from the window on', () => {
   it.each([
     ['the organization', 'an organization deactivation of its owner'],
     ['the workspace', 'a workspace removal of its owner'],
+    ['the workspace', 'a workspace deactivation of its owner'],
     ['the workspace', 'an organization removal of its owner, through the cascade'],
     ['the workspace', 'an organization deactivation of its owner'],
   ] as const)(
@@ -652,9 +682,9 @@ describe('step 2: revocations replayed from the window on', () => {
               type: 'MEMBERSHIP_DEACTIVATED',
               ...ofOrganization({ ...owner, episodeId: ownerEpisodeId }),
             }
-          : cause === 'a workspace removal of its owner'
+          : cause.startsWith('a workspace')
             ? {
-                type: 'MEMBERSHIP_ENDED',
+                type: cause.includes('removal') ? 'MEMBERSHIP_ENDED' : 'MEMBERSHIP_DEACTIVATED',
                 occurredAt: at,
                 userId: workspaceOwner.userId,
                 organizationId,
@@ -896,6 +926,7 @@ describe('the writer and the reader', () => {
     ];
     const suspended = await actorIn(organizationId, 'member');
     const changing = await verifiedAccount();
+    const linking = await verifiedAccount();
     const resetting = await account();
     const leavingSession = await account();
     const reviewerPath = `/workspaces/${workspaceId}/members/${String(reviewer.workspaceEpisodeId)}`;
@@ -907,6 +938,9 @@ describe('the writer and the reader', () => {
     );
     const resetToken = await latestToken(resetting.userId, 'PASSWORD_RESET');
     await newSession(changing.email);
+    const started = await api().post('/me/google-link/start').set('Cookie', cookie(linking.token));
+    const nonce = recordSecret((started.body as { data: { nonce: string } }).data.nonce);
+    const idToken = await googleIdToken({ email: gmailAddress(), nonce });
     const application = appGet(OperationsStorage);
     const put = application.put.bind(application);
     const keys: string[] = [];
@@ -932,6 +966,7 @@ describe('the writer and the reader', () => {
         .post('/auth/password-reset/confirm')
         .send({ token: resetToken, newPassword: NEW_PASSWORD }),
       await api().post('/auth/logout').set('Cookie', cookie(leavingSession.token)),
+      await api().post('/me/google-link').set('Cookie', cookie(linking.token)).send({ idToken }),
     ]) {
       expect(response.status).toBeLessThan(300);
     }
@@ -944,8 +979,9 @@ describe('the writer and the reader', () => {
         return (JSON.parse(Buffer.concat(chunks).toString('utf8')) as { type: string }).type;
       }),
     );
-    // Every type the writer has but GOOGLE_LINKED, whose command needs the Google stub.
+    // Every type the writer has.
     expect([...new Set(types)].sort()).toEqual([
+      'GOOGLE_LINKED',
       'MEMBERSHIP_DEACTIVATED',
       'MEMBERSHIP_ENDED',
       'PASSWORD_CHANGED',
@@ -988,10 +1024,13 @@ describe('the writer and the reader', () => {
 });
 
 describe('the built tool', () => {
-  // The runbook reads only the process's exit code: run dist/restore.js as the operator does.
+  // The runbook reads only the process's exit code, as a number: run dist/restore.js as the
+  // operator does and compare with the numbers themselves, never with the EXIT constant.
   beforeAll(() => buildApi(), BUILD_AND_START_TIMEOUT_MS);
 
-  async function runBuilt(args: string[], bucket = toolBucket()) {
+  const FAKE_DATABASE_PASSWORD = 'fake-restore-password';
+
+  async function runBuilt(args: string[], env: Record<string, string | undefined> = {}) {
     const child = spawn(process.execPath, ['dist/restore.js', ...args], {
       cwd: path.resolve(__dirname, '../..'),
       env: {
@@ -999,27 +1038,32 @@ describe('the built tool', () => {
         NODE_OPTIONS: undefined,
         NODE_ENV: undefined,
         DATABASE_URL: testDb().url,
-        S3_BUCKET_OPERATIONS: bucket,
+        S3_BUCKET_OPERATIONS: toolBucket(),
+        ...env,
       },
-      stdio: ['ignore', 'pipe', 'inherit'],
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
     const output: string[] = [];
     child.stdout.on('data', (chunk: Buffer) => output.push(chunk.toString()));
-    const [code] = (await once(child, 'exit')) as [number | null];
-    const events = output
-      .join('')
+    child.stderr.on('data', (chunk: Buffer) => output.push(chunk.toString()));
+    // 'close' waits for the streams as well as the exit, so no line is lost.
+    const [code] = (await once(child, 'close')) as [number | null];
+    const text = output.join('');
+    const events = text
       .split('\n')
-      .filter((line) => line !== '')
+      .filter((line) => line.startsWith('{'))
       .map((line) => (JSON.parse(line) as { event?: string }).event)
       .filter((event) => event !== undefined);
-    return { code, events };
+    return { code, events, text };
   }
 
   const at = async () => ['--snapshot-finished-at', (await snapshotTime()).toISOString()];
 
   it('exits 0 after a run that finished', async () => {
-    expect(await runBuilt(await at())).toEqual({
-      code: EXIT.DONE,
+    const { code, events } = await runBuilt(await at());
+
+    expect({ code, events }).toEqual({
+      code: 0,
       events: [
         'restore.started',
         'restore.journals_read',
@@ -1034,14 +1078,37 @@ describe('the built tool', () => {
     [[]],
     [['--snapshot-finished-at']],
     [['--snapshot-finished-at', '2026-02-30T00:00:00Z']],
-  ])('exits 1 on the arguments %p', async (args) => {
-    expect(await runBuilt(args)).toEqual({ code: EXIT.FAILED, events: ['restore.refused'] });
+    [['--snapshot-finished-at', '2026-12-18T09:57:12Z', '--dry-run']],
+    [['--dry-run', '--snapshot-finished-at', '2026-12-18T09:57:12Z']],
+  ])('exits 1 before any step on the arguments %p', async (args) => {
+    const { code, events } = await runBuilt(args);
+
+    expect({ code, events }).toEqual({ code: 1, events: ['restore.refused'] });
+  });
+
+  it.each([
+    [
+      'the database cannot be reached',
+      {
+        DATABASE_URL: `postgresql://workaholyx:${FAKE_DATABASE_PASSWORD}@127.0.0.1:1/workaholyx`,
+      },
+    ],
+    ['the environment is invalid', { S3_BUCKET_OPERATIONS: '' }],
+  ])('exits 1 when %s, before any step', async (_, env) => {
+    const { code, events, text } = await runBuilt(await at(), env);
+
+    expect(code).toBe(1);
+    expect(events).not.toContain('restore.invalidated');
+    expect(events).not.toContain('restore.finished');
+    expect(text).not.toContain(FAKE_DATABASE_PASSWORD);
   });
 
   it('exits 2 when a journal cannot be listed', async () => {
-    const { code, events } = await runBuilt(await at(), `workaholyx-test-missing-${uuidv7()}`);
+    const { code, events } = await runBuilt(await at(), {
+      S3_BUCKET_OPERATIONS: `workaholyx-test-missing-${uuidv7()}`,
+    });
 
-    expect(code).toBe(EXIT.JOURNAL_UNREADABLE);
+    expect(code).toBe(2);
     // The storage layer logs each list that failed; the two lists run in parallel, so its lines
     // fall anywhere among the tool's own.
     expect(events.filter((event) => event !== 'storage.failed')).toEqual([
@@ -1062,8 +1129,10 @@ describe('the built tool', () => {
       membershipId: String(ownerEpisodeId),
     });
     try {
-      expect(await runBuilt(args)).toEqual({
-        code: EXIT.OWNER_STOP,
+      const { code, events } = await runBuilt(args);
+
+      expect({ code, events }).toEqual({
+        code: 3,
         events: [
           'restore.started',
           'restore.journals_read',
