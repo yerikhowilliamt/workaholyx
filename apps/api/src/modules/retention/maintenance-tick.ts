@@ -11,6 +11,7 @@ import { type ApiLogger, exceptionDetails, workerLogger } from '../../common/log
 import { Prisma, type PrismaClient } from '../../generated/prisma/client';
 import { UPLOAD_DRAIN_MARGIN_SECONDS } from '../jobs/clean-upload-attempt.handler';
 import {
+  checkDeletionJournalJob,
   cleanRetainedFileJob,
   cleanUploadAttemptJob,
   enqueueJob,
@@ -175,6 +176,21 @@ export async function enqueueDeadPurges(
   return created;
 }
 
+/**
+ * Enqueues today's CHECK_DELETION_JOURNAL, the day taken from the database's clock in UTC: the
+ * periodic jobs come from the tick, not from a job that schedules itself. Every round calls it;
+ * the day in the key leaves one job a day. Runs on `prisma`, never in the holder transaction.
+ * Returns the jobs created: 0 or 1.
+ */
+export async function enqueueJournalCheck(prisma: PrismaClient): Promise<number> {
+  return prisma.$transaction(async (tx) => {
+    const [row] = await tx.$queryRaw<{ day: string }[]>`
+      SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day`;
+    if (row === undefined) throw new Error('The database answered no day.');
+    return (await enqueueJob(tx, checkDeletionJournalJob(row.day))).created ? 1 : 0;
+  });
+}
+
 @Injectable()
 export class MaintenanceTick implements OnApplicationBootstrap, OnModuleDestroy {
   /** Aborted when shutdown begins: the wait ends, and no batch or round starts after it. */
@@ -241,6 +257,14 @@ export class MaintenanceTick implements OnApplicationBootstrap, OnModuleDestroy 
             { event: 'card_purges.enqueued', jobs: purges },
             'Card purge enqueued again',
           );
+          if (!this.stop.signal.aborted) {
+            const checks = await enqueueJournalCheck(this.prisma);
+            logger.write(
+              'info',
+              { event: 'deletion_journal.enqueued', jobs: checks },
+              'Deletion journal check enqueued',
+            );
+          }
           return counts;
         },
         {

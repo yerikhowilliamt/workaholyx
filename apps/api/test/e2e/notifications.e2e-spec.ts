@@ -71,6 +71,19 @@ function expectPage(response: Response) {
 const idsOf = async (token: string, query = '') =>
   expectPage(await list(token, query)).items.map(({ id }) => id);
 
+/**
+ * The cursor the page writes after the notification `id`: its stored position, read from the
+ * database, in the route's encoding. For a row the caller cannot page to (hidden, or foreign).
+ */
+async function cursorAt(id: string): Promise<string> {
+  const { rows } = await fixtureClient().query<{ position: string }>(
+    `SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS position
+       FROM notifications WHERE id = $1`,
+    [id],
+  );
+  return Buffer.from(`${rows[0]?.position ?? ''}|${id}`, 'utf8').toString('base64url');
+}
+
 async function unread(token: string): Promise<number> {
   const response = await count(token);
   expect(response.status).toBe(200);
@@ -260,15 +273,17 @@ describe('the inbox page (FR-25)', () => {
 
     const first = expectPage(await list(s.member.token, '?limit=1'));
     expect(first.items.map(({ id }) => id)).toEqual([newest]);
-    expect(first.meta).toEqual({ nextCursor: newest, hasMore: true, limit: 1 });
+    expect(first.meta).toEqual({ nextCursor: await cursorAt(newest), hasMore: true, limit: 1 });
 
     // The page after it is the oldest visible one, not an empty page for the hidden row between.
-    const second = expectPage(await list(s.member.token, `?limit=1&cursor=${newest}`));
+    const second = expectPage(
+      await list(s.member.token, `?limit=1&cursor=${first.meta.nextCursor ?? ''}`),
+    );
     expect(second.items.map(({ id }) => id)).toEqual([oldest]);
     expect(second.meta).toEqual({ nextCursor: null, hasMore: false, limit: 1 });
 
     // Paging goes on from a row that has left the list (here: hidden since the page was read).
-    expect(await idsOf(s.member.token, `?cursor=${unseen}`)).toEqual([oldest]);
+    expect(await idsOf(s.member.token, `?cursor=${await cursorAt(unseen)}`)).toEqual([oldest]);
   });
 
   it('orders notifications of the same time by ID and pages across the tie', async () => {
@@ -302,16 +317,84 @@ describe('the inbox page (FR-25)', () => {
     expect(cursor).toBe('');
   });
 
-  it('answers a cursor that is not one of the caller notifications with 400 on query.cursor', async () => {
+  it('answers a cursor that does not decode with 400 on query.cursor, never a 500', async () => {
     const s = await scene();
     const card = await cardIn(s);
-    await notify(s.member.userId, card.cardId);
+    const id = await notify(s.member.userId, card.cardId);
     const foreign = await notify(s.owner.userId, card.cardId);
-
-    for (const cursor of [uuidv7(), foreign, card.cardId]) {
+    const encoded = (text: string) => Buffer.from(text, 'utf8').toString('base64url');
+    const malformed = [
+      uuidv7(),
+      foreign,
+      card.cardId,
+      'not-an-id',
+      'abc=',
+      encoded(`2026-12-01T10:00:00.000000Z`),
+      encoded(`2026-12-01T10:00:00.000000Z|${id}|x`),
+      encoded(`2026-12-01T10:00:00.000Z|${id}`),
+      encoded(`2026-12-01 10:00:00.000000Z|${id}`),
+      encoded(`2026-02-30T10:00:00.000000Z|${id}`),
+      encoded(`2026-13-01T10:00:00.000000Z|${id}`),
+      encoded(`2026-12-01T24:00:00.000000Z|${id}`),
+      encoded(`0000-01-01T00:00:00.000000Z|${id}`),
+      encoded(`2026-12-01T10:00:00.000000Z|${id.toUpperCase()}`),
+      encoded(`2026-12-01T10:00:00.000000Z|not-an-id`),
+    ];
+    for (const cursor of malformed) {
       expectFields(await list(s.member.token, `?cursor=${cursor}`), ['query.cursor']);
     }
-    expectFields(await list(s.member.token, '?cursor=not-an-id'), ['query.cursor']);
+  });
+
+  it('pages after any position a cursor carries, also that of another recipient, and shows only the caller rows', async () => {
+    const s = await scene();
+    const card = await cardIn(s);
+    const oldest = await notify(s.member.userId, card.cardId);
+    const foreign = await notify(s.owner.userId, card.cardId);
+    await notify(s.member.userId, card.cardId, { eventType: 'APPROVED' });
+    // The position of someone else's notification is no secret: the page holds the caller's
+    // own rows after it, as for any position.
+    expect(await idsOf(s.member.token, `?cursor=${await cursorAt(foreign)}`)).toEqual([oldest]);
+  });
+
+  it('answers the page after a notification that is gone exactly as while it existed', async () => {
+    const s = await scene();
+    const card = await cardIn(s);
+    const gone = await cardIn(s);
+    const oldest = await notify(s.member.userId, card.cardId);
+    const middle = await notify(s.member.userId, gone.cardId);
+    const newest = await notify(s.member.userId, card.cardId, { eventType: 'APPROVED' });
+    const first = expectPage(await list(s.member.token, '?limit=2'));
+    expect(first.items.map(({ id }) => id)).toEqual([newest, middle]);
+    const after = `?cursor=${first.meta.nextCursor ?? ''}`;
+    const before = await list(s.member.token, after);
+    expect(expectPage(before).items.map(({ id }) => id)).toEqual([oldest]);
+
+    // A card's purge deletes its notifications; the cursor named one of them.
+    await fixtureClient().query('DELETE FROM notifications WHERE id = $1', [middle]);
+    const later = await list(s.member.token, after);
+    expect(later.status).toBe(before.status);
+    expect(later.body).toEqual(before.body);
+  });
+
+  it('orders two notifications apart by microseconds only by their stored time, across pages', async () => {
+    const s = await scene();
+    const card = await cardIn(s);
+    const ids = [
+      await notify(s.member.userId, card.cardId),
+      await notify(s.member.userId, card.cardId, { eventType: 'APPROVED' }),
+    ].sort();
+    const [low = '', high = ''] = ids;
+    // Same millisecond: the lower ID one microsecond later, so the ID order is the wrong one.
+    await fixtureClient().query(
+      `UPDATE notifications
+          SET created_at = CASE id WHEN $1::uuid THEN timestamptz '2026-12-01 10:00:00.000002+00'
+                                   ELSE timestamptz '2026-12-01 10:00:00.000001+00' END
+        WHERE id IN ($1::uuid, $2::uuid)`,
+      [low, high],
+    );
+    const first = expectPage(await list(s.member.token, '?limit=1'));
+    expect(first.items.map(({ id }) => id)).toEqual([low]);
+    expect(await idsOf(s.member.token, `?cursor=${first.meta.nextCursor ?? ''}`)).toEqual([high]);
   });
 
   it.each(['0', '101', 'abc', '1.5', '-1'])(

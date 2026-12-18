@@ -1,7 +1,7 @@
 # System Design: Workaholyx
 
-**Version:** 1.8  
-**Date:** 2026-12-17  
+**Version:** 1.9  
+**Date:** 2026-12-18  
 **Status:** Final — approved design baseline. Final means the design decisions are agreed; it does not claim implementation, passed verification, load testing, a recovery drill, or deployment.  
 **Product baseline:** [PRD v1.2](prd.md), dated 2026-09-24.
 
@@ -20,6 +20,8 @@ Version 1.6 lets a file removed by a resolution be purged (Section 5.4.3). A dec
 Version 1.7 adds the requesting user's ID to the content of the deletion journal's intent entry (Section 5.4.1). A restore that has lost the deletion request, because the backup was taken before it, can then still write the card's deletion record with its requester (Section 5.4.4 step 4). The entry stays IDs and times only: no title, no content.
 
 Version 1.8 states in Section 5.4.2 how the purge works once built. Progress is not stored on the `PURGE_CARD` job: every run of the job executes steps 2 to 6 and reads where it stands from durable state (the intent entry, the upload attempts, the listings, the card or its deletion record, the completion entry). The drain of step 3 waits for the later of the purge authorization and the latest upload-attempt expiry, plus a margin of 360 seconds, because upload bytes pass through the API and a request in flight can store its temporary object after the attempt expired. Step 5 fences the job's own row, so a run whose lease was claimed again commits nothing, and the runner, not the purge, marks the job done. Section 5.4.1 now says that the purge deletes the keys that a listing finds, so enabling versioning on the attachments bucket first requires changing step 4. A purge job that ends dead is enqueued again by the maintenance tick.
+
+Version 1.9 lets the worker read the head of a deletion-journal intent entry (Section 5.4.1). The periodic reconciliation of Section 5.4.2 checks once a day that every card purged within the journal's retention still has its intent entry, which a write-only worker cannot do. The worker gets no list and no delete permission, so for a missing entry S3 answers 403 instead of 404, and the check treats both as missing; a permission mistake therefore reports every entry as missing.
 
 ## 1. Overview
 
@@ -468,7 +470,7 @@ This section resolves design gates R-04 and R-05.
 | --- | --- | --- |
 | `attachments/cards/{cardId}/…` | Active and retained attachment objects. | Application role: read, write, delete. |
 | `uploads/cards/{cardId}/{attemptId}` | Temporary upload objects. | Application role: write via bounded presigned PUT or backend stream; delete by cleanup. |
-| `deletion-journal/{cardId}/intent`, `…/complete` | Deletion journal entries: card ID, workspace ID, requesting user ID, authorization time, job ID; completion time. No titles or contents. | Worker: write-only. Recovery role: read. S3 Object Lock in governance mode for 30 days (proposed). |
+| `deletion-journal/{cardId}/intent`, `…/complete` | Deletion journal entries: card ID, workspace ID, requesting user ID, authorization time, job ID; completion time. No titles or contents. | Worker: write, and read of an intent entry's head for the daily check; no list, no delete. Recovery role: read. S3 Object Lock in governance mode for 30 days (proposed). |
 | `security-journal/{yyyy-mm-dd}/{eventId}` | Security events (Section 5.4.4). No secrets or hashes. | API and worker: write-only. Recovery role: read. |
 | `backups/…` | Database dumps (D-12). | Backup role: write-only. Recovery role: read. |
 

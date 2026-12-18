@@ -730,6 +730,7 @@ describe('JobRunner: claim and run', () => {
     ['CLEAN_UPLOAD_ATTEMPT', { uploadAttemptId: uuidv7(), cardId: uuidv7() }],
     ['CLEAN_RETAINED_FILE', { attachmentId: uuidv7(), cardId: uuidv7() }],
     ['PURGE_CARD', { cardId: uuidv7() }],
+    ['CHECK_DELETION_JOURNAL', {}],
   ] as const)(
     'with readiness degraded it claims no %s job, which needs storage, so a storage outage uses up none of its attempts',
     async (type, payload) => {
@@ -1633,7 +1634,8 @@ describe('JobRunner in the worker module', () => {
 
     expect(log.events('email.disabled')).toMatchObject([{ level: 40 }]);
     // The window handlers need no SMTP (System Design 4.8.1: the anchor job is a post-commit job),
-    // nor do the upload and retained-file cleanups (System Design 5.2, 5.4.3).
+    // nor do the upload and retained-file cleanups, the purge and the journal check (System Design
+    // 5.2, 5.4.2, 5.4.3).
     expect(log.events('job.runner_started')).toMatchObject([
       {
         types: [
@@ -1642,6 +1644,7 @@ describe('JobRunner in the worker module', () => {
           'CLEAN_UPLOAD_ATTEMPT',
           'CLEAN_RETAINED_FILE',
           'PURGE_CARD',
+          'CHECK_DELETION_JOURNAL',
         ],
       },
     ]);
@@ -1668,6 +1671,7 @@ describe('JobRunner in the worker module', () => {
           'CLEAN_UPLOAD_ATTEMPT',
           'CLEAN_RETAINED_FILE',
           'PURGE_CARD',
+          'CHECK_DELETION_JOURNAL',
           'SEND_EMAIL',
         ],
       },

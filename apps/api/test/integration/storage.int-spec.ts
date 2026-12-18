@@ -1,7 +1,8 @@
 // The storage adapter against the Compose MinIO (System Design §5.2, §5.4.1): the success path of
 // every operation the attachment routes and the cleanup jobs build on. A put stores the exact
 // bytes and type, a copy repeats them at another key, a ranged get answers the bytes asked for
-// with S3's Content-Range, a head answers the length and type, and a delete removes the object and succeeds for a key with none.
+// with S3's Content-Range, a head answers the length and type, an existence check answers whether
+// a key holds an object, and a delete removes the object and succeeds for a key with none.
 // A list answers every key under a prefix across pages, a version list every version and delete
 // marker (one entry per key in the unversioned attachments bucket), and a put with `retainUntil`
 // locks its version in governance mode in the operations bucket.
@@ -72,6 +73,16 @@ it('a head answers the length and the type, and fails for a key with no object',
     contentType: 'application/pdf',
   });
   await expect(storage().head(temporaryKey())).rejects.toBeInstanceOf(StorageUnavailable);
+});
+
+it('exists answers true for a stored object and false for a key with none, in either bucket', async () => {
+  const key = temporaryKey();
+  await put(key);
+  expect(await storage().exists(key)).toBe(true);
+  expect(await storage().exists(temporaryKey())).toBe(false);
+  expect(await operations().exists(`deletion-journal/${uuidv7()}/intent`)).toBe(false);
+  // The operations bucket is another bucket: the attachments key is not found there.
+  expect(await operations().exists(key)).toBe(false);
 });
 
 it('a ranged get answers the inclusive range with its length and Content-Range', async () => {

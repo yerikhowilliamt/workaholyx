@@ -60,7 +60,8 @@ const ROUTE_SLACK_MS = 2_000;
  * copy-only: a copy succeeds and every other request fails as `fail`; delete-fails: a copy and a
  * head succeed and a delete fails as `fail`; truncated: a list answers one entry and says there are
  * more, with no token to ask for them; page-two-fails: a list answers one entry and a token, and
- * every request that carries the token fails as `fail`.
+ * every request that carries the token fails as `fail`; forbidden: 403 with an S3 error document,
+ * as S3 answers a head of a missing key to a caller without list permission.
  */
 type Mode =
   | 'fail'
@@ -74,7 +75,8 @@ type Mode =
   | 'copy-only'
   | 'delete-fails'
   | 'truncated'
-  | 'page-two-fails';
+  | 'page-two-fails'
+  | 'forbidden';
 
 interface Stub {
   mode: Mode;
@@ -118,6 +120,12 @@ beforeAll(async () => {
     if (stub.mode === 'truncated' || (stub.mode === 'page-two-fails' && !nextPage)) {
       res.writeHead(200, { 'Content-Type': 'application/xml' });
       res.end(listPage(stub.mode === 'page-two-fails'));
+    } else if (stub.mode === 'forbidden') {
+      res.writeHead(403, { 'Content-Type': 'application/xml' });
+      res.end(
+        '<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code>' +
+          '<Message>stub provider message</Message></Error>',
+      );
     } else if (stub.mode === 'delete-fails' && req.method === 'HEAD') {
       res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': '4' });
       res.end();
@@ -235,6 +243,7 @@ const OPERATIONS: [string, string, number, () => Promise<unknown>][] = [
     () => storage().get(KEY, { start: 0, end: 1 }),
   ],
   ['head', 'head', LIMITS.getFirstByteMs, () => storage().head(KEY)],
+  ['exists', 'head', LIMITS.getFirstByteMs, () => storage().exists(KEY)],
   ['delete', 'delete', LIMITS.deleteMs, () => storage().delete(KEY)],
   ['list', 'list', LIMITS.getFirstByteMs, () => storage().list('attachments/cards/')],
   [
@@ -303,6 +312,15 @@ describe('the storage adapter', () => {
     },
     10_000,
   );
+
+  it('exists: a 403 is false, not a failure, and is not logged; a head still fails on it', async () => {
+    stub.mode = 'forbidden';
+    const mark = logMark();
+    await expect(storage().exists(KEY)).resolves.toBe(false);
+    expect(stub.requests).toEqual(['HEAD']);
+    expect(failureLines(mark)).toEqual([]);
+    await expect(storage().head(KEY)).rejects.toBeInstanceOf(StorageUnavailable);
+  });
 
   // A listing that a caller reads as "the prefix is empty" must never be a part of the truth.
   it.each([

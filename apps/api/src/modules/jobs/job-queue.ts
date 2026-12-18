@@ -137,8 +137,8 @@ export function invitationEmailJob(invitationId: string): EnqueueJobInput {
 }
 
 /**
- * How often FINALIZE_CHANGE_WINDOW, CLEAN_RETAINED_FILE, CLEAN_UPLOAD_ATTEMPT and PURGE_CARD may run
- * before they are DEAD.
+ * How often FINALIZE_CHANGE_WINDOW, CLEAN_RETAINED_FILE, CLEAN_UPLOAD_ATTEMPT, PURGE_CARD and
+ * CHECK_DELETION_JOURNAL may run before they are DEAD.
  */
 export const CHANGE_JOB_MAX_ATTEMPTS = 8;
 
@@ -230,6 +230,21 @@ export function purgeCardJob(cardId: string, deadJobId?: string): EnqueueJobInpu
     payload: { cardId },
     idempotencyKey:
       deadJobId === undefined ? `PURGE_CARD:${cardId}` : `PURGE_CARD:${cardId}:after:${deadJobId}`,
+    maxAttempts: CHANGE_JOB_MAX_ATTEMPTS,
+  };
+}
+
+/**
+ * The deletion-journal check of the UTC day `day` (`YYYY-MM-DD`, from the database's clock),
+ * enqueued by every maintenance round: the day in the key keeps it to one job a day however many
+ * rounds run, and a missed day is simply not checked. The payload is empty: the job reads the
+ * deletion records itself.
+ */
+export function checkDeletionJournalJob(day: string): EnqueueJobInput {
+  return {
+    type: 'CHECK_DELETION_JOURNAL',
+    payload: {},
+    idempotencyKey: `CHECK_DELETION_JOURNAL:${day}`,
     maxAttempts: CHANGE_JOB_MAX_ATTEMPTS,
   };
 }

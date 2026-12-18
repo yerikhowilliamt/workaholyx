@@ -276,6 +276,28 @@ export class StorageService {
     return { contentLength: output.ContentLength, contentType: output.ContentType };
   }
 
+  /**
+   * Whether an object is stored at `key`, by a head. A 404 is `false`, and so is a 403: S3 answers
+   * 403 for a missing key to a caller without list permission, which is how the worker reads the
+   * operations bucket (System Design §5.4.1), so a permission mistake reads as missing too. Any
+   * other failure is a StorageUnavailable.
+   */
+  async exists(key: string): Promise<boolean> {
+    return this.call('head', this.limits.getFirstByteMs, async (abortSignal) => {
+      try {
+        await this.s3.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }), {
+          abortSignal,
+        });
+        return true;
+      } catch (error: unknown) {
+        const status = (error as { $metadata?: { httpStatusCode?: unknown } } | null)?.$metadata
+          ?.httpStatusCode;
+        if (status === 404 || status === 403) return false;
+        throw error;
+      }
+    });
+  }
+
   /** Deletes the object at `key`; deleting a key that holds no object succeeds. */
   async delete(key: string): Promise<void> {
     await this.call('delete', this.limits.deleteMs, (abortSignal) =>

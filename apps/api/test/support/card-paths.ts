@@ -908,6 +908,8 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
   // outside the hierarchy; the handler and the result write run in autocommit.
   'jobs.claim': UNLOCKED,
   'job.SEND_EMAIL': UNLOCKED,
+  // B11.7: the daily journal check reads deletion records in autocommit and heads journal entries.
+  'job.CHECK_DELETION_JOURNAL': UNLOCKED,
   // B5: one autocommit INSERT ... ON CONFLICT of the receipt row.
   'operation.reconcile': UNLOCKED,
   // B8: one autocommit UPDATE of the caller's own notification; it takes no lock of the hierarchy.

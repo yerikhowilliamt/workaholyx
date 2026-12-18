@@ -12,6 +12,7 @@ import {
 import { LoggerModule, workerLogger } from './common/logging/logger.module';
 import { StorageModule } from './common/storage/storage.module';
 import { OperationsStorage, StorageService } from './common/storage/storage.service';
+import { createCheckDeletionJournalHandler } from './modules/jobs/check-deletion-journal.handler';
 import { createCleanRetainedFileHandler } from './modules/jobs/clean-retained-file.handler';
 import { createCleanUploadAttemptHandler } from './modules/jobs/clean-upload-attempt.handler';
 import {
@@ -40,11 +41,14 @@ type WorkerContextOptions = Parameters<typeof NestFactory.createApplicationConte
 // Socket.IO layer (System Design §3, ADR-0001). JobRunner claims and runs the durable jobs of
 // the types that have a handler in JOB_HANDLERS, while WorkerReadiness.current() reports that
 // the database answers. The two dispute-window handlers, the two cleanups (upload attempts,
-// retained files) and the card purge are always registered. SEND_EMAIL is registered only when
-// SMTP_URL is set: without it the worker sends no email and claims no SEND_EMAIL job, so those
-// jobs wait as PENDING, as do the types that have no handler yet. The runner's poll timer keeps the worker process alive, also with an empty map.
-// MaintenanceTick runs the periodic retention deletes and enqueues the upload cleanup, one worker
-// at a time, and stops with the worker.
+// retained files), the card purge and the deletion-journal check are always registered.
+// SEND_EMAIL is registered only when SMTP_URL is set: without it the worker sends no email and
+// claims no SEND_EMAIL job, so those jobs wait as PENDING, as do RELEASE_HANDLER jobs, which
+// have no handler. The runner's poll timer keeps the worker process alive, also with an empty
+// map.
+// MaintenanceTick runs the periodic retention deletes and enqueues the upload cleanup, the
+// replacements of dead cleanups and purges and the daily journal check, one worker at a time, and
+// stops with the worker.
 //
 // HealthModule brings its HTTP controller, which has no route in an application context but
 // still needs ApiLogger for injection, hence LoggerModule. The readiness checks themselves
@@ -77,6 +81,12 @@ type WorkerContextOptions = Parameters<typeof NestFactory.createApplicationConte
             storage,
             operations,
             journal: config.values.deletionJournal,
+          }),
+          CHECK_DELETION_JOURNAL: createCheckDeletionJournalHandler({
+            prisma,
+            operations,
+            journal: config.values.deletionJournal,
+            logger,
           }),
         };
         if (email === undefined) {

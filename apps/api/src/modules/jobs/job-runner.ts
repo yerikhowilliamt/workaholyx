@@ -64,6 +64,7 @@ const NEEDS_STORAGE: readonly JobType[] = [
   'CLEAN_UPLOAD_ATTEMPT',
   'CLEAN_RETAINED_FILE',
   'PURGE_CARD',
+  'CHECK_DELETION_JOURNAL',
 ];
 
 /** The runner's own last_error codes; handlers add theirs. */

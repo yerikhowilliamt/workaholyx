@@ -25,6 +25,7 @@ import {
   JobRunner,
 } from '../../src/modules/jobs/job-runner';
 import { StorageService } from '../../src/common/storage/storage.service';
+import { createCheckDeletionJournalHandler } from '../../src/modules/jobs/check-deletion-journal.handler';
 import { createPurgeCardHandler } from '../../src/modules/jobs/purge-card.handler';
 import { createCleanRetainedFileHandler } from '../../src/modules/jobs/clean-retained-file.handler';
 import { createCleanUploadAttemptHandler } from '../../src/modules/jobs/clean-upload-attempt.handler';
@@ -42,6 +43,7 @@ import {
   insertAttachment,
   insertBoard,
   insertCard,
+  insertCardDeletionRecord,
   insertDisputeCase,
   insertFinishedCard,
   insertNotification,
@@ -969,6 +971,29 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
       },
     };
   },
+  'job.CHECK_DELETION_JOURNAL': async () => {
+    await insertCardDeletionRecord(fixtureClient());
+    // The journal is a stub here, as for the purge: this table is about locks.
+    const handler = createCheckDeletionJournalHandler({
+      prisma: testDb().prisma,
+      operations: { exists: () => Promise.resolve(true) },
+      journal: CONFIGURED_VALUES.deletionJournal,
+      logger: new ApiLogger(createJsonLogger({ write: () => undefined }, WORKER_SERVICE)),
+    });
+    const job = {
+      id: uuidv7(),
+      type: 'CHECK_DELETION_JOURNAL',
+      payload: {},
+      attempts: 1,
+      maxAttempts: 8,
+      leaseGeneration: 1n,
+    } as const;
+    return {
+      act: async () => {
+        expect(await handler(job)).toEqual({ outcome: 'succeeded' });
+      },
+    };
+  },
   'job.PURGE_CARD': async () => {
     const scene = await cardScene();
     const cardId = await scene.create();
@@ -1485,6 +1510,7 @@ const ROUTES: Record<PathKey, string> = {
   'job.CLEAN_UPLOAD_ATTEMPT': 'job CLEAN_UPLOAD_ATTEMPT',
   'job.CLEAN_RETAINED_FILE': 'job CLEAN_RETAINED_FILE',
   'job.PURGE_CARD': 'job PURGE_CARD',
+  'job.CHECK_DELETION_JOURNAL': 'job CHECK_DELETION_JOURNAL',
   'operation.reconcile': 'POST /operations/:operationId/reconcile',
   'notification.read': 'POST /notifications/:notificationId/read',
   'card.create': 'POST /boards/:boardId/cards',
