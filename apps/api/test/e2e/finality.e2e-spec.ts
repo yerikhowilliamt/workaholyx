@@ -503,7 +503,17 @@ describe('the anchor backlog the worker left pending before it handled this type
     await runInTransaction(testDb().prisma, async ({ tx }) => {
       for (const { cardId, changeId } of changes) await enqueueAnchorJob(tx, changeId, cardId);
       await enqueueJob(tx, cleanRetainedFileJob(uuidv7(), changes[0]?.cardId ?? '', uuidv7()));
-      await enqueueJob(tx, finalizeChangeWindowJob(uuidv7(), uuidv7(), new Date()));
+      // A window that closed by the database's clock, which decides when a job is due: this
+      // process's clock may be ahead of it.
+      const [clock] = await tx.$queryRaw<{ now: Date }[]>`SELECT clock_timestamp() AS now`;
+      await enqueueJob(
+        tx,
+        finalizeChangeWindowJob(
+          uuidv7(),
+          uuidv7(),
+          new Date((clock?.now ?? new Date()).getTime() - 1),
+        ),
+      );
     });
 
     const claimedPerRun: number[] = [];
