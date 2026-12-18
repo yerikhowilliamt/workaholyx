@@ -1,6 +1,6 @@
 # System Design: Workaholyx
 
-**Version:** 1.9  
+**Version:** 1.10  
 **Date:** 2026-12-18  
 **Status:** Final — approved design baseline. Final means the design decisions are agreed; it does not claim implementation, passed verification, load testing, a recovery drill, or deployment.  
 **Product baseline:** [PRD v1.2](prd.md), dated 2026-09-24.
@@ -22,6 +22,8 @@ Version 1.7 adds the requesting user's ID to the content of the deletion journal
 Version 1.8 states in Section 5.4.2 how the purge works once built. Progress is not stored on the `PURGE_CARD` job: every run of the job executes steps 2 to 6 and reads where it stands from durable state (the intent entry, the upload attempts, the listings, the card or its deletion record, the completion entry). The drain of step 3 waits for the later of the purge authorization and the latest upload-attempt expiry, plus a margin of 360 seconds, because upload bytes pass through the API and a request in flight can store its temporary object after the attempt expired. Step 5 fences the job's own row, so a run whose lease was claimed again commits nothing, and the runner, not the purge, marks the job done. Section 5.4.1 now says that the purge deletes the keys that a listing finds, so enabling versioning on the attachments bucket first requires changing step 4. A purge job that ends dead is enqueued again by the maintenance tick.
 
 Version 1.9 lets the worker read the head of a deletion-journal intent entry (Section 5.4.1). The periodic reconciliation of Section 5.4.2 checks once a day that every card purged within the journal's retention still has its intent entry, which a write-only worker cannot do. The worker gets no list and no delete permission, so for a missing entry S3 answers 403 instead of 404, and the check treats both as missing; a permission mistake therefore reports every entry as missing.
+
+Version 1.10 states in Section 5.4.2 what the periodic reconciliation checks, as Version 1.9 already describes it: once a day, every card purged within the journal's retention must still have its intent entry. A completion entry does not stand in for the intent, because a restore reads the intent; a record older than the journal's retention is not checked, because its entries may be gone by design.
 
 ## 1. Overview
 
@@ -489,7 +491,7 @@ Each step is idempotent, and every run of the `PURGE_CARD` job executes steps 2 
 
 Only after step 5 commits does the UI report permanent deletion as complete. Before that it shows "cleanup in progress" without exposing partially deleted content.
 
-**Completeness guarantee.** Every destroyed card has an intent entry, because step 2 precedes steps 4–5. A restored database is therefore safe once every journaled card is purged again. A periodic reconciliation job checks that every `card_deletion_records` row has a journal entry and alerts otherwise.
+**Completeness guarantee.** Every destroyed card has an intent entry, because step 2 precedes steps 4–5. A restored database is therefore safe once every journaled card is purged again. A daily reconciliation job checks that every `card_deletion_records` row within the journal's retention still has its intent entry, and alerts otherwise.
 
 **Loss within RPO.** If a restore uses a backup taken before step 1 committed, and no intent exists, nothing was destroyed; the card reappears in its pre-authorization state, like any other write lost within the RPO. Its data was never deleted, so D-08 is not violated. The owner must request deletion again.
 

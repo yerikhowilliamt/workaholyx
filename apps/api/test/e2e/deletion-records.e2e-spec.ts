@@ -82,7 +82,11 @@ describe('who may read the deletion records', () => {
       const caller = await workspaceActorIn(workspaceId, organizationId, state);
       const denied = DENIED[state];
       if (denied !== undefined) {
-        expectError(await list(caller.token, workspaceId), denied[1], denied[0]);
+        // The refusal comes before the cursor is judged, so a record's card ID and an unknown
+        // ID answer alike and a refused caller never learns which cards were purged here.
+        for (const query of ['', `?cursor=${cardId}`, `?cursor=${uuidv7()}`]) {
+          expectError(await list(caller.token, workspaceId, query), denied[1], denied[0]);
+        }
         return;
       }
       expect(cardIdsOf(await list(caller.token, workspaceId))).toEqual([cardId]);

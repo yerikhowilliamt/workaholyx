@@ -5,7 +5,11 @@
 // The maintenance tick enqueues the check once a UTC day of the database's clock. Deletion records
 // are written as fixtures and a missing entry is one never written; other specs of the same
 // database may leave records too, so a run's lines are read for this spec's cards only.
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { S3Client } from '@aws-sdk/client-s3';
+import { Test } from '@nestjs/testing';
 import { AppConfig } from '../../src/common/config/config.module';
 import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
 import {
@@ -13,25 +17,46 @@ import {
   createJsonLogger,
   WORKER_SERVICE,
 } from '../../src/common/logging/logger.module';
+import { WORKER_READINESS_OPTIONS } from '../../src/common/health/worker-readiness';
 import {
   DEFAULT_STORAGE_TIME_LIMITS,
   OperationsStorage,
+  StorageUnavailable,
 } from '../../src/common/storage/storage.service';
 import {
   CHECK_JOURNAL_CODE,
   createCheckDeletionJournalHandler,
 } from '../../src/modules/jobs/check-deletion-journal.handler';
-import { putDeletionIntent } from '../../src/modules/jobs/deletion-journal';
-import type { ClaimedJob } from '../../src/modules/jobs/job-runner';
+import {
+  deletionIntentKey,
+  putDeletionCompletion,
+  putDeletionIntent,
+} from '../../src/modules/jobs/deletion-journal';
+import {
+  type ClaimedJob,
+  JOB_HANDLERS,
+  JOB_RUNNER_DEFAULTS,
+  JOB_RUNNER_OPTIONS,
+  type JobHandlers,
+} from '../../src/modules/jobs/job-runner';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import {
   enqueueJournalCheck,
+  MAINTENANCE_LOCK_KEY,
   MAINTENANCE_TICK_DEFAULTS,
   MaintenanceTick,
 } from '../../src/modules/retention/maintenance-tick';
+import { WorkerModule } from '../../src/worker.module';
+import { waitUntilBlocked } from '../support/barrier';
 import { removeJournal } from '../support/deletion-scene';
 import { insertCardDeletionRecord } from '../support/fixtures';
-import { appGet, fixtureClient, setupGovernanceApp, testDb } from '../support/governance-app';
+import {
+  appGet,
+  fixtureClient,
+  openClient,
+  setupGovernanceApp,
+  testDb,
+} from '../support/governance-app';
 
 setupGovernanceApp();
 
@@ -61,7 +86,10 @@ function capture(): { logger: ApiLogger; lines: () => Record<string, unknown>[] 
   return { logger, lines: () => raw.map((line) => JSON.parse(line) as Record<string, unknown>) };
 }
 
-function handler(logger: ApiLogger, operations: OperationsStorage = appGet(OperationsStorage)) {
+function handler(
+  logger: ApiLogger,
+  operations: Pick<OperationsStorage, 'exists'> = appGet(OperationsStorage),
+) {
   return createCheckDeletionJournalHandler({
     prisma: testDb().prisma,
     operations,
@@ -70,10 +98,24 @@ function handler(logger: ApiLogger, operations: OperationsStorage = appGet(Opera
   });
 }
 
-/** A deletion record purged `ageMs` ago, with its intent entry when `withIntent`. */
-async function record(options: { readonly ageMs?: number; readonly withIntent: boolean }) {
+/**
+ * A deletion record purged `ageMs` ago, with its intent entry when `withIntent` and its completion
+ * entry when `withCompletion`.
+ */
+async function record(options: {
+  readonly ageMs?: number;
+  readonly withIntent: boolean;
+  readonly withCompletion?: boolean;
+}) {
   const deletedAt = new Date(Date.now() - (options.ageMs ?? 60_000));
   const { cardId, workspaceId } = await insertCardDeletionRecord(fixtureClient(), { deletedAt });
+  if (options.withCompletion === true) {
+    written.push(cardId);
+    await putDeletionCompletion(appGet(OperationsStorage), JOURNAL, {
+      cardId,
+      completedAt: deletedAt,
+    });
+  }
   if (options.withIntent) {
     written.push(cardId);
     await putDeletionIntent(appGet(OperationsStorage), JOURNAL, {
@@ -162,6 +204,69 @@ describe('the check', () => {
     expect(missingOf(lines(), [missing])).toEqual([]);
     dead.destroy();
   });
+
+  it('reports a card whose completion entry exists and whose intent entry is missing', async () => {
+    // A purged card has both entries, so the loss this check exists for is an intent gone while
+    // the completion stays: the completion never stands in for it.
+    const lost = await record({ withIntent: false, withCompletion: true });
+    const whole = await record({ withIntent: true, withCompletion: true });
+    const { logger, lines } = capture();
+
+    expect(await handler(logger)(JOB)).toEqual({ outcome: 'succeeded' });
+
+    expect(missingOf(lines(), [lost, whole]).map(({ cardId }) => cardId)).toEqual([lost]);
+  });
+
+  it('logs nothing for a card found missing before a later head fails, and logs it on the retry', async () => {
+    // Records are checked in card ID order, so `first` is found missing before `second` fails.
+    const first = await record({ withIntent: false });
+    const second = await record({ withIntent: false });
+    const real = appGet(OperationsStorage);
+    const failsOnSecond = {
+      exists: (key: string) =>
+        key === deletionIntentKey(second)
+          ? Promise.reject(new StorageUnavailable('FAILED'))
+          : real.exists(key),
+    };
+    const failed = capture();
+
+    expect(await handler(failed.logger, failsOnSecond)(JOB)).toEqual({
+      outcome: 'retry',
+      code: CHECK_JOURNAL_CODE.STORAGE_UNAVAILABLE,
+    });
+    expect(missingOf(failed.lines(), [first, second])).toEqual([]);
+
+    const retried = capture();
+    expect(await handler(retried.logger)(JOB)).toEqual({ outcome: 'succeeded' });
+    expect(missingOf(retried.lines(), [first, second]).map(({ cardId }) => cardId)).toEqual([
+      first,
+      second,
+    ]);
+  });
+
+  it("is the worker's own handler that heads the operations bucket", async () => {
+    const missing = await record({ withIntent: false });
+    const present = await record({ withIntent: true });
+    const directory = await mkdtemp(path.join(tmpdir(), 'workaholyx-journal-check-'));
+    const { logger, lines } = capture();
+    // Compiled, not initialized: no readiness check and no runner loop, only the handlers.
+    const worker = await Test.createTestingModule({ imports: [WorkerModule] })
+      .overrideProvider(AppConfig)
+      .useValue(appGet(AppConfig))
+      .overrideProvider(JOB_RUNNER_OPTIONS)
+      .useValue({ ...JOB_RUNNER_DEFAULTS, logger })
+      .overrideProvider(WORKER_READINESS_OPTIONS)
+      .useValue({ filePath: path.join(directory, 'worker-ready'), intervalMs: 60_000, logger })
+      .compile();
+    try {
+      const check = worker.get<JobHandlers>(JOB_HANDLERS).CHECK_DELETION_JOURNAL;
+      expect(await check?.(JOB)).toEqual({ outcome: 'succeeded' });
+      expect(missingOf(lines(), [missing, present]).map(({ cardId }) => cardId)).toEqual([missing]);
+    } finally {
+      await worker.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('the daily enqueue', () => {
@@ -221,4 +326,61 @@ describe('the daily enqueue', () => {
       `CHECK_DELETION_JOURNAL:${await today()}`,
     ]);
   });
+
+  it('enqueues in a transaction of its own, never in the holder of the round', async () => {
+    // An open transaction of the test holds today's key, so the round's insert waits on it, and
+    // PostgreSQL then names the waiting backend and the one holding the round's advisory lock.
+    const blocker = await openClient();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query(
+        `INSERT INTO jobs (id, type, payload, status, idempotency_key, run_after, max_attempts)
+         VALUES ($1, 'CHECK_DELETION_JOURNAL', '{}', 'PENDING', $2, now(), 8)`,
+        [uuidv7(), `CHECK_DELETION_JOURNAL:${await today()}`],
+      );
+      const { rows: blockerRows } = await blocker.query<{ pid: number }>(
+        'SELECT pg_backend_pid() AS pid',
+      );
+      const tick = new MaintenanceTick(testDb().prisma, appGet(AppConfig), {
+        ...MAINTENANCE_TICK_DEFAULTS,
+        logger: capture().logger,
+        delay: () => new Promise<void>(() => undefined),
+      });
+
+      const round = tick.runRound();
+      const waiter = await insertWaiter(blockerRows[0]?.pid ?? -1);
+      const holders = await testDb().prisma.$queryRaw<
+        { pid: number; state: string | null; xid: string | null }[]
+      >`
+        SELECT l.pid, a.state, a.backend_xid::text AS xid
+          FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+         WHERE l.locktype = 'advisory' AND l.classid = 0
+           AND l.objid = ${MAINTENANCE_LOCK_KEY}::oid AND l.objsubid = 1 AND l.granted`;
+      expect(holders).toHaveLength(1);
+      expect(holders[0]?.pid).not.toBe(waiter.pid);
+      // The holder writes nothing, so it has no transaction ID.
+      expect(holders[0]).toMatchObject({ state: 'idle in transaction', xid: null });
+
+      await blocker.query('ROLLBACK');
+      await round;
+      expect((await checkJobs()).map(({ key }) => key)).toEqual([
+        `CHECK_DELETION_JOURNAL:${await today()}`,
+      ]);
+    } finally {
+      await blocker.end();
+    }
+  });
 });
+
+/** The backend that waits on a lock `blocker` holds, as PostgreSQL reports it. */
+async function insertWaiter(blocker: number) {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const rows = await testDb().prisma.$queryRaw<{ pid: number }[]>`
+      SELECT pid FROM pg_stat_activity
+       WHERE datname = current_database() AND ${blocker}::int = ANY (pg_blocking_pids(pid))`;
+    if (rows[0] !== undefined) return waitUntilBlocked(testDb().prisma, rows[0].pid);
+    if (Date.now() > deadline) throw new Error('No backend waited on the open transaction.');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}

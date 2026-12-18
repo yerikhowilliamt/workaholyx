@@ -732,7 +732,7 @@ A confirmed decision writes the decision with one outcome per objection, closes 
 
 **Two codings of one rule.** `workspaceReadableBy` in `modules/organizations/access.ts` is the SQL form of the read rule of `requireWorkspaceRole`. A change to that rule must change both; the matrix test in `notifications.e2e-spec.ts` compares them for the caller states it builds and is the guard; section 6 says what a change must add to it.
 
-**The page.** A `cursor` is the `id` of the last item. It must be one of the caller's own notifications, one that is hidden now included, so paging goes on when access changes between pages; any other value is 400 `VALIDATION_ERROR` on `query.cursor` and does not tell whose notification it is. A malformed `limit` or an unknown query field is 400 too.
+**The page.** A `cursor` is the `meta.nextCursor` of the previous page, an opaque value a client never builds or reads. It carries the position of the last item, so the next page answers the same whether that notification is still there, hidden now or gone with its card's purge, and a cursor tells nothing about whose notification it was; a value that is not such a cursor, a notification ID included, is 400 `VALIDATION_ERROR` on `query.cursor`. A malformed `limit` or an unknown query field is 400 too.
 
 **Mark read.** `readAt` is set once, by the first request; a repeat answers the first value and changes nothing. Another person's notification, a hidden one and an unknown ID all answer 404 `NOT_FOUND`, which tells nothing about a card the caller may not read; a malformed ID is 400 `VALIDATION_ERROR` on `params.notificationId`. It takes no lock of the hierarchy (its `UPDATE` locks only the notification row it changes), stores no receipt and writes no card change.
 
