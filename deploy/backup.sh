@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Database backup (System Design §5.3), run by workaholyx-backup.timer as root on the EC2 host:
-#   backup.sh [--project <compose project>] [--env-file <app.env>]
+#   backup.sh [--project <compose project>] [--env-file <app.env>] [--wait <seconds>]
 # It dumps the database with pg_dump in custom format, run inside the PostgreSQL container, into a
 # mode-600 temporary file and uploads it with the host's AWS CLI to
 #   s3://<S3_BUCKET_OPERATIONS>/backups/<startedAt>--<finishedAt>.dump
@@ -9,19 +9,23 @@
 # no later than the dump's snapshot, and the age of a backup is measured from it; finishedAt is read
 # after, so it is no earlier than any commit the dump holds, and a restore's snapshot-time rule
 # uses it (System Design §4.8.1, §5.4.4). A failure exits non-zero with its reason on stderr, which
-# lands in the journal of systemd; there is no retry, the next timer run is the retry.
+# lands in the journal of systemd; there is no retry, the next timer run is the retry. The one wait
+# is for PostgreSQL to be healthy (--wait, default 120 s): after a reboot the timer's catch-up run
+# (Persistent=true) starts as soon as Docker is up, which is before the database accepts
+# connections, and a failed catch-up would leave the newest backup up to eight hours older.
 # app.env is only read with sed, never sourced, so its secrets stay out of this process.
 set -euo pipefail
 
 project=workaholyx-ec2
 env_file=/srv/workaholyx/app.env
+wait_seconds=120
 
 die() {
   printf 'ERROR %s\n' "$*" >&2
   exit 1
 }
 usage() {
-  printf 'usage: backup.sh [--project <compose project>] [--env-file <app.env>]\n' >&2
+  printf 'usage: backup.sh [--project <compose project>] [--env-file <app.env>] [--wait <seconds>]\n' >&2
   exit 2
 }
 
@@ -35,6 +39,11 @@ while [ $# -gt 0 ]; do
     --env-file)
       [ $# -ge 2 ] || usage
       env_file=$2
+      shift 2
+      ;;
+    --wait)
+      [ $# -ge 2 ] && [[ $2 =~ ^[0-9]+$ ]] || usage
+      wait_seconds=$2
       shift 2
       ;;
     *) usage ;;
@@ -54,11 +63,17 @@ for tool in aws docker; do
   command -v "$tool" >/dev/null || die "$tool is missing"
 done
 
-# Exactly one running container: two would make the dump's source a guess.
-container=$(docker ps -q --filter "label=com.docker.compose.project=$project" \
-  --filter label=com.docker.compose.service=postgres)
-{ [ -n "$container" ] && [[ $container != *$'\n'* ]]; } ||
-  die "need exactly one running postgres container in the project $project"
+# The healthy postgres container, waited for up to --wait seconds. More than one makes the dump's
+# source a guess, so that fails at once instead of waiting.
+deadline=$((SECONDS + wait_seconds))
+while :; do
+  container=$(docker ps -q --filter "label=com.docker.compose.project=$project" \
+    --filter label=com.docker.compose.service=postgres --filter health=healthy)
+  [[ $container != *$'\n'* ]] || die "more than one healthy postgres container in the project $project"
+  [ -z "$container" ] || break
+  [ "$SECONDS" -lt "$deadline" ] || die "no healthy postgres container in the project $project within $wait_seconds s"
+  sleep 2
+done
 
 umask 077
 tmpfile=$(mktemp "${TMPDIR:-/tmp}/workaholyx-backup.XXXXXX")

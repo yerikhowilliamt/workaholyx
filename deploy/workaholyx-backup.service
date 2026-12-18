@@ -9,6 +9,10 @@ Requires=docker.service
 [Service]
 Type=oneshot
 ExecStart=/srv/workaholyx/backup.sh
+# A oneshot unit has no time limit by default: one hung pg_dump (a lock wait) would make every later
+# timer run do nothing. The limit ends the run, backup.sh's trap removes its file, and the next
+# timer run starts afresh.
+TimeoutStartSec=1h
 # The dump holds every row: the temporary file stays private to this run.
 UMask=0077
 PrivateTmp=true

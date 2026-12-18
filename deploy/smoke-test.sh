@@ -450,29 +450,36 @@ mkdir "$tmp/bin" "$tmp/backup-tmp"
 shim_log=$tmp/aws-shim.log
 : >"$shim_log"
 # Records every call (arguments, the source file and its mode while it exists), fails on demand,
-# otherwise streams the file to the same key in MinIO.
+# otherwise copies the file into the MinIO container and uploads it to the same key. Not `mc pipe`:
+# it buffers a stream of unknown size and the 256 MiB limit of this MinIO kills it (exit 137, no
+# message) now and then, right after MinIO restarts; `mc cp` of a file of known size does not. The
+# copied file keeps the mode 600 of the dump and belongs to root there, so mc runs as root.
 cat >"$tmp/bin/aws" <<'SHIM'
 #!/usr/bin/env bash
 set -euo pipefail
 { printf 'args %s\n' "$*"; printf 'src %s\n' "$3"; printf 'mode %s\n' "$(ls -ln "$3")"; } >>"$AWS_SHIM_LOG"
 [ -z "${AWS_SHIM_FAIL:-}" ] || exit 1
-docker exec -i -e MC_HOST_local=http://smoke-minio-user:smoke-minio-password-not-secret@localhost:9000 \
-  "$AWS_SHIM_MINIO" mc --quiet pipe "local/${4#s3://}" <"$3"
+docker cp "$3" "$AWS_SHIM_MINIO:/tmp/backup-upload.bin"
+docker exec -u 0 -e MC_HOST_local=http://smoke-minio-user:smoke-minio-password-not-secret@localhost:9000 \
+  "$AWS_SHIM_MINIO" mc --quiet cp /tmp/backup-upload.bin "local/${4#s3://}"
 SHIM
 chmod +x "$tmp/bin/aws"
-# run_backup <env file> [fail]: runs backup.sh with the shim first on PATH and its own TMPDIR; sets
-# $code, and the output goes to $tmp/backup.out.
+# run_backup <env file> <fail: any text makes the shim's upload fail, empty lets it succeed> [backup.sh
+# arguments...]: runs backup.sh with the shim first on PATH and its own TMPDIR; sets $code, and the
+# output goes to $tmp/backup.out.
 run_backup() {
+  local env_file=$1 fail=$2
+  shift 2
   code=0
   PATH="$tmp/bin:$PATH" TMPDIR="$tmp/backup-tmp" AWS_SHIM_LOG="$shim_log" AWS_SHIM_MINIO="$minio_id" \
-    AWS_SHIM_FAIL="${2:-}" "$DEPLOY_DIR/backup.sh" --project "$PROJECT" --env-file "$1" \
+    AWS_SHIM_FAIL="$fail" "$DEPLOY_DIR/backup.sh" --project "$PROJECT" --env-file "$env_file" "$@" \
     >"$tmp/backup.out" 2>&1 || code=$?
 }
 shim_calls() { grep -c '^args ' "$shim_log" || true; }
 backup_keys() { mc_local ls --json --recursive "local/$OPERATIONS_BUCKET/backups/" | jq -r '.key'; }
 
 before=$(psql_query "$DB_NOW_SQL")
-run_backup "$tmp/smoke.env"
+run_backup "$tmp/smoke.env" ""
 after=$(psql_query "$DB_NOW_SQL")
 cat "$tmp/backup.out"
 check "backup.sh exits 0 with the shim" [ "$code" = 0 ]
@@ -513,7 +520,7 @@ check "a failing upload: exit $code (not 0), the shim was called, no temporary f
   [ "$failed" = ok ]
 grep -v '^S3_BUCKET_OPERATIONS=' "$tmp/smoke.env" >"$tmp/no-bucket.env"
 calls=$(shim_calls)
-run_backup "$tmp/no-bucket.env"
+run_backup "$tmp/no-bucket.env" ""
 refused=bad
 if [ "$code" != 0 ] && grep -q 'S3_BUCKET_OPERATIONS' "$tmp/backup.out" && [ "$(shim_calls)" = "$calls" ]; then
   refused=ok
@@ -527,6 +534,45 @@ check "the timer runs at 00, 08 and 16 UTC and is persistent" [ "$scheduled" = o
 if command -v systemd-analyze >/dev/null; then
   check "systemd-analyze accepts the calendar" systemd-analyze calendar '*-*-* 00/8:00:00 UTC'
 fi
+check "the service ends a hung run after an hour (a oneshot has no limit by default)" \
+  grep -Fxq 'TimeoutStartSec=1h' "$DEPLOY_DIR/workaholyx-backup.service"
+
+# The timer's catch-up run after a reboot can start before PostgreSQL is healthy.
+compose stop postgres >/dev/null
+calls=$(shim_calls)
+objects=$(backup_keys | grep -c .)
+run_backup "$tmp/smoke.env" "" --wait 3
+gave_up=bad
+if [ "$code" != 0 ] && grep -q 'no healthy postgres container' "$tmp/backup.out" && [ "$(shim_calls)" = "$calls" ] &&
+  [ -z "$(ls -A "$tmp/backup-tmp")" ]; then
+  gave_up=ok
+fi
+check "PostgreSQL stopped, --wait 3: exit $code (not 0), 'no healthy postgres container', nothing uploaded, no temporary file" \
+  [ "$gave_up" = ok ]
+( run_backup "$tmp/smoke.env" "" --wait 90; echo "$code" >"$tmp/backup.code" ) &
+waiting=$!
+sleep 5
+compose start postgres >/dev/null
+wait "$waiting"
+caught_up=bad
+if [ "$(cat "$tmp/backup.code")" = 0 ] && [ "$(backup_keys | grep -c .)" = $((objects + 1)) ]; then caught_up=ok; fi
+check "PostgreSQL started 5 s into --wait 90: the run waited for it, exit $(cat "$tmp/backup.code"), one more object" \
+  [ "$caught_up" = ok ]
+# A container that runs but is not healthy is no source: a stand-in with the same labels in another
+# project, whose healthcheck always fails, removes itself when stopped.
+unhealthy_id=$(docker run -d --rm --stop-timeout 1 --network none \
+  --label com.docker.compose.project=workaholyx-smoke-unhealthy --label com.docker.compose.service=postgres \
+  --health-cmd 'exit 1' --health-interval 1s --entrypoint sleep \
+  "$(docker inspect --format '{{.Image}}' "$postgres_id")" 600)
+calls=$(shim_calls)
+run_backup "$tmp/smoke.env" "" --project workaholyx-smoke-unhealthy --wait 4
+docker stop "$unhealthy_id" >/dev/null
+ignored=bad
+if [ "$code" != 0 ] && grep -q 'no healthy postgres container' "$tmp/backup.out" && [ "$(shim_calls)" = "$calls" ]; then
+  ignored=ok
+fi
+check "a running container whose healthcheck fails is not used: exit $code, 'no healthy postgres container', nothing uploaded" \
+  [ "$ignored" = ok ]
 
 section "Result"
 if [ "$failures" -gt 0 ]; then
