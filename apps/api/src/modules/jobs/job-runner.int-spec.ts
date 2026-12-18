@@ -1143,9 +1143,12 @@ describe('JobRunner: failures', () => {
 
     const waiting = await job(id);
     expect(waiting).toMatchObject({ status: 'FAILED_RETRYABLE', lastError: 'FAKE_WAIT' });
-    // 600 s from now (database time, within the test's own seconds), not the 30 s of the backoff.
-    expect(waiting.runAfterSeconds).toBeGreaterThan(590);
-    expect(waiting.runAfterSeconds).toBeLessThanOrEqual(600);
+    // Exactly the handler's time, not the 30 s of the backoff. Compared as stored, not as a
+    // distance from the database's now(): `later` comes from this process's clock, and the
+    // database's clock may lag it by a few milliseconds.
+    const [stored] = await prisma.$queryRaw<{ equal: boolean }[]>`
+      SELECT run_after = ${later}::timestamptz AS equal FROM jobs WHERE id = ${id}::uuid`;
+    expect(stored?.equal).toBe(true);
   });
 
   it.each([
