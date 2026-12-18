@@ -4,12 +4,15 @@
 // the operations bucket: an organization removal or departure one per episode of its cascade, a
 // deactivation one at either scope, a reviewer revocation, a password change with the other
 // sessions it revoked, a password reset with every session it revoked, a Google link (its session
-// rotation is no event), a sign-out. A command that rolls back and a grant write nothing. A put
+// rotation is no event), a sign-out. A grant writes nothing. Every call site in a transaction is
+// proven both ways: another connection sees its change when each entry is written, and a failure
+// injected just before its COMMIT leaves no entry and no change. A put
 // that fails (fault injection at the storage adapter) leaves the answer as it was, one
 // `security_journal.write_failed` line per entry naming its type, and no second put. No entry holds
 // a secret, a hash or a token: only its type, its time and UUIDs.
 import { DeleteObjectCommand, GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { googleLinkStartSchema, successEnvelopeSchema } from '@workaholyx/contracts';
+import type { Response } from 'supertest';
 import { OperationsStorage, StorageUnavailable } from '../../src/common/storage/storage.service';
 import { AccountsService } from '../../src/modules/identity/accounts.service';
 import { insertWorkspaceMembership } from '../support/fixtures';
@@ -31,8 +34,10 @@ import {
   expectWorkspaceMember,
   extraSession,
   fixtureClient,
+  googleOnlyUser,
   gmailAddress,
   googleIdToken,
+  isRevoked,
   latestToken,
   logged,
   logMark,
@@ -47,6 +52,7 @@ import {
   testDb,
   tokenOfInvitation,
   unknownToken,
+  useTransactionHooks,
   verifiedAccount,
   verifierOf,
   WRONG_PASSWORD,
@@ -425,6 +431,21 @@ describe('credentials and sessions', () => {
     expect(keys).toEqual([]);
   });
 
+  it('a Google sign-in that replaces the session of its cookie writes nothing', async () => {
+    const { userId, token } = await googleOnlyUser();
+    const idToken = await googleIdToken({ sub: `fake-google-subject-${userId}` });
+    const keys = journalPuts();
+
+    const response = await api()
+      .post('/auth/google')
+      .set('Cookie', cookie(token))
+      .send({ idToken });
+
+    expect(expectUser(response, 200)).toMatchObject({ id: userId });
+    expect(await isRevoked(token)).toBe(true);
+    expect(keys).toEqual([]);
+  });
+
   it('a sign-in that replaces the session of its cookie writes nothing', async () => {
     const { email, token } = await verifiedAccount();
     const keys = journalPuts();
@@ -436,7 +457,7 @@ describe('credentials and sessions', () => {
   });
 });
 
-describe('commands that roll back', () => {
+describe('commands refused before their entry is registered', () => {
   it('a removal refused for the last owner of a workspace writes nothing', async () => {
     const { owner, organization } = await ownedOrganization();
     const member = await actorIn(organization.id, 'member');
@@ -584,5 +605,180 @@ describe('a journal that cannot be written', () => {
       expect.objectContaining({ type: 'SESSION_REVOKED' }),
     ]);
     expect(JSON.stringify(logged('security_journal.write_failed', from))).not.toContain(userId);
+  });
+});
+
+/**
+ * One command of every call site that writes the journal from a transaction: the request, the
+ * transaction's label, its success status, and whether its change is committed, as another
+ * connection reads it.
+ */
+interface CallSite {
+  readonly label: string;
+  readonly status: number;
+  readonly request: () => Promise<Response>;
+  readonly committed: () => Promise<boolean>;
+}
+
+const statusOf = async (table: string, id: string): Promise<string> => {
+  const [row] = await testDb().prisma.$queryRawUnsafe<{ status: string }[]>(
+    `SELECT status::text AS status FROM ${table} WHERE id = $1::uuid`,
+    id,
+  );
+  return row?.status ?? 'none';
+};
+
+const isRevokedId = async (sessionId: string): Promise<boolean> => {
+  const [row] = await testDb().prisma.$queryRaw<{ revoked: boolean }[]>`
+    SELECT revoked_at IS NOT NULL AS revoked FROM sessions WHERE id = ${sessionId}::uuid`;
+  return row?.revoked ?? false;
+};
+
+async function organizationCommand(command: 'remove' | 'deactivate' | 'leave'): Promise<CallSite> {
+  const { owner, organizationId, member, episodeId } = await memberWithWorkspaces();
+  return {
+    label: `membership.${command}`,
+    status: command === 'leave' ? 204 : 200,
+    request: () =>
+      command === 'leave'
+        ? as(member.token).post(`/organizations/${organizationId}/leave`)
+        : as(owner.token).post(`/organizations/${organizationId}/members/${episodeId}/${command}`),
+    committed: async () =>
+      (await statusOf('organization_memberships', episodeId)) ===
+      (command === 'deactivate' ? 'DEACTIVATED' : 'ENDED'),
+  };
+}
+
+async function workspaceCommand(command: 'remove' | 'deactivate' | 'leave'): Promise<CallSite> {
+  const { organizationId, workspaceId, owner } = await ownedWorkspace();
+  const member = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
+  const membershipId = member.workspaceEpisodeId ?? '';
+  return {
+    label: `membership.${command}`,
+    status: command === 'leave' ? 204 : 200,
+    request: () =>
+      command === 'leave'
+        ? as(member.token).post(`/workspaces/${workspaceId}/leave`)
+        : as(owner.token).post(`/workspaces/${workspaceId}/members/${membershipId}/${command}`),
+    committed: async () =>
+      (await statusOf('workspace_memberships', membershipId)) ===
+      (command === 'deactivate' ? 'DEACTIVATED' : 'ENDED'),
+  };
+}
+
+const CALL_SITES: readonly [string, () => Promise<CallSite>][] = [
+  ['an organization removal', () => organizationCommand('remove')],
+  ['an organization deactivation', () => organizationCommand('deactivate')],
+  ['an organization departure', () => organizationCommand('leave')],
+  ['a workspace removal', () => workspaceCommand('remove')],
+  ['a workspace deactivation', () => workspaceCommand('deactivate')],
+  ['a workspace departure', () => workspaceCommand('leave')],
+  [
+    'a reviewer revocation',
+    async () => {
+      const { organizationId, workspaceId, owner } = await ownedWorkspace();
+      const member = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
+      const path = `/workspaces/${workspaceId}/members/${member.workspaceEpisodeId ?? ''}`;
+      expect((await as(owner.token).post(`${path}/grant-reviewer`)).status).toBe(200);
+      return {
+        label: 'workspace.reviewer_revoke',
+        status: 200,
+        request: () => as(owner.token).post(`${path}/revoke-reviewer`),
+        committed: async () => {
+          const [row] = await testDb().prisma.$queryRaw<{ eligible: boolean }[]>`
+            SELECT reviewer_eligible AS eligible FROM workspace_memberships
+             WHERE id = ${member.workspaceEpisodeId ?? ''}::uuid`;
+          return row?.eligible === false;
+        },
+      };
+    },
+  ],
+  [
+    'a password change',
+    async () => {
+      const { userId, token } = await verifiedAccount();
+      const other = await sessionIdOf(await extraSession(userId));
+      return {
+        label: 'auth.password.change',
+        status: 204,
+        request: () =>
+          api()
+            .put('/me/password')
+            .set('Cookie', cookie(token))
+            .send({ currentPassword: PASSWORD, newPassword: NEW_PASSWORD }),
+        committed: () => isRevokedId(other),
+      };
+    },
+  ],
+  [
+    'a password reset',
+    async () => {
+      const { userId, email, token } = await account();
+      const sessionId = await sessionIdOf(token);
+      expectDone(await api().post('/auth/password-reset').send({ email }), 202);
+      const resetToken = await latestToken(userId, 'PASSWORD_RESET');
+      return {
+        label: 'auth.password-reset.confirm',
+        status: 204,
+        request: () =>
+          api()
+            .post('/auth/password-reset/confirm')
+            .send({ token: resetToken, newPassword: NEW_PASSWORD }),
+        committed: () => isRevokedId(sessionId),
+      };
+    },
+  ],
+  [
+    'a Google link',
+    async () => {
+      const { userId, token } = await verifiedAccount();
+      const started = await api().post('/me/google-link/start').set('Cookie', cookie(token));
+      const nonce = recordSecret(startEnvelope.parse(started.body).data.nonce);
+      const idToken = await googleIdToken({ email: gmailAddress(), nonce });
+      return {
+        label: 'auth.google.link',
+        status: 200,
+        request: () => api().post('/me/google-link').set('Cookie', cookie(token)).send({ idToken }),
+        committed: async () => {
+          const [row] = await testDb().prisma.$queryRaw<{ linked: boolean }[]>`
+            SELECT count(*) > 0 AS linked FROM google_identities WHERE user_id = ${userId}::uuid`;
+          return row?.linked ?? false;
+        },
+      };
+    },
+  ],
+];
+
+describe('every call site in a transaction', () => {
+  it.each(CALL_SITES)(
+    '%s writes its entries only once its change is committed',
+    async (_name, prepare) => {
+      const site = await prepare();
+      const seen: boolean[] = [];
+      const keys = journalPuts(async () => {
+        seen.push(await site.committed());
+      });
+
+      expect((await site.request()).status).toBe(site.status);
+
+      expect(keys.length).toBeGreaterThan(0);
+      expect(seen).toEqual(keys.map(() => true));
+      await entries(keys);
+    },
+  );
+
+  it.each(CALL_SITES)('%s that fails just before COMMIT writes nothing', async (_name, prepare) => {
+    const site = await prepare();
+    const keys = journalPuts();
+    useTransactionHooks({
+      beforeCommit: (event) => {
+        if (event.label === site.label) throw new Error('injected before COMMIT');
+      },
+    });
+
+    expectError(await site.request(), 'INTERNAL_ERROR', 500);
+
+    expect(await site.committed()).toBe(false);
+    expect(keys).toEqual([]);
   });
 });

@@ -202,7 +202,13 @@ describe('against a provider that never answers', () => {
     });
   });
 
-  it('gives up after 2 s, not the 10 s of a put, sends the put once and logs the type only', async () => {
+  beforeEach(() => {
+    requests = 0;
+    transcript.length = 0;
+  });
+
+  /** Records `events` through a journal whose provider never answers; returns how long it took. */
+  async function recordAgainstSilence(events: readonly SecurityEvent[]): Promise<number> {
     const { port } = server.address() as AddressInfo;
     const logger = new ApiLogger(createJsonLogger({ write: (line) => transcript.push(line) }));
     const client = new S3Client({
@@ -214,20 +220,51 @@ describe('against a provider that never answers', () => {
     });
     // The adapter's own limits, so only the journal's limit can end the call within 2 s.
     const stub = new OperationsStorage(client, BUCKET, DEFAULT_STORAGE_TIME_LIMITS, logger);
-    const userId = uuidv7();
     const started = Date.now();
-
-    await new SecurityJournal(stub, logger).record([{ type: 'PASSWORD_CHANGED', userId }]);
-
+    await new SecurityJournal(stub, logger).record(events);
     const elapsed = Date.now() - started;
     client.destroy();
+    return elapsed;
+  }
+
+  const failedTypes = (): unknown[] =>
+    transcript
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((line) => line.event === 'security_journal.write_failed')
+      .map((line) => line.type);
+
+  it('gives up after 2 s, not the 10 s of a put, sends the put once and logs the type only', async () => {
+    const userId = uuidv7();
+
+    const elapsed = await recordAgainstSilence([{ type: 'PASSWORD_CHANGED', userId }]);
+
     expect(elapsed).toBeGreaterThanOrEqual(LIMIT_MS - 50);
     expect(elapsed).toBeLessThan(LIMIT_MS + OVERRUN_MS);
     expect(requests).toBe(1);
-    const lines = transcript
-      .map((line) => JSON.parse(line) as Record<string, unknown>)
-      .filter((line) => line.event === 'security_journal.write_failed');
-    expect(lines).toEqual([expect.objectContaining({ type: 'PASSWORD_CHANGED' })]);
+    expect(failedTypes()).toEqual(['PASSWORD_CHANGED']);
     expect(transcript.join('\n')).not.toContain(userId);
+  });
+
+  it('waits one limit for all the events of a call, not one limit per event', async () => {
+    const userId = uuidv7();
+    const organizationId = uuidv7();
+    // An organization removal with a cascade of two workspace episodes.
+    const events: SecurityEvent[] = [
+      { type: 'MEMBERSHIP_ENDED', userId, organizationId, membershipId: uuidv7() },
+      ...[uuidv7(), uuidv7()].map((workspaceId): SecurityEvent => ({
+        type: 'MEMBERSHIP_ENDED',
+        userId,
+        organizationId,
+        workspaceId,
+        membershipId: uuidv7(),
+      })),
+    ];
+
+    const elapsed = await recordAgainstSilence(events);
+
+    expect(elapsed).toBeGreaterThanOrEqual(LIMIT_MS - 50);
+    expect(elapsed).toBeLessThan(LIMIT_MS + OVERRUN_MS);
+    expect(requests).toBe(3);
+    expect(failedTypes()).toEqual(['MEMBERSHIP_ENDED', 'MEMBERSHIP_ENDED', 'MEMBERSHIP_ENDED']);
   });
 });
