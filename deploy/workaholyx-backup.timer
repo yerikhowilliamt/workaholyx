@@ -1,0 +1,11 @@
+# One backup every eight hours (System Design §5.3: RPO at most 12 hours).
+[Unit]
+Description=Workaholyx database backup every eight hours
+
+[Timer]
+OnCalendar=*-*-* 00/8:00:00 UTC
+# A run missed while the host was off starts when it is back.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

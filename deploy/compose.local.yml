@@ -9,6 +9,8 @@ x-local-s3: &local-s3
   S3_FORCE_PATH_STYLE: "true"
   S3_ACCESS_KEY_ID: smoke-minio-user
   S3_SECRET_ACCESS_KEY: smoke-minio-password-not-secret
+  # The API and the worker stop at start without it; compose.yml does not pass it yet.
+  S3_BUCKET_OPERATIONS: ${S3_BUCKET_OPERATIONS:?see app.env.example}
 
 services:
   caddy:
@@ -62,10 +64,15 @@ services:
   minio-init:
     image: cgr.dev/chainguard/minio@sha256:4cf4831a2bbcf13ddca09c1cbcc9faff716dd3c4247e0babc32864b8ee8e0034
     entrypoint: ["/bin/sh", "-c"]
-    command: ['mc mb --ignore-existing "local/$${S3_BUCKET_ATTACHMENTS}"']
+    # The operations bucket needs Object Lock from its creation (deletion journal, System Design §5.4.1).
+    command:
+      - >-
+        mc mb --ignore-existing "local/$${S3_BUCKET_ATTACHMENTS}" &&
+        mc mb --ignore-existing --with-lock "local/$${S3_BUCKET_OPERATIONS}"
     environment:
       MC_HOST_local: http://smoke-minio-user:smoke-minio-password-not-secret@minio:9000
       S3_BUCKET_ATTACHMENTS: ${S3_BUCKET_ATTACHMENTS:?see app.env.example}
+      S3_BUCKET_OPERATIONS: ${S3_BUCKET_OPERATIONS:?see app.env.example}
     networks:
       - s3
     depends_on:
