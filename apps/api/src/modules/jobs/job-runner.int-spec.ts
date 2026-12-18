@@ -1152,12 +1152,22 @@ describe('JobRunner: failures', () => {
   });
 
   it.each([
-    ['an earlier time than the backoff gives', () => new Date(Date.now() - 3_600_000)],
-    ['a time that is ahead but before the backoff ends', () => new Date(Date.now() + 1_000)],
+    ['an earlier time than the backoff gives', (now: Date) => new Date(now.getTime() - 3_600_000)],
+    [
+      'a time that is ahead but before the backoff ends',
+      (now: Date) => new Date(now.getTime() + 1_000),
+    ],
     ['a date that is not valid', () => new Date(Number.NaN)],
   ])('keeps the backoff when runAfter is %s', async (_case, runAfter) => {
     const id = await addJob({ maxAttempts: 3 });
-    const work = answering({ outcome: 'retry', code: 'FAKE_WAIT', runAfter: runAfter() });
+    // From the database's clock, which the backoff is measured on: this process's clock may
+    // differ from it.
+    const [clock] = await prisma.$queryRaw<{ now: Date }[]>`SELECT clock_timestamp() AS now`;
+    const work = answering({
+      outcome: 'retry',
+      code: 'FAKE_WAIT',
+      runAfter: runAfter(clock?.now ?? new Date(Number.NaN)),
+    });
     const { runner } = createRunner({ SEND_EMAIL: work.handler });
 
     await runner.runOnce();
