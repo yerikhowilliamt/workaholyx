@@ -6,11 +6,17 @@
 // sessions it revoked, a password reset with every session it revoked, a Google link (its session
 // rotation is no event), a sign-out. A grant writes nothing. Every call site in a transaction is
 // proven both ways: another connection sees its change when each entry is written, and a failure
-// injected just before its COMMIT leaves no entry and no change. A put
+// injected just before its COMMIT leaves no entry and no change. Against a provider that never
+// answers, every command waits one 2 s limit for all its entries before it answers. A put
 // that fails (fault injection at the storage adapter) leaves the answer as it was, one
 // `security_journal.write_failed` line per entry naming its type, and no second put. No entry holds
 // a secret, a hash or a token: only its type, its time and UUIDs.
-import { DeleteObjectCommand, GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
 import { googleLinkStartSchema, successEnvelopeSchema } from '@workaholyx/contracts';
 import type { Response } from 'supertest';
 import { OperationsStorage, StorageUnavailable } from '../../src/common/storage/storage.service';
@@ -781,4 +787,73 @@ describe('every call site in a transaction', () => {
     expect(await site.committed()).toBe(false);
     expect(keys).toEqual([]);
   });
+});
+
+// The writer's time limit (a security setting), written out here and not imported, and how much
+// later than it a command may answer on a loaded machine.
+const LIMIT_MS = 2_000;
+const OVERRUN_MS = 1_000;
+
+/**
+ * Makes every journal put of the application's S3 client hang until the storage adapter aborts it
+ * at its limit, as a provider that never answers; returns the number of journal puts sent.
+ */
+function silentJournal(): { readonly sent: () => number } {
+  const client = appGet(S3Client);
+  const real = client.send.bind(client) as (
+    command: unknown,
+    options?: unknown,
+  ) => Promise<unknown>;
+  let sent = 0;
+  jest.spyOn(client, 'send').mockImplementation(((
+    command: unknown,
+    options?: { abortSignal?: AbortSignal },
+  ) => {
+    if (!(command instanceof PutObjectCommand) || command.input.Key?.startsWith(PREFIX) !== true) {
+      return real(command, options);
+    }
+    sent += 1;
+    return new Promise((_resolve, reject) => {
+      options?.abortSignal?.addEventListener('abort', () => {
+        reject(new Error('aborted by the storage adapter'));
+      });
+    });
+  }) as never);
+  return { sent: () => sent };
+}
+
+const COMMAND_SITES: readonly [string, () => Promise<Pick<CallSite, 'status' | 'request'>>][] = [
+  ...CALL_SITES,
+  [
+    'a sign-out',
+    async () => {
+      const { token } = await verifiedAccount();
+      return {
+        status: 204,
+        request: () => api().post('/auth/logout').set('Cookie', cookie(token)),
+      };
+    },
+  ],
+];
+
+describe('every call site against a journal that never answers', () => {
+  it.each(COMMAND_SITES)(
+    '%s answers after one limit for all its entries, with every failure logged by then',
+    async (_name, prepare) => {
+      const site = await prepare();
+      const journal = silentJournal();
+      const from = logMark();
+      const started = Date.now();
+
+      const response = await site.request();
+
+      const elapsed = Date.now() - started;
+      expect(response.status).toBe(site.status);
+      expect(journal.sent()).toBeGreaterThan(0);
+      // The command waited for its journal (at least one limit) and for all of it at once.
+      expect(elapsed).toBeGreaterThanOrEqual(LIMIT_MS - 50);
+      expect(elapsed).toBeLessThan(LIMIT_MS + OVERRUN_MS);
+      expect(logged('security_journal.write_failed', from)).toHaveLength(journal.sent());
+    },
+  );
 });
