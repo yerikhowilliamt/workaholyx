@@ -60,6 +60,9 @@ export function toolGet<T>(type: abstract new (...args: never[]) => T): T {
   return tool.get(type);
 }
 
+/** The spec's journal bucket, for the built tool run as a process. */
+export const toolBucket = (): string => bucket;
+
 /** Runs the tool's steps for a backup whose snapshot finished at `snapshotFinishedAt`. */
 export const runRestore = (snapshotFinishedAt: Date): Promise<ExitCode> =>
   toolGet(RestoreSteps).run(snapshotFinishedAt);

@@ -4,9 +4,13 @@
 // database clock and each entry's time relative to it, so the replay window (the snapshot minus
 // one hour) is exact to the minute. Every rule is read back from committed rows, and through the
 // API where a person would notice it: an old session, a reset link, a password sign-in.
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import path from 'node:path';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { OperationsStorage, StorageUnavailable } from '../../src/common/storage/storage.service';
 import { EXIT, parseSnapshotTime } from '../../src/modules/restore/restore-steps';
+import { BUILD_AND_START_TIMEOUT_MS, buildApi } from '../support/api-process';
 import { insertBoard, insertCard, insertDisputeCase, insertJob } from '../support/fixtures';
 import {
   account,
@@ -31,9 +35,11 @@ import {
   newSession,
   NEW_PASSWORD,
   ownedOrganization,
+  PASSWORD,
   setupGovernanceApp,
   signIn,
   testDb,
+  verifiedAccount,
   workspaceActorIn,
   workspaceEpisodesOf,
   workspaceIn,
@@ -48,6 +54,7 @@ import {
   runRestore,
   setupRestoreTool,
   type TestEntry,
+  toolBucket,
   toolGet,
 } from '../support/restore';
 
@@ -90,6 +97,12 @@ async function workspaceEpisode(id: string | null): Promise<WorkspaceEpisode> {
 }
 
 const ACTIVE = { status: 'ACTIVE', endReason: null, endedAt: null };
+
+async function membershipEvents(): Promise<number> {
+  const [row] = await testDb().prisma.$queryRaw<{ count: number }[]>`
+    SELECT count(*)::int AS count FROM membership_events`;
+  return row?.count ?? -1;
+}
 
 /** The fields of the last line of `event` written since `from`, without the logger's own. */
 function lastLine(event: string, from: number): Record<string, unknown> {
@@ -365,9 +378,26 @@ describe('step 2: revocations replayed from the window on', () => {
     for (const type of ['GOOGLE_LINKED', 'SESSION_REVOKED', 'PASSWORD_CHANGED']) {
       await stored.put({ type, occurredAt: at(-30), ...membership(beforeWindow) });
     }
+    const storage = toolGet(OperationsStorage);
+    const listed = jest.spyOn(storage, 'list');
+    const read = jest.spyOn(storage, 'get');
+    const eventsBefore = await membershipEvents();
     const from = logMark();
 
     expect(await runRestore(snapshot)).toBe(EXIT.DONE);
+
+    // The operator names the snapshot: the tool lists the two journals only and logs its window.
+    expect(listed.mock.calls.map(([prefix]) => prefix).sort()).toEqual([
+      'deletion-journal/',
+      'security-journal/',
+    ]);
+    expect(read.mock.calls.every(([key]) => key.startsWith('security-journal/'))).toBe(true);
+    expect(lastLine('restore.started', from)).toEqual({
+      snapshotFinishedAt: snapshot.toISOString(),
+      replayFrom: at(-60).toISOString(),
+    });
+    // The replay writes no membership event: the history after the snapshot has no real actor.
+    expect(await membershipEvents()).toBe(eventsBefore);
 
     expect(await organizationEpisode(inWindow.episodeId)).toEqual({
       status: 'ENDED',
@@ -477,9 +507,132 @@ describe('step 2: revocations replayed from the window on', () => {
     await stored.cleanUp();
   });
 
-  it.each(['organization', 'workspace'] as const)(
-    'stops with exit 3 naming the %s, and rolls back steps 2 and 3, when its last owner would go',
-    async (scope) => {
+  it('ends or deactivates the episode a workspace entry names, and releases the cases its person handles', async () => {
+    const { owner, organizationId, workspaceId, workspaceOwner } = await organizationScene();
+    const removed = await workspaceActorIn(workspaceId, organizationId, 'workspace owner');
+    const deactivated = await workspaceActorIn(workspaceId, organizationId, 'workspace owner');
+    const member = await workspaceActorIn(workspaceId, organizationId, 'workspace member');
+    const boardId = await insertBoard(fixtureClient(), {
+      workspaceId,
+      createdByUserId: owner.userId,
+    });
+    const caseOf = async (handler: { userId: string }) => {
+      const { cardId } = await insertCard(fixtureClient(), {
+        boardId,
+        createdByUserId: owner.userId,
+        assigneeUserId: member.userId,
+      });
+      return (await insertDisputeCase(fixtureClient(), { cardId, handlerUserId: handler.userId }))
+        .caseId;
+    };
+    const removedCase = await caseOf(removed);
+    const deactivatedCase = await caseOf(deactivated);
+    const snapshot = await snapshotTime();
+    const at = minutesFrom(snapshot, -20);
+    const stored = entries();
+    const ofWorkspace = (actor: { userId: string; workspaceEpisodeId: string | null }) => ({
+      occurredAt: at,
+      userId: actor.userId,
+      organizationId,
+      workspaceId,
+      membershipId: String(actor.workspaceEpisodeId),
+    });
+    await stored.put({ type: 'MEMBERSHIP_ENDED', ...ofWorkspace(removed) });
+    await stored.put({ type: 'MEMBERSHIP_DEACTIVATED', ...ofWorkspace(deactivated) });
+
+    expect(await runRestore(snapshot)).toBe(EXIT.DONE);
+
+    expect(await workspaceEpisode(removed.workspaceEpisodeId)).toEqual({
+      status: 'ENDED',
+      endReason: 'REMOVED',
+      deactivatedAt: null,
+      endedAt: at,
+      reviewerEligible: false,
+    });
+    expect(await workspaceEpisode(deactivated.workspaceEpisodeId)).toMatchObject({
+      status: 'DEACTIVATED',
+      deactivatedAt: at,
+    });
+    // The organization episodes are not the entries' scope.
+    expect(await organizationEpisode(removed.episodeId)).toMatchObject(ACTIVE);
+    expect(await organizationEpisode(deactivated.episodeId)).toMatchObject(ACTIVE);
+    expect(await workspaceEpisode(workspaceOwner.workspaceEpisodeId)).toMatchObject(ACTIVE);
+    for (const [caseId, handler, reason] of [
+      [removedCase, removed, 'HANDLER_REMOVED'],
+      [deactivatedCase, deactivated, 'HANDLER_DEACTIVATED'],
+    ] as const) {
+      expect(
+        await testDb().prisma.$queryRaw`
+          SELECT d.handler_user_id AS handler, d.case_revision::integer AS revision,
+                 e.event_type::text AS type, e.from_user_id AS "from", e.actor_user_id AS actor,
+                 e.release_reason::text AS reason, e.occurred_at AS "occurredAt"
+            FROM dispute_cases d JOIN dispute_handler_events e ON e.case_id = d.id
+           WHERE d.id = ${caseId}::uuid`,
+      ).toEqual([
+        {
+          handler: null,
+          revision: 1,
+          type: 'RELEASED',
+          from: handler.userId,
+          actor: null,
+          reason,
+          occurredAt: at,
+        },
+      ]);
+    }
+    await stored.cleanUp();
+  });
+
+  it('reads a window that starts on the UTC day before the snapshot, from exactly one hour before it', async () => {
+    const { organizationId } = await organizationScene();
+    const [onEdge, justBefore, earlierDay] = [
+      await actorIn(organizationId, 'member'),
+      await actorIn(organizationId, 'member'),
+      await actorIn(organizationId, 'member'),
+    ];
+    // A backup that finished half an hour after midnight UTC yesterday, as the 00:00 run does.
+    const today = await databaseNow();
+    const midnight = new Date(
+      Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - 1),
+    );
+    const snapshot = minutesFrom(midnight, 30);
+    const edge = minutesFrom(snapshot, -60);
+    const stored = entries();
+    for (const [actor, occurredAt] of [
+      [onEdge, edge],
+      [justBefore, new Date(edge.getTime() - 1)],
+      [earlierDay, minutesFrom(midnight, -15)],
+    ] as const) {
+      await stored.put({
+        type: 'MEMBERSHIP_ENDED',
+        occurredAt,
+        userId: actor.userId,
+        organizationId,
+        membershipId: String(actor.episodeId),
+      });
+    }
+
+    expect(await runRestore(snapshot)).toBe(EXIT.DONE);
+
+    expect(await organizationEpisode(onEdge.episodeId)).toMatchObject({
+      status: 'ENDED',
+      endedAt: edge,
+    });
+    expect(await organizationEpisode(justBefore.episodeId)).toMatchObject(ACTIVE);
+    expect(await organizationEpisode(earlierDay.episodeId)).toMatchObject({ status: 'ENDED' });
+    await stored.cleanUp();
+  });
+
+  // Every way a replay can take a scope's last effective owner: an entry of the scope itself, the
+  // cascade of an organization removal, and an organization episode no longer ACTIVE.
+  it.each([
+    ['the organization', 'an organization deactivation of its owner'],
+    ['the workspace', 'a workspace removal of its owner'],
+    ['the workspace', 'an organization removal of its owner, through the cascade'],
+    ['the workspace', 'an organization deactivation of its owner'],
+  ] as const)(
+    'stops with exit 3 naming %s, and rolls back steps 2 and 3, after %s',
+    async (named, cause) => {
       const { owner, ownerEpisodeId, organizationId, workspaceId, workspaceOwner } =
         await organizationScene();
       const member = await actorIn(organizationId, 'member');
@@ -487,23 +640,33 @@ describe('step 2: revocations replayed from the window on', () => {
       const snapshot = await snapshotTime();
       const at = minutesFrom(snapshot, -30);
       const stored = entries();
+      const ofOrganization = (actor: { userId: string; episodeId: string | null }) => ({
+        occurredAt: at,
+        userId: actor.userId,
+        organizationId,
+        membershipId: String(actor.episodeId),
+      });
       await stored.put(
-        scope === 'organization'
+        named === 'the organization'
           ? {
               type: 'MEMBERSHIP_DEACTIVATED',
-              occurredAt: at,
-              userId: owner.userId,
-              organizationId,
-              membershipId: String(ownerEpisodeId),
+              ...ofOrganization({ ...owner, episodeId: ownerEpisodeId }),
             }
-          : {
-              type: 'MEMBERSHIP_ENDED',
-              occurredAt: at,
-              userId: workspaceOwner.userId,
-              organizationId,
-              workspaceId,
-              membershipId: String(workspaceOwner.workspaceEpisodeId),
-            },
+          : cause === 'a workspace removal of its owner'
+            ? {
+                type: 'MEMBERSHIP_ENDED',
+                occurredAt: at,
+                userId: workspaceOwner.userId,
+                organizationId,
+                workspaceId,
+                membershipId: String(workspaceOwner.workspaceEpisodeId),
+              }
+            : {
+                type: cause.startsWith('an organization removal')
+                  ? 'MEMBERSHIP_ENDED'
+                  : 'MEMBERSHIP_DEACTIVATED',
+                ...ofOrganization(workspaceOwner),
+              },
       );
       await stored.put({
         type: 'MEMBERSHIP_ENDED',
@@ -520,10 +683,11 @@ describe('step 2: revocations replayed from the window on', () => {
 
         expect(lastLine('restore.stopped', from)).toEqual({
           code: 'OWNER_STOP',
-          organizationIds: scope === 'organization' ? [organizationId] : [],
-          workspaceIds: scope === 'workspace' ? [workspaceId] : [],
+          organizationIds: named === 'the organization' ? [organizationId] : [],
+          workspaceIds: named === 'the workspace' ? [workspaceId] : [],
         });
         expect(await organizationEpisode(ownerEpisodeId)).toMatchObject(ACTIVE);
+        expect(await organizationEpisode(workspaceOwner.episodeId)).toMatchObject(ACTIVE);
         expect(await workspaceEpisode(workspaceOwner.workspaceEpisodeId)).toMatchObject(ACTIVE);
         expect(await organizationEpisode(member.episodeId)).toMatchObject(ACTIVE);
         expect(await credentialOf(person.userId)).toMatchObject({ requiresReset: false });
@@ -538,40 +702,46 @@ describe('step 2: revocations replayed from the window on', () => {
 });
 
 describe('step 3: passwords changed after the snapshot', () => {
-  it('requires a reset of a password changed or reset in the window, and of no other', async () => {
-    const changed = await account();
-    const resetBefore = await account();
-    const googleOnly = await googleOnlyUser();
-    const snapshot = await snapshotTime();
-    const stored = entries();
-    await stored.put({
-      type: 'PASSWORD_CHANGED',
-      occurredAt: minutesFrom(snapshot, -30),
-      userId: changed.userId,
-    });
-    await stored.put({
-      type: 'PASSWORD_RESET',
-      occurredAt: minutesFrom(snapshot, -61),
-      userId: resetBefore.userId,
-    });
-    // A person without a password has nothing to reset.
-    await stored.put({
-      type: 'PASSWORD_RESET',
-      occurredAt: minutesFrom(snapshot, 5),
-      userId: googleOnly.userId,
-    });
-    const from = logMark();
+  it.each([
+    ['PASSWORD_CHANGED', 'PASSWORD_RESET'],
+    ['PASSWORD_RESET', 'PASSWORD_CHANGED'],
+  ])(
+    'requires a reset after a %s in the window, and none after a %s before it',
+    async (inside, before) => {
+      const changed = await account();
+      const resetBefore = await account();
+      const googleOnly = await googleOnlyUser();
+      const snapshot = await snapshotTime();
+      const stored = entries();
+      await stored.put({
+        type: inside,
+        occurredAt: minutesFrom(snapshot, -30),
+        userId: changed.userId,
+      });
+      await stored.put({
+        type: before,
+        occurredAt: minutesFrom(snapshot, -61),
+        userId: resetBefore.userId,
+      });
+      // A person without a password has nothing to reset.
+      await stored.put({
+        type: 'PASSWORD_RESET',
+        occurredAt: minutesFrom(snapshot, 5),
+        userId: googleOnly.userId,
+      });
+      const from = logMark();
 
-    expect(await runRestore(snapshot)).toBe(EXIT.DONE);
+      expect(await runRestore(snapshot)).toBe(EXIT.DONE);
 
-    expect(await credentialOf(changed.userId)).toMatchObject({ requiresReset: true });
-    expectError(await signIn(changed.email), 'PASSWORD_RESET_REQUIRED', 403);
-    expect(await credentialOf(resetBefore.userId)).toMatchObject({ requiresReset: false });
-    expectUser(await signIn(resetBefore.email), 200);
-    expect(await credentialOf(googleOnly.userId)).toBeUndefined();
-    expect(lastLine('restore.replayed', from)).toMatchObject({ passwordResets: 1 });
-    await stored.cleanUp();
-  });
+      expect(await credentialOf(changed.userId)).toMatchObject({ requiresReset: true });
+      expectError(await signIn(changed.email), 'PASSWORD_RESET_REQUIRED', 403);
+      expect(await credentialOf(resetBefore.userId)).toMatchObject({ requiresReset: false });
+      expectUser(await signIn(resetBefore.email), 200);
+      expect(await credentialOf(googleOnly.userId)).toBeUndefined();
+      expect(lastLine('restore.replayed', from)).toMatchObject({ passwordResets: 1 });
+      await stored.cleanUp();
+    },
+  );
 });
 
 describe('a second run', () => {
@@ -715,6 +885,196 @@ describe('the writer and the reader', () => {
       expect.objectContaining({ status: 'ENDED', endReason: 'ORGANIZATION_ENDED' }),
     ]);
     await Promise.all(keys.map(removeEntry));
+  });
+
+  it('reads and replays the entries of every other real command that writes one', async () => {
+    const { owner, organizationId, workspaceId, workspaceOwner } = await organizationScene();
+    const [deactivated, reviewer, leaving] = [
+      await workspaceActorIn(workspaceId, organizationId, 'workspace member'),
+      await workspaceActorIn(workspaceId, organizationId, 'workspace member'),
+      await workspaceActorIn(workspaceId, organizationId, 'workspace member'),
+    ];
+    const suspended = await actorIn(organizationId, 'member');
+    const changing = await verifiedAccount();
+    const resetting = await account();
+    const leavingSession = await account();
+    const reviewerPath = `/workspaces/${workspaceId}/members/${String(reviewer.workspaceEpisodeId)}`;
+    expect((await as(workspaceOwner.token).post(`${reviewerPath}/grant-reviewer`)).status).toBe(
+      200,
+    );
+    expect((await api().post('/auth/password-reset').send({ email: resetting.email })).status).toBe(
+      202,
+    );
+    const resetToken = await latestToken(resetting.userId, 'PASSWORD_RESET');
+    await newSession(changing.email);
+    const application = appGet(OperationsStorage);
+    const put = application.put.bind(application);
+    const keys: string[] = [];
+    jest.spyOn(application, 'put').mockImplementation((key, ...rest) => {
+      if (!key.startsWith('security-journal/')) return put(key, ...rest);
+      keys.push(key);
+      return toolGet(OperationsStorage).put(key, ...rest);
+    });
+    const workspaceMember = (actor: { workspaceEpisodeId: string | null }) =>
+      `/workspaces/${workspaceId}/members/${String(actor.workspaceEpisodeId)}`;
+    for (const response of [
+      await as(workspaceOwner.token).post(`${workspaceMember(deactivated)}/deactivate`),
+      await as(workspaceOwner.token).post(`${reviewerPath}/revoke-reviewer`),
+      await as(leaving.token).post(`/workspaces/${workspaceId}/leave`),
+      await as(owner.token).post(
+        `/organizations/${organizationId}/members/${String(suspended.episodeId)}/deactivate`,
+      ),
+      await api()
+        .put('/me/password')
+        .set('Cookie', cookie(changing.token))
+        .send({ currentPassword: PASSWORD, newPassword: NEW_PASSWORD }),
+      await api()
+        .post('/auth/password-reset/confirm')
+        .send({ token: resetToken, newPassword: NEW_PASSWORD }),
+      await api().post('/auth/logout').set('Cookie', cookie(leavingSession.token)),
+    ]) {
+      expect(response.status).toBeLessThan(300);
+    }
+    jest.restoreAllMocks();
+    const types = await Promise.all(
+      keys.map(async (key) => {
+        const { body } = await toolGet(OperationsStorage).get(key);
+        const chunks: Buffer[] = [];
+        for await (const chunk of body) chunks.push(Buffer.from(chunk as Uint8Array));
+        return (JSON.parse(Buffer.concat(chunks).toString('utf8')) as { type: string }).type;
+      }),
+    );
+    // Every type the writer has but GOOGLE_LINKED, whose command needs the Google stub.
+    expect([...new Set(types)].sort()).toEqual([
+      'MEMBERSHIP_DEACTIVATED',
+      'MEMBERSHIP_ENDED',
+      'PASSWORD_CHANGED',
+      'PASSWORD_RESET',
+      'REVIEWER_REVOKED',
+      'SESSION_REVOKED',
+    ]);
+    // The restored database: the rows as they were before the commands.
+    await testDb().prisma.$executeRaw`
+      UPDATE workspace_memberships
+         SET status = 'ACTIVE', deactivated_at = NULL, end_reason = NULL, ended_at = NULL
+       WHERE id = ANY(${[deactivated, leaving].map((actor) => actor.workspaceEpisodeId)}::uuid[])`;
+    await testDb().prisma.$executeRaw`
+      UPDATE workspace_memberships SET reviewer_eligible = true
+       WHERE id = ${reviewer.workspaceEpisodeId}::uuid`;
+    await testDb().prisma.$executeRaw`
+      UPDATE organization_memberships SET status = 'ACTIVE', deactivated_at = NULL
+       WHERE id = ${suspended.episodeId}::uuid`;
+
+    expect(await runRestore(await databaseNow())).toBe(EXIT.DONE);
+
+    expect(await workspaceEpisode(deactivated.workspaceEpisodeId)).toMatchObject({
+      status: 'DEACTIVATED',
+    });
+    expect(await workspaceEpisode(reviewer.workspaceEpisodeId)).toMatchObject({
+      ...ACTIVE,
+      reviewerEligible: false,
+    });
+    // The journal does not say the person left: the replay ends the episode as REMOVED.
+    expect(await workspaceEpisode(leaving.workspaceEpisodeId)).toMatchObject({
+      status: 'ENDED',
+      endReason: 'REMOVED',
+    });
+    expect(await organizationEpisode(suspended.episodeId)).toMatchObject({ status: 'DEACTIVATED' });
+    for (const person of [changing, resetting]) {
+      expect(await credentialOf(person.userId)).toMatchObject({ requiresReset: true });
+    }
+    await Promise.all(keys.map(removeEntry));
+  });
+});
+
+describe('the built tool', () => {
+  // The runbook reads only the process's exit code: run dist/restore.js as the operator does.
+  beforeAll(() => buildApi(), BUILD_AND_START_TIMEOUT_MS);
+
+  async function runBuilt(args: string[], bucket = toolBucket()) {
+    const child = spawn(process.execPath, ['dist/restore.js', ...args], {
+      cwd: path.resolve(__dirname, '../..'),
+      env: {
+        ...process.env,
+        NODE_OPTIONS: undefined,
+        NODE_ENV: undefined,
+        DATABASE_URL: testDb().url,
+        S3_BUCKET_OPERATIONS: bucket,
+      },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const output: string[] = [];
+    child.stdout.on('data', (chunk: Buffer) => output.push(chunk.toString()));
+    const [code] = (await once(child, 'exit')) as [number | null];
+    const events = output
+      .join('')
+      .split('\n')
+      .filter((line) => line !== '')
+      .map((line) => (JSON.parse(line) as { event?: string }).event)
+      .filter((event) => event !== undefined);
+    return { code, events };
+  }
+
+  const at = async () => ['--snapshot-finished-at', (await snapshotTime()).toISOString()];
+
+  it('exits 0 after a run that finished', async () => {
+    expect(await runBuilt(await at())).toEqual({
+      code: EXIT.DONE,
+      events: [
+        'restore.started',
+        'restore.journals_read',
+        'restore.invalidated',
+        'restore.replayed',
+        'restore.finished',
+      ],
+    });
+  });
+
+  it.each([
+    [[]],
+    [['--snapshot-finished-at']],
+    [['--snapshot-finished-at', '2026-02-30T00:00:00Z']],
+  ])('exits 1 on the arguments %p', async (args) => {
+    expect(await runBuilt(args)).toEqual({ code: EXIT.FAILED, events: ['restore.refused'] });
+  });
+
+  it('exits 2 when a journal cannot be listed', async () => {
+    const { code, events } = await runBuilt(await at(), `workaholyx-test-missing-${uuidv7()}`);
+
+    expect(code).toBe(EXIT.JOURNAL_UNREADABLE);
+    // The storage layer logs each list that failed; the two lists run in parallel, so its lines
+    // fall anywhere among the tool's own.
+    expect(events.filter((event) => event !== 'storage.failed')).toEqual([
+      'restore.started',
+      'restore.stopped',
+    ]);
+    expect(events).toContain('storage.failed');
+  });
+
+  it('exits 3 when a scope would lose its last owner', async () => {
+    const { owner, ownerEpisodeId, organizationId } = await organizationScene();
+    const args = await at();
+    const key = await putEntry({
+      type: 'MEMBERSHIP_ENDED',
+      occurredAt: minutesFrom(new Date(args[1] ?? ''), -5),
+      userId: owner.userId,
+      organizationId,
+      membershipId: String(ownerEpisodeId),
+    });
+    try {
+      expect(await runBuilt(args)).toEqual({
+        code: EXIT.OWNER_STOP,
+        events: [
+          'restore.started',
+          'restore.journals_read',
+          'restore.invalidated',
+          'restore.stopped',
+        ],
+      });
+      expect(await organizationEpisode(ownerEpisodeId)).toMatchObject(ACTIVE);
+    } finally {
+      await removeEntry(key);
+    }
   });
 });
 
