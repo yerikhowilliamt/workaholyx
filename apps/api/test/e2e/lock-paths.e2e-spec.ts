@@ -11,7 +11,7 @@ import { AppModule } from '../../src/app.module';
 import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
 import { AppConfig, parseEnvironment } from '../../src/common/config/config.module';
 import { LockOrderTracker } from '../../src/common/database/lock-order';
-import type { LockEvent } from '../../src/common/database/transaction';
+import { type LockEvent, runInTransaction } from '../../src/common/database/transaction';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import {
   ApiLogger,
@@ -34,6 +34,7 @@ import { createSendEmailHandler } from '../../src/modules/jobs/send-email.handle
 import { createVerifyChangeAnchorHandler } from '../../src/modules/jobs/verify-change-anchor.handler';
 import { RealtimePublisher } from '../../src/modules/realtime/realtime-publisher';
 import { RealtimeRevocation } from '../../src/modules/realtime/revocation';
+import { replayRevocations } from '../../src/modules/restore/security-replay';
 import { WorkerModule } from '../../src/worker.module';
 import { appGet } from '../support/accounts-app';
 import { type CardPath, type PathKey, PATHS } from '../support/card-paths';
@@ -994,6 +995,23 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
       },
     };
   },
+  'restore.replay': async () => {
+    const { organizationId, handler } = await handlerScene();
+    // The tool's replay step alone: step 1 of the tool would revoke the sessions of other rows.
+    const entry = {
+      type: 'MEMBERSHIP_ENDED',
+      occurredAt: new Date(),
+      userId: handler.userId,
+      organizationId,
+      membershipId: String(handler.episodeId),
+    } as const;
+    return {
+      act: () =>
+        runInTransaction(testDb().prisma, (context) => replayRevocations(context, [entry]), {
+          label: 'restore.replay',
+        }),
+    };
+  },
   'job.PURGE_CARD': async () => {
     const scene = await cardScene();
     const cardId = await scene.create();
@@ -1511,6 +1529,7 @@ const ROUTES: Record<PathKey, string> = {
   'job.CLEAN_RETAINED_FILE': 'job CLEAN_RETAINED_FILE',
   'job.PURGE_CARD': 'job PURGE_CARD',
   'job.CHECK_DELETION_JOURNAL': 'job CHECK_DELETION_JOURNAL',
+  'restore.replay': 'tool restore',
   'operation.reconcile': 'POST /operations/:operationId/reconcile',
   'notification.read': 'POST /notifications/:notificationId/read',
   'card.create': 'POST /boards/:boardId/cards',
@@ -1621,8 +1640,9 @@ describe('the path table', () => {
 
   it('has a row for every non-GET route of the application and every job type the worker handles', () => {
     const named = new Set(Object.values(ROUTES));
+    // A row of the restore tool has neither a route nor a job.
     expect([...new Set(writeRoutes())].sort()).toEqual(
-      [...named].filter((route) => !route.startsWith('job ')).sort(),
+      [...named].filter((route) => !route.startsWith('job ') && !route.startsWith('tool ')).sort(),
     );
     expect(
       handledJobTypes()

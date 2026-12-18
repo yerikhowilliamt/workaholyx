@@ -910,6 +910,21 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
   'job.SEND_EMAIL': UNLOCKED,
   // B11.7: the daily journal check reads deletion records in autocommit and heads journal entries.
   'job.CHECK_DELETION_JOURNAL': UNLOCKED,
+  // B11.10: the replay step of the restore tool, for a removed Workspace Owner who handles an open
+  // case. Every lock is taken before any write, one request per level: the organization, the
+  // workspaces of the person's current episodes, those episodes, the open cases the person handles;
+  // each handler release then locks its cases again (rows already held). No client listens while
+  // the tool runs, so nothing is signalled.
+  'restore.replay': {
+    ...UNLOCKED,
+    locks: [
+      ORGANIZATION_UPDATE,
+      WORKSPACE_UPDATE,
+      EPISODE_UPDATE,
+      CASE_ROW_UPDATE,
+      CASE_ROW_UPDATE,
+    ],
+  },
   // B5: one autocommit INSERT ... ON CONFLICT of the receipt row.
   'operation.reconcile': UNLOCKED,
   // B8: one autocommit UPDATE of the caller's own notification; it takes no lock of the hierarchy.
