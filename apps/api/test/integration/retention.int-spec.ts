@@ -444,7 +444,8 @@ describe('the maintenance tick', () => {
   async function lockHolders(): Promise<number[]> {
     const { rows } = await schema.client.query<{ pid: number }>(
       `SELECT pid FROM pg_locks
-        WHERE locktype = 'advisory' AND classid = 0 AND objid = $1 AND objsubid = 1 AND granted`,
+        WHERE locktype = 'advisory' AND classid = 0 AND objid = $1 AND objsubid = 1 AND granted
+          AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
       [MAINTENANCE_LOCK_KEY],
     );
     return rows.map((row) => row.pid);

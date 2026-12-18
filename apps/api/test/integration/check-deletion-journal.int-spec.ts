@@ -355,7 +355,9 @@ describe('the daily enqueue', () => {
         SELECT l.pid, a.state, a.backend_xid::text AS xid
           FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
          WHERE l.locktype = 'advisory' AND l.classid = 0
-           AND l.objid = ${MAINTENANCE_LOCK_KEY}::oid AND l.objsubid = 1 AND l.granted`;
+           AND l.objid = ${MAINTENANCE_LOCK_KEY}::oid AND l.objsubid = 1 AND l.granted
+           -- pg_locks covers the whole server: other Jest workers run rounds in their databases.
+           AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())`;
       expect(holders).toHaveLength(1);
       expect(holders[0]?.pid).not.toBe(waiter.pid);
       // The holder writes nothing, so it has no transaction ID.
