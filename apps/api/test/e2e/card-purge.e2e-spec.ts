@@ -808,12 +808,60 @@ describe('a purge job that died (System Design §5.4.2)', () => {
       keyOf(card.cardId),
       replacement,
     ]);
-    expect(await handler()(await claimPurgeJob(card.cardId, replacement))).toEqual({
-      outcome: 'succeeded',
-    });
+    const claimed = await claimPurgeJob(card.cardId, replacement);
+    // The stored payload of the replacement is the one the handler accepts.
+    expect(claimed.payload).toEqual({ cardId: card.cardId });
+    expect(await handler()(claimed)).toEqual({ outcome: 'succeeded' });
     expect(await journalKeys(card.cardId)).toEqual([
       `deletion-journal/${card.cardId}/complete`,
       `deletion-journal/${card.cardId}/intent`,
+    ]);
+    // The dead job is gone once the completion is confirmed, so no round replaces it again.
+    expect(await purgeJobsOf(card.cardId)).toEqual([{ key: replacement, status: 'RUNNING' }]);
+  });
+
+  it('is not replaced again after retention removed the finished replacement', async () => {
+    const card = await subject();
+    const real = appGet(OperationsStorage);
+    const failing: Deps['operations'] = {
+      put: (key, body, type, options) =>
+        key.endsWith('/complete')
+          ? Promise.reject(new StorageUnavailable('FAILED'))
+          : real.put(key, body, type, options),
+    };
+    // Step 5 commits, the completion entry cannot be written, and the job dies.
+    expect((await handler({ operations: failing })(await claimPurgeJob(card.cardId))).outcome).toBe(
+      'retry',
+    );
+    const dead = await endDead(keyOf(card.cardId));
+    const replacement = `${keyOf(card.cardId)}:after:${dead}`;
+    await tick().round();
+    expect(await handler()(await claimPurgeJob(card.cardId, replacement))).toEqual({
+      outcome: 'succeeded',
+    });
+    // The runner records the success; a week later retention deletes the finished job.
+    await testDb().prisma.$executeRaw`
+      UPDATE jobs SET status = 'SUCCEEDED', lease_owner = NULL, lease_expires_at = NULL,
+                      completed_at = now() - interval '30 days'
+       WHERE idempotency_key = ${replacement}`;
+
+    await tick().round();
+    await tick().round();
+
+    expect(await purgeJobsOf(card.cardId)).toEqual([]);
+  });
+
+  it('gets no job for a dead job of another type that names the card', async () => {
+    const card = await subject();
+    await testDb().prisma.$executeRaw`
+      UPDATE jobs SET status = 'DEAD', attempts = max_attempts, completed_at = now(),
+                      last_error = 'STORAGE_UNAVAILABLE'
+       WHERE id = ${card.otherJobId}::uuid AND type = 'CLEAN_UPLOAD_ATTEMPT'`;
+
+    await tick().round();
+
+    expect(await purgeJobsOf(card.cardId)).toEqual([
+      { key: keyOf(card.cardId), status: 'PENDING' },
     ]);
   });
 

@@ -11,7 +11,8 @@ import type { StorageService } from '../../common/storage/storage.service';
 //
 // An entry holds IDs and times only: never a title, a file name or any text of the card (§7.4).
 // A failed put is a StorageUnavailable that the caller answers with `retry`; a retry puts the
-// same body again, which in a versioned bucket only adds a version with identical content.
+// entry again, which in a versioned bucket only adds a version. The body differs only in the job
+// that wrote it.
 
 /** The intent entry: what was decided and for whom, so a restore can rebuild the deletion record. */
 export interface DeletionIntent {

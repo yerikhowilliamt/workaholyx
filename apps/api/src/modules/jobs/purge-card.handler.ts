@@ -14,7 +14,7 @@ import type { JobHandler } from './job-runner';
 // The PURGE_CARD job (FR-33, System Design §5.4.2 steps 2 to 6; step 1, the authorization, is the
 // finalizer's). It destroys a card for good, so every run goes through the steps in order and
 // reads its progress from durable state instead of a counter that could disagree with it: the
-// intent entry is put again (same body), the drain is measured from the rows, the objects are
+// intent entry is put again (naming this run's job), the drain is measured from the rows, the objects are
 // deleted and listed again, the card is either still there or gone with its deletion record, and
 // the completion entry is put again. A run that stops anywhere is followed by one that finishes.
 //
@@ -132,7 +132,15 @@ export function createPurgeCardHandler(deps: {
     if (card === undefined) {
       const deletedAt = await recordOf(cardId);
       if (deletedAt === undefined) return { outcome: 'dead', code: PURGE_CODE.CARD_NOT_FOUND };
-      return complete(cardId, deletedAt);
+      const done = await complete(cardId, deletedAt);
+      if (done.outcome === 'succeeded') {
+        // A dead job of an earlier run is the only one left that names the card: delete it once
+        // the completion is confirmed, or the maintenance tick would replace it again each time
+        // retention removes the finished replacement.
+        await prisma.$executeRaw`
+          DELETE FROM jobs WHERE payload ->> 'cardId' = ${cardId} AND id <> ${jobId}::uuid`;
+      }
+      return done;
     }
     if (
       card.authorizedAt === null ||

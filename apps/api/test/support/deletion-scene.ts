@@ -423,7 +423,8 @@ export async function moveAuthorization(cardId: string, minutes: number): Promis
 
 /**
  * Claims the card's PURGE_CARD job as the runner would: RUNNING, one more attempt, one more lease
- * generation. The handler is then called with the returned job. `idempotencyKey` names a
+ * generation. The handler is then called with the returned job, whose payload is the stored one.
+ * `idempotencyKey` names a
  * replacement job; the default is the job the purge authorization enqueued.
  */
 export async function claimPurgeJob(
@@ -431,18 +432,24 @@ export async function claimPurgeJob(
   idempotencyKey = `PURGE_CARD:${cardId}`,
 ): Promise<ClaimedJob> {
   const [row] = await testDb().prisma.$queryRaw<
-    { id: string; attempts: number; maxAttempts: number; leaseGeneration: bigint }[]
+    {
+      id: string;
+      payload: unknown;
+      attempts: number;
+      maxAttempts: number;
+      leaseGeneration: bigint;
+    }[]
   >`
     UPDATE jobs
        SET status = 'RUNNING', attempts = attempts + 1, lease_generation = lease_generation + 1,
            lease_owner = 'test', lease_expires_at = now() + interval '60 seconds'
      WHERE idempotency_key = ${idempotencyKey}
-    RETURNING id, attempts, max_attempts AS "maxAttempts", lease_generation AS "leaseGeneration"`;
+    RETURNING id, payload, attempts, max_attempts AS "maxAttempts", lease_generation AS "leaseGeneration"`;
   if (row === undefined) throw new Error('The card has no purge job.');
   return {
     id: row.id,
     type: 'PURGE_CARD',
-    payload: { cardId },
+    payload: row.payload,
     attempts: row.attempts,
     maxAttempts: row.maxAttempts,
     leaseGeneration: row.leaseGeneration,
