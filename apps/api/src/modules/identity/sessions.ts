@@ -104,16 +104,19 @@ export async function revokeSession(
 
 /**
  * Revokes every unrevoked session of `userId` except `options.except`: the other sessions for a
- * password change, all of them for a reset. Returns how many were revoked.
+ * password change, all of them for a reset. Returns the IDs of the sessions it revoked, for the
+ * security journal.
  */
-export function revokeUserSessions(
+export async function revokeUserSessions(
   tx: Prisma.TransactionClient,
   userId: string,
   options: { readonly except?: string } = {},
-): Promise<number> {
+): Promise<string[]> {
   const except =
     options.except === undefined ? Prisma.empty : Prisma.sql`AND id <> ${options.except}::uuid`;
-  return tx.$executeRaw`
+  const rows = await tx.$queryRaw<{ id: string }[]>`
     UPDATE sessions SET revoked_at = now()
-     WHERE user_id = ${userId}::uuid AND revoked_at IS NULL ${except}`;
+     WHERE user_id = ${userId}::uuid AND revoked_at IS NULL ${except}
+    RETURNING id`;
+  return rows.map((row) => row.id);
 }

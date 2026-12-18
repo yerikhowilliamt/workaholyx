@@ -326,9 +326,10 @@ describe('revokeUserSessions', () => {
     ];
     const otherUsers = await create(otherUserId);
 
-    await expect(
-      inTransaction((tx) => revokeUserSessions(tx, userId, { except: current.id })),
-    ).resolves.toBe(2);
+    const revoked = await inTransaction((tx) =>
+      revokeUserSessions(tx, userId, { except: current.id }),
+    );
+    expect(revoked.sort()).toEqual([first.id, third.id].sort());
 
     await expect(find(first.token)).resolves.toBeNull();
     await expect(find(third.token)).resolves.toBeNull();
@@ -349,7 +350,8 @@ describe('revokeUserSessions', () => {
     await inTransaction((tx) => revokeSession(tx, earlier.id));
     const earlierRevokedAt = (await stored(earlier.id)).revokedAt;
 
-    await expect(inTransaction((tx) => revokeUserSessions(tx, userId))).resolves.toBe(2);
+    const revoked = await inTransaction((tx) => revokeUserSessions(tx, userId));
+    expect(revoked.sort()).toEqual([first.id, second.id].sort());
     for (const { token } of [earlier, first, second]) await expect(find(token)).resolves.toBeNull();
     expect((await stored(earlier.id)).revokedAt).toEqual(earlierRevokedAt);
   });

@@ -102,16 +102,20 @@ export class StorageService {
    * Writes `body` at `key` with its exact length and the given content type. With `lock` the
    * stored version is locked in that Object Lock mode until `retainUntil`: in governance mode,
    * nobody without the bypass permission can delete that version before then. The bucket must
-   * have Object Lock enabled, or the provider refuses the put.
+   * have Object Lock enabled, or the provider refuses the put. `limitMs` replaces the put's time
+   * limit for this call only.
    */
   async put(
     key: string,
     body: Buffer,
     contentType: string,
-    options: { readonly lock?: { readonly mode: ObjectLockMode; readonly retainUntil: Date } } = {},
+    options: {
+      readonly lock?: { readonly mode: ObjectLockMode; readonly retainUntil: Date };
+      readonly limitMs?: number;
+    } = {},
   ): Promise<void> {
     const { lock } = options;
-    await this.call('put', this.limits.putMs, (abortSignal) =>
+    await this.call('put', options.limitMs ?? this.limits.putMs, (abortSignal) =>
       this.s3.send(
         new PutObjectCommand({
           Bucket: this.bucket,
