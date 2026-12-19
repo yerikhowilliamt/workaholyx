@@ -136,7 +136,10 @@ export function invitationEmailJob(invitationId: string): EnqueueJobInput {
   };
 }
 
-/** How often FINALIZE_CHANGE_WINDOW and CLEAN_RETAINED_FILE may run before they are DEAD. */
+/**
+ * How often FINALIZE_CHANGE_WINDOW, CLEAN_RETAINED_FILE, CLEAN_UPLOAD_ATTEMPT, PURGE_CARD and
+ * CHECK_DELETION_JOURNAL may run before they are DEAD.
+ */
 export const CHANGE_JOB_MAX_ATTEMPTS = 8;
 
 /**
@@ -179,26 +182,69 @@ export function finalizeAfterCaseJob(
   };
 }
 
-/** The job that cleans the retained file `attachmentId`; its handler is B11's, so it waits. */
-export function cleanRetainedFileJob(attachmentId: string, cardId: string): EnqueueJobInput {
+/**
+ * The job that expires the upload attempt `uploadAttemptId` of the card `cardId` and deletes its
+ * temporary object, enqueued by the maintenance tick once the attempt's drain margin has passed.
+ * The card is in the payload so that the card's purge finds the job.
+ */
+export function cleanUploadAttemptJob(uploadAttemptId: string, cardId: string): EnqueueJobInput {
+  return {
+    type: 'CLEAN_UPLOAD_ATTEMPT',
+    payload: { uploadAttemptId, cardId },
+    idempotencyKey: `CLEAN_UPLOAD_ATTEMPT:${uploadAttemptId}`,
+    maxAttempts: CHANGE_JOB_MAX_ATTEMPTS,
+  };
+}
+
+/**
+ * The job that purges the retained file `attachmentId` once it is settled (System Design 5.4.3),
+ * enqueued by `sourceId`: the removal change that became final, the case whose closure may have
+ * released the file, or the dead job of a purge left unfinished, which the maintenance tick
+ * replaces. The key names the source because a run that found the file still held succeeds with
+ * no effect; a later closure must still get a job of its own, which the same key would make a
+ * no-op.
+ */
+export function cleanRetainedFileJob(
+  attachmentId: string,
+  cardId: string,
+  sourceId: string,
+): EnqueueJobInput {
   return {
     type: 'CLEAN_RETAINED_FILE',
     payload: { attachmentId, cardId },
-    idempotencyKey: `CLEAN_RETAINED_FILE:${attachmentId}`,
+    idempotencyKey: `CLEAN_RETAINED_FILE:${attachmentId}:${sourceId}`,
     maxAttempts: CHANGE_JOB_MAX_ATTEMPTS,
   };
 }
 
 /**
  * The job that purges the card `cardId` (System Design 5.4.2), enqueued by the purge authorization
- * and waiting for its handler, which is B11's. The payload holds the ID only: a job never carries
- * the card's contents.
+ * and run by the worker's PURGE_CARD handler. The payload holds the ID only: a job never carries
+ * the card's contents. The maintenance tick enqueues it again for a job that ended DEAD, with that
+ * job's ID in `deadJobId`: the plain key of a dead job would make the new one a no-op, and the
+ * dead job's ID gives each replacement a key of its own.
  */
-export function purgeCardJob(cardId: string): EnqueueJobInput {
+export function purgeCardJob(cardId: string, deadJobId?: string): EnqueueJobInput {
   return {
     type: 'PURGE_CARD',
     payload: { cardId },
-    idempotencyKey: `PURGE_CARD:${cardId}`,
+    idempotencyKey:
+      deadJobId === undefined ? `PURGE_CARD:${cardId}` : `PURGE_CARD:${cardId}:after:${deadJobId}`,
+    maxAttempts: CHANGE_JOB_MAX_ATTEMPTS,
+  };
+}
+
+/**
+ * The deletion-journal check of the UTC day `day` (`YYYY-MM-DD`, from the database's clock),
+ * enqueued by every maintenance round: the day in the key keeps it to one job a day however many
+ * rounds run, and a missed day is simply not checked. The payload is empty: the job reads the
+ * deletion records itself.
+ */
+export function checkDeletionJournalJob(day: string): EnqueueJobInput {
+  return {
+    type: 'CHECK_DELETION_JOURNAL',
+    payload: {},
+    idempotencyKey: `CHECK_DELETION_JOURNAL:${day}`,
     maxAttempts: CHANGE_JOB_MAX_ATTEMPTS,
   };
 }

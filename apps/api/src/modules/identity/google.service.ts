@@ -13,6 +13,7 @@ import { runInTransaction } from '../../common/database/transaction';
 import { ApiException } from '../../common/http/exception.filter';
 import { uuidv7 } from '../../common/ids/uuidv7';
 import { ApiLogger } from '../../common/logging/logger.module';
+import { SecurityJournal } from '../../common/storage/security-journal';
 import type { Prisma } from '../../generated/prisma/client';
 import { authEmailJob, enqueueJob } from '../jobs/job-queue';
 import { AccountsService, type StartedSession } from './accounts.service';
@@ -57,6 +58,7 @@ export class GoogleService {
     private readonly config: AppConfig,
     private readonly logger: ApiLogger,
     private readonly accounts: AccountsService,
+    private readonly journal: SecurityJournal,
     @Inject(GOOGLE_KEY_SET) private readonly keySet: JWTVerifyGetKey,
   ) {}
 
@@ -133,8 +135,10 @@ export class GoogleService {
         if (!inserted) throw this.refused(event, 'GOOGLE_ACCOUNT_IN_USE', userId);
         const created = await createSession(tx, this.config, userId);
         const user = await this.accounts.currentUser(userId, tx);
-        afterCommit(() => {
+        // The rotation of the session is not an event: the person keeps their access.
+        afterCommit(async () => {
           this.log('info', event, 'OK', userId);
+          await this.journal.record([{ type: 'GOOGLE_LINKED', userId }]);
         });
         return { user, session: created };
       },

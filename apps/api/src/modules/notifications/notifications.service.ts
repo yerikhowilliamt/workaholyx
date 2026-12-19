@@ -1,8 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import type {
+  InboxPageQuery,
   MarkReadResult,
   NotificationItem,
-  PageQuery,
   UnreadCount,
 } from '@workaholyx/contracts';
 import { PrismaService } from '../../common/database/prisma.service';
@@ -21,6 +21,36 @@ interface NotificationRow extends Omit<
   readonly createdAt: Date;
   readonly readAt: Date | null;
   readonly disputeClosesAt: Date | null;
+  /** `created_at` as UTC text with its microseconds, for the cursor. */
+  readonly position: string;
+}
+
+/** The text form of `position`: what the page's query writes, and all a cursor may carry. */
+const CURSOR_TIME = /^(\d{4})-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+const CURSOR_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** The cursor after `row`: its position in the list, `<time>|<id>`, in base64url. */
+function cursorOf(row: NotificationRow): string {
+  return Buffer.from(`${row.position}|${row.id}`, 'utf8').toString('base64url');
+}
+
+/**
+ * The position a cursor carries, or undefined when it is not one this list wrote. The time must
+ * be a real instant in the text form of `position`, so its cast in the query cannot fail: a
+ * pattern alone lets through dates such as February 30, which PostgreSQL refuses with an error.
+ */
+function positionOf(cursor: string): { readonly time: string; readonly id: string } | undefined {
+  const [time = '', id = '', ...rest] = Buffer.from(cursor, 'base64url')
+    .toString('utf8')
+    .split('|');
+  const year = CURSOR_TIME.exec(time)?.[1];
+  if (rest.length > 0 || year === undefined || Number(year) < 1970 || !CURSOR_ID.test(id)) {
+    return undefined;
+  }
+  const instant = new Date(time);
+  if (Number.isNaN(instant.getTime())) return undefined;
+  if (instant.toISOString().slice(0, 23) !== time.slice(0, 23)) return undefined;
+  return { time, id };
 }
 
 /**
@@ -47,25 +77,23 @@ export class NotificationsService {
 
   /**
    * A page of the caller's visible notifications, newest first (`createdAt`, then ID; ERD Q-09),
-   * with the card's current title. A cursor must be one of the caller's own notifications, also
-   * one that is hidden now, so paging goes on when access changes between pages; any other
-   * cursor is a 400 and does not tell whose notification it is.
+   * with the card's current title. The cursor carries its own position, so no row is looked up
+   * for it: the page after a notification that is hidden since, or gone with its card's purge,
+   * answers exactly as the page after one that still exists, and a cursor tells nothing about
+   * whose notification it was. A cursor that does not decode is a 400.
    */
-  page(userId: string, query: PageQuery): Promise<Page<NotificationItem>> {
-    return inReadOnlySnapshot(this.prisma, async (tx) => {
-      let after = Prisma.sql`TRUE`;
-      if (query.cursor !== undefined) {
-        const found = await tx.$queryRaw<{ id: string }[]>`
-          SELECT id FROM notifications
-           WHERE id = ${query.cursor}::uuid AND recipient_user_id = ${userId}::uuid`;
-        if (found.length === 0) {
-          throw new RequestValidationException([
-            { code: 'VALIDATION_ERROR', field: 'query.cursor', message: 'Unknown cursor' },
-          ]);
-        }
-        after = Prisma.sql`(n.created_at, n.id) < (
-          SELECT created_at, id FROM notifications WHERE id = ${query.cursor}::uuid)`;
+  page(userId: string, query: InboxPageQuery): Promise<Page<NotificationItem>> {
+    let after = Prisma.sql`TRUE`;
+    if (query.cursor !== undefined) {
+      const position = positionOf(query.cursor);
+      if (position === undefined) {
+        throw new RequestValidationException([
+          { code: 'VALIDATION_ERROR', field: 'query.cursor', message: 'Unknown cursor' },
+        ]);
       }
+      after = Prisma.sql`(n.created_at, n.id) < (${position.time}::timestamptz, ${position.id}::uuid)`;
+    }
+    return inReadOnlySnapshot(this.prisma, async (tx) => {
       const rows = await tx.$queryRaw<NotificationRow[]>`
         SELECT n.id, n.event_type::text AS "eventType", n.created_at AS "createdAt",
                n.read_at AS "readAt",
@@ -74,7 +102,9 @@ export class NotificationsService {
                jsonb_build_object('id', c.id, 'title', c.title, 'boardId', c.board_id,
                                   'workspaceId', c.workspace_id) AS card,
                n.card_change_id AS "cardChangeId",
-               ch.dispute_closes_at AS "disputeClosesAt"
+               ch.dispute_closes_at AS "disputeClosesAt",
+               to_char(n.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+                 AS position
           FROM notifications n
           JOIN cards c ON c.id = n.card_id
           JOIN workspaces w ON w.id = c.workspace_id
@@ -83,7 +113,7 @@ export class NotificationsService {
          WHERE n.recipient_user_id = ${userId}::uuid AND ${readable(userId)} AND ${after}
          ORDER BY n.created_at DESC, n.id DESC
          LIMIT ${query.limit + 1}`;
-      return toPage(rows, query.limit, (row) => row.id, toItem);
+      return toPage(rows, query.limit, cursorOf, toItem);
     });
   }
 
@@ -124,9 +154,13 @@ export class NotificationsService {
 
 function toItem(row: NotificationRow): NotificationItem {
   return {
-    ...row,
+    id: row.id,
+    eventType: row.eventType,
     createdAt: row.createdAt.toISOString(),
     readAt: row.readAt?.toISOString() ?? null,
+    actor: row.actor,
+    card: row.card,
+    cardChangeId: row.cardChangeId,
     disputeClosesAt: row.disputeClosesAt?.toISOString() ?? null,
   };
 }

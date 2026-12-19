@@ -21,6 +21,7 @@ function ring(entries: [version: number, key: Buffer][]): TokenKeyRing {
     DATABASE_URL: 'postgresql://test-user:fake-password-not-secret@127.0.0.1:55432/test',
     S3_REGION: 'us-east-1',
     S3_BUCKET_ATTACHMENTS: 'fake-attachments-bucket',
+    S3_BUCKET_OPERATIONS: 'fake-operations-bucket',
     PUBLIC_ORIGIN: 'https://app.example.test',
     EMAILED_TOKEN_KEYS: entries
       .map(([version, key]) => `${String(version)}:${key.toString('base64url')}`)

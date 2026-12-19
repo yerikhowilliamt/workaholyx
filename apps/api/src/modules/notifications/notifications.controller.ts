@@ -1,10 +1,10 @@
 import { Controller, Get, HttpCode, Param, Post, Query } from '@nestjs/common';
 import {
   idParamSchema,
+  type InboxPageQuery,
+  inboxPageQuerySchema,
   type MarkReadResult,
   type NotificationItem,
-  type PageQuery,
-  pageQuerySchema,
   type UnreadCount,
 } from '@workaholyx/contracts';
 import { CurrentUser } from '../identity/session.guard';
@@ -24,7 +24,7 @@ export class NotificationsController {
   @Get()
   page(
     @CurrentUser() session: FoundSession,
-    @Query({ schema: pageQuerySchema }) query: PageQuery,
+    @Query({ schema: inboxPageQuerySchema }) query: InboxPageQuery,
   ): Promise<Page<NotificationItem>> {
     return this.notifications.page(session.userId, query);
   }

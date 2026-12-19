@@ -673,10 +673,11 @@ describe('what a closure queues', () => {
     expectOk(await resolveCase(s.owner, scene.caseId, body));
 
     const jobs = await jobsOf('CLEAN_RETAINED_FILE', card.cardId);
+    // The key names the closure, so a cleanup run before it cannot block it.
     expect(jobs).toEqual([
       {
         status: 'PENDING',
-        key: `CLEAN_RETAINED_FILE:${settled.id}`,
+        key: `CLEAN_RETAINED_FILE:${settled.id}:${scene.caseId}`,
         payload: { attachmentId: settled.id, cardId: card.cardId },
       },
     ]);
@@ -819,10 +820,11 @@ describe('what a closure leaves to the later jobs', () => {
     expect((await changeOf(upheld.change)).finality).toBe('RESOLVED');
     expect((await changeOf(open.change)).finality).toBe('OPEN');
 
+    // The key names the closure, so a cleanup run before it cannot block it.
     expect(await jobsOf('CLEAN_RETAINED_FILE', card.cardId)).toEqual([
       {
         status: 'PENDING',
-        key: `CLEAN_RETAINED_FILE:${upheld.id}`,
+        key: `CLEAN_RETAINED_FILE:${upheld.id}:${caseId}`,
         payload: { attachmentId: upheld.id, cardId: card.cardId },
       },
     ]);

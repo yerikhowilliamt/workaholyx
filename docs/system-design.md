@@ -1,7 +1,7 @@
 # System Design: Workaholyx
 
-**Version:** 1.5  
-**Date:** 2026-12-04  
+**Version:** 1.11  
+**Date:** 2026-12-19  
 **Status:** Final — approved design baseline. Final means the design decisions are agreed; it does not claim implementation, passed verification, load testing, a recovery drill, or deployment.  
 **Product baseline:** [PRD v1.2](prd.md), dated 2026-09-24.
 
@@ -14,6 +14,18 @@ Version 1.3 adds two paths that had no row in the lock matrix of Section 4.8.3, 
 Version 1.4 adds the operation reconciliation path (Section 4.8.4) to the lock matrix of Section 4.8.3, so that it too follows a documented lock order (Section 4.2). It takes no row lock: it inserts a `NOT_APPLIED` tombstone on the receipt's primary key, or reads the receipt that is already stored. The insert waits only for an in-flight transaction that holds the same operation ID, and a path that holds no other lock cannot join a lock cycle.
 
 Version 1.5 lets a stored refusal name the request field it is about (Section 4.8.4). A refusal decided under the locks, such as an invalid assignment, is stored as the operation's outcome, and a duplicate answers the stored outcome; without the field's path a duplicate could not say which field to correct. The receipt stores the path (`body.reviewerUserId`), never the field's value, so it still holds no card text.
+
+Version 1.6 lets a file removed by a resolution be purged (Section 5.4.3). A decision that corrects a change can remove a file through a `RESOLUTION_APPLIED` change, which has no dispute window and is never `FINAL` or `RESOLVED` (FR-30), so under the old rule such a file was kept until its card was deleted. A resolution cannot be disputed, so nothing waits on the file once the card has no open case. The retention row of the configured values in Section 6.2 states the same rule.
+
+Version 1.7 adds the requesting user's ID to the content of the deletion journal's intent entry (Section 5.4.1). A restore that has lost the deletion request, because the backup was taken before it, can then still write the card's deletion record with its requester (Section 5.4.4 step 4). The entry stays IDs and times only: no title, no content.
+
+Version 1.8 states in Section 5.4.2 how the purge works once built. Progress is not stored on the `PURGE_CARD` job: every run of the job executes steps 2 to 6 and reads where it stands from durable state (the intent entry, the upload attempts, the listings, the card or its deletion record, the completion entry). The drain of step 3 waits for the later of the purge authorization and the latest upload-attempt expiry, plus a margin of 360 seconds, because upload bytes pass through the API and a request in flight can store its temporary object after the attempt expired. Step 5 fences the job's own row, so a run whose lease was claimed again commits nothing, and the runner, not the purge, marks the job done. Section 5.4.1 now says that the purge deletes the keys that a listing finds, so enabling versioning on the attachments bucket first requires changing step 4. A purge job that ends dead is enqueued again by the maintenance tick.
+
+Version 1.9 lets the worker read the head of a deletion-journal intent entry (Section 5.4.1). The periodic reconciliation of Section 5.4.2 checks once a day that every card purged within the journal's retention still has its intent entry, which a write-only worker cannot do. The worker gets no list and no delete permission, so for a missing entry S3 answers 403 instead of 404, and the check treats both as missing; a permission mistake therefore reports every entry as missing.
+
+Version 1.10 states in Section 5.4.2 what the periodic reconciliation checks, as Version 1.9 already describes it: once a day, every card purged within the journal's retention must still have its intent entry. A completion entry does not stand in for the intent, because a restore reads the intent; a record older than the journal's retention is not checked, because its entries may be gone by design.
+
+Version 1.11 corrects where recovery gets an ownership back in Section 5.4.4 step 2. The journal holds revocations and never a membership grant, so after a handover that the backup does not hold (an owner invited a successor, who accepted, and the first owner left) it names the owner who left and nobody who replaced them. The operator therefore restores that ownership from the database as it stood before the restore, which the runbook keeps for that purpose, together with the incident record, and not from the journal. If that copy is gone, recovery stays stopped and the project owner decides; no ownership is granted without a record of how the person came to it.
 
 ## 1. Overview
 
@@ -462,26 +474,26 @@ This section resolves design gates R-04 and R-05.
 | --- | --- | --- |
 | `attachments/cards/{cardId}/…` | Active and retained attachment objects. | Application role: read, write, delete. |
 | `uploads/cards/{cardId}/{attemptId}` | Temporary upload objects. | Application role: write via bounded presigned PUT or backend stream; delete by cleanup. |
-| `deletion-journal/{cardId}/intent`, `…/complete` | Deletion journal entries: card ID, workspace ID, authorization time, job ID; completion time. No titles or contents. | Worker: write-only. Recovery role: read. S3 Object Lock in governance mode for 30 days (proposed). |
+| `deletion-journal/{cardId}/intent`, `…/complete` | Deletion journal entries: card ID, workspace ID, requesting user ID, authorization time, job ID; completion time. No titles or contents. | Worker: write, and read of an intent entry's head for the daily check; no list, no delete. Recovery role: read. S3 Object Lock in governance mode for 30 days (proposed). |
 | `security-journal/{yyyy-mm-dd}/{eventId}` | Security events (Section 5.4.4). No secrets or hashes. | API and worker: write-only. Recovery role: read. |
 | `backups/…` | Database dumps (D-12). | Backup role: write-only. Recovery role: read. |
 
-Grouping every object of a card under a card prefix lets the purge verify emptiness by listing one prefix. Bucket versioning stays disabled for attachments (proposed), so a delete removes the only copy; if versioning is ever enabled, the purge must delete every version and the verification must list versions.
+Grouping every object of a card under a card prefix lets the purge verify emptiness by listing one prefix. Bucket versioning stays disabled for attachments (proposed), so a delete removes the only copy. The purge deletes the keys that a listing of the prefix returns and verifies by listing both objects and versions; if versioning is ever enabled, step 4 must first be changed to delete every version and delete marker, because until then a purge on a versioned bucket never reports completion (the verification stays non-empty).
 
 #### 5.4.2 Purge protocol
 
-Each step is idempotent and recorded in the `PURGE_CARD` job's progress, so a crash resumes at the first unfinished step.
+Each step is idempotent, and every run of the `PURGE_CARD` job executes steps 2 to 6 and reads where it stands from durable state (the intent entry, the upload attempts, the listings, the card or its deletion record, the completion entry), so a crash resumes at the first unfinished step. No progress is stored on the job. A job that ends dead is enqueued again by the maintenance tick for a card whose purge is authorized, or whose deletion record exists, so a purge that failed for a long time still finishes.
 
 1. **Authorize (database).** Under the card gate, verify eligibility (FR-33, Section 4.4) and set `purge_authorized_at`. From this commit onward, every admitting command for the card is rejected: workflow, metadata, comments, objections and upload finalization.
 2. **Journal intent (S3).** Write `deletion-journal/{cardId}/intent`. The job does not continue until the write is confirmed; an uncertain write is retried with the same key. *No data is destroyed before this entry exists.*
-3. **Drain uploads.** Wait until every upload attempt for the card has passed `expires_at` (at most 15 minutes, Section 6.2). Presigned PUT URLs are issued with the same expiry, so no temporary object can be created after this point.
+3. **Drain uploads.** Wait until the later of the purge authorization and the latest `expires_at` of any upload attempt of the card (at most 15 minutes, Section 6.2) has passed by a margin of 360 seconds. Upload bytes pass through the API, so a request that was in flight when its attempt expired, or when the purge was authorized, can still store its temporary object for as long as a request may run (about 5 minutes). After the margin no temporary object can be created.
 4. **Delete objects.** Delete everything under `attachments/cards/{cardId}/` and `uploads/cards/{cardId}/`, then list both prefixes and require them to be empty. A non-empty listing repeats the step.
-5. **Purge database (one transaction).** Delete receipts, jobs (except this one) and notifications that reference the card, delete the card row (cascading to all card-owned tables), insert the `card_deletion_records` row with the actual completion time, and mark the job done.
+5. **Purge database (one transaction).** Delete receipts, jobs (except this one) and notifications that reference the card, delete the card row (cascading to all card-owned tables), and insert the `card_deletion_records` row with the actual completion time. The transaction first locks the job's own row and commits only if the job is still running under the lease generation this run claimed, so a run whose lease was claimed again commits nothing. The runner marks the job done after step 6.
 6. **Journal completion (S3).** Write `deletion-journal/{cardId}/complete`.
 
 Only after step 5 commits does the UI report permanent deletion as complete. Before that it shows "cleanup in progress" without exposing partially deleted content.
 
-**Completeness guarantee.** Every destroyed card has an intent entry, because step 2 precedes steps 4–5. A restored database is therefore safe once every journaled card is purged again. A periodic reconciliation job checks that every `card_deletion_records` row has a journal entry and alerts otherwise.
+**Completeness guarantee.** Every destroyed card has an intent entry, because step 2 precedes steps 4–5. A restored database is therefore safe once every journaled card is purged again. A daily reconciliation job checks that every `card_deletion_records` row within the journal's retention still has its intent entry, and alerts otherwise.
 
 **Loss within RPO.** If a restore uses a backup taken before step 1 committed, and no intent exists, nothing was destroyed; the card reappears in its pre-authorization state, like any other write lost within the RPO. Its data was never deleted, so D-08 is not violated. The owner must request deletion again.
 
@@ -491,7 +503,7 @@ Only after step 5 commits does the UI report permanent deletion as complete. Bef
 
 A removed attachment (FR-22) may be purged only when both of the following hold:
 
-1. Its removal change is `FINAL` (window elapsed with a verified anchor, Section 4.8.1) or `RESOLVED`. Retention is therefore never shorter than the removal change's own dispute window, grace included. A fixed "removal time + 7 days" would be shorter.
+1. Its removal change is `FINAL` (window elapsed with a verified anchor, Section 4.8.1) or `RESOLVED`, or is a `RESOLUTION_APPLIED` change, which has no window and cannot be disputed (FR-30). Retention is therefore never shorter than the removal change's own dispute window, grace included. A fixed "removal time + 7 days" would be shorter.
 2. The card has no open case. This is deliberately conservative: an open case may target the removal change, cite the file, or carry a proposal involving it, and any of these must retain the file until resolution. Unresolved cases extend retention, as the PRD accepts.
 
 When a removal change becomes `FINAL` or `RESOLVED`, the finalizer enqueues `CLEAN_RETAINED_FILE`. Case closure does the same for every removed file on its card. The job rechecks both conditions under the card lock in shared mode, which excludes concurrent objection registration. It sets `state = 'PURGED'` in that transaction, so history stops offering the file, then deletes the object idempotently and records `purgedAt`. If a decision restores the file, it becomes `ACTIVE` again and is not purged.
@@ -507,7 +519,7 @@ The security journal records, after commit and outside the transaction, each eve
 Recovery steps, extending Section 5.3 steps 5–6:
 
 1. **Unconditional invalidation.** Revoke every session, invalidate every pending invitation and every unconsumed auth token, and cancel every pending `SEND_EMAIL` job. Users sign in again; owners resend invitations. This removes the risk of revived tokens and duplicate emails without needing a complete journal.
-2. **Replay revocations.** For each security-journal entry after the backup snapshot time minus one hour, reapply the revocation to the restored state: end or deactivate the membership, revoke eligibility, release affected dispute handlers. Grants in the journal are never replayed. If a replay would leave an organization or workspace without an active owner, because the replacement owner's acceptance was lost, recovery stops and the operator restores that ownership from the journal and incident record before reopening.
+2. **Replay revocations.** For each security-journal entry after the backup snapshot time minus one hour, reapply the revocation to the restored state: end or deactivate the membership, revoke eligibility, release affected dispute handlers. Grants in the journal are never replayed. If a replay would leave an organization or workspace without an active owner, because the replacement owner's acceptance was lost, recovery stops and the operator restores that ownership before reopening, from the database as it stood before the restore and the incident record (the journal holds no membership grant, so it cannot name the replacement owner).
 3. **Password changes.** For each user with a password change after the snapshot, mark the password credential as requiring reset, so the old password cannot be used.
 4. **Card deletions.** Rerun steps 4–6 of Section 5.4.2 for every journaled card that still exists.
 5. **Attachment verification.** Compare attachment rows with object listings: mark missing retained objects `PURGED` (Section 5.4.3); delete orphan objects without a row after 24 hours.
@@ -570,7 +582,7 @@ Values marked **Accepted** come from Section 1.2; values marked **Proposed** wer
 | New card placement | End of the `To Do` column (`max(position) + 1`). | Proposed |
 | Status transition placement | End of the target column; the source column is compacted in the same transaction. | Proposed |
 | Reorder | Payload: card ID, target neighbor IDs from the complete column, and `board_revision`. Neighbors are resolved in the full authorized column, so cards hidden by filters keep their relative order. A revision mismatch or missing neighbor is rejected with refreshed state; never disputable. A moved card with an open case or pending deletion, or on an archived board, is rejected (FR-39). | Accepted (D-17) + proposed payload |
-| Retained attachment | Until its removal change is `FINAL` or `RESOLVED` and the card has no open case (Section 5.4.3). | Accepted (v1.1) |
+| Retained attachment | Until its removal change is `FINAL`, `RESOLVED` or a `RESOLUTION_APPLIED` change (FR-30), and the card has no open case (Section 5.4.3). | Accepted (v1.1) |
 | Personal sort | Priority High → Normal → Low, due time ascending with no due time last, then card creation time, then card ID. | Proposed tie-breakers |
 | Deletion journal retention | 30 days; Object Lock governance mode. | Proposed |
 | Backup retention | 7 days. | Accepted (D-12) |

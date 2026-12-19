@@ -16,15 +16,19 @@ import {
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
+  ListObjectVersionsCommand,
+  type ObjectLockMode,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
-import { Inject, Injectable } from '@nestjs/common';
-import { AppConfig } from '../config/config.module';
 import { ApiException } from '../http/exception.filter';
 import { ApiLogger } from '../logging/logger.module';
 
 export const STORAGE_TIME_LIMITS = Symbol('STORAGE_TIME_LIMITS');
+
+/** S3's own maximum for the keys one list call answers. */
+const MAX_LIST_PAGE = 1000;
 
 /**
  * Milliseconds each call may take; for a get, until the first byte (the response headers). A head
@@ -53,7 +57,19 @@ export class StorageUnavailable extends ApiException {
   }
 }
 
-type Operation = 'put' | 'copy' | 'get' | 'head' | 'delete';
+type Operation = 'put' | 'copy' | 'get' | 'head' | 'delete' | 'list';
+
+/**
+ * A list page marked truncated with nothing to continue from: asking again would repeat the page
+ * for ever, and stopping would hand the caller part of the listing. The provider did answer, so
+ * its status is logged, as for a get without a length.
+ */
+function incompletePage(metadata: unknown): Error {
+  return Object.assign(new Error('incomplete response'), {
+    name: 'IncompleteResponse',
+    $metadata: metadata,
+  });
+}
 
 /** An S3 error code is a short identifier (`AccessDenied`); anything else is not logged. */
 const PROVIDER_CODE = /^[A-Za-z][A-Za-z0-9.]{0,63}$/;
@@ -67,22 +83,39 @@ export interface StoredObject {
   readonly contentRange: string | undefined;
 }
 
-@Injectable()
-export class StorageService {
-  private readonly bucket: string;
+/** One version of an object, or a delete marker, as a versioned bucket lists it. */
+export interface ObjectVersion {
+  readonly key: string;
+  readonly versionId: string;
+  readonly isDeleteMarker: boolean;
+}
 
+export class StorageService {
   constructor(
     private readonly s3: S3Client,
-    config: AppConfig,
-    @Inject(STORAGE_TIME_LIMITS) private readonly limits: StorageTimeLimits,
+    private readonly bucket: string,
+    private readonly limits: StorageTimeLimits,
     private readonly logger: ApiLogger,
-  ) {
-    this.bucket = config.env.s3.bucket;
-  }
+  ) {}
 
-  /** Writes `body` at `key` with its exact length and the given content type. */
-  async put(key: string, body: Buffer, contentType: string): Promise<void> {
-    await this.call('put', this.limits.putMs, (abortSignal) =>
+  /**
+   * Writes `body` at `key` with its exact length and the given content type. With `lock` the
+   * stored version is locked in that Object Lock mode until `retainUntil`: in governance mode,
+   * nobody without the bypass permission can delete that version before then. The bucket must
+   * have Object Lock enabled, or the provider refuses the put. `limitMs` replaces the put's time
+   * limit for this call only.
+   */
+  async put(
+    key: string,
+    body: Buffer,
+    contentType: string,
+    options: {
+      readonly lock?: { readonly mode: ObjectLockMode; readonly retainUntil: Date };
+      readonly limitMs?: number;
+    } = {},
+  ): Promise<void> {
+    const { lock } = options;
+    await this.call('put', options.limitMs ?? this.limits.putMs, (abortSignal) =>
       this.s3.send(
         new PutObjectCommand({
           Bucket: this.bucket,
@@ -90,10 +123,95 @@ export class StorageService {
           Body: body,
           ContentLength: body.length,
           ContentType: contentType,
+          ObjectLockMode: lock?.mode,
+          ObjectLockRetainUntilDate: lock?.retainUntil,
         }),
         { abortSignal },
       ),
     );
+  }
+
+  /**
+   * Every key that starts with `prefix`, across all pages, in S3's order. `pageSize` is S3's
+   * page limit (at most 1000); a smaller one only makes a listing of a few keys span pages.
+   * A failure on any page, and a page that says there is more but names no token to ask for it,
+   * is a StorageUnavailable: a partial listing is never returned, because a caller that checks
+   * "the prefix is empty" must not read a failed page as empty.
+   */
+  async list(prefix: string, pageSize: number = MAX_LIST_PAGE): Promise<string[]> {
+    const keys: string[] = [];
+    let token: string | undefined;
+    do {
+      const page = await this.call('list', this.limits.getFirstByteMs, async (abortSignal) => {
+        const answer = await this.s3.send(
+          new ListObjectsV2Command({
+            Bucket: this.bucket,
+            Prefix: prefix,
+            MaxKeys: Math.min(pageSize, MAX_LIST_PAGE),
+            ContinuationToken: token,
+          }),
+          { abortSignal },
+        );
+        if (answer.IsTruncated === true && answer.NextContinuationToken === undefined) {
+          throw incompletePage(answer.$metadata);
+        }
+        return answer;
+      });
+      for (const object of page.Contents ?? []) {
+        if (object.Key !== undefined) keys.push(object.Key);
+      }
+      token = page.IsTruncated === true ? page.NextContinuationToken : undefined;
+    } while (token !== undefined);
+    return keys;
+  }
+
+  /**
+   * Every version and delete marker under `prefix`, across all pages. In a bucket that is not
+   * versioned each key answers one entry with the version ID `null`. Same failure rule as `list`.
+   */
+  async listVersions(prefix: string, pageSize: number = MAX_LIST_PAGE): Promise<ObjectVersion[]> {
+    const found: ObjectVersion[] = [];
+    let keyMarker: string | undefined;
+    let versionIdMarker: string | undefined;
+    for (;;) {
+      const page = await this.call('list', this.limits.getFirstByteMs, async (abortSignal) => {
+        const answer = await this.s3.send(
+          new ListObjectVersionsCommand({
+            Bucket: this.bucket,
+            Prefix: prefix,
+            MaxKeys: Math.min(pageSize, MAX_LIST_PAGE),
+            KeyMarker: keyMarker,
+            VersionIdMarker: versionIdMarker,
+          }),
+          { abortSignal },
+        );
+        if (answer.IsTruncated === true && answer.NextKeyMarker === undefined) {
+          throw incompletePage(answer.$metadata);
+        }
+        return answer;
+      });
+      for (const version of page.Versions ?? []) {
+        if (version.Key !== undefined) {
+          found.push({
+            key: version.Key,
+            versionId: version.VersionId ?? 'null',
+            isDeleteMarker: false,
+          });
+        }
+      }
+      for (const marker of page.DeleteMarkers ?? []) {
+        if (marker.Key !== undefined) {
+          found.push({
+            key: marker.Key,
+            versionId: marker.VersionId ?? 'null',
+            isDeleteMarker: true,
+          });
+        }
+      }
+      if (page.IsTruncated !== true) return found;
+      keyMarker = page.NextKeyMarker;
+      versionIdMarker = page.NextVersionIdMarker;
+    }
   }
 
   /** Copies the object at `from` to `to` in the same bucket; a retry writes the same key again. */
@@ -160,6 +278,34 @@ export class StorageService {
       return { ...answer, ContentLength: answer.ContentLength };
     });
     return { contentLength: output.ContentLength, contentType: output.ContentType };
+  }
+
+  /**
+   * Whether a 403 to a head means a missing key. S3 answers 403 for a missing key to a caller
+   * without list permission, which is how the worker reads the operations bucket (System Design
+   * §5.4.1); the application may list the attachments bucket, so there a 403 is a real refusal.
+   */
+  protected readonly forbiddenIsMissing: boolean = false;
+
+  /**
+   * Whether an object is stored at `key`, by a head. A 404 is `false`; a 403 is `false` only in
+   * the operations bucket (`forbiddenIsMissing`), where a permission mistake reads as missing too.
+   * Any other failure is a StorageUnavailable.
+   */
+  async exists(key: string): Promise<boolean> {
+    return this.call('head', this.limits.getFirstByteMs, async (abortSignal) => {
+      try {
+        await this.s3.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }), {
+          abortSignal,
+        });
+        return true;
+      } catch (error: unknown) {
+        const status = (error as { $metadata?: { httpStatusCode?: unknown } } | null)?.$metadata
+          ?.httpStatusCode;
+        if (status === 404 || (status === 403 && this.forbiddenIsMissing)) return false;
+        throw error;
+      }
+    });
   }
 
   /** Deletes the object at `key`; deleting a key that holds no object succeeds. */
@@ -230,4 +376,13 @@ export class StorageService {
       'Storage call failed',
     );
   }
+}
+
+/**
+ * The storage adapter over the operations bucket (deletion and security journals, backups). A
+ * class of its own, so a consumer asks for it by type and can never receive the attachments
+ * adapter by mistake.
+ */
+export class OperationsStorage extends StorageService {
+  protected override readonly forbiddenIsMissing: boolean = true;
 }

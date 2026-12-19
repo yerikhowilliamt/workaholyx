@@ -1,6 +1,7 @@
 // Imported through the package entry, so the test also proves every name is exported.
 import {
   createWorkspaceRequestSchema,
+  deletionRecordSchema,
   statusLabelsSchema,
   TEXT_LIMITS,
   timezoneSchema,
@@ -222,5 +223,24 @@ describe('workspace models', () => {
         membership: { role: 'OWNER', status: 'ENDED', reviewerEligible: false },
       }).success,
     ).toBe(false);
+  });
+});
+
+describe('deletionRecordSchema', () => {
+  const RECORD = { cardId: ID, deletedBy: { userId: ID, name: 'A. Owner' }, deletedAt: TIME };
+
+  it('accepts a record of IDs and times', () => {
+    expect(deletionRecordSchema.parse(RECORD)).toEqual(RECORD);
+  });
+
+  it('rejects any other field, also inside deletedBy, so no card content can pass', () => {
+    expect(deletionRecordSchema.safeParse({ ...RECORD, title: 'Card' }).success).toBe(false);
+    expect(
+      deletionRecordSchema.safeParse({ ...RECORD, deletedBy: { ...RECORD.deletedBy, id: ID } })
+        .success,
+    ).toBe(false);
+    expect(deletionRecordSchema.safeParse({ ...RECORD, deletedAt: '2026-12-03' }).success).toBe(
+      false,
+    );
   });
 });

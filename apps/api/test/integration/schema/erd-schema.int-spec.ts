@@ -831,7 +831,7 @@ describe('the manifest itself', () => {
       cascadeAllDeferrable: true,
       restrictNoneDeferrable: true,
       uniques: 30,
-      checks: 60,
+      checks: 61,
       indexes: 45,
       triggers: 3,
       functions: 2,
