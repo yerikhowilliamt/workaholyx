@@ -203,6 +203,7 @@ Do the steps in this order. Record each resource ID and setting as it is created
    - Then, in the bucket's Management tab, two lifecycle rules. They are the only way an object leaves this bucket:
      - `backups`: prefix `backups/`; expire current versions 7 days after creation; permanently delete noncurrent versions 1 day after they become noncurrent; delete expired object delete markers; delete incomplete multipart uploads after 1 day.
      - `security-journal`: prefix `security-journal/`; expire current versions 30 days after creation; permanently delete noncurrent versions 1 day after they become noncurrent; delete expired object delete markers.
+   - The console may not let "Expire current versions of objects" and "Delete expired object delete markers" stay in one rule (S3 does not combine the two actions in one rule's expiration element; not checked here). If it refuses, create the marker clean-up as a second rule on the same prefix with only that action, and tell the project owner so that this text is corrected.
    - No rule for `deletion-journal/`: an entry cannot be deleted before its lock ends and stays after it, because a missing entry would stop a restore (§3.10, exit 2).
    - S3 rounds a lifecycle expiration up to the next midnight UTC and runs it within a day, so a backup can stay about nine days; the deletion journal's 30 days stay longer than any backup (System Design §5.4.2).
 9. **[state-changing] Instance role.** IAM, Roles, Create role:
@@ -262,26 +263,50 @@ Do the steps in this order. Record each resource ID and setting as it is created
          ]
        },
        {
-         "Sid": "WriteJournalsAndBackups",
+         "Sid": "WriteJournals",
          "Effect": "Allow",
          "Action": "s3:PutObject",
          "Resource": [
            "arn:aws:s3:::<operations-bucket>/deletion-journal/*",
-           "arn:aws:s3:::<operations-bucket>/security-journal/*",
-           "arn:aws:s3:::<operations-bucket>/backups/*"
+           "arn:aws:s3:::<operations-bucket>/security-journal/*"
          ]
+       },
+       {
+         "Sid": "WriteBackupsOnce",
+         "Effect": "Allow",
+         "Action": "s3:PutObject",
+         "Resource": "arn:aws:s3:::<operations-bucket>/backups/*",
+         "Condition": { "StringEquals": { "s3:if-none-match": "*" } }
        },
        {
          "Sid": "LockDeletionJournalEntries",
          "Effect": "Allow",
          "Action": "s3:PutObjectRetention",
-         "Resource": "arn:aws:s3:::<operations-bucket>/deletion-journal/*"
+         "Resource": "arn:aws:s3:::<operations-bucket>/deletion-journal/*",
+         "Condition": {
+           "StringEquals": { "s3:object-lock-mode": "GOVERNANCE" },
+           "NumericLessThanEquals": { "s3:object-lock-remaining-retention-days": "31" }
+         }
        },
        {
          "Sid": "ReadDeletionJournalEntries",
          "Effect": "Allow",
          "Action": "s3:GetObject",
          "Resource": "arn:aws:s3:::<operations-bucket>/deletion-journal/*"
+       },
+       {
+         "Sid": "DenyComplianceLocks",
+         "Effect": "Deny",
+         "Action": ["s3:PutObject", "s3:PutObjectRetention"],
+         "Resource": "arn:aws:s3:::<operations-bucket>/*",
+         "Condition": { "StringEquals": { "s3:object-lock-mode": "COMPLIANCE" } }
+       },
+       {
+         "Sid": "DenyLongLocks",
+         "Effect": "Deny",
+         "Action": ["s3:PutObject", "s3:PutObjectRetention"],
+         "Resource": "arn:aws:s3:::<operations-bucket>/*",
+         "Condition": { "NumericGreaterThan": { "s3:object-lock-remaining-retention-days": "31" } }
        }
      ]
    }
@@ -290,13 +315,15 @@ Do the steps in this order. Record each resource ID and setting as it is created
    - `AmazonSSMManagedInstanceCore` already allows `ssm:GetParameter` and `ssm:GetParameters` on every parameter in the account. The scoped statement records the intent; the real limit is that the account holds no parameter outside `/workaholyx/ec2/`, so check the Parameter Store list before adding one.
    - The key policy of the AWS managed key `aws/ssm` already lets the account's principals decrypt through Parameter Store. The statement keeps that grant explicit and limited to Parameter Store.
    - `s3:ListBucket` is what the readiness check's `HeadBucket` needs. It also makes S3 answer 404, not 403, for a key that does not exist. `s3:ListBucketVersions` is what the purge of a card needs after it deletes the card's objects: it lists the prefix's versions and delete markers again, and a purge whose listing is refused never finishes (System Design §5.4.2 step 4). It lists object names only and no content.
-   - The last three statements are the operations bucket, and they are the whole of what the host may do there (System Design §5.4.1): the journals and the backups are write-only, because a role that could delete or overwrite them would defeat them.
-     - `s3:PutObject` writes a deletion journal entry (before and after a purge), a security journal entry (after each command that ends or changes access) and a backup (`backup.sh`). A second put to the same key makes a newer version, and the first version stays with its lock.
-     - `s3:PutObjectRetention` is for the deletion journal's governance lock: a put that names a retention date. Whether S3 needs it besides `s3:PutObject` for that put is not stated in the AWS pages read for this runbook: the operator confirms it at the release by the first purge (the deletion journal intent entry exists) or by the IAM policy simulator. If it is needed and missing, every purge stops at its second step and retries until it is `DEAD`. It cannot shorten or remove a lock: that needs `s3:BypassGovernanceRetention`, which no statement grants.
+   - The last six statements are the operations bucket, and they are the whole of what the host may do there (System Design §5.4.1): the journals and the backups are write-only, because a role that could delete or overwrite them would defeat them.
+     - `s3:PutObject` writes a deletion journal entry (before and after a purge), a security journal entry (after each command that ends or changes access) and a backup (`backup.sh`). A second put to the key of a deletion journal entry makes a newer version, and the first version stays with its lock. A security journal key holds a UUIDv7 that is never logged and the role cannot list the bucket, so no container can name an existing one.
+     - A backup key is `<startedAt>--<finishedAt>.dump`, and a root session on the host knows every key (the unit's journal prints it). `WriteBackupsOnce` therefore allows a put under `backups/` only when it names `If-None-Match: *` (`backup.sh` does), which makes S3 refuse a write to a key that exists. Without it a second put to a backup's key would turn the real backup into a noncurrent version, which the lifecycle rule of step 8 deletes a day later. Whether the condition key `s3:if-none-match` is evaluated this way is checked in the simulator at the release (§3.8 step 4) and by the first backup (§3.9).
+     - `DenyComplianceLocks` and `DenyLongLocks` keep the role from writing a lock that nobody in the account could remove: compliance mode, or more than 31 days, on any key of the bucket. The code asks for governance mode and 30 days (the 31 allows for the rounding of the remaining days), so these two only matter to someone who uses the role outside the code. A Deny wins over every Allow, including the one of the recovery role (§3.10), which gets the same two conditions.
+     - `s3:PutObjectRetention` is for the deletion journal's governance lock: a put that names a retention date, and only in governance mode with at most 31 days left (the condition of `LockDeletionJournalEntries`). Whether S3 needs it besides `s3:PutObject` for that put is not stated in the AWS pages read for this runbook: the operator confirms it at the release by the first purge (the deletion journal intent entry exists) or by the IAM policy simulator. If it is needed and missing, every purge stops at its second step and retries until it is `DEAD`. It cannot shorten or remove a lock: that needs `s3:BypassGovernanceRetention`, which no statement grants.
      - `s3:GetObject` on `deletion-journal/*` is only for the daily check (`CHECK_DELETION_JOURNAL`): the worker reads an entry's head, and S3 answers 403, not 404, for a missing key because the role cannot list the bucket, which the code reads as missing. The role has no `s3:ListBucket` and no `s3:ListBucketVersions` on this bucket, and no delete on any prefix of it.
    - The restore tool needs more than this role has: list, read and versions of both journals, a put of a deletion journal completion entry, and list and delete on the attachments bucket's two prefixes (§3.10). Those permissions belong to a recovery role that does not exist yet and are never added to this one.
    - The second statement is what the attachment routes need: `s3:PutObject` for the upload attempt and the copy to the final key, `s3:GetObject` for the download and as the source of that copy (and for `HeadObject`), `s3:DeleteObject` for the temporary object after a finalization. On `attachments/cards/*` it is also the application role's delete access of System Design §5.4.1: the purge of a card (§5.4.2 step 4) and the clean-up of removed files (§5.4.3) use it, and so does the restore tool's clean-up of orphaned objects (§5.4.4 step 5) with the recovery role. Because every container on the host shares the role (step 12), it lets any of them delete any object under that prefix, active or retained. It names the two key prefixes of the application and nothing else in the bucket. Readiness does not prove it: without it every upload and download answers `STORAGE_UNAVAILABLE` while `/health/ready` stays `ready`. A role created before the attachments release gets the statement added (§3.8 step 3).
-   - Every container on the host can use this role (hop limit 2, step 12). That is accepted only while the role holds these permissions.
+   - Every container on the host can use this role (hop limit 2, step 12), Caddy included, which also means that Caddy can write to the operations bucket. That is accepted only while the role holds these permissions: the conditions above, and not the container, limit what any of them can write.
 10. **[state-changing] Registry token.** GitHub, Settings, Developer settings, Personal access tokens, Tokens (classic), Generate new token (classic): note `workaholyx-ec2 image pull`, expiration Custom `2027-03-31`, scope `read:packages` only. GitHub Packages accepts only classic tokens. It is shown once: paste it straight into the parameter of step 11 and keep no other copy.
 11. **[state-changing] Parameters.** Systems Manager, Parameter Store, Create parameter, one per row. Tier Standard. For a SecureString: KMS key source "My current account", key `alias/aws/ssm`.
 
@@ -524,13 +551,15 @@ The `/health/ready` check can also run from the operator's machine through a por
 ```sh
 docker compose --env-file app.env logs --since 15m worker | grep -c '"event":"retention.swept"'      # 1 or more
 docker compose --env-file app.env logs --since 15m worker | grep -c '"event":"retention.failed"'     # 0
-docker compose --env-file app.env logs --since 1h api worker | grep -c '"event":"security_journal.write_failed"'   # 0: the journal writes work
+docker compose --env-file app.env logs --since 1h api worker | grep -c '"event":"security_journal.write_failed"'   # 0 means only that no failed write was logged; the simulator (§3.8 step 4) and the first backup prove the permissions
 docker compose --env-file app.env exec -T postgres psql -U workaholyx -d workaholyx -tAc "SELECT type, status, count(*) FROM jobs WHERE type IN ('PURGE_CARD', 'CLEAN_RETAINED_FILE', 'CLEAN_UPLOAD_ATTEMPT', 'CHECK_DELETION_JOURNAL') GROUP BY 1, 2 ORDER BY 1, 2"
                                                                                     # no PENDING and no DEAD row left once the jobs ran (none expected on test data)
 systemctl list-timers workaholyx-backup.timer                                       # NEXT is at 00:00, 08:00 or 16:00 UTC
 ```
 
-Then, in the S3 console, the first object under `backups/` of the operations bucket (§3.9 step 4). The `deletion_journal.missing` line (card ID only) means a purged card has no intent entry in the journal: it is an error to investigate, and it never appears in a healthy run.
+Before email is switched on in a deployment (`SMTP_URL` set on the worker), count the email jobs that wait: `SELECT count(*) FROM jobs WHERE type = 'SEND_EMAIL' AND status = 'PENDING' AND created_at < now() - interval '30 days'`, through the `psql` of the line above. Each of them ends `DEAD` with `EMAIL_TOKEN_NOT_FOUND`, because the retention has deleted its token 30 days after it expired; the person asks again (guide section 10, "Without `SMTP_URL`"). Expect the old `DEAD` jobs and do not read them as a fault.
+
+Then, in the S3 console, the first object under `backups/` of the operations bucket (§3.9 step 5). The `deletion_journal.missing` line (card ID only) means a purged card has no intent entry in the journal: it is an error to investigate, and it never appears in a healthy run.
 
 **Durability and shutdown, [state-changing]:**
 
@@ -552,8 +581,11 @@ docker compose --env-file app.env up -d --wait api worker
    - **[state-changing]** Create a parameter the release reads for the first time before step 4 (§3.1 step 11). The B2 release is the first to read `/workaholyx/ec2/emailed-token-keys`; without it `deploy.sh` stops before it changes anything.
 3. **[state-changing]** For the release that first serves attachments: before §3.4, extend the inline policy `workaholyx-ec2-host` of the instance role with the statement `ReadWriteAttachmentObjects` of §3.1 step 9 (IAM, Roles, `workaholyx-ec2-host`, the inline policy, Edit, JSON; paste the whole policy of step 9 with `<account-id>` and `<bucket>` filled in), and save. The release applies no migration and reads no new parameter. Then check, read-only, in the IAM policy simulator (IAM, Roles, the role, Simulate, or the IAM policy simulator page): `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on `arn:aws:s3:::<bucket>/uploads/cards/x` and on `arn:aws:s3:::<bucket>/attachments/cards/x` are allowed, and `s3:GetObject` on `arn:aws:s3:::<bucket>/other/x` is denied. Without a verified test account on this host, no request through the API can prove the policy, so the simulator is the check.
 4. **[state-changing]** For the release that first reads `/workaholyx/ec2/operations-bucket` (the retention, backup and restore phase):
-   - Before §3.4, create the operations bucket with its lifecycle rules (§3.1 step 8), extend the inline policy `workaholyx-ec2-host` with the statements of §3.1 step 9 (the whole policy, as in step 3 above, with `<operations-bucket>` filled in) and create the parameter (§3.1 step 11). Without the parameter `deploy.sh` stops before it changes anything; without the bucket the API and the worker stop at start.
-   - Check, read-only, in the IAM policy simulator: `s3:PutObject` and `s3:GetObject` on `arn:aws:s3:::<operations-bucket>/deletion-journal/x` are allowed, `s3:PutObject` on `.../security-journal/x` and `.../backups/x` is allowed, `s3:PutObjectRetention` on `.../deletion-journal/x` is allowed, and `s3:ListBucket`, `s3:ListBucketVersions`, `s3:DeleteObject`, `s3:DeleteObjectVersion` and `s3:GetObject` on `.../backups/x` are denied. `s3:ListBucketVersions` on `arn:aws:s3:::<bucket>` is allowed.
+   - Before §3.4, create the operations bucket with its lifecycle rules (§3.1 step 8), extend the inline policy `workaholyx-ec2-host` with the statements of §3.1 step 9 (the whole policy, as in step 3 above, with `<operations-bucket>` filled in) and create the parameter (§3.1 step 11). Without the parameter `deploy.sh` stops before it changes anything. With the parameter but without the bucket (or with a wrong name) the API and the worker still start and report ready: the first backup (§3.9 step 4) fails with `upload failed`, each `PURGE_CARD` job stops at its second step and retries until it is `DEAD`, and the security journal writes log `security_journal.write_failed`.
+   - Check, read-only, in the IAM policy simulator, setting the context keys in its settings where a line names them: `s3:PutObject` and `s3:GetObject` on `arn:aws:s3:::<operations-bucket>/deletion-journal/x` are allowed, and `s3:PutObject` on `.../security-journal/x` is allowed.
+   - `s3:PutObject` on `.../backups/x` is allowed with `s3:if-none-match` set to `*` and denied without it.
+   - `s3:PutObjectRetention` on `.../deletion-journal/x` is allowed with `s3:object-lock-mode` `GOVERNANCE` and `s3:object-lock-remaining-retention-days` `30`, and denied with `COMPLIANCE` (any days) and with `GOVERNANCE` and `3650`; `s3:PutObject` on the same key is denied with `COMPLIANCE` and with `3650` days too.
+   - `s3:ListBucket` and `s3:ListBucketVersions` on `arn:aws:s3:::<operations-bucket>` (the bucket's own ARN: an object ARN is denied for a list action whatever the policy says) and `s3:DeleteObject`, `s3:DeleteObjectVersion` and `s3:GetObject` on `.../backups/x` are denied. `s3:ListBucketVersions` on `arn:aws:s3:::<bucket>` is allowed.
 5. **[state-changing]** §3.3, then §3.4 with the release SHA.
 6. **[state-changing]** Install the backup timer and take the first backup (§3.9).
 7. **[read-only]** §3.7 "After every release" and "After the retention and backup release". Record the SHA, the digests, the results and the remaining credit with the phase's release notes.
@@ -573,8 +605,9 @@ docker compose --env-file app.env up -d --wait api worker
 
    Run the same lines again after a release that changes a unit file.
 2. **[read-only]** `systemctl list-timers workaholyx-backup.timer` lists the next run at 00:00, 08:00 or 16:00 UTC. A run missed while the host was off starts when it is back (`Persistent=true`); `backup.sh` waits up to 120 s for PostgreSQL to be healthy first.
-3. **[state-changing]** The first backup, without waiting for the timer: `systemctl start workaholyx-backup.service`. It returns when the run ends. Then `systemctl show -p Result workaholyx-backup.service` prints `Result=success` and `journalctl -u workaholyx-backup.service -n 20 --no-pager` ends with `backup.uploaded key=backups/<startedAt>--<finishedAt>.dump`.
-4. **[read-only]** In the S3 console, the operations bucket, prefix `backups/`: the object exists, its size is not 0, and its key holds two UTC times with `startedAt` before `finishedAt`. The host cannot list the bucket, so this check is made with the operator's own access.
+3. **[read-only]** `backup.sh` uploads with `aws s3api put-object ... --if-none-match '*'`, which needs an AWS CLI that knows the option: `aws s3api put-object help | grep -c -- '--if-none-match'` prints 1 or more. If it prints 0 the CLI is too old, and every backup fails with `upload failed`: update the CLI first (a change on the host, approved by name).
+4. **[state-changing]** The first backup, without waiting for the timer: `systemctl start workaholyx-backup.service`. It returns when the run ends. Then `systemctl show -p Result workaholyx-backup.service` prints `Result=success` and `journalctl -u workaholyx-backup.service -n 20 --no-pager` ends with `backup.uploaded key=backups/<startedAt>--<finishedAt>.dump`. If the run fails with `upload failed` although the CLI knows the option, the policy's condition (§3.1 step 9) or the bucket is wrong.
+5. **[read-only]** In the S3 console, the operations bucket, prefix `backups/`: the object exists, its size is not 0, and its key holds two UTC times with `startedAt` before `finishedAt`. The host cannot list the bucket, so this check is made with the operator's own access. Under "Show versions" the key has one version.
 
 What to know:
 
@@ -585,24 +618,30 @@ What to know:
 
 ### 3.10 Restore a backup
 
-This procedure has not been run on a host. A restore on the host waits for the alert on backups (V-14) and a recovery role, and each step below is **[state-changing]** and needs the project owner's approval of that restore by name. It is also not a rollback (§3.5): it discards every change made after the backup, and users sign in again. System Design §5.3 and §5.4.4 are its design; the tool is `node dist/restore.js` of the API image.
+This procedure has not been run on a host. A restore on the host waits for the recovery drill of System Design §9.2 (V-14) or the move to Lightsail (§3.11), and for a recovery role; each step below is **[state-changing]** and needs the project owner's approval of that restore by name. It is also not a rollback (§3.5): it discards every change made after the backup, and users sign in again. System Design §5.3 and §5.4.4 are its design; the tool is `node dist/restore.js` of the API image.
 
 **The credentials.** The tool lists and reads both journals, writes the completion entry of a purge and deletes objects of the attachments bucket, which the instance role must never be able to do (§3.1 step 9). It runs with the temporary credentials of a recovery role, which is created when this restore is first approved (an IAM resource, approved by name) and holds:
 
 - operations bucket: `s3:ListBucket`, `s3:ListBucketVersions` and `s3:GetObject` on `security-journal/*`, `deletion-journal/*` and `backups/*`; `s3:PutObject` and `s3:PutObjectRetention` on `deletion-journal/*`;
 - attachments bucket: `s3:ListBucket`, `s3:ListBucketVersions`, and `s3:DeleteObject` on `uploads/cards/*` and `attachments/cards/*`.
 
-The operator assumes the role on their own machine and puts the three values in environment variables of the session (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`) for this procedure only, typing them without echoing them or putting them on a command line. They are never written to a file, Parameter Store, `app.env` or the instance role, and the last step unsets them. The AWS SDK of the API image reads them before the instance role's credentials. Removing a delete marker (exit 2) needs `s3:DeleteObjectVersion`, which the operator's own access has and the recovery role does not.
+The role carries the same two lock conditions as the instance role's statements (governance mode, at most 31 days) on its `s3:PutObject` and `s3:PutObjectRetention` of the deletion journal, and the two Deny statements of §3.1 step 9 apply to it as well.
 
-1. **Choose the backup** on the operator's machine: list `s3://<operations-bucket>/backups/` with the recovery credentials. The key is `<startedAt>--<finishedAt>.dump`. Take the newest backup that is not affected by the disruption. Note both times: the tool gets `finishedAt`, the second.
-2. **Maintenance.** In the session, as root, in `/srv/workaholyx`: `systemctl stop workaholyx-backup.timer` (a backup of a half-restored database must never be taken) and `docker compose --env-file app.env stop api worker`. The external monitor reports the site down until the end: that is expected.
-3. **Check the file is the backup of the key.** With the recovery credentials in the session:
+The operator assumes the role on their own machine and puts the three values in environment variables of the session (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`) for this procedure only, typing them without echoing them or putting them on a command line. "Not on the host" means they live only in the memory of that session and are never stored there: never written to a file, Parameter Store, `app.env` or the instance role, and the last step unsets them. Root on the host can read the session's memory while the procedure runs, so assume the shortest session duration that fits, and treat the values as spent afterwards. The AWS SDK of the API image reads them before the instance role's credentials. Removing a delete marker (exit 2) needs `s3:DeleteObjectVersion`, which the operator's own access has and the recovery role does not.
+
+1. **Choose the backup** on the operator's machine, with the recovery credentials: `aws s3api list-object-versions --bucket <operations-bucket> --prefix backups/ --region ap-southeast-1`. The key is `<startedAt>--<finishedAt>.dump`. Take the newest key that is not affected by the disruption and that passes both rules:
+   - it has exactly one version and no delete marker;
+   - its `LastModified` is not before `finishedAt` (the second time in the key) and is less than one hour after it, the limit of the unit's `TimeoutStartSec`. S3 sets `LastModified` when the upload ends, so whoever wrote the object cannot choose it, and the name of a key cannot make a planted file pass.
+
+   A key that fails either rule was not written by `backup.sh` (it is the only writer, and a put to an existing key is refused): do not use it, leave the object where it is, and tell the project owner, who treats it as a possible misuse of the host's role. Note `<key>`, its `VersionId` (`<version-id>` below) and `finishedAt`, the second time: the tool gets that one.
+2. **Maintenance.** In the session, as root, in `/srv/workaholyx`: `systemctl stop workaholyx-backup.timer` (a backup of a half-restored database must never be taken) and `docker compose --env-file app.env stop caddy api worker` (Caddy too, so that nothing reaches the API before the checks of step 10). The external monitor reports the site down until the end: that is expected.
+3. **Check the key names this file.** With the recovery credentials in the session, reading the version of step 1 (the body goes through file descriptor 3, because `aws s3api get-object` prints its own JSON on standard output):
 
    ```sh
-   aws s3 cp s3://<operations-bucket>/backups/<key> - --region ap-southeast-1 | docker compose --env-file app.env exec -T postgres pg_restore --list | grep 'Archive created at'
+   { aws s3api get-object --bucket <operations-bucket> --key <key> --version-id <version-id> --region ap-southeast-1 /dev/fd/3 >/dev/null; } 3>&1 | docker compose --env-file app.env exec -T postgres pg_restore --list | grep 'Archive created at'
    ```
 
-   The time must be within a few seconds of `startedAt` in the key. If it is not, stop: the key does not name this file.
+   The time must be within a few seconds of `startedAt` in the key. If it is not, stop: the key does not name this file. This check catches a wrong key. It does not prove the file is genuine, because the time sits inside the dump and whoever made the dump wrote it: step 1 does.
 4. **Keep the old database and make an empty one:**
 
    ```sh
@@ -613,8 +652,10 @@ The operator assumes the role on their own machine and puts the three values in 
 5. **Restore the dump,** streamed, so no copy is written to the host's disk:
 
    ```sh
-   aws s3 cp s3://<operations-bucket>/backups/<key> - --region ap-southeast-1 | docker compose --env-file app.env exec -T postgres pg_restore --no-owner --exit-on-error -U workaholyx -d workaholyx
+   { aws s3api get-object --bucket <operations-bucket> --key <key> --version-id <version-id> --region ap-southeast-1 /dev/fd/3 >/dev/null; } 3>&1 | docker compose --env-file app.env exec -T postgres pg_restore --no-owner --exit-on-error -U workaholyx -d workaholyx
    ```
+
+   The same version as in step 3, so the file cannot change between the check and the restore. The restore runs as the database's only role, a superuser, which is why step 1 matters.
 6. **Apply the migrations of the running release:** `docker compose --env-file app.env --profile migrate run --rm -T --no-deps migrate`. If it refuses because the dump holds a migration this release does not know, stop: deploy the release the backup came from (§3.4, then stop `api` and `worker` again) and go on from step 5 with an empty database.
 7. **Run the tool,** with the API and the worker still stopped (it never waits for an upload to drain, because no request can be running):
 
@@ -632,8 +673,9 @@ The operator assumes the role on their own machine and puts the three values in 
    | 3 | An organization or workspace would lose its last owner (`OWNER_STOP`, with the IDs); nothing of the replay was applied | Restore the ownership from the journal and the incident record (System Design §5.4.4 step 2), then run again |
    | 4 | An active file has no object (`ATTACHMENT_MISSING`, with the file IDs); the card re-purge before it has committed | A file a person can still open is gone. Look the ID up in `workaholyx_before_restore`: if the file was removed and cleaned after the backup, the project owner decides what the restored database shows; otherwise an object was lost. Do not reopen before that is decided |
 
-8. **Check the result.** The lines show what happened: `restore.journals_read` (a `hiddenEntries` above 0 counts entries a delete marker hides; those older than the replay window are expected from the lifecycle rules), `restore.invalidated` (sessions, invitations, tokens and email jobs ended), `restore.replayed`, `restore.cards_purged`, `restore.attachments_verified` and `restore.anchors_verified`. Then, with the API and the worker stopped, a read of the restored data as the project owner approved.
-9. **End the credentials and reopen.** `unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN`; `docker compose --env-file app.env up -d --wait api worker`; `systemctl start workaholyx-backup.timer`. Then §3.7 "After every release". Every person signs in again, and what was written after the backup is repeated by them (the receipts after the snapshot are lost, System Design §5.4.4 step 6).
+8. **Check the result.** The lines show what happened: `restore.journals_read` (a `hiddenEntries` above 0 counts entries a delete marker hides; those older than the replay window are expected from the lifecycle rules), `restore.invalidated` (sessions, invitations, tokens and email jobs ended), `restore.replayed`, `restore.cards_purged`, `restore.attachments_verified` and `restore.anchors_verified`. Then, with the API, the worker and Caddy stopped, a read of the restored data as the project owner approved.
+9. **Start the API alone and validate** (System Design §5.3 step 7): `docker compose --env-file app.env up -d --wait api`. The worker, which would run the replayed deletions, and Caddy stay stopped. The API listens on port 3000 of the host only, so the project owner reaches it through the port forward of §3.7 and checks permitted sign-in, board reads, file access, a workflow command, notifications and that a deleted card stays deleted. If a check fails, stop the API again and decide with the project owner before anything else starts.
+10. **End the credentials and reopen.** `unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN`; `docker compose --env-file app.env up -d --wait worker caddy`; `systemctl start workaholyx-backup.timer`. Then §3.7 "After every release". Every person signs in again, and what was written after the backup is repeated by them (the receipts after the snapshot are lost, System Design §5.4.4 step 6).
 
 ### 3.11 Removal
 

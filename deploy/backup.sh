@@ -2,7 +2,7 @@
 # Database backup (System Design §5.3), run by workaholyx-backup.timer as root on the EC2 host:
 #   backup.sh [--project <compose project>] [--env-file <app.env>] [--wait <seconds>]
 # It dumps the database with pg_dump in custom format, run inside the PostgreSQL container, into a
-# mode-600 temporary file and uploads it with the host's AWS CLI to
+# mode-600 temporary file and uploads it with the host's AWS CLI (s3api put-object) to
 #   s3://<S3_BUCKET_OPERATIONS>/backups/<startedAt>--<finishedAt>.dump
 # (UTC, basic format with microseconds, e.g. 20261218T095712.123456Z), then removes the file on
 # every exit. Both times come from the database clock: startedAt is read before pg_dump, so it is
@@ -13,6 +13,13 @@
 # is for PostgreSQL to be healthy (--wait, default 120 s): after a reboot the timer's catch-up run
 # (Persistent=true) starts as soon as Docker is up, which is before the database accepts
 # connections, and a failed catch-up would leave the newest backup up to eight hours older.
+# The put names If-None-Match: * so S3 refuses a write to a key that exists: the instance role may
+# put any key under backups/, and without the condition a second put to a backup's key would make
+# the original a noncurrent version that the bucket's lifecycle rule deletes a day later. The
+# runbook's policy makes the same condition mandatory for the role. shortcut: put-object is one
+# request of at most 5 GiB (the high-level copy would split a larger dump into parts and cannot name
+# the condition), upgrade to a multipart upload before a dump nears that size; the CLI must know
+# --if-none-match (checked in the runbook's install step).
 # app.env is only read with sed, never sourced, so its secrets stay out of this process.
 set -euo pipefail
 
@@ -94,5 +101,6 @@ finished=$(db_now) || die "cannot read the database clock"
 [ -s "$tmpfile" ] || die "pg_dump wrote nothing"
 
 key=backups/${started}--${finished}.dump
-aws s3 cp "$tmpfile" "s3://$bucket/$key" --region "$region" --only-show-errors || die "upload failed"
+aws s3api put-object --bucket "$bucket" --key "$key" --body "$tmpfile" --if-none-match '*' \
+  --region "$region" >/dev/null || die "upload failed"
 printf 'backup.uploaded key=%s\n' "$key"

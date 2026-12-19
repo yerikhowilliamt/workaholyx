@@ -450,18 +450,37 @@ mkdir "$tmp/bin" "$tmp/backup-tmp"
 shim_log=$tmp/aws-shim.log
 : >"$shim_log"
 # Records every call (arguments, the source file and its mode while it exists), fails on demand,
-# otherwise copies the file into the MinIO container and uploads it to the same key. Not `mc pipe`:
+# refuses a put with If-None-Match: * to a key that exists (what S3 answers with 412; this shim, not
+# MinIO or S3, decides here), otherwise copies the file into the MinIO container and uploads it to
+# the same key. Not `mc pipe`:
 # it buffers a stream of unknown size and the 256 MiB limit of this MinIO kills it (exit 137, no
 # message) now and then, right after MinIO restarts; `mc cp` of a file of known size does not. The
 # copied file keeps the mode 600 of the dump and belongs to root there, so mc runs as root.
 cat >"$tmp/bin/aws" <<'SHIM'
 #!/usr/bin/env bash
 set -euo pipefail
-{ printf 'args %s\n' "$*"; printf 'src %s\n' "$3"; printf 'mode %s\n' "$(ls -ln "$3")"; } >>"$AWS_SHIM_LOG"
+[ "${1:-} ${2:-}" = "s3api put-object" ] || { printf 'unexpected call: %s\n' "$*" >&2; exit 2; }
+args=$*
+shift 2
+bucket="" key="" body="" condition=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --bucket) bucket=$2 ;;
+    --key) key=$2 ;;
+    --body) body=$2 ;;
+    --if-none-match) condition=$2 ;;
+  esac
+  shift 2
+done
+{ printf 'args %s\n' "$args"; printf 'src %s\n' "$body"; printf 'mode %s\n' "$(ls -ln "$body")"; printf 'condition %s\n' "$condition"; } >>"$AWS_SHIM_LOG"
 [ -z "${AWS_SHIM_FAIL:-}" ] || exit 1
-docker cp "$3" "$AWS_SHIM_MINIO:/tmp/backup-upload.bin"
-docker exec -u 0 -e MC_HOST_local=http://smoke-minio-user:smoke-minio-password-not-secret@localhost:9000 \
-  "$AWS_SHIM_MINIO" mc --quiet cp /tmp/backup-upload.bin "local/${4#s3://}"
+mc_run() {
+  docker exec -u 0 -e MC_HOST_local=http://smoke-minio-user:smoke-minio-password-not-secret@localhost:9000 \
+    "$AWS_SHIM_MINIO" mc --quiet "$@"
+}
+if [ "$condition" = '*' ] && mc_run stat "local/$bucket/$key" >/dev/null 2>&1; then exit 1; fi
+docker cp "$body" "$AWS_SHIM_MINIO:/tmp/backup-upload.bin"
+mc_run cp /tmp/backup-upload.bin "local/$bucket/$key"
 SHIM
 chmod +x "$tmp/bin/aws"
 # run_backup <env file> <fail: any text makes the shim's upload fail, empty lets it succeed> [backup.sh
@@ -504,6 +523,8 @@ gone=bad
 if [ -n "$source_file" ] && ! [ -e "$source_file" ]; then gone=ok; fi
 check "the temporary file is gone: $(basename "$source_file")" [ "$gone" = ok ]
 check "the temporary directory is empty" [ -z "$(ls -A "$tmp/backup-tmp")" ]
+check "the upload is a put-object that names If-None-Match: *, so S3 refuses an overwrite of the key" \
+  [ "$(sed -n 's/^condition //p' "$shim_log" | tail -n 1)" = '*' ]
 mode=$(sed -n 's/^mode //p' "$shim_log" | tail -n 1)
 check "the temporary file was mode 600 while it existed: ${mode%% *}" [ "${mode%% *}" = "-rw-------" ]
 check "the database password is in neither the output nor the shim's arguments" \
