@@ -5,7 +5,7 @@ import type { CardStatus } from '@workaholyx/contracts';
 import type { PrismaClient } from '../../generated/prisma/client';
 import { putDeletionCompletion, type JournalRetention } from '../jobs/deletion-journal';
 import { deleteCardObjects, purgeCardRows } from '../jobs/purge-card.handler';
-import { JournalUnreadable, readJournalJson } from './journal-reader';
+import { JournalUnreadable, type JournalKeys, readJournalJson } from './journal-reader';
 
 // Step 4 of the restore reconciliation (System Design §5.3 step 5, §5.4.4 step 4): every card with
 // an intent entry in the deletion journal that the restored database still holds is purged again,
@@ -16,8 +16,8 @@ import { JournalUnreadable, readJournalJson } from './journal-reader';
 // requester: a backup taken before the request does not hold it.
 //
 // Every intent of a card still present is read and checked before the first card is destroyed,
-// so an unreadable one stops the tool (JournalUnreadable, exit 2) with nothing destroyed. A card
-// that is already gone is left alone, record or not.
+// so an unreadable one, or one hidden behind a delete marker, stops the tool (JournalUnreadable,
+// exit 2) with nothing destroyed. A card that is already gone is left alone, record or not.
 
 const INTENT_KEY =
   /^deletion-journal\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/intent$/;
@@ -53,10 +53,15 @@ export async function purgeJournaledCards(
     readonly operations: Pick<StorageService, 'get' | 'put'>;
     readonly journal: JournalRetention;
   },
-  deletionKeys: readonly string[],
+  deletion: JournalKeys,
 ): Promise<number> {
   const { prisma, storage, operations, journal } = deps;
-  const cardIds = deletionKeys.flatMap((key) => INTENT_KEY.exec(key)?.[1] ?? []);
+  const cardOf = (key: string): string[] => {
+    const cardId = INTENT_KEY.exec(key)?.[1];
+    return cardId === undefined ? [] : [cardId];
+  };
+  const hidden = new Set(deletion.hidden.flatMap(cardOf));
+  const cardIds = [...deletion.keys.flatMap(cardOf), ...hidden];
   if (cardIds.length === 0) return 0;
   const present = await prisma.$queryRaw<PresentCard[]>`
     SELECT c.id AS "cardId", c.board_id AS "boardId", b.workspace_id AS "workspaceId",
@@ -67,6 +72,7 @@ export async function purgeJournaledCards(
 
   const requesters = new Map<string, string>();
   for (const card of present) {
+    if (hidden.has(card.cardId)) throw new JournalUnreadable('DELETED_ENTRY');
     const intent = intentSchema.safeParse(
       await readJournalJson(operations, `deletion-journal/${card.cardId}/intent`),
     );

@@ -7,7 +7,10 @@
 import { Client } from 'pg';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import { OperationsStorage, StorageUnavailable } from '../../src/common/storage/storage.service';
+import { runInTransaction } from '../../src/common/database/transaction';
+import type { JournalEntry } from '../../src/modules/restore/journal-reader';
 import { EXIT, parseSnapshotTime } from '../../src/modules/restore/restore-steps';
+import { replayRevocations } from '../../src/modules/restore/security-replay';
 import { BUILD_AND_START_TIMEOUT_MS, buildApi } from '../support/api-process';
 import { insertBoard, insertCard, insertDisputeCase, insertJob } from '../support/fixtures';
 import {
@@ -49,6 +52,7 @@ import {
   databaseNow,
   minutesFrom,
   putEntry,
+  hideEntry,
   putText,
   removeEntry,
   restoreSnapshot,
@@ -147,9 +151,14 @@ function entries() {
 }
 
 describe('step 0: both journals must be readable', () => {
-  it.each(['security-journal/', 'deletion-journal/'])(
-    'exits 2 and changes nothing when %s cannot be listed',
-    async (failing) => {
+  it.each([
+    ['security-journal/', 'list'],
+    ['deletion-journal/', 'list'],
+    ['security-journal/', 'listVersions'],
+    ['deletion-journal/', 'listVersions'],
+  ] as const)(
+    'exits 2 and changes nothing when %s cannot be listed by %s',
+    async (failing, method) => {
       const { organizationId, workspaceOwner } = await organizationScene();
       await account();
       const stored = entries();
@@ -161,14 +170,22 @@ describe('step 0: both journals must be readable', () => {
         membershipId: String(workspaceOwner.episodeId),
       });
       const storage = toolGet(OperationsStorage);
-      const list = storage.list.bind(storage);
-      jest
-        .spyOn(storage, 'list')
-        .mockImplementation((prefix, ...rest) =>
-          prefix === failing
-            ? Promise.reject(new StorageUnavailable('FAILED'))
-            : list(prefix, ...rest),
-        );
+      const refused = () => Promise.reject(new StorageUnavailable('FAILED'));
+      if (method === 'list') {
+        const list = storage.list.bind(storage);
+        jest
+          .spyOn(storage, 'list')
+          .mockImplementation((prefix, ...rest) =>
+            prefix === failing ? refused() : list(prefix, ...rest),
+          );
+      } else {
+        const listVersions = storage.listVersions.bind(storage);
+        jest
+          .spyOn(storage, 'listVersions')
+          .mockImplementation((prefix, ...rest) =>
+            prefix === failing ? refused() : listVersions(prefix, ...rest),
+          );
+      }
       const before = await restoreSnapshot();
       const from = logMark();
 
@@ -179,9 +196,56 @@ describe('step 0: both journals must be readable', () => {
         code: 'JOURNAL_UNREADABLE',
         reason: 'LIST_FAILED',
       });
+      jest.restoreAllMocks();
       await stored.cleanUp();
     },
   );
+
+  // Object Lock keeps the version, but a delete without a version ID hides it from a listing.
+  it('exits 2 and changes nothing when an entry of the window is hidden behind a delete marker', async () => {
+    const { organizationId, workspaceOwner } = await organizationScene();
+    await account();
+    const now = await databaseNow();
+    const key = await putEntry({
+      type: 'MEMBERSHIP_ENDED',
+      occurredAt: now,
+      userId: workspaceOwner.userId,
+      organizationId,
+      membershipId: String(workspaceOwner.episodeId),
+    });
+    await hideEntry(key);
+    const before = await restoreSnapshot();
+    const from = logMark();
+    try {
+      expect(await runRestore(now)).toBe(EXIT.JOURNAL_UNREADABLE);
+
+      expect(await restoreSnapshot()).toEqual(before);
+      expect(lastLine('restore.stopped', from)).toEqual({
+        code: 'JOURNAL_UNREADABLE',
+        reason: 'DELETED_ENTRY',
+      });
+    } finally {
+      await removeEntry(key);
+    }
+  });
+
+  it('reads past an entry hidden on a day before the window, as the lifecycle rule hides old ones', async () => {
+    const { organizationId, workspaceOwner } = await organizationScene();
+    const now = await databaseNow();
+    const key = await putEntry({
+      type: 'MEMBERSHIP_ENDED',
+      occurredAt: minutesFrom(now, -3 * 24 * 60),
+      userId: workspaceOwner.userId,
+      organizationId,
+      membershipId: String(workspaceOwner.episodeId),
+    });
+    await hideEntry(key);
+    try {
+      expect(await runRestore(now)).toBe(EXIT.DONE);
+    } finally {
+      await removeEntry(key);
+    }
+  });
 
   type Valid = Record<string, string | null>;
   it.each([
@@ -329,6 +393,37 @@ async function jobs(ids: readonly string[]) {
 }
 
 describe('step 2: revocations replayed from the window on', () => {
+  // The reader refuses a reviewer revocation without its workspace; the step itself must not
+  // depend on that, so an entry marked for replay that no branch applies fails the step.
+  it('fails and rolls back on an entry marked for replay that no branch applies', async () => {
+    const { organizationId, workspaceOwner } = await organizationScene();
+    const entries: JournalEntry[] = [
+      {
+        type: 'MEMBERSHIP_ENDED',
+        occurredAt: await databaseNow(),
+        userId: workspaceOwner.userId,
+        organizationId,
+        membershipId: String(workspaceOwner.episodeId),
+      },
+      {
+        type: 'REVIEWER_REVOKED',
+        occurredAt: await databaseNow(),
+        userId: workspaceOwner.userId,
+        organizationId,
+        membershipId: String(workspaceOwner.episodeId),
+      },
+    ];
+    const before = await restoreSnapshot();
+
+    await expect(
+      runInTransaction(testDb().prisma, (context) => replayRevocations(context, entries), {
+        label: 'restore.replay',
+      }),
+    ).rejects.toThrow('A revocation of the journal has no replay branch.');
+
+    expect(await restoreSnapshot()).toEqual(before);
+  });
+
   it('applies the removals, deactivations and reviewer revocations from the snapshot minus one hour, and no other type', async () => {
     const scene = await organizationScene();
     const { organizationId, workspaceId } = scene;

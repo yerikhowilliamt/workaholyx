@@ -1045,7 +1045,7 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
             },
             journal: CONFIGURED_VALUES.deletionJournal,
           },
-          [`deletion-journal/${cardId}/intent`],
+          { keys: [`deletion-journal/${cardId}/intent`], hidden: [] },
         );
         expect(purged).toBe(1);
       },

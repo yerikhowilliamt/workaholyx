@@ -103,11 +103,15 @@ export async function replayRevocations(
   let deactivated = 0;
   let reviewerRevoked = 0;
   const releases: Release[] = [];
-  const of = (type: JournalEntry['type'], scope: 'organization' | 'workspace') =>
-    revocations.filter(
+  const applied = new Set<JournalEntry>();
+  const of = (type: JournalEntry['type'], scope: 'organization' | 'workspace') => {
+    const chosen = revocations.filter(
       (entry) =>
         entry.type === type && (entry.workspaceId === undefined) === (scope === 'organization'),
     );
+    for (const entry of chosen) applied.add(entry);
+    return chosen;
+  };
 
   for (const entry of of('MEMBERSHIP_ENDED', 'organization')) {
     const [episode] = await tx.$queryRaw<{ id: string }[]>`
@@ -160,6 +164,12 @@ export async function replayRevocations(
       UPDATE workspace_memberships SET reviewer_eligible = false, updated_at = now()
        WHERE id = ${entry.membershipId}::uuid AND workspace_id = ${entry.workspaceId}::uuid
          AND user_id = ${entry.userId}::uuid AND reviewer_eligible`;
+  }
+
+  // An entry marked for replay that no branch above applies would be a revocation skipped in
+  // silence; the transaction rolls back and the tool exits 1 instead.
+  if (revocations.some((entry) => !applied.has(entry))) {
+    throw new Error('A revocation of the journal has no replay branch.');
   }
 
   if (releases.length > 0) {

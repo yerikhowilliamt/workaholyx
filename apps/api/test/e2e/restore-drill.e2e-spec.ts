@@ -148,15 +148,23 @@ it('restores a backup without reviving access, a deleted card or a short window'
   );
   expect(commit?.at).toBeInstanceOf(Date);
   expect((commit?.at ?? new Date(0)).getTime()).toBeGreaterThan(snapshot.getTime());
-  // The bucket as it stands: every file the restored rows name, the purged card's included.
+  // The bucket as it stands: the purge removed the card's objects, while the restored rows still
+  // hold its files, so only a step 4 that runs before the attachment verification lets the tool
+  // reach exit 0. Every other file the rows name has its object.
+  const purgedFiles = await database.query(
+    `SELECT id FROM attachments WHERE card_id = $1 AND state IN ('ACTIVE', 'REMOVED')`,
+    [purged.cardId],
+  );
+  expect(purgedFiles.rowCount).toBeGreaterThan(0);
   const files = await database.query<{ key: string }>(
-    `SELECT object_key AS key FROM attachments WHERE state IN ('ACTIVE', 'REMOVED')
-     UNION ALL SELECT temp_object_key FROM upload_attempts WHERE card_id = $1`,
+    `SELECT object_key AS key FROM attachments
+      WHERE state IN ('ACTIVE', 'REMOVED') AND card_id <> $1`,
     [purged.cardId],
   );
   for (const { key } of files.rows) {
     await toolGet(StorageService).put(key, Buffer.from('file\n'), 'text/plain');
   }
+  expect(await toolGet(StorageService).list(`attachments/cards/${purged.cardId}/`)).toEqual([]);
   expect(
     await inRestored('SELECT 1 AS one FROM cards WHERE id = $1', [purged.cardId]),
   ).toBeDefined();
@@ -220,7 +228,10 @@ it('restores a backup without reviving access, a deleted card or a short window'
     .post('/invitations/accept')
     .set('Cookie', session)
     .send({ token: tokenBefore });
-  expect(accepted.status).toBeGreaterThanOrEqual(400);
+  expect({ status: accepted.status, code: (accepted.body as { code: string }).code }).toEqual({
+    status: 400,
+    code: 'TOKEN_INVALID',
+  });
   expect(
     await inRestored('SELECT status::text AS status FROM invitations WHERE id = $1', [
       invitedBefore,

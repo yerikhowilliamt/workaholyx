@@ -9,6 +9,13 @@ import type { OperationsStorage, StorageService } from '../../common/storage/sto
 // an ID its type needs is a JournalUnreadable: the environment stays in maintenance (§5.3, "If the
 // independent deletion journal is unavailable or incomplete, remain in maintenance"), because a
 // skipped entry could be the revocation that keeps someone out.
+//
+// Object Lock keeps an entry's version, but a delete without a version ID still hides it behind a
+// delete marker, and a plain listing no longer names it. Each prefix is therefore also listed by
+// version: an entry hidden that way is DELETED_ENTRY where the tool would have read it (a security
+// event of the window, the intent of a card the restored database still holds), so the operator
+// finds out who deleted it and removes the marker before the tool runs again. Older entries may
+// be hidden by the bucket's lifecycle rule, which is why the rest are left alone.
 
 export const SECURITY_JOURNAL_PREFIX = 'security-journal/';
 export const DELETION_JOURNAL_PREFIX = 'deletion-journal/';
@@ -17,7 +24,7 @@ export const DELETION_JOURNAL_PREFIX = 'deletion-journal/';
 const READ_BATCH = 16;
 
 /** Why a journal is unreadable: the step that failed, never a key's content or a provider message. */
-export type UnreadableReason = 'LIST_FAILED' | 'READ_FAILED' | 'INVALID_ENTRY';
+export type UnreadableReason = 'LIST_FAILED' | 'READ_FAILED' | 'INVALID_ENTRY' | 'DELETED_ENTRY';
 
 export class JournalUnreadable extends Error {
   constructor(readonly reason: UnreadableReason) {
@@ -72,31 +79,47 @@ export type JournalEntry = Omit<z.infer<typeof entrySchema>, 'occurredAt'> & {
 export interface Journals {
   /** The security events at or after the window's start, in no particular order. */
   readonly security: readonly JournalEntry[];
-  /** Every key under the deletion journal; step 4 reads the intents among them. */
-  readonly deletionKeys: readonly string[];
+  /** The deletion journal; step 4 reads the intents among them. */
+  readonly deletion: JournalKeys;
+}
+
+export interface JournalKeys {
+  /** Every key with a current version. */
+  readonly keys: readonly string[];
+  /** Every key whose latest version is a delete marker. */
+  readonly hidden: readonly string[];
 }
 
 /** Lists both journals and reads every security event that occurred at or after `from`. */
 export async function readJournals(operations: OperationsStorage, from: Date): Promise<Journals> {
-  const [securityKeys, deletionKeys] = await Promise.all([
+  const [security, deletion] = await Promise.all([
     list(operations, SECURITY_JOURNAL_PREFIX),
     list(operations, DELETION_JOURNAL_PREFIX),
   ]);
   // The key's day is the UTC day of the entry's time, so an earlier day holds no entry of the
   // window; the entry's own time decides within the first day.
   const firstDay = `${SECURITY_JOURNAL_PREFIX}${from.toISOString().slice(0, 10)}/`;
-  const candidates = securityKeys.filter((key) => key >= firstDay);
+  if (security.hidden.some((key) => key >= firstDay)) throw new JournalUnreadable('DELETED_ENTRY');
+  const candidates = security.keys.filter((key) => key >= firstDay);
   const entries: JournalEntry[] = [];
   for (let start = 0; start < candidates.length; start += READ_BATCH) {
     const batch = candidates.slice(start, start + READ_BATCH);
     entries.push(...(await Promise.all(batch.map((key) => read(operations, key)))));
   }
-  return { security: entries.filter((entry) => entry.occurredAt >= from), deletionKeys };
+  return { security: entries.filter((entry) => entry.occurredAt >= from), deletion };
 }
 
-async function list(operations: OperationsStorage, prefix: string): Promise<string[]> {
+async function list(operations: OperationsStorage, prefix: string): Promise<JournalKeys> {
   try {
-    return await operations.list(prefix);
+    const [keys, versions] = await Promise.all([
+      operations.list(prefix),
+      operations.listVersions(prefix),
+    ]);
+    const current = new Set(keys);
+    const hidden = versions.filter(
+      (version) => version.isDeleteMarker && !current.has(version.key),
+    );
+    return { keys, hidden: [...new Set(hidden.map((version) => version.key))] };
   } catch {
     throw new JournalUnreadable('LIST_FAILED');
   }

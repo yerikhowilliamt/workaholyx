@@ -148,8 +148,23 @@ export async function putText(key: string, text: string): Promise<void> {
   await toolGet(OperationsStorage).put(key, Buffer.from(text, 'utf8'), 'application/json');
 }
 
-/** Removes `key` from the spec's bucket, so a later test does not read it. */
+/**
+ * Removes every version of `key` from the spec's bucket, so a later test does not read it. A
+ * delete without a version would leave a delete marker, which the tool reads as a deleted entry.
+ */
 export async function removeEntry(key: string): Promise<void> {
+  const s3 = appGet(S3Client);
+  const page = await s3.send(new ListObjectVersionsCommand({ Bucket: bucket, Prefix: key }));
+  for (const { Key, VersionId } of [...(page.Versions ?? []), ...(page.DeleteMarkers ?? [])]) {
+    if (Key !== key) continue;
+    await s3.send(
+      new DeleteObjectCommand({ Bucket: bucket, Key, VersionId, BypassGovernanceRetention: true }),
+    );
+  }
+}
+
+/** Hides `key` behind a delete marker, as a delete without a version ID does under Object Lock. */
+export async function hideEntry(key: string): Promise<void> {
   await appGet(S3Client).send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
 }
 

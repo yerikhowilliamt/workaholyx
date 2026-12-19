@@ -10,7 +10,13 @@ import {
 } from '../../common/storage/storage.service';
 import { AttachmentsMissing, verifyAttachments } from './attachment-verification';
 import { ObjectsRemain, purgeJournaledCards } from './card-deletions';
-import { HANDLING, JournalUnreadable, readJournals, type JournalEntry } from './journal-reader';
+import {
+  HANDLING,
+  type JournalEntry,
+  type JournalKeys,
+  JournalUnreadable,
+  readJournals,
+} from './journal-reader';
 import { OwnerStop, replayRevocations } from './security-replay';
 import { applySnapshotRule } from './snapshot-anchors';
 
@@ -96,14 +102,14 @@ export class RestoreSteps {
     });
 
     let entries: readonly JournalEntry[];
-    let deletionKeys: readonly string[];
+    let deletion: JournalKeys;
     try {
       const journals = await readJournals(this.operations, replayFrom);
       entries = journals.security;
-      deletionKeys = journals.deletionKeys;
+      deletion = journals.deletion;
       this.log('info', 'restore.journals_read', {
         securityEntries: entries.length,
-        deletionEntries: journals.deletionKeys.length,
+        deletionEntries: journals.deletion.keys.length,
       });
     } catch (error: unknown) {
       if (!(error instanceof JournalUnreadable)) throw error;
@@ -138,14 +144,11 @@ export class RestoreSteps {
       });
       return EXIT.OWNER_STOP;
     }
-    return this.reconcileData(snapshotFinishedAt, deletionKeys);
+    return this.reconcileData(snapshotFinishedAt, deletion);
   }
 
   /** Steps 4, 5 and 7, after the security steps committed. */
-  private async reconcileData(
-    snapshotFinishedAt: Date,
-    deletionKeys: readonly string[],
-  ): Promise<ExitCode> {
+  private async reconcileData(snapshotFinishedAt: Date, deletion: JournalKeys): Promise<ExitCode> {
     try {
       const purged = await purgeJournaledCards(
         {
@@ -154,7 +157,7 @@ export class RestoreSteps {
           operations: this.operations,
           journal: this.config.values.deletionJournal,
         },
-        deletionKeys,
+        deletion,
       );
       this.log('info', 'restore.cards_purged', { purged });
       this.log('info', 'restore.attachments_verified', {

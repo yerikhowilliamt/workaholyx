@@ -43,6 +43,7 @@ import {
 } from '../support/governance-app';
 import {
   databaseNow,
+  hideEntry,
   minutesFrom,
   putText,
   removeEntry,
@@ -332,6 +333,97 @@ describe('step 4: journaled cards are purged again', () => {
       jest.restoreAllMocks();
       await removeEntry(key);
     }
+  });
+});
+
+describe('step 4: an intent hidden, a requester missing, a completion not written', () => {
+  it('stops with exit 2 before any purge when the intent of a card still held is behind a delete marker', async () => {
+    const card = await preparedCard(scene);
+    await storeFileObjects();
+    const key = await putIntent(card.cardId, scene.owner.userId);
+    await hideEntry(key);
+    const objects = await toolObjects(card.cardId);
+    const from = logMark();
+    try {
+      expect(await runRestore(await snapshotTime())).toBe(EXIT.JOURNAL_UNREADABLE);
+
+      expect(lastLine('restore.stopped', from)).toEqual({
+        code: 'JOURNAL_UNREADABLE',
+        reason: 'DELETED_ENTRY',
+      });
+      expect((await cardRows(card.cardId)).cards).toBe(1);
+      expect(await toolObjects(card.cardId)).toEqual(objects);
+      expect(logged('restore.cards_purged', from)).toEqual([]);
+    } finally {
+      await removeEntry(key);
+    }
+  });
+
+  it('reads past a hidden intent of a card the database no longer holds', async () => {
+    await storeFileObjects();
+    const key = await putIntent(uuidv7(), scene.owner.userId);
+    await hideEntry(key);
+    try {
+      expect(await runRestore(await snapshotTime())).toBe(EXIT.DONE);
+    } finally {
+      await removeEntry(key);
+    }
+  });
+
+  // The record's foreign key refuses a requester the restored users do not hold: the rows stay,
+  // the objects are already gone, and every rerun fails the same way until the operator acts.
+  it('fails with the rows kept and no completion when the requester is not a restored user, and again on a rerun', async () => {
+    const card = await preparedCard(scene);
+    await storeFileObjects();
+    const key = await putIntent(card.cardId, uuidv7());
+    try {
+      for (let run = 0; run < 2; run += 1) {
+        const from = logMark();
+        await expect(runRestore(await snapshotTime())).rejects.toThrow();
+
+        expect((await cardRows(card.cardId)).cards).toBe(1);
+        expect(await recordOf(card.cardId)).toEqual([]);
+        expect(await toolObjects(card.cardId)).toEqual([]);
+        expect(await toolGet(OperationsStorage).list(`deletion-journal/${card.cardId}/`)).toEqual([
+          key,
+        ]);
+        expect(logged('restore.finished', from)).toEqual([]);
+      }
+    } finally {
+      await removeEntry(key);
+    }
+  });
+
+  it('exits 1 when the completion cannot be written, and a rerun purges nothing more and writes none', async () => {
+    const card = await preparedCard(scene);
+    await storeFileObjects();
+    const key = await putIntent(card.cardId, scene.owner.userId);
+    const completion = deletionCompletionKey(card.cardId);
+    const operations = toolGet(OperationsStorage);
+    const put = operations.put.bind(operations);
+    jest
+      .spyOn(operations, 'put')
+      .mockImplementation((asked, ...rest) =>
+        asked === completion
+          ? Promise.reject(new StorageUnavailable('FAILED'))
+          : put(asked, ...rest),
+      );
+    const from = logMark();
+
+    expect(await runRestore(await snapshotTime())).toBe(EXIT.FAILED);
+    jest.restoreAllMocks();
+
+    expect(lastLine('restore.stopped', from)).toEqual({ code: 'STORAGE_UNAVAILABLE' });
+    expect((await cardRows(card.cardId)).cards).toBe(0);
+    expect(await recordOf(card.cardId)).toEqual([
+      { deletedBy: scene.owner.userId, workspaceId: scene.workspaceId },
+    ]);
+    expect(await operations.list(`deletion-journal/${card.cardId}/`)).toEqual([key]);
+
+    const rerun = logMark();
+    expect(await runRestore(await snapshotTime())).toBe(EXIT.DONE);
+    expect(lastLine('restore.cards_purged', rerun)).toEqual({ purged: 0 });
+    expect(await operations.list(`deletion-journal/${card.cardId}/`)).toEqual([key]);
   });
 });
 
