@@ -36,6 +36,8 @@ x-app-environment: &app-environment
   DATABASE_URL: *database-url
   S3_REGION: ${S3_REGION:?see app.env.example}
   S3_BUCKET_ATTACHMENTS: ${S3_BUCKET_ATTACHMENTS:?see app.env.example}
+  # Deletion journal and security journal; the API and the worker stop at start without it.
+  S3_BUCKET_OPERATIONS: ${S3_BUCKET_OPERATIONS:?see app.env.example}
   # The web app's origin: email links and the origin check of state-changing requests.
   PUBLIC_ORIGIN: https://${SITE_ADDRESS:?see app.env.example}
   # A secret: emailed-token derivation keys, rendered by deploy.sh from Parameter Store.

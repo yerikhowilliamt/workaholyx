@@ -178,7 +178,7 @@ static=$(docker compose -p "$PROJECT" -f "$DEPLOY_DIR/compose.yml" --env-file "$
 model() { jq -r "$1" <<<"$static"; }
 names=$(model '[.services | to_entries[] | select(.key == "api" or .key == "worker" or .key == "migrate")
   | "\(.key)=\(.value.environment | keys | join(","))"] | sort | join(" ")')
-check "environment names: $names" [ "$names" = "api=DATABASE_URL,EMAILED_TOKEN_KEYS,NODE_ENV,PUBLIC_ORIGIN,S3_BUCKET_ATTACHMENTS,S3_REGION,TRUSTED_PROXY_ADDRESSES migrate=DATABASE_URL worker=DATABASE_URL,EMAILED_TOKEN_KEYS,NODE_ENV,PUBLIC_ORIGIN,S3_BUCKET_ATTACHMENTS,S3_REGION" ]
+check "environment names: $names" [ "$names" = "api=DATABASE_URL,EMAILED_TOKEN_KEYS,NODE_ENV,PUBLIC_ORIGIN,S3_BUCKET_ATTACHMENTS,S3_BUCKET_OPERATIONS,S3_REGION,TRUSTED_PROXY_ADDRESSES migrate=DATABASE_URL worker=DATABASE_URL,EMAILED_TOKEN_KEYS,NODE_ENV,PUBLIC_ORIGIN,S3_BUCKET_ATTACHMENTS,S3_BUCKET_OPERATIONS,S3_REGION" ]
 origins=$(model '[.services.api.environment.PUBLIC_ORIGIN, .services.worker.environment.PUBLIC_ORIGIN] | join(" ")')
 check "PUBLIC_ORIGIN of api and worker: $origins" [ "$origins" = "https://localhost https://localhost" ]
 same=$(model '[.services.api.environment.EMAILED_TOKEN_KEYS, .services.worker.environment.EMAILED_TOKEN_KEYS]

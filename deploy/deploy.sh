@@ -135,6 +135,7 @@ read_parameters() {
   password=$(param database-password)
   site_address=$(param site-address)
   bucket=$(param attachments-bucket)
+  operations_bucket=$(param operations-bucket)
   token_keys=$(param emailed-token-keys)
   # compose.yml puts the password into DATABASE_URL without URL encoding.
   [[ $password =~ ^[A-Za-z0-9]{32,}$ ]] ||
@@ -143,6 +144,8 @@ read_parameters() {
     die "$PARAMETERS/site-address must be a lowercase host name"
   [[ $bucket =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] ||
     die "$PARAMETERS/attachments-bucket must be an S3 bucket name"
+  [[ $operations_bucket =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] ||
+    die "$PARAMETERS/operations-bucket must be an S3 bucket name"
   local problem
   problem=$(token_keys_problem "$token_keys")
   [ -z "$problem" ] || die "$PARAMETERS/emailed-token-keys: $problem (the value is not printed)"
@@ -195,6 +198,7 @@ render_env() {
     "SITE_ADDRESS=$site_address" \
     "S3_REGION=$REGION" \
     "S3_BUCKET_ATTACHMENTS=$bucket" \
+    "S3_BUCKET_OPERATIONS=$operations_bucket" \
     "EMAILED_TOKEN_KEYS=$token_keys" >"$tmp"
   chmod 0600 "$tmp"
   # config without --quiet would print the password and the token keys.
@@ -219,8 +223,9 @@ step "Read the parameters with the instance role (values are never printed)" \
   "aws ssm get-parameter --region $REGION --with-decryption --name $PARAMETERS/database-password" \
   "aws ssm get-parameter --region $REGION --with-decryption --name $PARAMETERS/site-address" \
   "aws ssm get-parameter --region $REGION --with-decryption --name $PARAMETERS/attachments-bucket" \
+  "aws ssm get-parameter --region $REGION --with-decryption --name $PARAMETERS/operations-bucket" \
   "aws ssm get-parameter --region $REGION --with-decryption --name $PARAMETERS/emailed-token-keys" \
-  "check: password letters and digits only, at least 32; lowercase host name; S3 bucket name;" \
+  "check: password letters and digits only, at least 32; lowercase host name; two S3 bucket names;" \
   "  token keys <version>:<unpadded base64url key of 32 to 64 bytes>, comma-separated, versions unique"
 live read_parameters
 
@@ -237,7 +242,7 @@ live pull_images
 
 step "Render app.env (mode 0600, never printed) and validate it" \
   "RELEASE_SHA, API_DIGEST, MIGRATE_DIGEST, POSTGRES_PASSWORD, SITE_ADDRESS, S3_REGION, S3_BUCKET_ATTACHMENTS," \
-  "EMAILED_TOKEN_KEYS" \
+  "S3_BUCKET_OPERATIONS, EMAILED_TOKEN_KEYS" \
   "docker compose --env-file <new file> config --quiet, then the file replaces app.env"
 live render_env
 
