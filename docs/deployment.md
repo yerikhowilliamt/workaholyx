@@ -557,6 +557,8 @@ docker compose --env-file app.env exec -T postgres psql -U workaholyx -d workaho
 systemctl list-timers workaholyx-backup.timer                                       # NEXT is at 00:00, 08:00 or 16:00 UTC
 ```
 
+A `DEAD` row of `PURGE_CARD` or `CLEAN_RETAINED_FILE` is not noise to clean up: the maintenance tick starts from it to queue the replacement job, so deleting it by hand ends the purge of that card, or the removal of that file's bytes, for good (System Design §5.4.2, §5.4.3). Leave it. Several `DEAD` rows for the same card or file mean the delete fails again and again, so read `last_error` of the newest one and check the instance role's delete permission on the attachments bucket (§3.1); once the cause is fixed the next replacement succeeds and the chain ends by itself.
+
 Before email is switched on in a deployment (`SMTP_URL` set on the worker), count the email jobs that wait: `SELECT count(*) FROM jobs WHERE type = 'SEND_EMAIL' AND status = 'PENDING' AND created_at < now() - interval '30 days'`, through the `psql` of the line above. Each of them ends `DEAD` with `EMAIL_TOKEN_NOT_FOUND`, because the retention has deleted its token 30 days after it expired; the person asks again (guide section 10, "Without `SMTP_URL`"). Expect the old `DEAD` jobs and do not read them as a fault.
 
 Then, in the S3 console, the first object under `backups/` of the operations bucket (§3.9 step 5). The `deletion_journal.missing` line (card ID only) means a purged card has no intent entry in the journal: it is an error to investigate, and it never appears in a healthy run.
@@ -678,10 +680,65 @@ The operator assumes the role on their own machine and puts the three values in 
    | 0 | Done: the last line is `restore.finished` | Go on to step 8 |
    | 1 | Refused or failed. The last error line has a code: `INVALID_ARGUMENTS` (the time is not a UTC time), `SNAPSHOT_IN_FUTURE` (the time is later than the database clock), `STORAGE_UNAVAILABLE` or `OBJECTS_REMAIN` (a bucket call failed, or a card's objects were still there after the delete), or an error class | Fix the time or the credentials and run again. A card whose journal intent names a person the restored database does not hold fails every run the same way, after its objects are already gone: restore a newer backup, or the project owner decides |
    | 2 | A journal cannot be read (`JOURNAL_UNREADABLE`, with a `reason`: `LIST_FAILED` needs `s3:ListBucket` and `s3:ListBucketVersions` on both journal prefixes, `READ_FAILED` a get, `INVALID_ENTRY` an entry that is not a valid entry, `DELETED_ENTRY` an entry hidden behind a delete marker) | The environment stays in maintenance (System Design §5.4.4). For `DELETED_ENTRY` the line names no key: list the markers with `aws s3api list-object-versions --bucket <operations-bucket> --prefix deletion-journal/` (and `security-journal/`), find out who deleted the entry, remove the delete marker, and run again. For a hidden deletion intent the stop comes after steps 1 to 3 of the tool committed, which is safe |
-   | 3 | An organization or workspace would lose its last owner (`OWNER_STOP`, with the IDs); nothing of the replay was applied | Restore the ownership from the journal and the incident record (System Design §5.4.4 step 2), then run again |
+   | 3 | An organization or workspace would lose its last owner (`OWNER_STOP`, with the IDs); nothing of the replay was applied | Restore the ownership from the pre-restore copy and the incident record, as "Exit 3" below describes (System Design §5.4.4 step 2), then run again |
    | 4 | An active file has no object (`ATTACHMENT_MISSING`, with the file IDs); the card re-purge before it has committed | A file a person can still open is gone. Look the ID up in `workaholyx_before_restore`: if the file was removed and cleaned after the backup, the project owner decides what the restored database shows; otherwise an object was lost. Do not reopen before that is decided |
 
-8. **Check the result.** The lines show what happened: `restore.journals_read` (a `hiddenEntries` above 0 counts entries a delete marker hides; those older than the replay window are expected from the lifecycle rules), `restore.invalidated` (sessions, invitations, tokens and email jobs ended), `restore.replayed`, `restore.cards_purged`, `restore.attachments_verified` and `restore.anchors_verified`. Then, with the API, the worker and Caddy stopped, a read of the restored data as the project owner approved.
+   **Exit 3, a scope without an owner.** A handover after the backup (the owner invites a successor, the successor accepts, the owner leaves) ends the old owner's episode in the journal, and the successor's acceptance is a grant, which the journal never holds (System Design §5.4.4 step 2). The only record of the successor is `workaholyx_before_restore`, so the ownership comes back from there, and nowhere else: never write membership rows from memory or from an email. The environment stays in maintenance until it is done.
+
+   1. Read the scope from the last `restore.stopped` line (`workspaceIds` or `organizationIds`). In the pre-restore copy and in the restored database, list the active owners of that scope, as the project owner watches; use `-d workaholyx_before_restore` for the first and `-d workaholyx` for the second (for an organization, read `organization_memberships` and its `organization_id`):
+
+      ```sh
+      docker compose --env-file app.env exec -T postgres psql -U workaholyx -d workaholyx_before_restore -c "SELECT id, user_id, role, status FROM workspace_memberships WHERE workspace_id = '<scope ID>' AND role = 'OWNER' AND status = 'ACTIVE'"
+      ```
+
+   2. A row that the copy has and the restored database lacks (or holds with another role) is the successor's episode. The project owner confirms from the incident record that this person is meant to own the scope, and names the episode ID.
+   3. Copy that episode, with what it stands on, from the copy into the restored database in one transaction: `wm` is the workspace episode ID, `om` the organization episode ID, and the one that does not apply is the nil UUID. It takes the episode's row (or only its `role`, when the restored database already holds the episode and the successor was promoted in place), the invitations that the episode or its `PROMOTED_TO_OWNER` event names, and the `JOINED` and `PROMOTED_TO_OWNER` events, so the membership history shows how the successor became owner. It creates the `dblink` extension for the transaction and drops it before the commit. Any error, such as an account that the backup does not hold, rolls everything back and nothing has changed:
+
+      ```sh
+      docker compose --env-file app.env exec -T postgres psql -v ON_ERROR_STOP=1 -U workaholyx -d workaholyx -v source=workaholyx_before_restore -v wm=<workspace episode ID or 00000000-0000-0000-0000-000000000000> -v om=<organization episode ID or 00000000-0000-0000-0000-000000000000> <<'SQL'
+      BEGIN;
+      CREATE EXTENSION dblink;
+      SET LOCAL ownerless.source = :'source';
+      SET LOCAL ownerless.wm = :'wm';
+      SET LOCAL ownerless.om = :'om';
+      CREATE FUNCTION pg_temp.pull(tbl text, sel text, upd text) RETURNS bigint LANGUAGE plpgsql AS $f$
+      DECLARE n bigint;
+      BEGIN
+        EXECUTE format(
+          'INSERT INTO %1$I SELECT (json_populate_record(NULL::%1$I, j)).* FROM dblink(%2$L, %3$L) AS s(j json) ON CONFLICT (id) %4$s',
+          tbl, 'dbname=' || current_setting('ownerless.source') || ' user=' || current_user,
+          replace(replace(sel, '$wm', current_setting('ownerless.wm')), '$om', current_setting('ownerless.om')), upd);
+        GET DIAGNOSTICS n = ROW_COUNT;
+        RETURN n;
+      END $f$;
+      SELECT 'invitations' AS copied, pg_temp.pull('invitations', $q$
+        SELECT to_json(i) FROM invitations i WHERE i.id IN (
+          SELECT accepted_invitation_id FROM workspace_memberships WHERE id = '$wm'
+          UNION SELECT accepted_invitation_id FROM organization_memberships WHERE id = '$om' OR id = (SELECT organization_membership_id FROM workspace_memberships WHERE id = '$wm')
+          UNION SELECT invitation_id FROM membership_events WHERE event_type = 'PROMOTED_TO_OWNER' AND (workspace_membership_id = '$wm' OR organization_membership_id = '$om'))$q$,
+        'DO UPDATE SET status = EXCLUDED.status, accepted_by_user_id = EXCLUDED.accepted_by_user_id, accepted_at = EXCLUDED.accepted_at, closed_at = EXCLUDED.closed_at');
+      SELECT 'organization_memberships' AS copied, pg_temp.pull('organization_memberships', $q$
+        SELECT to_json(o) FROM organization_memberships o WHERE o.id = '$om' OR o.id = (SELECT organization_membership_id FROM workspace_memberships WHERE id = '$wm')$q$,
+        'DO UPDATE SET role = EXCLUDED.role');
+      SELECT 'workspace_memberships' AS copied, pg_temp.pull('workspace_memberships', $q$
+        SELECT to_json(w) FROM workspace_memberships w WHERE w.id = '$wm'$q$,
+        'DO UPDATE SET role = EXCLUDED.role');
+      SELECT 'membership_events' AS copied, pg_temp.pull('membership_events', $q$
+        SELECT to_json(e) FROM membership_events e WHERE e.event_type IN ('JOINED', 'PROMOTED_TO_OWNER')
+          AND (e.workspace_membership_id = '$wm' OR e.organization_membership_id IN ('$om', (SELECT organization_membership_id FROM workspace_memberships WHERE id = '$wm')))$q$,
+        'DO NOTHING');
+      DROP EXTENSION dblink;
+      COMMIT;
+      SQL
+      ```
+
+      The four counts it prints are the rows copied or changed. A connection error from `dblink` means the copy does not accept a connection from the server on its own socket: stop, and decide with the project owner, instead of working around it with a password on the command line.
+   4. Run the tool again (the command of this step). The replay ends the old owner's episode, and exit 0 means that every scope has an active owner. A second stop names another scope: repeat from 1 for it.
+   5. No copy (the host was lost and rebuilt), no account for the successor in the backup, or any other error: leave the environment in maintenance and decide with the project owner. Giving a person ownership without a record of how they came to it is a grant outside the application, and is not done here.
+
+8. **Check the result.** The lines show what happened: `restore.journals_read` (a `hiddenEntries` above 0 counts entries a delete marker hides; those older than the replay window are expected from the lifecycle rules), `restore.invalidated` (sessions, invitations, tokens and email jobs ended), `restore.replayed`, `restore.cards_purged`, `restore.attachments_verified` and `restore.anchors_verified`. Then, with the API, the worker and Caddy stopped, a read of the restored data as the project owner approved. Two things the lines do not show, both to tell the project owner before step 10:
+   - A card the tool purged again (`restore.cards_purged`) gets the restore's time as its `deleted_at`, not the completion time that its entry in the deletion journal holds. The two differ by at most the width of the lost window.
+   - An objection or a decision made in the lost window is lost with it, and a window that was already verified keeps its deadline. A finalizer that fell due while the system was down runs as soon as the worker starts in step 10, so a change or a purge that was disputed in the live system during the lost window can be finalised or authorised by it (the loss that PRD NFR-06 and ADR-0007 accept).
 9. **Start the API alone and validate** (System Design §5.3 step 7): `docker compose --env-file app.env up -d --wait api`. The worker, which would run the replayed deletions, and Caddy stay stopped. The API listens on port 3000 of the host only, so the project owner reaches it through the port forward of §3.7 and checks permitted sign-in, board reads, file access, a workflow command, notifications and that a deleted card stays deleted. If a check fails, stop the API again and decide with the project owner before anything else starts.
 10. **End the credentials and reopen.** `unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN`; `docker compose --env-file app.env up -d --wait worker caddy`; `systemctl start workaholyx-backup.timer`. Then §3.7 "After every release". Every person signs in again, and what was written after the backup is repeated by them (the receipts after the snapshot are lost, System Design §5.4.4 step 6).
 

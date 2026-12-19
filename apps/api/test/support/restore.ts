@@ -289,6 +289,24 @@ function inPostgres(command: readonly string[], input?: Buffer): Promise<Buffer>
 /** The role the harness connects as, which is the container's own superuser. */
 const role = (): string => new URL(testDb().url).username;
 
+/**
+ * Runs `script` through psql in the Compose PostgreSQL on `database`, with the psql variables
+ * `variables`, and stops at the first error as the runbook's command does. Resolves with psql's
+ * output; rejects with its error text.
+ */
+export async function runPsql(
+  database: string,
+  variables: Readonly<Record<string, string>>,
+  script: string,
+): Promise<string> {
+  const settings = Object.entries(variables).flatMap(([name, value]) => ['-v', `${name}=${value}`]);
+  const output = await inPostgres(
+    ['psql', '-v', 'ON_ERROR_STOP=1', '-U', role(), '-d', database, ...settings],
+    Buffer.from(script),
+  );
+  return output.toString('utf8');
+}
+
 /** A custom-format dump of `database`, as the backup script takes it. */
 export const dumpDatabase = (database: string): Promise<Buffer> =>
   inPostgres(['pg_dump', '-Fc', '-U', role(), '-d', database]);

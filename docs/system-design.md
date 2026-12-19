@@ -1,7 +1,7 @@
 # System Design: Workaholyx
 
-**Version:** 1.10  
-**Date:** 2026-12-18  
+**Version:** 1.11  
+**Date:** 2026-12-19  
 **Status:** Final — approved design baseline. Final means the design decisions are agreed; it does not claim implementation, passed verification, load testing, a recovery drill, or deployment.  
 **Product baseline:** [PRD v1.2](prd.md), dated 2026-09-24.
 
@@ -24,6 +24,8 @@ Version 1.8 states in Section 5.4.2 how the purge works once built. Progress is 
 Version 1.9 lets the worker read the head of a deletion-journal intent entry (Section 5.4.1). The periodic reconciliation of Section 5.4.2 checks once a day that every card purged within the journal's retention still has its intent entry, which a write-only worker cannot do. The worker gets no list and no delete permission, so for a missing entry S3 answers 403 instead of 404, and the check treats both as missing; a permission mistake therefore reports every entry as missing.
 
 Version 1.10 states in Section 5.4.2 what the periodic reconciliation checks, as Version 1.9 already describes it: once a day, every card purged within the journal's retention must still have its intent entry. A completion entry does not stand in for the intent, because a restore reads the intent; a record older than the journal's retention is not checked, because its entries may be gone by design.
+
+Version 1.11 corrects where recovery gets an ownership back in Section 5.4.4 step 2. The journal holds revocations and never a grant, so after a handover that the backup does not hold (an owner invited a successor, who accepted, and the first owner left) it names the owner who left and nobody who replaced them. The operator therefore restores that ownership from the database as it stood before the restore, which the runbook keeps for that purpose, together with the incident record, and not from the journal. If that copy is gone, recovery stays stopped and the project owner decides; no ownership is granted without a record of how the person came to it.
 
 ## 1. Overview
 
@@ -517,7 +519,7 @@ The security journal records, after commit and outside the transaction, each eve
 Recovery steps, extending Section 5.3 steps 5–6:
 
 1. **Unconditional invalidation.** Revoke every session, invalidate every pending invitation and every unconsumed auth token, and cancel every pending `SEND_EMAIL` job. Users sign in again; owners resend invitations. This removes the risk of revived tokens and duplicate emails without needing a complete journal.
-2. **Replay revocations.** For each security-journal entry after the backup snapshot time minus one hour, reapply the revocation to the restored state: end or deactivate the membership, revoke eligibility, release affected dispute handlers. Grants in the journal are never replayed. If a replay would leave an organization or workspace without an active owner, because the replacement owner's acceptance was lost, recovery stops and the operator restores that ownership from the journal and incident record before reopening.
+2. **Replay revocations.** For each security-journal entry after the backup snapshot time minus one hour, reapply the revocation to the restored state: end or deactivate the membership, revoke eligibility, release affected dispute handlers. Grants in the journal are never replayed. If a replay would leave an organization or workspace without an active owner, because the replacement owner's acceptance was lost, recovery stops and the operator restores that ownership before reopening, from the database as it stood before the restore and the incident record (the journal holds no grant, so it cannot name the replacement owner).
 3. **Password changes.** For each user with a password change after the snapshot, mark the password credential as requiring reset, so the old password cannot be used.
 4. **Card deletions.** Rerun steps 4–6 of Section 5.4.2 for every journaled card that still exists.
 5. **Attachment verification.** Compare attachment rows with object listings: mark missing retained objects `PURGED` (Section 5.4.3); delete orphan objects without a row after 24 hours.
