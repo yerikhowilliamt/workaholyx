@@ -161,8 +161,9 @@ function runbookBlock(n: number): string {
     line.trim() === '( set -o pipefail' ? [index] : [],
   );
   const start = starts[n] ?? -1;
-  const end = lines.findIndex((line, index) => index > start && line.trim() === ')');
-  if (start === -1 || end === -1) throw new Error(`The runbook holds no block ${String(n)}.`);
+  // The block is the rest of its code fence.
+  const end = lines.findIndex((line, index) => index > start && line.trim() === '```') - 1;
+  if (start === -1 || end < start) throw new Error(`The runbook holds no block ${String(n)}.`);
   const indent = (lines[start] ?? '').length - (lines[start] ?? '').trimStart().length;
   return lines
     .slice(start, end + 1)
@@ -293,6 +294,13 @@ describe('the block of the runbook that checks and then runs the tool', () => {
     expect(run.toolRuns).toEqual([]);
   });
 
+  it('skips a key the tool would skip, so a malformed key cannot break the check', () => {
+    const run = block([intent(cards.live), 'deletion-journal/-/intent']);
+    expect(run.status).toBe(5);
+    expect(run.output).toContain(cards.live);
+    expect(run.toolRuns).toEqual([]);
+  });
+
   it('stops at 6 without the tool when the listing fails', () => {
     const run = block([intent(cards.live)], { AWS_FAIL: '1' });
     expect(run.status).toBe(6);
@@ -322,5 +330,16 @@ describe('the list of the runbook for a lost host', () => {
       [cards.live, cards.pending, cards.authorized, cards.purged].sort(),
     );
     expect(run.toolRuns).toEqual([]);
+  });
+
+  it('says that it listed nothing when the listing fails', () => {
+    const run = block([intent(cards.live)], { AWS_FAIL: '1' }, { n: 1 });
+    expect(run.output).toContain('restore.intent_list failed');
+    expect(run.output).not.toContain(cards.live);
+  });
+
+  it('skips a malformed key and still names the cards', () => {
+    const run = block([intent(cards.live), 'deletion-journal/-/intent'], {}, { n: 1 });
+    expect(run.output.split('\n').filter((line) => line !== '')).toEqual([cards.live]);
   });
 });

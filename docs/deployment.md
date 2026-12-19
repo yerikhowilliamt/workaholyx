@@ -672,7 +672,7 @@ The operator assumes the role on their own machine and puts the three values in 
    ```sh
    ( set -o pipefail
    bucket=$(sed -n 's/^S3_BUCKET_OPERATIONS=//p' app.env | tail -n 1) && [ -n "$bucket" ] || exit 6
-   ids=$(aws s3api list-objects-v2 --bucket "$bucket" --prefix deletion-journal/ --region ap-southeast-1 --query 'Contents[].Key' --output text | tr '\t' '\n' | sed -n 's#^deletion-journal/\([0-9a-f-]*\)/intent$#\1#p' | paste -sd, -) || exit 6
+   ids=$(aws s3api list-objects-v2 --bucket "$bucket" --prefix deletion-journal/ --region ap-southeast-1 --query 'Contents[].Key' --output text | tr '\t' '\n' | sed -n 's#^deletion-journal/\([0-9a-f]\{8\}-[0-9a-f]\{4\}-[0-9a-f]\{4\}-[0-9a-f]\{4\}-[0-9a-f]\{12\}\)/intent$#\1#p' | paste -sd, -) || exit 6
    unbacked=$(docker compose --env-file app.env exec -T postgres psql -q -A -t -v ON_ERROR_STOP=1 -U workaholyx -d workaholyx -v source=workaholyx_before_restore -v ids="$ids" <<'CHECK'
    BEGIN;
    CREATE EXTENSION dblink;
@@ -693,19 +693,19 @@ The operator assumes the role on their own machine and puts the three values in 
 
    The check writes nothing: its transaction, the `dblink` extension with it, is rolled back. `set -o pipefail` makes a failed listing fail the block instead of passing an empty list, and the bucket is read from `app.env`, the one the tool reads, so a mistyped bucket cannot hand the check an empty journal. A card ID that the block prints (exit 5) has an intent that the copy never authorized, and the tool did not run. The check trusts the card ID of an intent, not its body: a second put to a genuine intent can still change the requester that the tool writes into the deletion record, until no container but the backup and the application can write the journal (taking Caddy off the role is scheduled before the Backend Gate).
 
-   On a lost host (rebuilt, §3.2 and §3.4) there is no copy of the old data: step 4 made the new host's empty database `workaholyx_before_restore`, so the block stops at exit 5 and prints the card of every intent that the restored database holds. Those intents are unbacked because the copy is empty, not because they were planted: do not remove them. Instead run this list, which reads the journal itself, and the project owner confirms each card it prints from the incident record:
+   On a lost host (rebuilt, §3.2 and §3.4) there is no copy of the old data: step 4 made the new host's empty database `workaholyx_before_restore`, so the block stops at exit 5 and prints the card of every intent that the restored database holds. The copy being empty does not make an intent planted: do not remove them on that ground. Instead run this list, which reads the journal itself, and the project owner confirms each card it prints from the incident record:
 
    ```sh
    ( set -o pipefail
    bucket=$(sed -n 's/^S3_BUCKET_OPERATIONS=//p' app.env | tail -n 1) && [ -n "$bucket" ] || exit 6
-   ids=$(aws s3api list-objects-v2 --bucket "$bucket" --prefix deletion-journal/ --region ap-southeast-1 --query 'Contents[].Key' --output text | tr '\t' '\n' | sed -n 's#^deletion-journal/\([0-9a-f-]*\)/intent$#\1#p' | paste -sd, -) || exit 6
+   ids=$(aws s3api list-objects-v2 --bucket "$bucket" --prefix deletion-journal/ --region ap-southeast-1 --query 'Contents[].Key' --output text | tr '\t' '\n' | sed -n 's#^deletion-journal/\([0-9a-f]\{8\}-[0-9a-f]\{4\}-[0-9a-f]\{4\}-[0-9a-f]\{4\}-[0-9a-f]\{12\}\)/intent$#\1#p' | paste -sd, -) || exit 6
    docker compose --env-file app.env exec -T postgres psql -q -A -t -v ON_ERROR_STOP=1 -U workaholyx -d workaholyx -v ids="$ids" <<'CHECK'
    SELECT id FROM cards WHERE id = ANY (string_to_array(:'ids', ',')::uuid[]) ORDER BY id;
    CHECK
-   )
+   ) || echo 'restore.intent_list failed'
    ```
 
-   Only then is the tool's line run alone, and the list and the confirmation are repeated before every further run.
+   A list that prints `restore.intent_list failed` has listed nothing: fix the cause and run it again, never read it as an empty list. A card that the incident record does not back is treated as a planted intent: it is removed as "An intent the check names (exit 5)" below the table describes, before the tool runs. Only when the list ran without that line and every card it printed is confirmed is the tool's line run alone, and the list and the confirmation are repeated before every further run.
 
    `<finishedAt>` is written as in the key (`20261218T095712.123456Z`) or as ISO 8601 in UTC. The tool prints one JSON line per step. Every step can be run again, so after a stop the operator fixes the cause and runs the whole block again. The exit code of the block decides (5 and 6 are the block's own; the others are the tool's):
 
