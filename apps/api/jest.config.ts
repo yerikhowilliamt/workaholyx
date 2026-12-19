@@ -7,7 +7,7 @@ import type { Config } from 'jest';
 // The `test` script also starts Node with --no-compilation-cache (refused in NODE_OPTIONS; Jest
 // passes the parent's flags on to its workers). Without it V8's compilation cache keeps every
 // test file's module graph alive through the importModuleDynamically callback Jest attaches,
-// about 37 MB per file, and one process running every file (CI's single worker) exceeds its heap.
+// about 37 MB per file, so a worker's heap grows with every file it runs.
 // shortcut: relies on a V8 flag outside Node's stable options and on Jest 30.5 / Node 24.22
 // behaviour; re-check with and without the flag on every Jest or Node upgrade.
 
@@ -30,9 +30,9 @@ const config: Config = {
   maxWorkers: '50%',
   // A worker whose heap ends a test file above this is replaced before its next file. Measured in
   // full runs on the 8 GB machine above (Compose stack up, host memory in swap): without it a
-  // worker's heap grew past 1 GB, the OS paged it out, and a GC then stalled the worker for up to
-  // 10 s, long enough for a 2 s transaction start (P2028), the 5 s connection timeout or a 30 s
-  // hook to expire. With it, stalls over 2 s fell from 88 to 1 in a run, but that one lasted 5.2 s
+  // worker's heap grew past 1 GB, the OS paged it out, and the worker then stalled for up to 10 s
+  // while the heap was read back (the GC in that stall took 0.7 s), long enough for a 2 s
+  // transaction start (P2028), the 5 s connection timeout or a 30 s hook to expire. With it, stalls over 2 s fell from 88 to 1 in a run, but that one lasted 5.2 s
   // (a 367 MB heap paged out): the limit makes such stalls rare, it does not rule them out while
   // the host swaps. It also makes Jest use a worker process where it would otherwise run in band.
   workerIdleMemoryLimit: '512MB',
