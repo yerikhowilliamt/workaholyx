@@ -291,17 +291,19 @@ const role = (): string => new URL(testDb().url).username;
 
 /**
  * Runs `script` through psql in the Compose PostgreSQL on `database`, with the psql variables
- * `variables`, and stops at the first error as the runbook's command does. Resolves with psql's
- * output; rejects with its error text.
+ * `variables`, and stops at the first error as the runbook's command does; `flags` are the
+ * command's other psql options (`-q -A -t` for a check that must print nothing). Resolves with
+ * psql's output; rejects with its error text.
  */
 export async function runPsql(
   database: string,
   variables: Readonly<Record<string, string>>,
   script: string,
+  flags: readonly string[] = [],
 ): Promise<string> {
   const settings = Object.entries(variables).flatMap(([name, value]) => ['-v', `${name}=${value}`]);
   const output = await inPostgres(
-    ['psql', '-v', 'ON_ERROR_STOP=1', '-U', role(), '-d', database, ...settings],
+    ['psql', ...flags, '-v', 'ON_ERROR_STOP=1', '-U', role(), '-d', database, ...settings],
     Buffer.from(script),
   );
   return output.toString('utf8');

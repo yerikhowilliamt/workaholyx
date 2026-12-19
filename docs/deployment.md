@@ -316,14 +316,14 @@ Do the steps in this order. Record each resource ID and setting as it is created
    - The key policy of the AWS managed key `aws/ssm` already lets the account's principals decrypt through Parameter Store. The statement keeps that grant explicit and limited to Parameter Store.
    - `s3:ListBucket` is what the readiness check's `HeadBucket` needs. It also makes S3 answer 404, not 403, for a key that does not exist. `s3:ListBucketVersions` is what the purge of a card needs after it deletes the card's objects: it lists the prefix's versions and delete markers again, and a purge whose listing is refused never finishes (System Design §5.4.2 step 4). It lists object names only and no content.
    - The last six statements are the operations bucket, and they are the whole of what the host may do there (System Design §5.4.1): the journals and the backups are write-only, because a role that could delete or overwrite them would defeat them.
-     - `s3:PutObject` writes a deletion journal entry (before and after a purge), a security journal entry (after each command that ends or changes access) and a backup (`backup.sh`). A second put to the key of a deletion journal entry makes a newer version, and the first version stays with its lock. A security journal key holds a UUIDv7 that is never logged and the role cannot list the bucket, so no container can name an existing one.
+     - `s3:PutObject` writes a deletion journal entry (before and after a purge), a security journal entry (after each command that ends or changes access) and a backup (`backup.sh`). A second put to the key of a deletion journal entry makes a newer version, and the first version stays with its lock. The restore tool reads the newest version, so the intent check of §3.10 step 7 compares only the card ID with the pre-restore copy. A security journal key holds a UUIDv7 that is never logged and the role cannot list the bucket, so no container can name an existing one.
      - A backup key is `<startedAt>--<finishedAt>.dump`, and a root session on the host knows every key (the unit's journal prints it). `WriteBackupsOnce` therefore allows a put under `backups/` only when it names `If-None-Match: *` (`backup.sh` does), which makes S3 refuse a write to a key that exists. Without it a second put to a backup's key would turn the real backup into a noncurrent version, which the lifecycle rule of step 8 deletes a day later. Whether the condition key `s3:if-none-match` is evaluated this way is checked in the simulator at the release (§3.8 step 4) and by the first backup (§3.9).
      - `DenyComplianceLocks` and `DenyLongLocks` keep the role from writing a lock that nobody in the account could remove: compliance mode, or more than 31 days, on any key of the bucket. The code asks for governance mode and 30 days (the 31 allows for the rounding of the remaining days), so these two only matter to someone who uses the role outside the code. A Deny wins over every Allow of the same role. The recovery role (§3.10) is another role, so its own policy carries a copy of both Deny statements and the same lock conditions.
      - `s3:PutObjectRetention` is for the deletion journal's governance lock: a put that names a retention date, and only in governance mode with at most 31 days left (the condition of `LockDeletionJournalEntries`). Whether S3 needs it besides `s3:PutObject` for that put is not stated in the AWS pages read for this runbook: the operator confirms it at the release by the first purge (the deletion journal intent entry exists) or by the IAM policy simulator. If it is needed and missing, every purge stops at its second step and retries until it is `DEAD`. It cannot shorten or remove a lock: that needs `s3:BypassGovernanceRetention`, which no statement grants.
      - `s3:GetObject` on `deletion-journal/*` is only for the daily check (`CHECK_DELETION_JOURNAL`): the worker reads an entry's head, and S3 answers 403, not 404, for a missing key because the role cannot list the bucket, which the code reads as missing. The role has no `s3:ListBucket` and no `s3:ListBucketVersions` on this bucket, and no delete on any prefix of it.
    - The restore tool needs more than this role has: list, read and versions of both journals, a put of a deletion journal completion entry, and list and delete on the attachments bucket's two prefixes (§3.10). Those permissions belong to a recovery role that does not exist yet and are never added to this one.
    - The second statement is what the attachment routes need: `s3:PutObject` for the upload attempt and the copy to the final key, `s3:GetObject` for the download and as the source of that copy (and for `HeadObject`), `s3:DeleteObject` for the temporary object after a finalization. On `attachments/cards/*` it is also the application role's delete access of System Design §5.4.1: the purge of a card (§5.4.2 step 4) and the clean-up of removed files (§5.4.3) use it, and so does the restore tool's clean-up of orphaned objects (§5.4.4 step 5) with the recovery role. Because every container on the host shares the role (step 12), it lets any of them delete any object under that prefix, active or retained. It names the two key prefixes of the application and nothing else in the bucket. Readiness does not prove it: without it every upload and download answers `STORAGE_UNAVAILABLE` while `/health/ready` stays `ready`. A role created before the attachments release gets the statement added (§3.8 step 3).
-   - Every container on the host can use this role (hop limit 2, step 12), Caddy included, which also means that Caddy can write to the operations bucket. That is accepted only while the role holds these permissions: the conditions above, and not the container, limit what any of them can write.
+   - Every container on the host can use this role (hop limit 2, step 12), Caddy included, which also means that Caddy can write to the operations bucket. That is accepted only while the role holds these permissions: the conditions above, and not the container, limit what any of them can write. One effect of it is not limited by those conditions: a container can put a deletion journal intent for a live card, whose ID it can learn from the attachments bucket's listing, and the next restore would purge that card. The intent check of §3.10 step 7 stops a restore on such an intent; taking Caddy off the role is scheduled before the Backend Gate.
 10. **[state-changing] Registry token.** GitHub, Settings, Developer settings, Personal access tokens, Tokens (classic), Generate new token (classic): note `workaholyx-ec2 image pull`, expiration Custom `2027-03-31`, scope `read:packages` only. GitHub Packages accepts only classic tokens. It is shown once: paste it straight into the parameter of step 11 and keep no other copy.
 11. **[state-changing] Parameters.** Systems Manager, Parameter Store, Create parameter, one per row. Tier Standard. For a SecureString: KMS key source "My current account", key `alias/aws/ssm`.
 
@@ -667,7 +667,35 @@ The operator assumes the role on their own machine and puts the three values in 
    - first replace the restored copy with an empty one, so that nothing starts on it: `docker compose --env-file app.env exec -T postgres psql -v ON_ERROR_STOP=1 -U workaholyx -d postgres -c 'DROP DATABASE workaholyx WITH (FORCE)' -c 'CREATE DATABASE workaholyx'` (the restored copy only; `workaholyx_before_restore` is not touched);
    - deploy that release (§3.4): its migrations run on the empty database and Caddy, the API and the worker start on it;
    - stop `caddy`, `api` and `worker` again, empty the database with the same command, and go on from step 5.
-7. **Run the tool,** with the API and the worker still stopped (it never waits for an upload to drain, because no request can be running):
+7. **Check the deletion intents, then run the tool.** Step 4 of the tool purges, for good, every card whose deletion journal holds an intent and that the restored database still holds. Every container can write that journal (§3.1 step 12), so an intent is trusted only when the pre-restore copy shows that the card's deletion was authorized: a deletion request with `purge_authorized_at` set, or the card's deletion record. With the recovery credentials in the session:
+
+   ```sh
+   ids=$(aws s3api list-objects-v2 --bucket <operations-bucket> --prefix deletion-journal/ --region ap-southeast-1 --query 'Contents[].Key' --output text | tr '\t' '\n' | sed -n 's#^deletion-journal/\([0-9a-f-]*\)/intent$#\1#p' | paste -sd, -)
+   docker compose --env-file app.env exec -T postgres psql -q -A -t -v ON_ERROR_STOP=1 -U workaholyx -d workaholyx -v source=workaholyx_before_restore -v ids="$ids" <<'CHECK'
+   BEGIN;
+   CREATE EXTENSION dblink;
+   SELECT c.id FROM cards c
+    WHERE c.id = ANY (string_to_array(:'ids', ',')::uuid[])
+      AND c.id NOT IN (
+        SELECT a.card_id FROM dblink('dbname=' || :'source' || ' user=' || current_user, $q$
+          SELECT card_id FROM card_deletion_requests WHERE purge_authorized_at IS NOT NULL
+          UNION SELECT card_id FROM card_deletion_records$q$) AS a(card_id uuid))
+    ORDER BY c.id;
+   ROLLBACK;
+   CHECK
+   ```
+
+   It writes nothing: the transaction, the `dblink` extension with it, is rolled back. It prints nothing when every intent is backed by the copy. A card ID it prints has an intent that the copy never authorized: stop, keep the environment in maintenance, and decide with the project owner; do not run the tool, which would delete that card. An error stops the same way. With no copy (the host was lost and rebuilt) the check cannot run. List instead the cards of the intents that the restored database holds, and the project owner confirms each one from the incident record before the tool runs:
+
+   ```sh
+   docker compose --env-file app.env exec -T postgres psql -q -A -t -v ON_ERROR_STOP=1 -U workaholyx -d workaholyx -v ids="$ids" <<'CHECK'
+   SELECT id FROM cards WHERE id = ANY (string_to_array(:'ids', ',')::uuid[]) ORDER BY id;
+   CHECK
+   ```
+
+   The check trusts the card ID of an intent, not its body: a second put to a genuine intent can still change the requester that the tool writes into the deletion record, until no container but the backup and the application can write the journal (taking Caddy off the role is scheduled before the Backend Gate).
+
+   Then run the tool, with the API and the worker still stopped (it never waits for an upload to drain, because no request can be running):
 
    ```sh
    docker compose --env-file app.env run --rm -T --no-deps -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN api node dist/restore.js --snapshot-finished-at <finishedAt>
