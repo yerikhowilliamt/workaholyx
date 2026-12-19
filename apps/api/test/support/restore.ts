@@ -163,6 +163,15 @@ export async function removeEntry(key: string): Promise<void> {
   }
 }
 
+/** Removes the delete markers of `key`, as an operator does once a hidden entry is explained. */
+export async function unhideEntry(key: string): Promise<void> {
+  const s3 = appGet(S3Client);
+  const page = await s3.send(new ListObjectVersionsCommand({ Bucket: bucket, Prefix: key }));
+  for (const { Key, VersionId } of page.DeleteMarkers ?? []) {
+    if (Key === key) await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key, VersionId }));
+  }
+}
+
 /** Hides `key` behind a delete marker, as a delete without a version ID does under Object Lock. */
 export async function hideEntry(key: string): Promise<void> {
   await appGet(S3Client).send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));

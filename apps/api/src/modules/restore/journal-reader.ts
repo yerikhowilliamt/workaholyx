@@ -15,7 +15,8 @@ import type { OperationsStorage, StorageService } from '../../common/storage/sto
 // version: an entry hidden that way is DELETED_ENTRY where the tool would have read it (a security
 // event of the window, the intent of a card the restored database still holds), so the operator
 // finds out who deleted it and removes the marker before the tool runs again. Older entries may
-// be hidden by the bucket's lifecycle rule, which is why the rest are left alone.
+// be hidden by the bucket's lifecycle rule, which is why the rest are left alone and only counted
+// in the tool's log.
 
 export const SECURITY_JOURNAL_PREFIX = 'security-journal/';
 export const DELETION_JOURNAL_PREFIX = 'deletion-journal/';
@@ -81,6 +82,8 @@ export interface Journals {
   readonly security: readonly JournalEntry[];
   /** The deletion journal; step 4 reads the intents among them. */
   readonly deletion: JournalKeys;
+  /** Keys of both journals whose latest version is a delete marker. */
+  readonly hiddenEntries: number;
 }
 
 export interface JournalKeys {
@@ -106,7 +109,11 @@ export async function readJournals(operations: OperationsStorage, from: Date): P
     const batch = candidates.slice(start, start + READ_BATCH);
     entries.push(...(await Promise.all(batch.map((key) => read(operations, key)))));
   }
-  return { security: entries.filter((entry) => entry.occurredAt >= from), deletion };
+  return {
+    security: entries.filter((entry) => entry.occurredAt >= from),
+    deletion,
+    hiddenEntries: security.hidden.length + deletion.hidden.length,
+  };
 }
 
 async function list(operations: OperationsStorage, prefix: string): Promise<JournalKeys> {

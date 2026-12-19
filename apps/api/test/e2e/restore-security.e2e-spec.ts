@@ -240,8 +240,10 @@ describe('step 0: both journals must be readable', () => {
       membershipId: String(workspaceOwner.episodeId),
     });
     await hideEntry(key);
+    const from = logMark();
     try {
       expect(await runRestore(now)).toBe(EXIT.DONE);
+      expect(lastLine('restore.journals_read', from)).toMatchObject({ hiddenEntries: 1 });
     } finally {
       await removeEntry(key);
     }
@@ -1290,6 +1292,7 @@ describe('the log', () => {
     'replayFrom',
     'securityEntries',
     'deletionEntries',
+    'hiddenEntries',
     'sessions',
     'invitations',
     'authTokens',

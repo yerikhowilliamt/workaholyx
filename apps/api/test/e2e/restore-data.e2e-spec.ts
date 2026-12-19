@@ -52,6 +52,7 @@ import {
   setupRestoreTool,
   storeFileObjects,
   toolGet,
+  unhideEntry,
 } from '../support/restore';
 
 jest.setTimeout(60_000);
@@ -359,16 +360,65 @@ describe('step 4: an intent hidden, a requester missing, a completion not writte
     }
   });
 
-  it('reads past a hidden intent of a card the database no longer holds', async () => {
+  it('reads past a hidden intent of a card the database no longer holds, and counts it', async () => {
     await storeFileObjects();
     const key = await putIntent(uuidv7(), scene.owner.userId);
     await hideEntry(key);
+    const from = logMark();
     try {
       expect(await runRestore(await snapshotTime())).toBe(EXIT.DONE);
+      expect(lastLine('restore.journals_read', from)).toMatchObject({ hiddenEntries: 1 });
     } finally {
       await removeEntry(key);
     }
   });
+
+  it('purges no card before it stops on a hidden intent, whatever the order of the cards', async () => {
+    // The lower ID is read and purged first: a check made while purging would destroy it.
+    const first = await preparedCard(scene);
+    const second = await preparedCard(scene);
+    await storeFileObjects();
+    const firstKey = await putIntent(first.cardId, scene.owner.userId);
+    const secondKey = await putIntent(second.cardId, scene.owner.userId);
+    await hideEntry(secondKey);
+    const objects = await toolObjects(first.cardId);
+    try {
+      expect(await runRestore(await snapshotTime())).toBe(EXIT.JOURNAL_UNREADABLE);
+
+      for (const { cardId } of [first, second]) {
+        expect((await cardRows(cardId)).cards).toBe(1);
+        expect(await recordOf(cardId)).toEqual([]);
+      }
+      expect(await toolObjects(first.cardId)).toEqual(objects);
+    } finally {
+      await removeEntry(firstKey);
+      await removeEntry(secondKey);
+    }
+  });
+
+  it.each([['the delete marker removed'], ['the intent written again over the marker']])(
+    'purges the card on the next run once the operator has %s',
+    async (kind) => {
+      const card = await preparedCard(scene);
+      await storeFileObjects();
+      const key = await putIntent(card.cardId, scene.owner.userId);
+      const intent = await journalText(key);
+      await hideEntry(key);
+      try {
+        expect(await runRestore(await snapshotTime())).toBe(EXIT.JOURNAL_UNREADABLE);
+
+        await (kind === 'the delete marker removed' ? unhideEntry(key) : putText(key, intent));
+        expect(await runRestore(await snapshotTime())).toBe(EXIT.DONE);
+        expect((await cardRows(card.cardId)).cards).toBe(0);
+        expect(await recordOf(card.cardId)).toEqual([
+          { deletedBy: scene.owner.userId, workspaceId: scene.workspaceId },
+        ]);
+      } finally {
+        await removeEntry(key);
+        await removeEntry(deletionCompletionKey(card.cardId));
+      }
+    },
+  );
 
   // The record's foreign key refuses a requester the restored users do not hold: the rows stay,
   // the objects are already gone, and every rerun fails the same way until the operator acts.

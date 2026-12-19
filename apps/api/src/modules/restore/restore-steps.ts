@@ -110,6 +110,7 @@ export class RestoreSteps {
       this.log('info', 'restore.journals_read', {
         securityEntries: entries.length,
         deletionEntries: journals.deletion.keys.length,
+        hiddenEntries: journals.hiddenEntries,
       });
     } catch (error: unknown) {
       if (!(error instanceof JournalUnreadable)) throw error;

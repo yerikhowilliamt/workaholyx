@@ -150,9 +150,10 @@ it('restores a backup without reviving access, a deleted card or a short window'
   expect((commit?.at ?? new Date(0)).getTime()).toBeGreaterThan(snapshot.getTime());
   // The bucket as it stands: the purge removed the card's objects, while the restored rows still
   // hold its files, so only a step 4 that runs before the attachment verification lets the tool
-  // reach exit 0. Every other file the rows name has its object.
+  // reach exit 0: an ACTIVE file without its object stops step 5. Every other file the rows name
+  // has its object.
   const purgedFiles = await database.query(
-    `SELECT id FROM attachments WHERE card_id = $1 AND state IN ('ACTIVE', 'REMOVED')`,
+    `SELECT id FROM attachments WHERE card_id = $1 AND state = 'ACTIVE'`,
     [purged.cardId],
   );
   expect(purgedFiles.rowCount).toBeGreaterThan(0);
