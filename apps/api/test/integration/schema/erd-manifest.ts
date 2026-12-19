@@ -1105,9 +1105,13 @@ const CHECKS: ExpectedCheck[] = [
     ["'RESOLUTION_APPLIED'", 'IS NOT NULL'],
     '§2.3 CardChange (decisionId set iff RESOLUTION_APPLIED)',
   ),
-  // §2.3 CardChange: the check "attachmentId set iff ATTACHMENT_ADDED, ATTACHMENT_REMOVED" is not here on
-  // purpose. A later migration adds it, in the release after the one that writes the column (ERD v1.5 note);
-  // that migration adds its entry back.
+  rule(
+    'card_changes_attachment_id_iff_attachment_change',
+    'card_changes',
+    'changeType,attachmentId',
+    ["'ATTACHMENT_ADDED'", "'ATTACHMENT_REMOVED'", 'IS NOT NULL'],
+    '§2.3 CardChange (attachmentId set iff ATTACHMENT_ADDED, ATTACHMENT_REMOVED)',
+  ),
   // §2.4 CommentVersion, Attachment
   nonblank('comment_versions', 'body', '§2.4 CommentVersion'),
   maxLength('comment_versions', 'body', 5000, '§2.4 CommentVersion'),

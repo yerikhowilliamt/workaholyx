@@ -18,6 +18,7 @@ import { runInTransaction, type TransactionContext } from '../../common/database
 import { ApiException } from '../../common/http/exception.filter';
 import { uuidv7 } from '../../common/ids/uuidv7';
 import { ApiLogger } from '../../common/logging/logger.module';
+import { SecurityJournal } from '../../common/storage/security-journal';
 import { RequestValidationException } from '../../common/validation/zod-validation.pipe';
 import { Prisma } from '../../generated/prisma/client';
 import {
@@ -190,6 +191,7 @@ export class WorkspacesService {
     private readonly logger: ApiLogger,
     private readonly publisher: RealtimePublisher,
     private readonly revocation: RealtimeRevocation,
+    private readonly journal: SecurityJournal,
   ) {}
 
   /** After COMMIT: the workspace's own data changed, so its readers refetch it. */
@@ -463,6 +465,20 @@ export class WorkspacesService {
         await this.revocation.revoke(subject.userId);
         this.publisher.publish(signals);
       });
+      // A revocation only: a grant is never replayed by a restore (System Design §5.4.4).
+      if (!eligible) {
+        context.afterCommit(() =>
+          this.journal.record([
+            {
+              type: 'REVIEWER_REVOKED',
+              userId: subject.userId,
+              organizationId: workspace.organizationId,
+              workspaceId: workspace.id,
+              membershipId,
+            },
+          ]),
+        );
+      }
       return toWorkspaceMember(await memberRow(tx, membershipId));
     });
   }

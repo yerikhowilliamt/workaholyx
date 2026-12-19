@@ -442,6 +442,38 @@ export const CARD_PATHS = {
     checks: [],
     notifies: [],
   },
+  // System Design §5.4.2 step 5, §4.8.3 "Purge authorization and final purge": the purge takes
+  // the whole chain and then the job's own row, which it checks for the lease it claimed (the
+  // fence). It deletes the card, so the board's revision moves; the worker sends no signal.
+  'job.PURGE_CARD': {
+    locks: [...CARD_WRITE_LOCKS, { level: 'entity', table: 'jobs', mode: 'UPDATE' }],
+    advancesBoardRevision: true,
+    invalidates: [],
+    checks: [],
+    notifies: [],
+  },
+  // FR-22, System Design §5.2: the upload cleanup locks only the attempt row, which a finalization
+  // locks with its UPDATE to FINALIZED; no client shows an attempt, so nothing is signalled.
+  'job.CLEAN_UPLOAD_ATTEMPT': {
+    locks: [{ level: 'entity', table: 'upload_attempts', mode: 'UPDATE' }],
+    advancesBoardRevision: false,
+    invalidates: [],
+    checks: [],
+    notifies: [],
+  },
+  // System Design §4.8.3 "Retained-file cleanup": the card FOR SHARE, which an objection
+  // registration holds FOR UPDATE, then the file; the history shows the file's state, but the
+  // worker sends no signal.
+  'job.CLEAN_RETAINED_FILE': {
+    locks: [
+      { level: 'card', table: 'cards', mode: 'SHARE' },
+      { level: 'entity', table: 'attachments', mode: 'UPDATE' },
+    ],
+    advancesBoardRevision: false,
+    invalidates: [],
+    checks: [],
+    notifies: [],
+  },
   'comment.create': {
     locks: COMMENT_LOCKS('SHARE'),
     advancesBoardRevision: false,
@@ -493,6 +525,7 @@ export const CARD_PATHS = {
       'BOARD_ARCHIVED',
       'ASSIGNMENT_ON_HOLD',
       'ATTACHMENTS_LOCKED',
+      'CARD_BEING_DELETED',
       'ATTACHMENT_LIMIT_REACHED',
     ],
     notifies: [],
@@ -875,6 +908,41 @@ const GOVERNANCE_AND_ACCOUNT_PATHS = {
   // outside the hierarchy; the handler and the result write run in autocommit.
   'jobs.claim': UNLOCKED,
   'job.SEND_EMAIL': UNLOCKED,
+  // B11.7: the daily journal check reads deletion records in autocommit and heads journal entries.
+  'job.CHECK_DELETION_JOURNAL': UNLOCKED,
+  // B11.10: the replay step of the restore tool, for a removed Workspace Owner who handles an open
+  // case. Every lock is taken before any write, one request per level: the organization, the
+  // workspaces of the person's current episodes, those episodes, the open cases the person handles;
+  // each handler release then locks its cases again (rows already held). No client listens while
+  // the tool runs, so nothing is signalled.
+  'restore.replay': {
+    ...UNLOCKED,
+    locks: [
+      ORGANIZATION_UPDATE,
+      WORKSPACE_UPDATE,
+      EPISODE_UPDATE,
+      CASE_ROW_UPDATE,
+      CASE_ROW_UPDATE,
+    ],
+  },
+  // B11.11: step 4 of the restore tool purges a journaled card under the chain of the purge job,
+  // without the job's own row: the tool has no job, and the worker is stopped while it runs.
+  'restore.purge': {
+    locks: CARD_WRITE_LOCKS,
+    advancesBoardRevision: true,
+    invalidates: [],
+    checks: [],
+    notifies: [],
+  },
+  // B11.11: step 7 of the restore tool takes the anchor job's chain for every unverified change at
+  // once, one request per level; a deadline does not move the board revision.
+  'restore.anchors': {
+    locks: WINDOW_JOB_LOCKS,
+    advancesBoardRevision: false,
+    invalidates: [],
+    checks: [],
+    notifies: [],
+  },
   // B5: one autocommit INSERT ... ON CONFLICT of the receipt row.
   'operation.reconcile': UNLOCKED,
   // B8: one autocommit UPDATE of the caller's own notification; it takes no lock of the hierarchy.

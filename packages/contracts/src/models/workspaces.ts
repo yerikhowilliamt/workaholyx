@@ -64,3 +64,15 @@ export type Workspace = z.output<typeof workspaceSchema>;
 /** A workspace with its status labels: creation and read. */
 export const workspaceDetailSchema = workspaceSchema.extend({ labels: statusLabelsSchema });
 export type WorkspaceDetail = z.output<typeof workspaceDetailSchema>;
+
+/**
+ * One item of `GET /workspaces/:workspaceId/deletion-records` (ERD Q-17, AC-47), newest first: a
+ * card that was permanently deleted, who requested it (with the current display name) and when
+ * the purge completed. IDs and times only: nothing of the card's content survives its purge.
+ */
+export const deletionRecordSchema = z.strictObject({
+  cardId: z.uuid(),
+  deletedBy: z.strictObject({ userId: z.uuid(), name: z.string().min(1) }),
+  deletedAt: timestampSchema,
+});
+export type DeletionRecord = z.output<typeof deletionRecordSchema>;

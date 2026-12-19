@@ -15,7 +15,11 @@ import { createWorkerContext, WorkerModule } from './worker.module';
 // check is stubbed below; connecting for real is verified against PostgreSQL, not here.
 const FAKE_DATABASE_URL = 'postgresql://test-user:fake-password-not-secret@127.0.0.1:55432/test';
 // Required by the validated environment; no storage is contacted by these tests.
-const FAKE_S3_ENV = { S3_REGION: 'us-east-1', S3_BUCKET_ATTACHMENTS: 'fake-attachments-bucket' };
+const FAKE_S3_ENV = {
+  S3_REGION: 'us-east-1',
+  S3_BUCKET_ATTACHMENTS: 'fake-attachments-bucket',
+  S3_BUCKET_OPERATIONS: 'fake-operations-bucket',
+};
 // Required by the validated environment; the key is base64url of readable fake text.
 const FAKE_IDENTITY_ENV = {
   PUBLIC_ORIGIN: 'https://app.example.test',
@@ -83,6 +87,16 @@ describe('worker context', () => {
 
     await expect(createWorkerContext({ logger: false, abortOnError: false })).rejects.toThrow(
       'Invalid environment: DATABASE_URL (missing)',
+    );
+  });
+
+  // No purge may run without a place for its journal, so a worker without the operations
+  // bucket must not start at all.
+  it('fails to boot without S3_BUCKET_OPERATIONS, naming the variable', async () => {
+    delete process.env.S3_BUCKET_OPERATIONS;
+
+    await expect(createWorkerContext({ logger: false, abortOnError: false })).rejects.toThrow(
+      'Invalid environment: S3_BUCKET_OPERATIONS (missing)',
     );
   });
 });

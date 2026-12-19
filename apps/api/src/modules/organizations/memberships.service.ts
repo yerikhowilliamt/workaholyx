@@ -13,6 +13,7 @@ import { runInTransaction, type TransactionContext } from '../../common/database
 import { ApiException } from '../../common/http/exception.filter';
 import { uuidv7 } from '../../common/ids/uuidv7';
 import { ApiLogger } from '../../common/logging/logger.module';
+import { SecurityJournal, type SecurityEvent } from '../../common/storage/security-journal';
 import { Prisma } from '../../generated/prisma/client';
 import { releaseHandlers, type ReleaseReason } from '../disputes/handler-release';
 import { RealtimePublisher, scopeSignal } from '../realtime/realtime-publisher';
@@ -142,7 +143,16 @@ export class MembershipsService {
     private readonly logger: ApiLogger,
     private readonly publisher: RealtimePublisher,
     private readonly revocation: RealtimeRevocation,
+    private readonly journal: SecurityJournal,
   ) {}
+
+  /** After COMMIT, after the signals: one security journal entry per episode ended or suspended. */
+  private journalAfterCommit(
+    { afterCommit }: TransactionContext,
+    events: readonly SecurityEvent[],
+  ): void {
+    afterCommit(() => this.journal.record(events));
+  }
 
   /**
    * After COMMIT: the person's sockets leave the rooms they may no longer read, then the scopes
@@ -219,10 +229,11 @@ export class MembershipsService {
       const workspaceIds = await lockWorkspaces(tx, lockRows, organizationId, userId);
       const at = await clockAfterLocks(tx);
       await refuseLastOwner(tx, organizationId, userId);
-      await endEpisode(tx, organizationId, episode.id, userId, 'LEFT', userId, at);
+      const cascaded = await endEpisode(tx, organizationId, episode.id, userId, 'LEFT', userId, at);
       await invalidateInvitations(tx, organizationId, userId, at);
       await releaseHandlers(context, { organizationId, userId, reason: 'HANDLER_LEFT', at });
       this.signalMembership(context, userId, { organizationId, workspaceIds });
+      this.journalAfterCommit(context, endedEvents(userId, organizationId, episode.id, cascaded));
     });
   }
 
@@ -258,6 +269,7 @@ export class MembershipsService {
         }
         const workspaceIds = await lockWorkspaces(tx, lockRows, organizationId, subject.userId);
         const at = await clockAfterLocks(tx);
+        let events: SecurityEvent[] = [];
         if (command === 'reactivate') {
           await tx.$executeRaw`
             UPDATE organization_memberships SET status = 'ACTIVE', deactivated_at = NULL
@@ -273,7 +285,7 @@ export class MembershipsService {
         } else {
           await refuseLastOwner(tx, organizationId, subject.userId);
           if (command === 'remove') {
-            await endEpisode(
+            const cascaded = await endEpisode(
               tx,
               organizationId,
               membershipId,
@@ -282,6 +294,7 @@ export class MembershipsService {
               actorId,
               at,
             );
+            events = endedEvents(subject.userId, organizationId, membershipId, cascaded);
           } else {
             await tx.$executeRaw`
               UPDATE organization_memberships SET status = 'DEACTIVATED', deactivated_at = ${at}
@@ -294,6 +307,15 @@ export class MembershipsService {
               'DEACTIVATED',
               at,
             );
+            // The workspace episodes keep their state (AC-26): one event.
+            events = [
+              {
+                type: 'MEMBERSHIP_DEACTIVATED',
+                userId: subject.userId,
+                organizationId,
+                membershipId,
+              },
+            ];
           }
           await invalidateInvitations(tx, organizationId, subject.userId, at);
           await releaseHandlers(context, {
@@ -311,6 +333,7 @@ export class MembershipsService {
            WHERE m.id = ${membershipId}::uuid`;
         if (row === undefined) throw new Error('The administered episode was not read back.');
         this.signalMembership(context, subject.userId, { organizationId, workspaceIds });
+        if (events.length > 0) this.journalAfterCommit(context, events);
         return toMember(row);
       },
     );
@@ -403,6 +426,15 @@ export class MembershipsService {
         at,
       });
       this.signalMembership(context, userId, { workspaceIds: [workspaceId] });
+      this.journalAfterCommit(context, [
+        {
+          type: 'MEMBERSHIP_ENDED',
+          userId,
+          organizationId: workspace.organizationId,
+          workspaceId,
+          membershipId: episode.id,
+        },
+      ]);
     });
   }
 
@@ -475,6 +507,17 @@ export class MembershipsService {
          WHERE m.id = ${membershipId}::uuid`;
       if (row === undefined) throw new Error('The administered episode was not read back.');
       this.signalMembership(context, subject.userId, { workspaceIds: [workspaceId] });
+      if (command !== 'reactivate') {
+        this.journalAfterCommit(context, [
+          {
+            type: command === 'remove' ? 'MEMBERSHIP_ENDED' : 'MEMBERSHIP_DEACTIVATED',
+            userId: subject.userId,
+            organizationId: workspace.organizationId,
+            workspaceId,
+            membershipId,
+          },
+        ]);
+      }
       return toAdministeredWorkspaceMember(row);
     });
   }
@@ -591,7 +634,8 @@ async function lockWorkspaces(
  * Ends the organization episode with `reason` and an event of the same name, then every current
  * workspace episode of the user in the organization as ORGANIZATION_ENDED, each with an
  * ENDED_BY_ORGANIZATION event (System Design §4.2: removal and departure end descendant
- * memberships atomically). The actor of every event is `actorId`.
+ * memberships atomically). The actor of every event is `actorId`. Returns the workspace episodes
+ * it ended, in ID order.
  */
 async function endEpisode(
   tx: Prisma.TransactionClient,
@@ -601,22 +645,52 @@ async function endEpisode(
   reason: 'REMOVED' | 'LEFT',
   actorId: string,
   at: Prisma.Sql,
-): Promise<void> {
+): Promise<EndedWorkspaceEpisode[]> {
   await tx.$executeRaw`
     UPDATE organization_memberships
        SET status = 'ENDED', end_reason = ${reason}::membership_end_reason, ended_at = ${at}
      WHERE id = ${membershipId}::uuid`;
   await insertEvent(tx, 'organization_membership_id', membershipId, actorId, reason, at);
-  const ended = await tx.$queryRaw<{ id: string }[]>`
+  const ended = await tx.$queryRaw<EndedWorkspaceEpisode[]>`
     UPDATE workspace_memberships
        SET status = 'ENDED', end_reason = 'ORGANIZATION_ENDED', ended_at = ${at},
            updated_at = ${at}
      WHERE organization_id = ${organizationId}::uuid AND user_id = ${userId}::uuid
        AND status <> 'ENDED'
-    RETURNING id`;
-  for (const { id } of ended.sort((a, b) => a.id.localeCompare(b.id))) {
+    RETURNING id, workspace_id AS "workspaceId"`;
+  ended.sort((a, b) => a.id.localeCompare(b.id));
+  for (const { id } of ended) {
     await insertEvent(tx, 'workspace_membership_id', id, actorId, 'ENDED_BY_ORGANIZATION', at);
   }
+  return ended;
+}
+
+/** A workspace episode the end of its organization episode ended with it. */
+interface EndedWorkspaceEpisode {
+  readonly id: string;
+  readonly workspaceId: string;
+}
+
+/**
+ * The security journal events of an ended organization episode: one for it and one for each
+ * workspace episode it ended, so a restore replays each by its ID without working out a cascade.
+ */
+function endedEvents(
+  userId: string,
+  organizationId: string,
+  membershipId: string,
+  cascaded: readonly EndedWorkspaceEpisode[],
+): SecurityEvent[] {
+  return [
+    { type: 'MEMBERSHIP_ENDED', userId, organizationId, membershipId },
+    ...cascaded.map(({ id, workspaceId }): SecurityEvent => ({
+      type: 'MEMBERSHIP_ENDED',
+      userId,
+      organizationId,
+      workspaceId,
+      membershipId: id,
+    })),
+  ];
 }
 
 /** Writes one membership event of `type` on the episode, by `actorId`, at `at`. */

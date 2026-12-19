@@ -74,6 +74,7 @@ jobs:
       S3_ACCESS_KEY_ID: dev-minio-user
       S3_SECRET_ACCESS_KEY: dev-minio-password-not-secret
       S3_BUCKET_ATTACHMENTS: workaholyx-attachments
+      S3_BUCKET_OPERATIONS: workaholyx-operations
       S3_FORCE_PATH_STYLE: "true"
       PUBLIC_ORIGIN: http://localhost:3000
       EMAILED_TOKEN_KEYS: "1:d29ya2Fob2x5eC1mYWtlLXRva2VuLWtleS0xLW5vdC1hLXNlY3JldA"

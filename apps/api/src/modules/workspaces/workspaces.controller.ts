@@ -2,6 +2,7 @@ import { Body, Controller, Get, HttpCode, Param, Patch, Post, Query } from '@nes
 import {
   type CreateWorkspaceRequest,
   createWorkspaceRequestSchema,
+  type DeletionRecord,
   idParamSchema,
   type PageQuery,
   pageQuerySchema,
@@ -16,6 +17,8 @@ import {
 import { RateLimit, type RateLimitOptions } from '../../common/http/rate-limit';
 import { CurrentUser } from '../identity/session.guard';
 import type { FoundSession } from '../identity/sessions';
+import type { Page } from '../organizations/organizations.service';
+import { DeletionRecordsService } from './deletion-records.service';
 import { WorkspacesService } from './workspaces.service';
 
 /**
@@ -58,7 +61,10 @@ export class OrganizationWorkspacesController {
 /** A workspace addressed by its ID; its organization comes from the stored row. */
 @Controller('workspaces')
 export class WorkspacesController {
-  constructor(private readonly workspaces: WorkspacesService) {}
+  constructor(
+    private readonly workspaces: WorkspacesService,
+    private readonly deletionRecords: DeletionRecordsService,
+  ) {}
 
   @Get(':workspaceId')
   read(
@@ -66,6 +72,15 @@ export class WorkspacesController {
     @Param('workspaceId', { schema: idParamSchema }) workspaceId: string,
   ): Promise<WorkspaceDetail> {
     return this.workspaces.read(session.userId, workspaceId);
+  }
+
+  @Get(':workspaceId/deletion-records')
+  listDeletionRecords(
+    @CurrentUser() session: FoundSession,
+    @Param('workspaceId', { schema: idParamSchema }) workspaceId: string,
+    @Query({ schema: pageQuerySchema }) query: PageQuery,
+  ): Promise<Page<DeletionRecord>> {
+    return this.deletionRecords.page(session.userId, workspaceId, query);
   }
 
   @Patch(':workspaceId')

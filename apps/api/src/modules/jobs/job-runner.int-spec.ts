@@ -590,6 +590,7 @@ describe('JobRunner: claim and run', () => {
       payload: { subjectId: expect.any(String) as string },
       attempts: 1,
       maxAttempts: 3,
+      leaseGeneration: 1n,
     });
     expect(await job(id)).toMatchObject({
       status: 'RUNNING',
@@ -688,6 +689,20 @@ describe('JobRunner: claim and run', () => {
     expect(await job(newest)).toMatchObject({ status: 'SUCCEEDED', attempts: 1 });
   });
 
+  it('hands the handler the generation of its own claim, a later one after a reclaim', async () => {
+    const id = await addJob({ maxAttempts: 3 });
+    const first = answering({ outcome: 'retry', code: 'FAKE_TRANSIENT' });
+    await createRunner({ SEND_EMAIL: first.handler }).runner.runOnce();
+    await setRunAfter(id, 0);
+    const second = answering(SUCCEEDED);
+
+    await createRunner({ SEND_EMAIL: second.handler }).runner.runOnce();
+
+    expect(first.calls.map((call) => call.leaseGeneration)).toEqual([1n]);
+    expect(second.calls.map((call) => call.leaseGeneration)).toEqual([2n]);
+    expect(await job(id)).toMatchObject({ generation: 2 });
+  });
+
   it.each<[WorkerReadinessState, number]>([
     ['unavailable', 0],
     ['unknown', 0],
@@ -710,6 +725,29 @@ describe('JobRunner: claim and run', () => {
     }
     expect(await job(id)).toMatchObject({ status: 'SUCCEEDED', attempts: 1, generation: 1 });
   });
+
+  it.each([
+    ['CLEAN_UPLOAD_ATTEMPT', { uploadAttemptId: uuidv7(), cardId: uuidv7() }],
+    ['CLEAN_RETAINED_FILE', { attachmentId: uuidv7(), cardId: uuidv7() }],
+    ['PURGE_CARD', { cardId: uuidv7() }],
+    ['CHECK_DELETION_JOURNAL', {}],
+  ] as const)(
+    'with readiness degraded it claims no %s job, which needs storage, so a storage outage uses up none of its attempts',
+    async (type, payload) => {
+      const cleanup = await addJob({ type, payload });
+      const work = answering(SUCCEEDED);
+      const created = createRunner({ [type]: work.handler });
+      created.readiness = 'degraded';
+
+      expect(await created.runner.runOnce()).toBe(0);
+      expect(work.calls).toEqual([]);
+      expect(await job(cleanup)).toMatchObject(UNTOUCHED);
+
+      created.readiness = 'ready';
+      expect(await created.runner.runOnce()).toBe(1);
+      expect(await job(cleanup)).toMatchObject({ status: 'SUCCEEDED', attempts: 1 });
+    },
+  );
 
   it('claims nothing and sends no query without handlers', async () => {
     const id = await addJob();
@@ -1093,6 +1131,68 @@ describe('JobRunner: failures', () => {
 
     await setRunAfter(id, 0);
     expect(await runner.runOnce()).toBe(0);
+  });
+
+  it('runs a retry no earlier than its runAfter when that is later than the backoff', async () => {
+    const id = await addJob({ maxAttempts: 3 });
+    const later = new Date(Date.now() + 600_000);
+    const work = answering({ outcome: 'retry', code: 'FAKE_WAIT', runAfter: later });
+    const { runner } = createRunner({ SEND_EMAIL: work.handler });
+
+    await runner.runOnce();
+
+    const waiting = await job(id);
+    expect(waiting).toMatchObject({ status: 'FAILED_RETRYABLE', lastError: 'FAKE_WAIT' });
+    // Exactly the handler's time, not the 30 s of the backoff. Compared as stored, not as a
+    // distance from the database's now(): `later` comes from this process's clock, and the
+    // database's clock may lag it by a few milliseconds.
+    const [stored] = await prisma.$queryRaw<{ equal: boolean }[]>`
+      SELECT run_after = ${later}::timestamptz AS equal FROM jobs WHERE id = ${id}::uuid`;
+    expect(stored?.equal).toBe(true);
+  });
+
+  it.each([
+    ['an earlier time than the backoff gives', (now: Date) => new Date(now.getTime() - 3_600_000)],
+    [
+      'a time that is ahead but before the backoff ends',
+      (now: Date) => new Date(now.getTime() + 1_000),
+    ],
+    ['a date that is not valid', () => new Date(Number.NaN)],
+  ])('keeps the backoff when runAfter is %s', async (_case, runAfter) => {
+    const id = await addJob({ maxAttempts: 3 });
+    // From the database's clock, which the backoff is measured on: this process's clock may
+    // differ from it.
+    const [clock] = await prisma.$queryRaw<{ now: Date }[]>`SELECT clock_timestamp() AS now`;
+    const work = answering({
+      outcome: 'retry',
+      code: 'FAKE_WAIT',
+      runAfter: runAfter(clock?.now ?? new Date(Number.NaN)),
+    });
+    const { runner } = createRunner({ SEND_EMAIL: work.handler });
+
+    await runner.runOnce();
+
+    const waiting = await job(id);
+    expect(waiting.runAfterSeconds).toBeGreaterThan(25);
+    expect(waiting.runAfterSeconds).toBeLessThanOrEqual(30);
+  });
+
+  it('ends a job as DEAD on its last attempt although the handler asked for a later run', async () => {
+    const id = await addJob({ maxAttempts: 1 });
+    const work = answering({
+      outcome: 'retry',
+      code: 'FAKE_WAIT',
+      runAfter: new Date(Date.now() + 600_000),
+    });
+    const { runner } = createRunner({ SEND_EMAIL: work.handler });
+
+    await runner.runOnce();
+
+    expect(await job(id)).toMatchObject({
+      status: 'DEAD',
+      lastError: 'FAKE_WAIT',
+      completed: true,
+    });
   });
 
   it('a retry that later succeeds keeps the last failure code', async () => {
@@ -1546,9 +1646,20 @@ describe('JobRunner in the worker module', () => {
     await delays.requested(IDLE, 2);
 
     expect(log.events('email.disabled')).toMatchObject([{ level: 40 }]);
-    // The window handlers need no SMTP (System Design 4.8.1: the anchor job is a post-commit job).
+    // The window handlers need no SMTP (System Design 4.8.1: the anchor job is a post-commit job),
+    // nor do the upload and retained-file cleanups, the purge and the journal check (System Design
+    // 5.2, 5.4.2, 5.4.3).
     expect(log.events('job.runner_started')).toMatchObject([
-      { types: ['VERIFY_CHANGE_ANCHOR', 'FINALIZE_CHANGE_WINDOW'] },
+      {
+        types: [
+          'VERIFY_CHANGE_ANCHOR',
+          'FINALIZE_CHANGE_WINDOW',
+          'CLEAN_UPLOAD_ATTEMPT',
+          'CLEAN_RETAINED_FILE',
+          'PURGE_CARD',
+          'CHECK_DELETION_JOURNAL',
+        ],
+      },
     ]);
     expect(await job(id)).toMatchObject(UNTOUCHED);
     await expect(module.close()).resolves.toBeUndefined();
@@ -1566,7 +1677,17 @@ describe('JobRunner in the worker module', () => {
 
     expect(log.events('email.disabled')).toEqual([]);
     expect(log.events('job.runner_started')).toMatchObject([
-      { types: ['VERIFY_CHANGE_ANCHOR', 'FINALIZE_CHANGE_WINDOW', 'SEND_EMAIL'] },
+      {
+        types: [
+          'VERIFY_CHANGE_ANCHOR',
+          'FINALIZE_CHANGE_WINDOW',
+          'CLEAN_UPLOAD_ATTEMPT',
+          'CLEAN_RETAINED_FILE',
+          'PURGE_CARD',
+          'CHECK_DELETION_JOURNAL',
+          'SEND_EMAIL',
+        ],
+      },
     ]);
     await expect(module.close()).resolves.toBeUndefined();
   });

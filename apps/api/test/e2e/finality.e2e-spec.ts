@@ -75,6 +75,7 @@ const claimed = (type: JobType, payload: unknown): ClaimedJob => ({
   payload,
   attempts: 1,
   maxAttempts: 8,
+  leaseGeneration: 1n,
 });
 const runVerify = (changeId: string, cardId: string): Promise<JobResult> =>
   verify()(claimed('VERIFY_CHANGE_ANCHOR', { changeId, cardId }));
@@ -407,10 +408,11 @@ describe('the finalizer', () => {
     expect(cleanups).toHaveLength(1);
     expect(cleanups[0]).toMatchObject({
       status: 'PENDING',
-      key: `CLEAN_RETAINED_FILE:${withoutCase.attachmentId}`,
+      // The key names the removal change; a case closure enqueues its own.
+      key: `CLEAN_RETAINED_FILE:${withoutCase.attachmentId}:${withoutCase.removalId}`,
       payload: { attachmentId: withoutCase.attachmentId, cardId: withoutCase.cardId },
     });
-    // No handler is registered for it: the runner claims nothing of that type.
+    // This runner has no handler for it: it claims nothing of that type.
     expect(await runner().runOnce()).toBe(0);
     expect((await jobsOf('CLEAN_RETAINED_FILE'))[0]?.status).toBe('PENDING');
   });
@@ -482,7 +484,7 @@ describe('the gate (V-05)', () => {
   });
 });
 
-/** The runner of the real handlers, as the worker builds it. */
+/** A runner of the two real window handlers only, built as the worker builds its runner. */
 function runner(): JobRunner {
   const logger = new ApiLogger(createJsonLogger({ write: () => undefined }, WORKER_SERVICE));
   return new JobRunner(
@@ -500,8 +502,18 @@ describe('the anchor backlog the worker left pending before it handled this type
     for (let n = 0; n < 12; n += 1) changes.push(await plainCard());
     await runInTransaction(testDb().prisma, async ({ tx }) => {
       for (const { cardId, changeId } of changes) await enqueueAnchorJob(tx, changeId, cardId);
-      await enqueueJob(tx, cleanRetainedFileJob(uuidv7(), changes[0]?.cardId ?? ''));
-      await enqueueJob(tx, finalizeChangeWindowJob(uuidv7(), uuidv7(), new Date()));
+      await enqueueJob(tx, cleanRetainedFileJob(uuidv7(), changes[0]?.cardId ?? '', uuidv7()));
+      // A window that closed by the database's clock, which decides when a job is due: this
+      // process's clock may be ahead of it.
+      const [clock] = await tx.$queryRaw<{ now: Date }[]>`SELECT clock_timestamp() AS now`;
+      await enqueueJob(
+        tx,
+        finalizeChangeWindowJob(
+          uuidv7(),
+          uuidv7(),
+          new Date((clock?.now ?? new Date()).getTime() - 1),
+        ),
+      );
     });
 
     const claimedPerRun: number[] = [];

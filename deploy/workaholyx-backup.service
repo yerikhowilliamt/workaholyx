@@ -1,0 +1,19 @@
+# Runs backup.sh once; workaholyx-backup.timer starts it. The operator installs both units on the
+# host and copies backup.sh next to compose.yml (docs/deployment.md §3).
+[Unit]
+Description=Workaholyx database backup
+Wants=network-online.target
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/srv/workaholyx/backup.sh
+# A oneshot unit has no time limit by default: one hung pg_dump (a lock wait) would make every later
+# timer run do nothing. The limit ends the run, backup.sh's trap removes its file, and the next
+# timer run starts afresh.
+TimeoutStartSec=1h
+# The dump holds every row: the temporary file stays private to this run.
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true

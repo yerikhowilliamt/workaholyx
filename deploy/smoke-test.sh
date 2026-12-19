@@ -4,7 +4,8 @@
 # workaholyx-ec2-smoke in the deploy order (PostgreSQL, migrate, then the rest), checks the static
 # settings of compose.yml, routing, published ports, health, the API's own routes, startup
 # failures, request IDs, probe logging, the environment the API and worker get, worker memory,
-# graceful stop and database durability, and on every exit removes that project with its volumes.
+# graceful stop, database durability and one run of backup.sh (the AWS CLI replaced by a shim that
+# uploads to MinIO), and on every exit removes that project with its volumes.
 # Needs docker with Compose v2, jq, curl and git; binds host ports 80, 443 and 127.0.0.1:3000 while
 # it runs. Exits 0 only if every check passed.
 # Runs under bash 3.2 (macOS) and bash 5.
@@ -21,6 +22,11 @@ readonly DEPLOY_DIR REPO_ROOT
 readonly UUID_V4='^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
 readonly UUID_V7='^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
 readonly CLIENT_ID=client-supplied-id-0001
+readonly OPERATIONS_BUCKET=workaholyx-operations-smoke
+readonly SMOKE_DB_PASSWORD=smokeDbPasswordNotSecret0001
+# The compact UTC form backup.sh puts in an object key, read from the database clock.
+readonly DB_NOW_SQL="SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYYMMDD\"T\"HH24MISS.US\"Z\"')"
+readonly BACKUP_KEY='^([0-9]{8}T[0-9]{6}\.[0-9]{6}Z)--([0-9]{8}T[0-9]{6}\.[0-9]{6}Z)\.dump$'
 readonly WORKER_HEALTHCHECK='["CMD-SHELL","test -n \"$(find /tmp/workaholyx-worker-ready -mmin -0.5)\""]'
 # Fake emailed-token key ring: version 1, base64url of "workaholyx-smoke-token-key-1-not-a-secret".
 readonly TOKEN_KEYS=1:d29ya2Fob2x5eC1zbW9rZS10b2tlbi1rZXktMS1ub3QtYS1zZWNyZXQ
@@ -153,10 +159,11 @@ cat >"$tmp/smoke.env" <<EOF
 RELEASE_SHA=$release_sha
 API_DIGEST=$api_digest
 MIGRATE_DIGEST=$migrate_digest
-POSTGRES_PASSWORD=smokeDbPasswordNotSecret0001
+POSTGRES_PASSWORD=$SMOKE_DB_PASSWORD
 SITE_ADDRESS=localhost
 S3_REGION=us-east-1
 S3_BUCKET_ATTACHMENTS=workaholyx-attachments-smoke
+S3_BUCKET_OPERATIONS=$OPERATIONS_BUCKET
 EMAILED_TOKEN_KEYS=$TOKEN_KEYS
 EOF
 name=$(compose config --format json | jq -r '.name')
@@ -171,7 +178,7 @@ static=$(docker compose -p "$PROJECT" -f "$DEPLOY_DIR/compose.yml" --env-file "$
 model() { jq -r "$1" <<<"$static"; }
 names=$(model '[.services | to_entries[] | select(.key == "api" or .key == "worker" or .key == "migrate")
   | "\(.key)=\(.value.environment | keys | join(","))"] | sort | join(" ")')
-check "environment names: $names" [ "$names" = "api=DATABASE_URL,EMAILED_TOKEN_KEYS,NODE_ENV,PUBLIC_ORIGIN,S3_BUCKET_ATTACHMENTS,S3_REGION,TRUSTED_PROXY_ADDRESSES migrate=DATABASE_URL worker=DATABASE_URL,EMAILED_TOKEN_KEYS,NODE_ENV,PUBLIC_ORIGIN,S3_BUCKET_ATTACHMENTS,S3_REGION" ]
+check "environment names: $names" [ "$names" = "api=DATABASE_URL,EMAILED_TOKEN_KEYS,NODE_ENV,PUBLIC_ORIGIN,S3_BUCKET_ATTACHMENTS,S3_BUCKET_OPERATIONS,S3_REGION,TRUSTED_PROXY_ADDRESSES migrate=DATABASE_URL worker=DATABASE_URL,EMAILED_TOKEN_KEYS,NODE_ENV,PUBLIC_ORIGIN,S3_BUCKET_ATTACHMENTS,S3_BUCKET_OPERATIONS,S3_REGION" ]
 origins=$(model '[.services.api.environment.PUBLIC_ORIGIN, .services.worker.environment.PUBLIC_ORIGIN] | join(" ")')
 check "PUBLIC_ORIGIN of api and worker: $origins" [ "$origins" = "https://localhost https://localhost" ]
 same=$(model '[.services.api.environment.EMAILED_TOKEN_KEYS, .services.worker.environment.EMAILED_TOKEN_KEYS]
@@ -332,7 +339,7 @@ start_failing() {
   local base="$tmp/$1-$2" lines other stderr leaked
   bounded "$base.out" "$base.err" docker run --rm --network none -e "DATABASE_URL=$UNREACHABLE_DB" \
     -e S3_REGION=us-east-1 -e S3_BUCKET_ATTACHMENTS=workaholyx-attachments-smoke \
-    -e PUBLIC_ORIGIN=https://localhost -e "EMAILED_TOKEN_KEYS=$3" "$API_IMAGE" node "dist/$2.js"
+    -e "S3_BUCKET_OPERATIONS=$OPERATIONS_BUCKET" -e PUBLIC_ORIGIN=https://localhost -e "EMAILED_TOKEN_KEYS=$3" "$API_IMAGE" node "dist/$2.js"
   lines=$(jq -cR --arg prefix "$4" 'fromjson? | select(type == "object" and .msg == "startup.failed")
     | select(.problem | startswith($prefix))' "$base.out" | wc -l | tr -d ' ')
   other=$(jq -cR 'fromjson? // "not json" | select(type != "object")' "$base.out" | wc -l | tr -d ' ')
@@ -430,6 +437,163 @@ check "the second migrate applied nothing" grep -q 'No pending migrations to app
 up_wait 180 caddy api worker
 again=$(psql_query "$MIGRATIONS_SQL")
 check "_prisma_migrations unchanged: $migrations to $again" [ "$again" = "$migrations" ]
+
+section "K16 backup.sh against this stack, with the AWS CLI replaced by a shim that uploads to MinIO"
+minio_id=$(compose ps -q minio)
+postgres_id=$(compose ps -q postgres)
+# mc_local <mc arguments...>: mc inside the MinIO container, with the smoke stack's fake credentials.
+mc_local() {
+  docker exec -i -e MC_HOST_local=http://smoke-minio-user:smoke-minio-password-not-secret@localhost:9000 \
+    "$minio_id" mc "$@"
+}
+mkdir "$tmp/bin" "$tmp/backup-tmp"
+shim_log=$tmp/aws-shim.log
+: >"$shim_log"
+# Records every call (arguments, the source file and its mode while it exists), fails on demand,
+# refuses a put with If-None-Match: * to a key that exists (what S3 answers with 412; this shim, not
+# MinIO or S3, decides here), otherwise copies the file into the MinIO container and uploads it to
+# the same key. Not `mc pipe`:
+# it buffers a stream of unknown size and the 256 MiB limit of this MinIO kills it (exit 137, no
+# message) now and then, right after MinIO restarts; `mc cp` of a file of known size does not. The
+# copied file keeps the mode 600 of the dump and belongs to root there, so mc runs as root.
+cat >"$tmp/bin/aws" <<'SHIM'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "${1:-} ${2:-}" = "s3api put-object" ] || { printf 'unexpected call: %s\n' "$*" >&2; exit 2; }
+args=$*
+shift 2
+bucket="" key="" body="" condition=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --bucket) bucket=$2 ;;
+    --key) key=$2 ;;
+    --body) body=$2 ;;
+    --if-none-match) condition=$2 ;;
+  esac
+  shift 2
+done
+{ printf 'args %s\n' "$args"; printf 'src %s\n' "$body"; printf 'mode %s\n' "$(ls -ln "$body")"; printf 'condition %s\n' "$condition"; } >>"$AWS_SHIM_LOG"
+[ -z "${AWS_SHIM_FAIL:-}" ] || exit 1
+mc_run() {
+  docker exec -u 0 -e MC_HOST_local=http://smoke-minio-user:smoke-minio-password-not-secret@localhost:9000 \
+    "$AWS_SHIM_MINIO" mc --quiet "$@"
+}
+if [ "$condition" = '*' ] && mc_run stat "local/$bucket/$key" >/dev/null 2>&1; then exit 1; fi
+docker cp "$body" "$AWS_SHIM_MINIO:/tmp/backup-upload.bin"
+mc_run cp /tmp/backup-upload.bin "local/$bucket/$key"
+SHIM
+chmod +x "$tmp/bin/aws"
+# run_backup <env file> <fail: any text makes the shim's upload fail, empty lets it succeed> [backup.sh
+# arguments...]: runs backup.sh with the shim first on PATH and its own TMPDIR; sets $code, and the
+# output goes to $tmp/backup.out.
+run_backup() {
+  local env_file=$1 fail=$2
+  shift 2
+  code=0
+  PATH="$tmp/bin:$PATH" TMPDIR="$tmp/backup-tmp" AWS_SHIM_LOG="$shim_log" AWS_SHIM_MINIO="$minio_id" \
+    AWS_SHIM_FAIL="$fail" "$DEPLOY_DIR/backup.sh" --project "$PROJECT" --env-file "$env_file" "$@" \
+    >"$tmp/backup.out" 2>&1 || code=$?
+}
+shim_calls() { grep -c '^args ' "$shim_log" || true; }
+backup_keys() { mc_local ls --json --recursive "local/$OPERATIONS_BUCKET/backups/" | jq -r '.key'; }
+
+before=$(psql_query "$DB_NOW_SQL")
+run_backup "$tmp/smoke.env" ""
+after=$(psql_query "$DB_NOW_SQL")
+cat "$tmp/backup.out"
+check "backup.sh exits 0 with the shim" [ "$code" = 0 ]
+keys=$(backup_keys)
+name=${keys##*/}
+check "exactly one object under backups/: $name" [ "$(printf '%s' "$keys" | grep -c .)" = 1 ]
+started="" finished=""
+if [[ $name =~ $BACKUP_KEY ]]; then
+  started=${BASH_REMATCH[1]}
+  finished=${BASH_REMATCH[2]}
+fi
+check "key <startedAt>--<finishedAt>.dump in compact UTC with microseconds" [ -n "$started" ]
+ordered=bad
+if [ -n "$started" ] && ! [[ $started < $before ]] && [[ $started < $finished ]] && ! [[ $after < $finished ]]; then
+  ordered=ok
+fi
+check "database clock: $before <= startedAt $started < finishedAt $finished <= $after" [ "$ordered" = ok ]
+restore_list=$(mc_local cat "local/$OPERATIONS_BUCKET/backups/$name" | docker exec -i "$postgres_id" pg_restore --list 2>&1 || true)
+check "the dump restores: pg_restore --list names _prisma_migrations" grep -q '_prisma_migrations' <<<"$restore_list"
+source_file=$(sed -n 's/^src //p' "$shim_log" | tail -n 1)
+gone=bad
+if [ -n "$source_file" ] && ! [ -e "$source_file" ]; then gone=ok; fi
+check "the temporary file is gone: $(basename "$source_file")" [ "$gone" = ok ]
+check "the temporary directory is empty" [ -z "$(ls -A "$tmp/backup-tmp")" ]
+check "the upload is a put-object that names If-None-Match: *, so S3 refuses an overwrite of the key" \
+  [ "$(sed -n 's/^condition //p' "$shim_log" | tail -n 1)" = '*' ]
+mode=$(sed -n 's/^mode //p' "$shim_log" | tail -n 1)
+check "the temporary file was mode 600 while it existed: ${mode%% *}" [ "${mode%% *}" = "-rw-------" ]
+check "the database password is in neither the output nor the shim's arguments" \
+  [ "$(cat "$tmp/backup.out" "$shim_log" | grep -cF "$SMOKE_DB_PASSWORD" || true)" = 0 ]
+
+calls=$(shim_calls)
+run_backup "$tmp/smoke.env" fail
+failed=bad
+if [ "$code" != 0 ] && [ "$(shim_calls)" = $((calls + 1)) ] && [ -z "$(ls -A "$tmp/backup-tmp")" ] &&
+  [ "$(backup_keys | grep -c .)" = 1 ]; then
+  failed=ok
+fi
+check "a failing upload: exit $code (not 0), the shim was called, no temporary file left, still one object" \
+  [ "$failed" = ok ]
+grep -v '^S3_BUCKET_OPERATIONS=' "$tmp/smoke.env" >"$tmp/no-bucket.env"
+calls=$(shim_calls)
+run_backup "$tmp/no-bucket.env" ""
+refused=bad
+if [ "$code" != 0 ] && grep -q 'S3_BUCKET_OPERATIONS' "$tmp/backup.out" && [ "$(shim_calls)" = "$calls" ]; then
+  refused=ok
+fi
+check "an env file without S3_BUCKET_OPERATIONS: exit $code, the variable named, nothing uploaded" [ "$refused" = ok ]
+
+timer=$DEPLOY_DIR/workaholyx-backup.timer
+scheduled=bad
+if grep -Fxq 'OnCalendar=*-*-* 00/8:00:00 UTC' "$timer" && grep -Fxq 'Persistent=true' "$timer"; then scheduled=ok; fi
+check "the timer runs at 00, 08 and 16 UTC and is persistent" [ "$scheduled" = ok ]
+if command -v systemd-analyze >/dev/null; then
+  check "systemd-analyze accepts the calendar" systemd-analyze calendar '*-*-* 00/8:00:00 UTC'
+fi
+check "the service ends a hung run after an hour (a oneshot has no limit by default)" \
+  grep -Fxq 'TimeoutStartSec=1h' "$DEPLOY_DIR/workaholyx-backup.service"
+
+# The timer's catch-up run after a reboot can start before PostgreSQL is healthy.
+compose stop postgres >/dev/null
+calls=$(shim_calls)
+objects=$(backup_keys | grep -c .)
+run_backup "$tmp/smoke.env" "" --wait 3
+gave_up=bad
+if [ "$code" != 0 ] && grep -q 'no healthy postgres container' "$tmp/backup.out" && [ "$(shim_calls)" = "$calls" ] &&
+  [ -z "$(ls -A "$tmp/backup-tmp")" ]; then
+  gave_up=ok
+fi
+check "PostgreSQL stopped, --wait 3: exit $code (not 0), 'no healthy postgres container', nothing uploaded, no temporary file" \
+  [ "$gave_up" = ok ]
+( run_backup "$tmp/smoke.env" "" --wait 90; echo "$code" >"$tmp/backup.code" ) &
+waiting=$!
+sleep 5
+compose start postgres >/dev/null
+wait "$waiting"
+caught_up=bad
+if [ "$(cat "$tmp/backup.code")" = 0 ] && [ "$(backup_keys | grep -c .)" = $((objects + 1)) ]; then caught_up=ok; fi
+check "PostgreSQL started 5 s into --wait 90: the run waited for it, exit $(cat "$tmp/backup.code"), one more object" \
+  [ "$caught_up" = ok ]
+# A container that runs but is not healthy is no source: a stand-in with the same labels in another
+# project, whose healthcheck always fails, removes itself when stopped.
+unhealthy_id=$(docker run -d --rm --stop-timeout 1 --network none \
+  --label com.docker.compose.project=workaholyx-smoke-unhealthy --label com.docker.compose.service=postgres \
+  --health-cmd 'exit 1' --health-interval 1s --entrypoint sleep \
+  "$(docker inspect --format '{{.Image}}' "$postgres_id")" 600)
+calls=$(shim_calls)
+run_backup "$tmp/smoke.env" "" --project workaholyx-smoke-unhealthy --wait 4
+docker stop "$unhealthy_id" >/dev/null
+ignored=bad
+if [ "$code" != 0 ] && grep -q 'no healthy postgres container' "$tmp/backup.out" && [ "$(shim_calls)" = "$calls" ]; then
+  ignored=ok
+fi
+check "a running container whose healthcheck fails is not used: exit $code, 'no healthy postgres container', nothing uploaded" \
+  [ "$ignored" = ok ]
 
 section "Result"
 if [ "$failures" -gt 0 ]; then

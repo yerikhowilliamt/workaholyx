@@ -62,8 +62,7 @@ async function authorizePurge(
  * elsewhere, and an unverified anchor is finalized by the job its verification enqueues). A
  * change not yet due is scheduled again for its deadline. The board revision advances only when
  * the change is the card's outcome, the one finality the summary shows. A removed file whose
- * removal becomes final on a card with no open case gets its cleanup job, which waits for a
- * handler. A deletion request that becomes final, or that is final already when the job runs
+ * removal becomes final on a card with no open case gets its cleanup job. A deletion request that becomes final, or that is final already when the job runs
  * again, is authorized for purging.
  */
 export function createFinalizeChangeWindowHandler(deps: {
@@ -145,7 +144,9 @@ export function createFinalizeChangeWindowHandler(deps: {
              WHERE a.removed_change_id = ${ids.changeId}::uuid AND a.state = 'REMOVED'
                AND NOT EXISTS (SELECT 1 FROM dispute_cases d
                                 WHERE d.card_id = a.card_id AND d.status = 'OPEN')`;
-          if (file !== undefined) await enqueueJob(tx, cleanRetainedFileJob(file.id, ids.cardId));
+          if (file !== undefined) {
+            await enqueueJob(tx, cleanRetainedFileJob(file.id, ids.cardId, ids.changeId));
+          }
         }
         return { outcome: 'succeeded' } as const;
       },

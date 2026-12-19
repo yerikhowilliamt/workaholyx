@@ -19,6 +19,7 @@ import { declareRateLimit, RateLimiter } from '../../common/http/rate-limit';
 import { uuidv7 } from '../../common/ids/uuidv7';
 import { tokenVerifier } from '../../common/tokens/emailed-tokens';
 import { ApiLogger } from '../../common/logging/logger.module';
+import { SecurityJournal, type SecurityEvent } from '../../common/storage/security-journal';
 import type { Prisma } from '../../generated/prisma/client';
 import { authEmailJob, enqueueJob } from '../jobs/job-queue';
 import { consumeAuthToken, issueAuthToken } from './auth-tokens';
@@ -79,6 +80,7 @@ export class AccountsService {
     private readonly config: AppConfig,
     private readonly limiter: RateLimiter,
     private readonly logger: ApiLogger,
+    private readonly journal: SecurityJournal,
   ) {}
 
   /**
@@ -184,6 +186,10 @@ export class AccountsService {
   /** Revokes the session; one that was revoked since the guard admitted it is left as it is. */
   async logout(session: FoundSession): Promise<void> {
     const revoked = await revokeSession(this.prisma, session.sessionId);
+    if (revoked) {
+      const { userId, sessionId } = session;
+      await this.journal.record([{ type: 'SESSION_REVOKED', userId, sessionId }]);
+    }
     this.log('info', 'auth.logout', revoked ? 'OK' : 'ALREADY_REVOKED', session.userId);
   }
 
@@ -291,9 +297,13 @@ export class AccountsService {
              SET password_hash = ${passwordHash}, requires_reset = false, updated_at = now()
            WHERE user_id = ${userId}::uuid`;
         if (updated === 0) throw new Error('A reset token belongs to a user without a password.');
-        await revokeUserSessions(tx, userId);
-        afterCommit(() => {
+        const revoked = await revokeUserSessions(tx, userId);
+        afterCommit(async () => {
           this.log('info', event, 'OK', userId);
+          await this.journal.record([
+            { type: 'PASSWORD_RESET', userId },
+            ...sessionEvents(userId, revoked),
+          ]);
         });
       },
       { label: event },
@@ -327,9 +337,13 @@ export class AccountsService {
         await tx.$executeRaw`
           UPDATE password_credentials SET password_hash = ${passwordHash}, updated_at = now()
            WHERE user_id = ${userId}::uuid`;
-        await revokeUserSessions(tx, userId, { except: sessionId });
-        afterCommit(() => {
+        const revoked = await revokeUserSessions(tx, userId, { except: sessionId });
+        afterCommit(async () => {
           this.log('info', 'auth.password.change', 'OK', userId);
+          await this.journal.record([
+            { type: 'PASSWORD_CHANGED', userId },
+            ...sessionEvents(userId, revoked),
+          ]);
         });
       },
       { label: 'auth.password.change' },
@@ -438,3 +452,7 @@ export class AccountsService {
     this.logger.write(level, { event, outcome, userId }, 'Account action');
   }
 }
+
+/** One SESSION_REVOKED event per session a credential change revoked. */
+const sessionEvents = (userId: string, sessionIds: readonly string[]): SecurityEvent[] =>
+  sessionIds.map((sessionId) => ({ type: 'SESSION_REVOKED', userId, sessionId }));

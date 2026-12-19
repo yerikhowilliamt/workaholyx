@@ -8,6 +8,7 @@ import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../common/database/prisma.service';
 import { ApiException } from '../../common/http/exception.filter';
 import { StorageService } from '../../common/storage/storage.service';
+import { requireNotBeingDeleted } from '../disputes/case-intake';
 import { requireWorkspaceMember } from '../organizations/access';
 import { inReadOnlySnapshot } from '../workspaces/board-summary.service';
 import { findAttachmentScope } from './discussion-policy';
@@ -79,7 +80,8 @@ export class AttachmentDownloadService {
   /**
    * Streams the file, or the range asked for, to `res`. Before the first byte every refusal
    * throws and answers the error envelope: 404 NOT_FOUND for an unknown or purged file, the
-   * answers of requireWorkspaceMember for a caller who cannot read the card, 416
+   * answers of requireWorkspaceMember for a caller who cannot read the card, 409
+   * CARD_BEING_DELETED once the card's purge is authorized, 416
    * RANGE_NOT_SATISFIABLE, 503 STORAGE_UNAVAILABLE. After it, a storage failure aborts the
    * response and is logged; a client that leaves closes the storage stream, and is not logged.
    */
@@ -90,8 +92,12 @@ export class AttachmentDownloadService {
     res: ServerResponse,
   ): Promise<void> {
     const file = await inReadOnlySnapshot(this.prisma, async (tx) => {
-      const { workspace } = await findAttachmentScope(tx, attachmentId);
+      const { workspace, cardId } = await findAttachmentScope(tx, attachmentId);
       await requireWorkspaceMember(tx, workspace, userId);
+      // After the read rule, so a caller who may not read the card never learns of its purge. The
+      // purge deletes the objects before the rows, so from its authorization on a file is refused
+      // rather than half served (System Design §5.4.2).
+      await requireNotBeingDeleted(tx, cardId);
       const [row] = await tx.$queryRaw<FileRow[]>`
         SELECT original_filename AS filename, content_type AS "contentType",
                size_bytes::integer AS "sizeBytes", object_key AS "objectKey"

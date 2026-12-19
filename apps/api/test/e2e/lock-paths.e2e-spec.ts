@@ -4,6 +4,7 @@
 // Each runner prepares its path without the hooks, then `act` runs the path alone with them. The
 // table is complete when every non-GET route of the application and every job type the worker
 // handles is the route or the job of a row (ROUTES).
+import { Readable } from 'node:stream';
 import { RequestMethod } from '@nestjs/common';
 import { METHOD_METADATA, MODULE_METADATA, PATH_METADATA } from '@nestjs/common/constants.js';
 import type { Response } from 'supertest';
@@ -11,7 +12,7 @@ import { AppModule } from '../../src/app.module';
 import { CONFIGURED_VALUES } from '../../src/common/config/configured-values';
 import { AppConfig, parseEnvironment } from '../../src/common/config/config.module';
 import { LockOrderTracker } from '../../src/common/database/lock-order';
-import type { LockEvent } from '../../src/common/database/transaction';
+import { type LockEvent, runInTransaction } from '../../src/common/database/transaction';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
 import {
   ApiLogger,
@@ -24,23 +25,35 @@ import {
   JOB_RUNNER_DEFAULTS,
   JobRunner,
 } from '../../src/modules/jobs/job-runner';
+import { StorageService } from '../../src/common/storage/storage.service';
+import { createCheckDeletionJournalHandler } from '../../src/modules/jobs/check-deletion-journal.handler';
+import { createPurgeCardHandler } from '../../src/modules/jobs/purge-card.handler';
+import { createCleanRetainedFileHandler } from '../../src/modules/jobs/clean-retained-file.handler';
+import { createCleanUploadAttemptHandler } from '../../src/modules/jobs/clean-upload-attempt.handler';
 import { createFinalizeChangeWindowHandler } from '../../src/modules/jobs/finalize-change-window.handler';
 import { createSendEmailHandler } from '../../src/modules/jobs/send-email.handler';
 import { createVerifyChangeAnchorHandler } from '../../src/modules/jobs/verify-change-anchor.handler';
 import { RealtimePublisher } from '../../src/modules/realtime/realtime-publisher';
 import { RealtimeRevocation } from '../../src/modules/realtime/revocation';
+import { purgeJournaledCards } from '../../src/modules/restore/card-deletions';
+import { replayRevocations } from '../../src/modules/restore/security-replay';
+import { applySnapshotRule } from '../../src/modules/restore/snapshot-anchors';
 import { WorkerModule } from '../../src/worker.module';
 import { appGet } from '../support/accounts-app';
 import { type CardPath, type PathKey, PATHS } from '../support/card-paths';
 import {
   cardContextRef,
   commentContextRef,
+  insertAttachment,
   insertBoard,
   insertCard,
+  insertCardDeletionRecord,
   insertDisputeCase,
   insertFinishedCard,
   insertNotification,
+  setChangeWindow,
 } from '../support/fixtures';
+import { claimPurgeJob, moveAuthorization } from '../support/deletion-scene';
 import { fakeSubject } from '../support/google-id-tokens';
 import {
   accept,
@@ -456,7 +469,14 @@ function windowJob(
   changeId: string,
   cardId: string,
 ): ClaimedJob {
-  return { id: uuidv7(), type, payload: { changeId, cardId }, attempts: 1, maxAttempts: 8 };
+  return {
+    id: uuidv7(),
+    type,
+    payload: { changeId, cardId },
+    attempts: 1,
+    maxAttempts: 8,
+    leaseGeneration: 1n,
+  };
 }
 
 /** The `CREATED` change of a card: the first change of its history. */
@@ -955,6 +975,194 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
       },
     };
   },
+  'job.CHECK_DELETION_JOURNAL': async () => {
+    await insertCardDeletionRecord(fixtureClient());
+    // The journal is a stub here, as for the purge: this table is about locks.
+    const handler = createCheckDeletionJournalHandler({
+      prisma: testDb().prisma,
+      operations: { exists: () => Promise.resolve(true) },
+      journal: CONFIGURED_VALUES.deletionJournal,
+      logger: new ApiLogger(createJsonLogger({ write: () => undefined }, WORKER_SERVICE)),
+    });
+    const job = {
+      id: uuidv7(),
+      type: 'CHECK_DELETION_JOURNAL',
+      payload: {},
+      attempts: 1,
+      maxAttempts: 8,
+      leaseGeneration: 1n,
+    } as const;
+    return {
+      act: async () => {
+        expect(await handler(job)).toEqual({ outcome: 'succeeded' });
+      },
+    };
+  },
+  'restore.replay': async () => {
+    const { organizationId, handler } = await handlerScene();
+    // The tool's replay step alone: step 1 of the tool would revoke the sessions of other rows.
+    const entry = {
+      type: 'MEMBERSHIP_ENDED',
+      occurredAt: new Date(),
+      userId: handler.userId,
+      organizationId,
+      membershipId: String(handler.episodeId),
+    } as const;
+    return {
+      act: () =>
+        runInTransaction(testDb().prisma, (context) => replayRevocations(context, [entry]), {
+          label: 'restore.replay',
+        }),
+    };
+  },
+  'restore.purge': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    const intent = JSON.stringify({
+      cardId,
+      workspaceId: uuidv7(),
+      requestedByUserId: scene.owner.userId,
+      authorizedAt: new Date().toISOString(),
+      jobId: uuidv7(),
+    });
+    return {
+      boardId: scene.boardId,
+      act: async () => {
+        // The journal is a stub here, as in the purge job's row.
+        const purged = await purgeJournaledCards(
+          {
+            prisma: testDb().prisma,
+            storage: appGet(StorageService),
+            operations: {
+              get: () =>
+                Promise.resolve({
+                  body: Readable.from([Buffer.from(intent)]),
+                  contentLength: intent.length,
+                  contentType: 'application/json',
+                  contentRange: undefined,
+                }),
+              put: () => Promise.resolve(),
+            },
+            journal: CONFIGURED_VALUES.deletionJournal,
+          },
+          { keys: [`deletion-journal/${cardId}/intent`], hidden: [] },
+        );
+        expect(purged).toBe(1);
+      },
+    };
+  },
+  'restore.anchors': async () => {
+    const scene = await cardScene();
+    await scene.create();
+    return {
+      act: async () => {
+        expect(await applySnapshotRule(testDb().prisma, new Date())).toBeGreaterThan(0);
+      },
+    };
+  },
+  'job.PURGE_CARD': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    await command(scene.owner, cardId, 'request-deletion', 0, {});
+    const [request] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+      SELECT change_id AS id FROM card_deletion_requests WHERE card_id = ${cardId}::uuid`;
+    if (request === undefined) throw new Error('The card has no deletion request.');
+    await fixtureClient().query(
+      `UPDATE card_changes
+          SET persisted_at = now() - interval '169 hours',
+              dispute_closes_at = now() - interval '1 hour', anchor_verified = true
+        WHERE id = $1`,
+      [request.id],
+    );
+    const finalizer = createFinalizeChangeWindowHandler({ prisma: testDb().prisma });
+    expect(await finalizer(windowJob('FINALIZE_CHANGE_WINDOW', request.id, cardId))).toEqual({
+      outcome: 'succeeded',
+    });
+    await moveAuthorization(cardId, 7);
+    const claimed = await claimPurgeJob(cardId);
+    return {
+      boardId: scene.boardId,
+      act: async () => {
+        // The journal is a stub here: this table is about locks, and a real put would leave a
+        // locked object in the operations bucket for 30 days.
+        const handler = createPurgeCardHandler({
+          prisma: testDb().prisma,
+          storage: appGet(StorageService),
+          operations: { put: () => Promise.resolve() },
+          journal: CONFIGURED_VALUES.deletionJournal,
+        });
+        expect(await handler(claimed)).toEqual({ outcome: 'succeeded' });
+      },
+    };
+  },
+  'job.CLEAN_UPLOAD_ATTEMPT': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    const upload = await expectStatus(
+      as(scene.assignee.token)
+        .post(`/cards/${cardId}/upload-attempts`)
+        .query({ filename: recordSecret(`notes-${uuidv7()}.txt`) })
+        .set('Content-Type', 'application/octet-stream')
+        .send(Buffer.from('Lock path notes\n')),
+      200,
+    );
+    const { uploadAttemptId } = (upload.body as { data: { uploadAttemptId: string } }).data;
+    // Past its expiry and the drain margin, so the run expires it.
+    await fixtureClient().query(
+      `UPDATE upload_attempts SET expires_at = now() - interval '7 minutes' WHERE id = $1`,
+      [uploadAttemptId],
+    );
+    return {
+      boardId: scene.boardId,
+      act: async () => {
+        const handler = createCleanUploadAttemptHandler({
+          prisma: testDb().prisma,
+          storage: appGet(StorageService),
+        });
+        const job: ClaimedJob = {
+          id: uuidv7(),
+          type: 'CLEAN_UPLOAD_ATTEMPT',
+          payload: { uploadAttemptId, cardId },
+          attempts: 1,
+          maxAttempts: 8,
+          leaseGeneration: 1n,
+        };
+        expect(await handler(job)).toEqual({ outcome: 'succeeded' });
+      },
+    };
+  },
+  'job.CLEAN_RETAINED_FILE': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    // A removed file whose removal is final, on a card with no case: the run purges it.
+    const { attachmentId, removedChangeId } = await insertAttachment(fixtureClient(), {
+      cardId,
+      state: 'REMOVED',
+      withRemoval: true,
+    });
+    await setChangeWindow(fixtureClient(), removedChangeId ?? '', { finality: 'FINAL' });
+    return {
+      boardId: scene.boardId,
+      act: async () => {
+        const handler = createCleanRetainedFileHandler({
+          prisma: testDb().prisma,
+          storage: appGet(StorageService),
+        });
+        const job: ClaimedJob = {
+          id: uuidv7(),
+          type: 'CLEAN_RETAINED_FILE',
+          payload: { attachmentId, cardId },
+          attempts: 1,
+          maxAttempts: 8,
+          leaseGeneration: 1n,
+        };
+        expect(await handler(job)).toEqual({ outcome: 'succeeded' });
+        const [file] = await testDb().prisma.$queryRaw<{ state: string }[]>`
+          SELECT state::text AS state FROM attachments WHERE id = ${attachmentId}::uuid`;
+        expect(file?.state).toBe('PURGED');
+      },
+    };
+  },
   'operation.reconcile': async () => {
     const { token } = await verifiedAccount();
     return { act: () => expectStatus(as(token).post(`/operations/${uuidv7()}/reconcile`), 200) };
@@ -1365,6 +1573,13 @@ const ROUTES: Record<PathKey, string> = {
   'job.VERIFY_CHANGE_ANCHOR': 'job VERIFY_CHANGE_ANCHOR',
   'job.FINALIZE_CHANGE_WINDOW': 'job FINALIZE_CHANGE_WINDOW',
   'job.FINALIZE_CHANGE_WINDOW (purge authorization)': 'job FINALIZE_CHANGE_WINDOW',
+  'job.CLEAN_UPLOAD_ATTEMPT': 'job CLEAN_UPLOAD_ATTEMPT',
+  'job.CLEAN_RETAINED_FILE': 'job CLEAN_RETAINED_FILE',
+  'job.PURGE_CARD': 'job PURGE_CARD',
+  'job.CHECK_DELETION_JOURNAL': 'job CHECK_DELETION_JOURNAL',
+  'restore.replay': 'tool restore',
+  'restore.purge': 'tool restore',
+  'restore.anchors': 'tool restore',
   'operation.reconcile': 'POST /operations/:operationId/reconcile',
   'notification.read': 'POST /notifications/:notificationId/read',
   'card.create': 'POST /boards/:boardId/cards',
@@ -1475,8 +1690,9 @@ describe('the path table', () => {
 
   it('has a row for every non-GET route of the application and every job type the worker handles', () => {
     const named = new Set(Object.values(ROUTES));
+    // A row of the restore tool has neither a route nor a job.
     expect([...new Set(writeRoutes())].sort()).toEqual(
-      [...named].filter((route) => !route.startsWith('job ')).sort(),
+      [...named].filter((route) => !route.startsWith('job ') && !route.startsWith('tool ')).sort(),
     );
     expect(
       handledJobTypes()

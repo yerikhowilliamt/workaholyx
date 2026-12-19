@@ -178,6 +178,9 @@ const environmentSchema = z
     DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
     S3_REGION: z.string().min(1),
     S3_BUCKET_ATTACHMENTS: z.string().min(1),
+    // The versioned bucket with Object Lock that holds the journals and backups (System Design
+    // §5.4.1). Required: no purge may run without a place to write its journal entry.
+    S3_BUCKET_OPERATIONS: z.string().min(1),
     // Absent in deployed environments, which use the provider's default endpoint.
     S3_ENDPOINT: z.url({ protocol: /^https?$/ }).optional(),
     S3_FORCE_PATH_STYLE: z
@@ -246,6 +249,7 @@ const environmentSchema = z
     s3: Object.freeze({
       region: env.S3_REGION,
       bucket: env.S3_BUCKET_ATTACHMENTS,
+      operationsBucket: env.S3_BUCKET_OPERATIONS,
       endpoint: env.S3_ENDPOINT,
       forcePathStyle: env.S3_FORCE_PATH_STYLE,
       credentials:

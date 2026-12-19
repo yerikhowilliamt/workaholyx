@@ -279,7 +279,7 @@ export class ResolutionService {
              WHERE a.card_id = ${scope.cardId}::uuid AND a.state = 'REMOVED'
                AND ch.finality IN ('FINAL', 'RESOLVED', 'NOT_APPLICABLE')`;
           for (const file of files)
-            await enqueueJob(tx, cleanRetainedFileJob(file.id, scope.cardId));
+            await enqueueJob(tx, cleanRetainedFileJob(file.id, scope.cardId, caseId));
           const requests = await tx.$queryRaw<{ changeId: string }[]>`
             SELECT r.change_id AS "changeId" FROM card_deletion_requests r
               JOIN card_changes ch ON ch.id = r.change_id

@@ -8,12 +8,30 @@
 //   await requestDeletion(s, card);
 //   await authorizePurge(card);                       // the window closed, the finalizer ran
 //   const response = await COMMANDS.start(s, card);   // 409 CARD_BEING_DELETED
+//
+// A card that holds one of everything a purge removes, ready for the PURGE_CARD handler:
+//
+//   const subject = await purgeReadyCard(s);
+//   const claimed = await claimPurgeJob(subject.cardId);   // RUNNING, the lease of this run
+import { DeleteObjectCommand, GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
+import { OperationsStorage, StorageService } from '../../src/common/storage/storage.service';
 import { createFinalizeChangeWindowHandler } from '../../src/modules/jobs/finalize-change-window.handler';
 import type { ClaimedJob } from '../../src/modules/jobs/job-runner';
-import { cardContextRef, commentContextRef, insertBoard, setChangeWindow } from './fixtures';
 import {
+  cardContextRef,
+  commentContextRef,
+  insertAttachment,
+  insertBoard,
+  insertDisputeCase,
+  insertJob,
+  insertNotification,
+  insertOperationReceipt,
+  setChangeWindow,
+} from './fixtures';
+import {
+  appGet,
   as,
   fixtureClient,
   ownedWorkspace,
@@ -196,6 +214,7 @@ const claimed = (changeId: string, cardId: string): ClaimedJob => ({
   payload: { changeId, cardId },
   attempts: 1,
   maxAttempts: 8,
+  leaseGeneration: 1n,
 });
 
 /** Runs the finalizer of a change as the worker would. */
@@ -302,4 +321,171 @@ export async function disputeTheRequest(
       reason: recordSecret(`Reason ${uuidv7()}`),
       expectedOutcome: recordSecret(`Outcome ${uuidv7()}`),
     });
+}
+
+/** A card at `PURGE_AUTHORIZED` with every kind of row and object that the purge removes. */
+export interface PurgeSubject extends PreparedCard {
+  readonly workspaceId: string;
+  readonly boardId: string;
+  readonly requesterUserId: string;
+  /** A REMOVED file with its object. */
+  readonly removedAttachmentId: string;
+  readonly caseId: string;
+  readonly notificationId: string;
+  /** Receipts of the card: one by its card ID and one only by its target. */
+  readonly receiptIds: readonly string[];
+  /** A job of another type that names the card in its payload. */
+  readonly otherJobId: string;
+  /** A card of the same column that stays, behind the subject. */
+  readonly neighbourPositionBefore: number;
+}
+
+const OPERATIONS_BUCKET = process.env.S3_BUCKET_OPERATIONS ?? '';
+
+/**
+ * A prepared card (a comment, an active file with its object, an unused upload attempt with its
+ * temporary object) whose deletion was requested and whose purge is authorized, plus a removed
+ * file with its object, a closed case, a notification, two receipts and one other job that name
+ * it. The authorization and the upload attempts are moved into the past, so the drain margin has
+ * passed; pass `drained: false` to keep the real times. The deletion is requested by `requester`,
+ * the card's creator by default.
+ */
+export async function purgeReadyCard(
+  s: DeletionScene,
+  options: {
+    readonly drained?: boolean;
+    readonly requester?: { readonly token: string; readonly userId: string };
+  } = {},
+): Promise<PurgeSubject> {
+  const card = await preparedCard(s);
+  expect((await requestDeletion(s, card.cardId, options.requester)).status).toBe(200);
+  await authorizePurge(card.cardId);
+  const { cardId } = card;
+  const removed = await insertAttachment(fixtureClient(), {
+    cardId,
+    state: 'REMOVED',
+    withRemoval: true,
+  });
+  await appGet(StorageService).put(
+    `attachments/cards/${cardId}/${removed.attachmentId}`,
+    Buffer.from('removed file\n'),
+    'text/plain',
+  );
+  const { caseId } = await insertDisputeCase(fixtureClient(), {
+    cardId,
+    status: 'CLOSED',
+    closedAt: new Date(),
+  });
+  const { notificationId } = await insertNotification(fixtureClient(), { cardId });
+  const byCard = await insertOperationReceipt(fixtureClient(), { cardId });
+  const byTarget = await insertOperationReceipt(fixtureClient(), {
+    targetType: 'card',
+    targetId: cardId,
+  });
+  const otherJobId = await insertJob(fixtureClient(), {
+    type: 'CLEAN_UPLOAD_ATTEMPT',
+    payload: JSON.stringify({ uploadAttemptId: card.uploadAttemptId, cardId }),
+  });
+  if (options.drained !== false) await moveAuthorization(cardId, 7);
+  const [other] = await testDb().prisma.$queryRaw<{ position: number }[]>`
+    SELECT column_position AS position FROM cards WHERE id = ${card.otherCardId}::uuid`;
+  const { changeId } = await requestOf(cardId);
+  const [requester] = await testDb().prisma.$queryRaw<{ userId: string }[]>`
+    SELECT actor_user_id AS "userId" FROM card_changes WHERE id = ${changeId}::uuid`;
+  return {
+    ...card,
+    workspaceId: s.workspaceId,
+    boardId: s.boardId,
+    requesterUserId: requester?.userId ?? '',
+    removedAttachmentId: removed.attachmentId,
+    caseId,
+    notificationId,
+    receiptIds: [byCard.receiptId, byTarget.receiptId],
+    otherJobId,
+    neighbourPositionBefore: other?.position ?? -1,
+  };
+}
+
+/** Moves the purge authorization and every upload attempt of the card `minutes` into the past. */
+export async function moveAuthorization(cardId: string, minutes: number): Promise<void> {
+  await fixtureClient().query(
+    `UPDATE card_deletion_requests
+        SET purge_authorized_at = now() - $2::integer * interval '1 minute'
+      WHERE card_id = $1 AND status = 'PURGE_AUTHORIZED'`,
+    [cardId, minutes],
+  );
+  await fixtureClient().query(
+    `UPDATE upload_attempts SET expires_at = now() - $2::integer * interval '1 minute'
+      WHERE card_id = $1`,
+    [cardId, minutes],
+  );
+}
+
+/**
+ * Claims the card's PURGE_CARD job as the runner would: RUNNING, one more attempt, one more lease
+ * generation. The handler is then called with the returned job, whose payload is the stored one.
+ * `idempotencyKey` names a
+ * replacement job; the default is the job the purge authorization enqueued.
+ */
+export async function claimPurgeJob(
+  cardId: string,
+  idempotencyKey = `PURGE_CARD:${cardId}`,
+): Promise<ClaimedJob> {
+  const [row] = await testDb().prisma.$queryRaw<
+    {
+      id: string;
+      payload: unknown;
+      attempts: number;
+      maxAttempts: number;
+      leaseGeneration: bigint;
+    }[]
+  >`
+    UPDATE jobs
+       SET status = 'RUNNING', attempts = attempts + 1, lease_generation = lease_generation + 1,
+           lease_owner = 'test', lease_expires_at = now() + interval '60 seconds'
+     WHERE idempotency_key = ${idempotencyKey}
+    RETURNING id, payload, attempts, max_attempts AS "maxAttempts", lease_generation AS "leaseGeneration"`;
+  if (row === undefined) throw new Error('The card has no purge job.');
+  return {
+    id: row.id,
+    type: 'PURGE_CARD',
+    payload: row.payload,
+    attempts: row.attempts,
+    maxAttempts: row.maxAttempts,
+    leaseGeneration: row.leaseGeneration,
+  };
+}
+
+/** The keys under both prefixes of a card in the attachments bucket. */
+export async function cardObjects(cardId: string): Promise<string[]> {
+  const storage = appGet(StorageService);
+  return [
+    ...(await storage.list(`attachments/cards/${cardId}/`)),
+    ...(await storage.list(`uploads/cards/${cardId}/`)),
+  ].sort();
+}
+
+/** The JSON body of one entry of the deletion journal. */
+export async function journalBody(key: string): Promise<Record<string, unknown>> {
+  const answer = await appGet(S3Client).send(
+    new GetObjectCommand({ Bucket: OPERATIONS_BUCKET, Key: key }),
+  );
+  return JSON.parse((await answer.Body?.transformToString()) ?? '{}') as Record<string, unknown>;
+}
+
+/** Removes every version of a card's journal entries, with the bypass permission a test has. */
+export async function removeJournal(cardIds: readonly string[]): Promise<void> {
+  const operations = appGet(OperationsStorage);
+  for (const cardId of cardIds) {
+    for (const { key, versionId } of await operations.listVersions(`deletion-journal/${cardId}/`)) {
+      await appGet(S3Client).send(
+        new DeleteObjectCommand({
+          Bucket: OPERATIONS_BUCKET,
+          Key: key,
+          VersionId: versionId,
+          BypassGovernanceRetention: true,
+        }),
+      );
+    }
+  }
 }

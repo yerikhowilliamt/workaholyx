@@ -29,16 +29,23 @@ export interface ClaimedJob {
   /** This run included: 1 for the first run. */
   readonly attempts: number;
   readonly maxAttempts: number;
+  /**
+   * The lease this run holds: the generation its claim set. A handler whose effect cannot be
+   * undone commits it in a transaction that checks this value on the job's row, so a run whose
+   * lease was reclaimed commits nothing (System Design 4.8.3 "Jobs").
+   */
+  readonly leaseGeneration: bigint;
 }
 
 /**
  * What a handler reports. `retry` runs the job again after the backoff, or ends it as DEAD when
- * this was the last attempt; `dead` ends it now. A code is fixed text matching JOB_ERROR_CODE,
- * never an error message: it is stored in last_error and logged.
+ * this was the last attempt; `runAfter` asks for a later run and never an earlier one than the
+ * backoff gives. `dead` ends it now. A code is fixed text matching JOB_ERROR_CODE, never an error
+ * message: it is stored in last_error and logged.
  */
 export type JobResult =
   | { readonly outcome: 'succeeded' }
-  | { readonly outcome: 'retry'; readonly code: string }
+  | { readonly outcome: 'retry'; readonly code: string; readonly runAfter?: Date }
   | { readonly outcome: 'dead'; readonly code: string };
 
 /** Runs outside any transaction. A thrown error counts as `retry` with HANDLER_ERROR. */
@@ -51,6 +58,14 @@ export const JOB_HANDLERS = Symbol('JOB_HANDLERS');
 export const JOB_RUNNER_OPTIONS = Symbol('JOB_RUNNER_OPTIONS');
 
 export const JOB_ERROR_CODE = /^[A-Z][A-Z0-9_]{0,39}$/;
+
+/** The job types whose handler needs storage: not claimed while the worker is `degraded`. */
+const NEEDS_STORAGE: readonly JobType[] = [
+  'CLEAN_UPLOAD_ATTEMPT',
+  'CLEAN_RETAINED_FILE',
+  'PURGE_CARD',
+  'CHECK_DELETION_JOURNAL',
+];
 
 /** The runner's own last_error codes; handlers add theirs. */
 export const HANDLER_ERROR = 'HANDLER_ERROR';
@@ -97,12 +112,16 @@ export const JOB_RUNNER_DEFAULTS: JobRunnerOptions = Object.freeze({
 interface ClaimedRow extends ClaimedJob {
   /** DEAD when the claim found the lease expired on the job's last attempt. */
   readonly status: 'RUNNING' | 'DEAD';
-  readonly leaseGeneration: bigint;
 }
 
 type Settlement =
   | { readonly status: 'SUCCEEDED' }
-  | { readonly status: 'FAILED_RETRYABLE' | 'DEAD'; readonly code: string };
+  | {
+      readonly status: 'FAILED_RETRYABLE' | 'DEAD';
+      readonly code: string;
+      /** Of a retry only: the earliest time of the next run, when later than the backoff. */
+      readonly runAfter?: Date;
+    };
 
 const TIMED_OUT: JobResult = { outcome: 'retry', code: HANDLER_TIMEOUT };
 
@@ -148,14 +167,23 @@ function causeOf(error: unknown): ErrorCause {
 
 /** Turns what a handler reported into what is recorded; anything malformed is HANDLER_ERROR. */
 function settle(job: ClaimedJob, result: unknown): Settlement {
-  const { outcome, code } = (typeof result === 'object' && result !== null ? result : {}) as {
+  const { outcome, code, runAfter } = (
+    typeof result === 'object' && result !== null ? result : {}
+  ) as {
     outcome?: unknown;
     code?: unknown;
+    runAfter?: unknown;
   };
   if (outcome === 'succeeded') return { status: 'SUCCEEDED' };
   const safeCode = typeof code === 'string' && JOB_ERROR_CODE.test(code) ? code : HANDLER_ERROR;
   const last = outcome === 'dead' || job.attempts >= job.maxAttempts;
-  return { status: last ? 'DEAD' : 'FAILED_RETRYABLE', code: safeCode };
+  if (last) return { status: 'DEAD', code: safeCode };
+  // A date that is not valid is ignored: the backoff alone decides.
+  const later =
+    outcome === 'retry' && runAfter instanceof Date && !Number.isNaN(runAfter.getTime())
+      ? { runAfter }
+      : {};
+  return { status: 'FAILED_RETRYABLE', code: safeCode, ...later };
 }
 
 @Injectable()
@@ -269,9 +297,11 @@ export class JobRunner implements OnApplicationBootstrap, OnModuleDestroy {
   /** The job types that may be claimed now; none while the database does not answer. */
   private claimableTypes(): JobType[] {
     const state = this.readiness.current();
-    // `degraded` is storage down, database up. A job type that needs storage adds its rule here.
+    // `degraded` is storage down, database up: a job type that needs storage is in NEEDS_STORAGE,
+    // because every run of it would fail while storage is down and use up its attempts.
     if (state !== 'ready' && state !== 'degraded') return [];
-    return this.handledTypes();
+    const types = this.handledTypes();
+    return state === 'degraded' ? types.filter((type) => !NEEDS_STORAGE.includes(type)) : types;
   }
 
   private handledTypes(): JobType[] {
@@ -338,9 +368,9 @@ export class JobRunner implements OnApplicationBootstrap, OnModuleDestroy {
     try {
       const handler = this.handlers[job.type];
       if (handler === undefined) throw new Error('No handler for a claimed job type.');
-      const { id, type, payload, attempts, maxAttempts } = job;
+      const { id, type, payload, attempts, maxAttempts, leaseGeneration } = job;
       result = await Promise.race([
-        handler({ id, type, payload, attempts, maxAttempts }),
+        handler({ id, type, payload, attempts, maxAttempts, leaseGeneration }),
         // The handler is not cancelled: what it reports after the limit is ignored.
         this.options
           .delay(
@@ -370,7 +400,9 @@ export class JobRunner implements OnApplicationBootstrap, OnModuleDestroy {
         ? Prisma.sql`completed_at = now()`
         : status === 'DEAD'
           ? Prisma.sql`completed_at = now(), last_error = ${settlement.code}`
-          : Prisma.sql`run_after = now() + ${backoffSeconds(job.attempts)}::integer * interval '1 second',
+          : Prisma.sql`run_after = GREATEST(
+                         now() + ${backoffSeconds(job.attempts)}::integer * interval '1 second',
+                         ${settlement.runAfter ?? null}::timestamptz),
                        last_error = ${settlement.code}`;
     let written: number;
     try {
