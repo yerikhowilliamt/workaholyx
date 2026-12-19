@@ -151,40 +151,33 @@ describe('the deletion intent check of the runbook', () => {
   });
 });
 
-describe('the list of the runbook for a lost host', () => {
-  it('names every card of the intents that the restored database holds', async () => {
-    const output = await runPsql(
-      restored,
-      { ids: Object.values(cards).join(',') },
-      runbookCheck(1),
-      FLAGS,
-    );
-    expect(output.split('\n').filter((line) => line !== '')).toEqual(
-      [cards.live, cards.pending, cards.authorized, cards.purged].sort(),
-    );
-  });
-});
-
-/** The block of restore step 7, as the operator runs it, with the placeholders filled in. */
-function runbookBlock(): string {
+/**
+ * The nth `( set -o pipefail` block of the runbook, as the operator runs it, with the snapshot
+ * time filled in: 0 is restore step 7, 1 the list for a lost host.
+ */
+function runbookBlock(n: number): string {
   const lines = readFileSync(RUNBOOK, 'utf8').split('\n');
-  const start = lines.findIndex((line) => line.trim() === '( set -o pipefail');
+  const starts = lines.flatMap((line, index) =>
+    line.trim() === '( set -o pipefail' ? [index] : [],
+  );
+  const start = starts[n] ?? -1;
   const end = lines.findIndex((line, index) => index > start && line.trim() === ')');
-  if (start === -1 || end === -1) throw new Error('The runbook holds no block for the tool.');
+  if (start === -1 || end === -1) throw new Error(`The runbook holds no block ${String(n)}.`);
   const indent = (lines[start] ?? '').length - (lines[start] ?? '').trimStart().length;
   return lines
     .slice(start, end + 1)
     .map((line) => line.slice(indent))
     .join('\n')
-    .replaceAll('<operations-bucket>', 'operations')
     .replaceAll('<finishedAt>', '20261218T095712Z');
 }
 
-// `aws` prints the keys of $AWS_KEYS (or "None", as the CLI does for an empty prefix) or fails;
+// `aws` prints the keys of $AWS_KEYS (or "None", as the CLI does for an empty prefix) when it is
+// asked for the bucket named in the test's app.env, and fails otherwise;
 // `docker` sends psql to the Compose PostgreSQL with the harness role and databases, and records
 // a run of the tool in $TOOL_LOG, exiting with $TOOL_EXIT.
 const AWS_SHIM = `#!/bin/bash
 if [ -n "$AWS_FAIL" ]; then echo 'An error occurred (AccessDenied)' >&2; exit 254; fi
+case " $* " in *" --bucket \${BUCKET} "*) ;; *) echo 'An error occurred (NoSuchBucket)' >&2; exit 254 ;; esac
 if [ -z "$AWS_KEYS" ]; then echo None; else printf '%s\\n' "$AWS_KEYS"; fi
 `;
 const DOCKER_SHIM = `#!/bin/bash
@@ -221,13 +214,20 @@ afterAll(() => {
   rmSync(shims, { recursive: true, force: true });
 });
 
-/** Runs the block; `keys` are the journal keys the listing prints. */
+const BUCKET = 'workaholyx-operations-test';
+
+/**
+ * Runs block `n` of the runbook in a fresh shell; `keys` are the journal keys the listing prints,
+ * `appEnv` the host's app.env.
+ */
 function block(
   keys: readonly string[],
   env: Readonly<Record<string, string>> = {},
+  { n = 0, appEnv = `S3_REGION=ap-southeast-1\nS3_BUCKET_OPERATIONS=${BUCKET}\n` } = {},
 ): { status: number | null; output: string; toolRuns: string[] } {
   rmSync(toolLog, { force: true });
-  const result = spawnSync('bash', ['-c', runbookBlock()], {
+  writeFileSync(join(shims, 'app.env'), appEnv);
+  const result = spawnSync('bash', ['-c', runbookBlock(n)], {
     cwd: shims,
     encoding: 'utf8',
     env: {
@@ -239,6 +239,7 @@ function block(
       SOURCE_DB: testDb().name,
       TOOL_LOG: toolLog,
       AWS_KEYS: keys.join('\t'),
+      BUCKET,
       ...env,
     },
   });
@@ -286,6 +287,12 @@ describe('the block of the runbook that checks and then runs the tool', () => {
     expect(run.toolRuns).toHaveLength(1);
   });
 
+  it('stops at 6 without the tool when app.env names no operations bucket', () => {
+    const run = block([intent(cards.authorized)], {}, { appEnv: 'S3_REGION=ap-southeast-1\n' });
+    expect(run.status).toBe(6);
+    expect(run.toolRuns).toEqual([]);
+  });
+
   it('stops at 6 without the tool when the listing fails', () => {
     const run = block([intent(cards.live)], { AWS_FAIL: '1' });
     expect(run.status).toBe(6);
@@ -304,5 +311,16 @@ describe('the block of the runbook that checks and then runs the tool', () => {
     // One command line starts the tool, the block's; the prose may name the tool.
     expect(procedure.match(/ run .* node dist\/restore\.js/g)).toHaveLength(1);
     expect(procedure).not.toMatch(/(?<!be )run again|run the tool again|same command again/i);
+  });
+});
+
+describe('the list of the runbook for a lost host', () => {
+  it('names, from a fresh shell, every card of the intents that the restored database holds', () => {
+    const run = block(Object.values(cards).map(intent), {}, { n: 1 });
+    expect(run.status).toBe(0);
+    expect(run.output.split('\n').filter((line) => line !== '')).toEqual(
+      [cards.live, cards.pending, cards.authorized, cards.purged].sort(),
+    );
+    expect(run.toolRuns).toEqual([]);
   });
 });

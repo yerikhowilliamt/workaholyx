@@ -671,7 +671,8 @@ The operator assumes the role on their own machine and puts the three values in 
 
    ```sh
    ( set -o pipefail
-   ids=$(aws s3api list-objects-v2 --bucket <operations-bucket> --prefix deletion-journal/ --region ap-southeast-1 --query 'Contents[].Key' --output text | tr '\t' '\n' | sed -n 's#^deletion-journal/\([0-9a-f-]*\)/intent$#\1#p' | paste -sd, -) || exit 6
+   bucket=$(sed -n 's/^S3_BUCKET_OPERATIONS=//p' app.env | tail -n 1) && [ -n "$bucket" ] || exit 6
+   ids=$(aws s3api list-objects-v2 --bucket "$bucket" --prefix deletion-journal/ --region ap-southeast-1 --query 'Contents[].Key' --output text | tr '\t' '\n' | sed -n 's#^deletion-journal/\([0-9a-f-]*\)/intent$#\1#p' | paste -sd, -) || exit 6
    unbacked=$(docker compose --env-file app.env exec -T postgres psql -q -A -t -v ON_ERROR_STOP=1 -U workaholyx -d workaholyx -v source=workaholyx_before_restore -v ids="$ids" <<'CHECK'
    BEGIN;
    CREATE EXTENSION dblink;
@@ -690,14 +691,18 @@ The operator assumes the role on their own machine and puts the three values in 
    )
    ```
 
-   The check writes nothing: its transaction, the `dblink` extension with it, is rolled back. `set -o pipefail` makes a failed listing fail the block instead of passing an empty list. A card ID that the block prints (exit 5) has an intent that the copy never authorized, and the tool did not run. The check trusts the card ID of an intent, not its body: a second put to a genuine intent can still change the requester that the tool writes into the deletion record, until no container but the backup and the application can write the journal (taking Caddy off the role is scheduled before the Backend Gate).
+   The check writes nothing: its transaction, the `dblink` extension with it, is rolled back. `set -o pipefail` makes a failed listing fail the block instead of passing an empty list, and the bucket is read from `app.env`, the one the tool reads, so a mistyped bucket cannot hand the check an empty journal. A card ID that the block prints (exit 5) has an intent that the copy never authorized, and the tool did not run. The check trusts the card ID of an intent, not its body: a second put to a genuine intent can still change the requester that the tool writes into the deletion record, until no container but the backup and the application can write the journal (taking Caddy off the role is scheduled before the Backend Gate).
 
-   With no copy (the host was lost and rebuilt) the block always stops at exit 6. List instead the cards of the intents that the restored database holds (after the block's `ids=` line in the same session), and the project owner confirms each one from the incident record:
+   On a lost host (rebuilt, §3.2 and §3.4) there is no copy of the old data: step 4 made the new host's empty database `workaholyx_before_restore`, so the block stops at exit 5 and prints the card of every intent that the restored database holds. Those intents are unbacked because the copy is empty, not because they were planted: do not remove them. Instead run this list, which reads the journal itself, and the project owner confirms each card it prints from the incident record:
 
    ```sh
+   ( set -o pipefail
+   bucket=$(sed -n 's/^S3_BUCKET_OPERATIONS=//p' app.env | tail -n 1) && [ -n "$bucket" ] || exit 6
+   ids=$(aws s3api list-objects-v2 --bucket "$bucket" --prefix deletion-journal/ --region ap-southeast-1 --query 'Contents[].Key' --output text | tr '\t' '\n' | sed -n 's#^deletion-journal/\([0-9a-f-]*\)/intent$#\1#p' | paste -sd, -) || exit 6
    docker compose --env-file app.env exec -T postgres psql -q -A -t -v ON_ERROR_STOP=1 -U workaholyx -d workaholyx -v ids="$ids" <<'CHECK'
    SELECT id FROM cards WHERE id = ANY (string_to_array(:'ids', ',')::uuid[]) ORDER BY id;
    CHECK
+   )
    ```
 
    Only then is the tool's line run alone, and the list and the confirmation are repeated before every further run.
@@ -711,8 +716,8 @@ The operator assumes the role on their own machine and puts the three values in 
    | 2 | A journal cannot be read (`JOURNAL_UNREADABLE`, with a `reason`: `LIST_FAILED` needs `s3:ListBucket` and `s3:ListBucketVersions` on both journal prefixes, `READ_FAILED` a get, `INVALID_ENTRY` an entry that is not a valid entry, `DELETED_ENTRY` an entry hidden behind a delete marker) | The environment stays in maintenance (System Design §5.4.4). For `DELETED_ENTRY` the line names no key: list the markers with `aws s3api list-object-versions --bucket <operations-bucket> --prefix deletion-journal/` (and `security-journal/`), find out who deleted the entry, remove the delete marker, and run the block again. A deletion intent that the block's check named (exit 5) is never removed this way: see below the table. For a hidden deletion intent the stop comes after steps 1 to 3 of the tool committed, which is safe |
    | 3 | An organization or workspace would lose its last owner (`OWNER_STOP`, with the IDs); nothing of the replay was applied | Restore the ownership from the pre-restore copy and the incident record, as "Exit 3" below describes (System Design §5.4.4 step 2), then run the block again |
    | 4 | An active file has no object (`ATTACHMENT_MISSING`, with the file IDs); the card re-purge before it has committed | A file a person can still open is gone. Look the ID up in `workaholyx_before_restore`: if the file was removed and cleaned after the backup, the project owner decides what the restored database shows; otherwise an object was lost. Do not reopen before that is decided |
-   | 5 | The intent check printed card IDs (`restore.intent_check unbacked`); the tool did not run | An intent names a live card whose deletion the pre-restore copy never authorized. Keep the environment in maintenance and decide with the project owner; how such an intent is removed is below the table |
-   | 6 | The listing or the check failed: the credentials, no pre-restore copy, a database error, or more intents than one command line holds (about 3,500); the tool did not run | Fix the cause and run the block again. With no copy, follow the lost-host list above |
+   | 5 | The intent check printed card IDs (`restore.intent_check unbacked`); the tool did not run | An intent names a live card whose deletion the pre-restore copy never authorized. Keep the environment in maintenance and decide with the project owner; how such an intent is removed is below the table. On a lost host, follow the lost-host list above instead |
+   | 6 | The listing or the check failed: `S3_BUCKET_OPERATIONS` missing from `app.env`, the credentials, no pre-restore copy, a database error, or more intents than one command line holds (about 3,500); the tool did not run | Fix the cause and run the block again |
 
    **An intent the check names (exit 5).** Do not delete it in the console or with a plain `aws s3api delete-object`: that only adds a delete marker, the tool then stops at exit 2 (`DELETED_ENTRY`), and removing the marker brings the intent back. Removing it for good means deleting every version of `deletion-journal/<cardId>/intent`, and its delete markers, one by one with `--version-id`, with the operator's own access and not the recovery role; a version under a governance lock also needs `--bypass-governance-retention`, which needs `s3:BypassGovernanceRetention`. Each such delete changes the deployed environment's evidence: the project owner approves it key by key, and the key, its versions and the reason go into the incident record. Without that approval the restore waits until the lock ends (at most 31 days), with the environment in maintenance. Then run the block again.
 
