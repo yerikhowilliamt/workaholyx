@@ -7,7 +7,7 @@ import type { Config } from 'jest';
 // The `test` script also starts Node with --no-compilation-cache (refused in NODE_OPTIONS; Jest
 // passes the parent's flags on to its workers). Without it V8's compilation cache keeps every
 // test file's module graph alive through the importModuleDynamically callback Jest attaches,
-// about 37 MB per file, and the in-band CI run exceeds its heap.
+// about 37 MB per file, and one process running every file (CI's single worker) exceeds its heap.
 // shortcut: relies on a V8 flag outside Node's stable options and on Jest 30.5 / Node 24.22
 // behaviour; re-check with and without the flag on every Jest or Node upgrade.
 
@@ -25,15 +25,16 @@ const moduleNameMapper = {
 const config: Config = {
   // shortcut: on an 8 GB machine running the Compose stack, seven workers showed GC stalls of
   // several seconds while the machine swapped, and one run failed two tests; runs with four were
-  // green. Swap with four workers was not measured. CI's runner gives one worker. Revisit on a
-  // machine with more memory.
+  // green. With four workers the heaps were paged out too (see workerIdleMemoryLimit). CI's runner
+  // gives one worker. Revisit on a machine with more memory.
   maxWorkers: '50%',
   // A worker whose heap ends a test file above this is replaced before its next file. Measured in
-  // full runs on the 8 GB machine above (Compose stack up, host memory in swap): without it a worker's heap
-  // grew past 1 GB, the OS paged it out, and the next GC stalled the worker for up to 10 s, long
-  // enough for a 2 s transaction start (P2028), the 5 s connection timeout or a 30 s hook to
-  // expire; with it the longest GC fell from 6.2 s to 0.3 s. It also makes Jest use a worker
-  // process when it would otherwise run in band (one CPU, one test file).
+  // full runs on the 8 GB machine above (Compose stack up, host memory in swap): without it a
+  // worker's heap grew past 1 GB, the OS paged it out, and a GC then stalled the worker for up to
+  // 10 s, long enough for a 2 s transaction start (P2028), the 5 s connection timeout or a 30 s
+  // hook to expire. With it, stalls over 2 s fell from 88 to 1 in a run, but that one lasted 5.2 s
+  // (a 367 MB heap paged out): the limit makes such stalls rare, it does not rule them out while
+  // the host swaps. It also makes Jest use a worker process where it would otherwise run in band.
   workerIdleMemoryLimit: '512MB',
   projects: [
     {
