@@ -28,6 +28,13 @@ const config: Config = {
   // green. Swap with four workers was not measured. CI's runner gives one worker. Revisit on a
   // machine with more memory.
   maxWorkers: '50%',
+  // A worker whose heap ends a test file above this is replaced before its next file. Measured in
+  // full runs on the 8 GB machine above (Compose stack up, host memory in swap): without it a worker's heap
+  // grew past 1 GB, the OS paged it out, and the next GC stalled the worker for up to 10 s, long
+  // enough for a 2 s transaction start (P2028), the 5 s connection timeout or a 30 s hook to
+  // expire; with it the longest GC fell from 6.2 s to 0.3 s. It also makes Jest use a worker
+  // process when it would otherwise run in band (one CPU, one test file).
+  workerIdleMemoryLimit: '512MB',
   projects: [
     {
       displayName: 'unit',
