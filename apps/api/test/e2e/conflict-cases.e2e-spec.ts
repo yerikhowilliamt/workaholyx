@@ -500,7 +500,10 @@ describe('step 4: a conflict with a change that can still be disputed is recorde
     const [kase] = await casesOf(cardId);
     const [objection] = await objectionsOf(cardId);
     expect(kase).toMatchObject({ origin: 'AUTOMATIC_CONFLICT', status: 'OPEN', revision: 0 });
-    expect(objection?.registeredAt.getTime()).toBeLessThanOrEqual(Date.now());
+    // Compared with the database's clock, which sampled it, not with Node's (see the gate case below).
+    const [clock] = await testDb().prisma.$queryRaw<{ now: Date }[]>`
+      SELECT clock_timestamp() AS now`;
+    expect(objection?.registeredAt.getTime()).toBeLessThanOrEqual(clock?.now.getTime() ?? 0);
     expect(objection?.target).toBe(started.id);
     expect(objection?.proposed.command).toBe('card.cancel');
     expect(await receiptOf(operationId)).toMatchObject({
@@ -950,7 +953,11 @@ describe('two conflicts at the card gate', () => {
     const waiter = await lockWaiterPid();
     const wait = await waitUntilBlocked(testDb().prisma, waiter);
     expect(wait.waitEventType).toBe('Lock');
-    const releasedAt = Date.now();
+    // The database's own clock: the registration time is sampled there, and the clocks of Node and of
+    // the database container differ by tens of milliseconds under load.
+    const [clock] = await testDb().prisma.$queryRaw<{ now: Date }[]>`
+      SELECT clock_timestamp() AS now`;
+    const releasedAt = clock?.now.getTime() ?? Number.POSITIVE_INFINITY;
     held.release();
 
     const answers = [expectRecorded(await first), expectRecorded(await second)];
