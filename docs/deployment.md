@@ -667,11 +667,12 @@ The operator assumes the role on their own machine and puts the three values in 
    - first replace the restored copy with an empty one, so that nothing starts on it: `docker compose --env-file app.env exec -T postgres psql -v ON_ERROR_STOP=1 -U workaholyx -d postgres -c 'DROP DATABASE workaholyx WITH (FORCE)' -c 'CREATE DATABASE workaholyx'` (the restored copy only; `workaholyx_before_restore` is not touched);
    - deploy that release (§3.4): its migrations run on the empty database and Caddy, the API and the worker start on it;
    - stop `caddy`, `api` and `worker` again, empty the database with the same command, and go on from step 5.
-7. **Check the deletion intents, then run the tool.** Step 4 of the tool purges, for good, every card whose deletion journal holds an intent and that the restored database still holds. Every container can write that journal (§3.1 step 12), so an intent is trusted only when the pre-restore copy shows that the card's deletion was authorized: a deletion request with `purge_authorized_at` set, or the card's deletion record. With the recovery credentials in the session:
+7. **Check the deletion intents and run the tool, as one block.** Step 4 of the tool purges, for good, every card whose deletion journal holds an intent and that the restored database still holds, and the tool reads the journal again on every run. Every container can write that journal (§3.1 step 12), so an intent is trusted only when the pre-restore copy shows that the card's deletion was authorized: a deletion request with `purge_authorized_at` set, or the card's deletion record. The block below lists the intents, checks them against the copy and starts the tool only when the check printed nothing. Run the whole block every time the tool is to run, a run after a stop included, never the tool's line alone; the API and the worker stay stopped (the tool never waits for an upload to drain, because no request can be running). With the recovery credentials in the session:
 
    ```sh
-   ids=$(aws s3api list-objects-v2 --bucket <operations-bucket> --prefix deletion-journal/ --region ap-southeast-1 --query 'Contents[].Key' --output text | tr '\t' '\n' | sed -n 's#^deletion-journal/\([0-9a-f-]*\)/intent$#\1#p' | paste -sd, -)
-   docker compose --env-file app.env exec -T postgres psql -q -A -t -v ON_ERROR_STOP=1 -U workaholyx -d workaholyx -v source=workaholyx_before_restore -v ids="$ids" <<'CHECK'
+   ( set -o pipefail
+   ids=$(aws s3api list-objects-v2 --bucket <operations-bucket> --prefix deletion-journal/ --region ap-southeast-1 --query 'Contents[].Key' --output text | tr '\t' '\n' | sed -n 's#^deletion-journal/\([0-9a-f-]*\)/intent$#\1#p' | paste -sd, -) || exit 6
+   unbacked=$(docker compose --env-file app.env exec -T postgres psql -q -A -t -v ON_ERROR_STOP=1 -U workaholyx -d workaholyx -v source=workaholyx_before_restore -v ids="$ids" <<'CHECK'
    BEGIN;
    CREATE EXTENSION dblink;
    SELECT c.id FROM cards c
@@ -683,9 +684,15 @@ The operator assumes the role on their own machine and puts the three values in 
     ORDER BY c.id;
    ROLLBACK;
    CHECK
+   ) || exit 6
+   if [ -n "$unbacked" ]; then printf 'restore.intent_check unbacked:\n%s\n' "$unbacked"; exit 5; fi
+   docker compose --env-file app.env run --rm -T --no-deps -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN api node dist/restore.js --snapshot-finished-at <finishedAt>
+   )
    ```
 
-   It writes nothing: the transaction, the `dblink` extension with it, is rolled back. It prints nothing when every intent is backed by the copy. A card ID it prints has an intent that the copy never authorized: stop, keep the environment in maintenance, and decide with the project owner; do not run the tool, which would delete that card. An error stops the same way. With no copy (the host was lost and rebuilt) the check cannot run. List instead the cards of the intents that the restored database holds, and the project owner confirms each one from the incident record before the tool runs:
+   The check writes nothing: its transaction, the `dblink` extension with it, is rolled back. `set -o pipefail` makes a failed listing fail the block instead of passing an empty list. A card ID that the block prints (exit 5) has an intent that the copy never authorized, and the tool did not run. The check trusts the card ID of an intent, not its body: a second put to a genuine intent can still change the requester that the tool writes into the deletion record, until no container but the backup and the application can write the journal (taking Caddy off the role is scheduled before the Backend Gate).
+
+   With no copy (the host was lost and rebuilt) the block always stops at exit 6. List instead the cards of the intents that the restored database holds (after the block's `ids=` line in the same session), and the project owner confirms each one from the incident record:
 
    ```sh
    docker compose --env-file app.env exec -T postgres psql -q -A -t -v ON_ERROR_STOP=1 -U workaholyx -d workaholyx -v ids="$ids" <<'CHECK'
@@ -693,23 +700,21 @@ The operator assumes the role on their own machine and puts the three values in 
    CHECK
    ```
 
-   The check trusts the card ID of an intent, not its body: a second put to a genuine intent can still change the requester that the tool writes into the deletion record, until no container but the backup and the application can write the journal (taking Caddy off the role is scheduled before the Backend Gate).
+   Only then is the tool's line run alone, and the list and the confirmation are repeated before every further run.
 
-   Then run the tool, with the API and the worker still stopped (it never waits for an upload to drain, because no request can be running):
-
-   ```sh
-   docker compose --env-file app.env run --rm -T --no-deps -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN api node dist/restore.js --snapshot-finished-at <finishedAt>
-   ```
-
-   `<finishedAt>` is written as in the key (`20261218T095712.123456Z`) or as ISO 8601 in UTC. It prints one JSON line per step. Every step can be run again, so after a stop the operator fixes the cause and runs the same command again. The exit code decides:
+   `<finishedAt>` is written as in the key (`20261218T095712.123456Z`) or as ISO 8601 in UTC. The tool prints one JSON line per step. Every step can be run again, so after a stop the operator fixes the cause and runs the whole block again. The exit code of the block decides (5 and 6 are the block's own; the others are the tool's):
 
    | Exit | Meaning | What the operator does |
    | --- | --- | --- |
    | 0 | Done: the last line is `restore.finished` | Go on to step 8 |
-   | 1 | Refused or failed. The last error line has a code: `INVALID_ARGUMENTS` (the time is not a UTC time), `SNAPSHOT_IN_FUTURE` (the time is later than the database clock), `STORAGE_UNAVAILABLE` or `OBJECTS_REMAIN` (a bucket call failed, or a card's objects were still there after the delete), or an error class | Fix the time or the credentials and run again. A card whose journal intent names a person the restored database does not hold fails every run the same way, after its objects are already gone: restore a newer backup, or the project owner decides |
-   | 2 | A journal cannot be read (`JOURNAL_UNREADABLE`, with a `reason`: `LIST_FAILED` needs `s3:ListBucket` and `s3:ListBucketVersions` on both journal prefixes, `READ_FAILED` a get, `INVALID_ENTRY` an entry that is not a valid entry, `DELETED_ENTRY` an entry hidden behind a delete marker) | The environment stays in maintenance (System Design §5.4.4). For `DELETED_ENTRY` the line names no key: list the markers with `aws s3api list-object-versions --bucket <operations-bucket> --prefix deletion-journal/` (and `security-journal/`), find out who deleted the entry, remove the delete marker, and run again. For a hidden deletion intent the stop comes after steps 1 to 3 of the tool committed, which is safe |
-   | 3 | An organization or workspace would lose its last owner (`OWNER_STOP`, with the IDs); nothing of the replay was applied | Restore the ownership from the pre-restore copy and the incident record, as "Exit 3" below describes (System Design §5.4.4 step 2), then run again |
+   | 1 | Refused or failed. The last error line has a code: `INVALID_ARGUMENTS` (the time is not a UTC time), `SNAPSHOT_IN_FUTURE` (the time is later than the database clock), `STORAGE_UNAVAILABLE` or `OBJECTS_REMAIN` (a bucket call failed, or a card's objects were still there after the delete), or an error class | Fix the time or the credentials and run the block again. A card whose journal intent names a person the restored database does not hold fails every run the same way, after its objects are already gone: restore a newer backup, or the project owner decides |
+   | 2 | A journal cannot be read (`JOURNAL_UNREADABLE`, with a `reason`: `LIST_FAILED` needs `s3:ListBucket` and `s3:ListBucketVersions` on both journal prefixes, `READ_FAILED` a get, `INVALID_ENTRY` an entry that is not a valid entry, `DELETED_ENTRY` an entry hidden behind a delete marker) | The environment stays in maintenance (System Design §5.4.4). For `DELETED_ENTRY` the line names no key: list the markers with `aws s3api list-object-versions --bucket <operations-bucket> --prefix deletion-journal/` (and `security-journal/`), find out who deleted the entry, remove the delete marker, and run the block again. A deletion intent that the block's check named (exit 5) is never removed this way: see below the table. For a hidden deletion intent the stop comes after steps 1 to 3 of the tool committed, which is safe |
+   | 3 | An organization or workspace would lose its last owner (`OWNER_STOP`, with the IDs); nothing of the replay was applied | Restore the ownership from the pre-restore copy and the incident record, as "Exit 3" below describes (System Design §5.4.4 step 2), then run the block again |
    | 4 | An active file has no object (`ATTACHMENT_MISSING`, with the file IDs); the card re-purge before it has committed | A file a person can still open is gone. Look the ID up in `workaholyx_before_restore`: if the file was removed and cleaned after the backup, the project owner decides what the restored database shows; otherwise an object was lost. Do not reopen before that is decided |
+   | 5 | The intent check printed card IDs (`restore.intent_check unbacked`); the tool did not run | An intent names a live card whose deletion the pre-restore copy never authorized. Keep the environment in maintenance and decide with the project owner; how such an intent is removed is below the table |
+   | 6 | The listing or the check failed: the credentials, no pre-restore copy, a database error, or more intents than one command line holds (about 3,500); the tool did not run | Fix the cause and run the block again. With no copy, follow the lost-host list above |
+
+   **An intent the check names (exit 5).** Do not delete it in the console or with a plain `aws s3api delete-object`: that only adds a delete marker, the tool then stops at exit 2 (`DELETED_ENTRY`), and removing the marker brings the intent back. Removing it for good means deleting every version of `deletion-journal/<cardId>/intent`, and its delete markers, one by one with `--version-id`, with the operator's own access and not the recovery role; a version under a governance lock also needs `--bypass-governance-retention`, which needs `s3:BypassGovernanceRetention`. Each such delete changes the deployed environment's evidence: the project owner approves it key by key, and the key, its versions and the reason go into the incident record. Without that approval the restore waits until the lock ends (at most 31 days), with the environment in maintenance. Then run the block again.
 
    **Exit 3, a scope without an owner.** A handover after the backup (the owner invites a successor, the successor accepts, the owner leaves) ends the old owner's episode in the journal, and the successor's acceptance is a membership grant, which the journal never holds (System Design §5.4.4 step 2). The only record of the successor is `workaholyx_before_restore`, so the ownership comes back from there, and nowhere else: never write membership rows from memory or from an email. The environment stays in maintenance until it is done.
 
@@ -766,7 +771,7 @@ The operator assumes the role on their own machine and puts the three values in 
       ```
 
       The counts it prints are the rows copied or changed. A connection error from `dblink` means the copy does not accept a connection from the server on its own socket: stop, and decide with the project owner, instead of working around it with a password on the command line.
-   4. Run the tool again (the command of this step). The replay ends the old owner's episode, and exit 0 means that every scope has an active owner. A second stop names another scope: repeat from 1 for it.
+   4. Run the block of this step again. The replay ends the old owner's episode, and exit 0 means that every scope has an active owner. A second stop names another scope: repeat from 1 for it.
    5. Two outcomes that are not a success, whatever the output says. The tool stops again at exit 3 for the same scope after a copy that printed counts: the successor's episode is not `ACTIVE` in the restored database, because it was deactivated in the lost window (the copy holds it so, or the journal deactivates it). The copy leaves the episode as it is; do not reactivate it by hand, and decide with the project owner. The copy stops with an error (a foreign key or a unique violation) and prints nothing: it changed nothing. This happens for an invitation that was sent again in the lost window (`invitations_replaces_invitation_id_fkey`), an organization promotion in the same window, a successor who left and joined again, and an account that the backup does not hold. In both cases leave the environment in maintenance and decide with the project owner.
    6. No copy (the host was lost and rebuilt) or any other error: leave the environment in maintenance and decide with the project owner. Giving a person ownership without a record of how they came to it is a grant outside the application, and is not done here.
 

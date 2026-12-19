@@ -981,7 +981,7 @@ The operations bucket (`S3_BUCKET_OPERATIONS`; versioned, with Object Lock) hold
 
 ### The restore tool
 
-`node dist/restore.js --snapshot-finished-at <UTC time>` (`pnpm --filter @workaholyx/api restore` in a checkout) reconciles a database that was restored from a backup (System Design §5.3, §5.4.4). It runs once, with the API and the worker stopped and with credentials that may list and read both journals; the runbook's procedure is `docs/deployment.md` §3.10. The time is the second one in the backup's key, in that basic form or as extended ISO 8601 in UTC, with at most microseconds (a fraction below a millisecond rounds up). It never reads `backups/`: the operator chooses the backup. Every step can be run again.
+`node dist/restore.js --snapshot-finished-at <UTC time>` (`pnpm --filter @workaholyx/api restore` in a checkout) reconciles a database that was restored from a backup (System Design §5.3, §5.4.4). It runs once, with the API and the worker stopped and with credentials that may list and read both journals; the runbook's procedure is `docs/deployment.md` §3.10. On a host it runs only inside the block of §3.10 step 7, which first checks every deletion intent against the pre-restore copy and does not start the tool when an intent names a card whose deletion the copy never authorized (the block's exit 5) or when the check fails (exit 6). The time is the second one in the backup's key, in that basic form or as extended ISO 8601 in UTC, with at most microseconds (a fraction below a millisecond rounds up). It never reads `backups/`: the operator chooses the backup. Every step can be run again.
 
 | Step | What it does | Log line |
 | --- | --- | --- |
