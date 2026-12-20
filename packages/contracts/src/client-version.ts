@@ -2,7 +2,8 @@
  * The client compatibility version (System Design §6.1, D-10). It is a separate number from
  * every entity version: the client sends `CLIENT_VERSION` on every request, and the API refuses a
  * command from a client below `MIN_CLIENT_VERSION` with 409 `CLIENT_OUTDATED`, so a tab that
- * outlived a deployment stops sending incompatible commands but can still read, keep its draft
+ * outlived a deployment stops sending incompatible commands but can still read, keep its draft,
+ * reconcile its unknown operations (`POST /operations/:operationId/reconcile` is never refused)
  * and reload. A request without the header counts as current.
  *
  * Raise `CLIENT_VERSION` with a change a running client cannot follow, and `MIN_CLIENT_VERSION`
