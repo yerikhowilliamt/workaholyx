@@ -221,6 +221,9 @@ export class JobRunner implements OnApplicationBootstrap, OnModuleDestroy {
    */
   async onModuleDestroy(): Promise<void> {
     this.stop.abort();
+    this.log('info', 'job.shutdown_started', 'Job runner stopped claiming', {
+      running: this.runningJobs,
+    });
     const limit = new AbortController();
     const drained = await Promise.race([
       Promise.allSettled([...this.inFlight]).then(() => true),
