@@ -156,7 +156,8 @@ export class ResolutionService {
    * proposal it selects (SELECT_PROPOSAL, which runs the proposal on the result of the revert) is
    * reverted by one RESOLUTION_APPLIED change and, with the later changes it replaces, becomes
    * `SUPERSEDED`; each
-   * such change advances the card's version, and nothing else does. `caseRevision` stays: the
+   * such change advances the card's version unless it only writes comments (ERD §2.3), and nothing
+   * else does. `caseRevision` stays: the
    * decision records the revision it confirmed, which must equal it at commit
    * (ERD §2.5). Then it queues the cleanup of every removed file whose removal is settled, and the
    * finalizer of a pending deletion request whose change is settled, which the open case had held

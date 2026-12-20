@@ -614,9 +614,8 @@ async function commentConflictScene() {
  * A file the assignee added and then removed, and a way for the owner to send a removal based on
  * the version before that removal: it overlaps the removal, which the assignee made.
  */
-async function attachmentConflictScene() {
-  const scene = await cardScene();
-  const cardId = await scene.create();
+/** A card whose assignee added one file at version 1; returns the file's upload attempt. */
+async function attachedFile(scene: CardScene, cardId: string): Promise<string> {
   const upload = await expectStatus(
     as(scene.assignee.token)
       .post(`/cards/${cardId}/upload-attempts`)
@@ -637,6 +636,13 @@ async function attachmentConflictScene() {
       }),
     200,
   );
+  return uploadAttemptId;
+}
+
+async function attachmentConflictScene() {
+  const scene = await cardScene();
+  const cardId = await scene.create();
+  const uploadAttemptId = await attachedFile(scene, cardId);
   const held = await refFor(scene.owner, cardId, 1);
   await expectStatus(
     as(scene.assignee.token)
@@ -656,6 +662,46 @@ async function attachmentConflictScene() {
       200,
     );
   return { ...scene, conflict };
+}
+
+/**
+ * A card without review that its assignee added a file to, started and completed, so the
+ * completion is its outcome; the assignee's MANUAL case on the start is open. The owner's removal
+ * of the file from the started version conflicts with the outcome and joins that case (System
+ * Design §4.8.3).
+ */
+async function attachmentOutcomeScene() {
+  const scene = await cardScene(false);
+  const cardId = await scene.create();
+  const uploadAttemptId = await attachedFile(scene, cardId);
+  await command(scene.assignee, cardId, 'start', 1);
+  await command(scene.assignee, cardId, 'complete', 2, SUMMARY());
+  const [started] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+    SELECT id FROM card_changes WHERE card_id = ${cardId}::uuid AND change_type = 'STARTED'`;
+  if (started === undefined) throw new Error('The scene has no start.');
+  await expectStatus(
+    as(scene.assignee.token)
+      .post(`/cards/${cardId}/disputes`)
+      .send({
+        operationId: uuidv7(),
+        targetChangeId: started.id,
+        reason: recordSecret(`Reason ${uuidv7()}`),
+        expectedOutcome: recordSecret(`Outcome ${uuidv7()}`),
+      }),
+    200,
+  );
+  const conflict = async () =>
+    expectStatus(
+      as(scene.owner.token)
+        .post(`/attachments/${uploadAttemptId}/remove`)
+        .send({
+          operationId: uuidv7(),
+          expectedVersion: 2,
+          contextRef: await refFor(scene.owner, cardId, 2),
+        }),
+      200,
+    );
+  return { ...scene, cardId, conflict };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1502,6 +1548,10 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
     await scene.conflict();
     return { boardId: scene.boardId, act: () => scene.conflict() };
   },
+  'attachment.conflict.join (outcome)': async () => {
+    const scene = await attachmentOutcomeScene();
+    return { boardId: scene.boardId, act: () => scene.conflict() };
+  },
   'attachment.upload': async () => {
     const scene = await cardScene();
     const cardId = await scene.create();
@@ -1690,6 +1740,7 @@ const ROUTES: Record<PathKey, string> = {
   'comment.conflict.join': 'PATCH /comments/:commentId',
   'attachment.conflict.open': 'POST /attachments/:attachmentId/remove',
   'attachment.conflict.join': 'POST /attachments/:attachmentId/remove',
+  'attachment.conflict.join (outcome)': 'POST /attachments/:attachmentId/remove',
 };
 
 type ModuleEntry = { readonly module?: unknown; readonly imports?: unknown[] } | undefined;

@@ -661,6 +661,8 @@ export const CARD_PATHS = {
     ],
     notifies: [{ event: 'CONFLICT_WARNING', to: 'target actor' }],
   },
+  // Joining leaves the revision, unless the change put under the case is the card's outcome (the
+  // `(outcome)` row), as for a card command.
   'attachment.conflict.join': {
     label: 'attachment.remove',
     locks: [
@@ -669,6 +671,29 @@ export const CARD_PATHS = {
       { level: 'entity', table: 'dispute_cases', mode: 'UPDATE' },
     ],
     advancesBoardRevision: false,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'ASSIGNMENT_ON_HOLD',
+      'ATTACHMENTS_LOCKED',
+      'STALE_REFRESH',
+      'STALE_FINAL',
+      'CARD_UNDER_CASE',
+      'ATTACHMENT_NOT_ACTIVE',
+      'CARD_BEING_DELETED',
+    ],
+    notifies: [{ event: 'CONFLICT_WARNING', to: 'target actor' }],
+  },
+  'attachment.conflict.join (outcome)': {
+    label: 'attachment.remove',
+    locks: [
+      ...COMMENT_LOCKS('UPDATE'),
+      ...CARD_WRITE_LOCKS,
+      { level: 'entity', table: 'dispute_cases', mode: 'UPDATE' },
+    ],
+    advancesBoardRevision: true,
     invalidates: ['board', 'card', 'notifications'],
     checks: [
       'FORBIDDEN',

@@ -267,7 +267,7 @@ describe('anchor verification (V-16)', () => {
         SELECT board_id AS "boardId" FROM cards WHERE id = ${cardId}::uuid`;
       return row?.boardId ?? '';
     };
-    const outcomeCard = async () => {
+    const outcomeCard = async (outcome: 'OPEN' | 'UNDER_CASE' = 'OPEN') => {
       const { workspaceId, owner } = await ownedWorkspace();
       const boardId = await insertBoard(fixtureClient(), {
         workspaceId,
@@ -278,7 +278,7 @@ describe('anchor verification (V-16)', () => {
         boardId,
         workspaceId,
         userId: owner.userId,
-        outcome: 'OPEN',
+        outcome,
       });
       return { cardId, changeId: outcomeChangeId, boardId };
     };
@@ -300,7 +300,9 @@ describe('anchor verification (V-16)', () => {
     };
 
     it.each([
-      ['the outcome', outcomeCard],
+      ['the outcome', () => outcomeCard()],
+      // finalAt is shown whatever the outcome's finality, so a case does not hide the extension.
+      ['an outcome under a case', () => outcomeCard('UNDER_CASE')],
       ['a pending deletion request', () => deletionCard('PENDING')],
       ['an authorized deletion request', () => deletionCard('PURGE_AUTHORIZED')],
     ] as const)('advances once when the anchor moves the deadline of %s', async (_, scene) => {

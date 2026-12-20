@@ -935,6 +935,19 @@ describe('what a manual dispute does (AC-23, AC-37)', () => {
       expect(await finalityOf(outcome)).toBe('UNDER_CASE');
       expect(await boardRevision(s.boardId)).toBe(revision + 1);
     });
+
+    it('keeps the board revision when a second dispute targets an outcome already under the case', async () => {
+      const s = await setup();
+      const { cardId, outcome } = await approvedCard(s);
+      const first = expectRecorded(await dispute(s.assignee, cardId, disputeBody(outcome)));
+      const revision = await boardRevision(s.boardId);
+
+      const joined = expectRecorded(await dispute(s.reviewer, cardId, disputeBody(outcome)));
+
+      expect(joined.caseId).toBe(first.caseId);
+      expect(await finalityOf(outcome)).toBe('UNDER_CASE');
+      expect(await boardRevision(s.boardId)).toBe(revision);
+    });
   });
 
   it('refuses a late objection on another change while the case is open', async () => {

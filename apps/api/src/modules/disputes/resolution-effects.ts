@@ -400,7 +400,10 @@ export interface ApplyInput {
   readonly boardId: string;
   readonly actorUserId: string;
   readonly decisionId: string;
-  /** The card's version before this change; the change makes it one higher. */
+  /**
+   * The card's version before this change; the change makes it one higher unless it only writes
+   * comments.
+   */
   readonly version: number;
   readonly at: Prisma.Sql;
 }
