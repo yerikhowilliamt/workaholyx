@@ -8,7 +8,8 @@
 // No test sleeps: a lease expires by an UPDATE in database time, and every wait polls a state
 // (a log line, a lock wait, a job row) with a deadline.
 import { rm } from 'node:fs/promises';
-import { createServer, type AddressInfo, type Socket } from 'node:net';
+import { once } from 'node:events';
+import { connect, createServer, type AddressInfo, type Socket } from 'node:net';
 import { successEnvelopeSchema } from '@workaholyx/contracts';
 import { Client } from 'pg';
 import request, { type Response } from 'supertest';
@@ -110,11 +111,14 @@ async function settleOtherJobs(): Promise<void> {
   );
 }
 
-async function workerChild(smtpPort: number): Promise<WorkerProcess> {
-  const child = await startWorkerProcess(testDb().url, {
-    SMTP_URL: `smtp://127.0.0.1:${String(smtpPort)}`,
-    MAIL_FROM,
-  });
+/** A worker child; without `smtpPort` it has no email settings and no SEND_EMAIL handler. */
+async function workerChild(smtpPort?: number): Promise<WorkerProcess> {
+  const child = await startWorkerProcess(
+    testDb().url,
+    smtpPort === undefined
+      ? { SMTP_URL: undefined, MAIL_FROM: undefined }
+      : { SMTP_URL: `smtp://127.0.0.1:${String(smtpPort)}`, MAIL_FROM },
+  );
   children.push(child);
   return child;
 }
@@ -158,11 +162,11 @@ async function holdTransaction(work: (holder: Client) => Promise<unknown>) {
 const holdNextChange = (cardId: string) =>
   holdTransaction((holder) => insertCardChange(holder, { cardId, actorUserId: user.userId }));
 
-/** The child's backend waiting on `holderPid` in a statement on `table`, proven from PostgreSQL. */
+/** The child's backend waiting on `holderPid` in a statement matching `statement`, from PostgreSQL. */
 async function childWaitingOn(
   holderPid: number,
   applicationName: string,
-  table: 'card_changes' | 'jobs',
+  statement: RegExp,
 ): Promise<number> {
   const waiterPid = await lockWaiterPid();
   const wait = await waitUntilBlocked(testDb().prisma, waiterPid);
@@ -173,9 +177,29 @@ async function childWaitingOn(
   );
   expect(rows[0]).toEqual({
     application_name: applicationName,
-    query: expect.stringMatching(new RegExp(`(INSERT INTO|UPDATE) "?${table}"?`)) as string,
+    query: expect.stringMatching(statement) as string,
   });
   return waiterPid;
+}
+
+const CHANGE_INSERT = /INSERT INTO "?card_changes"?/;
+const JOB_RECORD = /UPDATE "?jobs"?/;
+const JOB_INSERT = /INSERT INTO "?jobs"?/;
+
+/** The backend of `applicationName` other than `except` that waits on a lock, once there is one. */
+async function otherWaiter(applicationName: string, except: number): Promise<number> {
+  let found = -1;
+  await until(`a second backend of ${applicationName} waits on a lock`, async () => {
+    const { rows } = await client.query<{ pid: number }>(
+      `SELECT pid FROM pg_stat_activity
+        WHERE application_name = $1 AND datname = current_database()
+          AND wait_event_type = 'Lock' AND pid <> $2`,
+      [applicationName, except],
+    );
+    found = rows[0]?.pid ?? -1;
+    return rows.length === 1;
+  });
+  return found;
 }
 
 /** Resolves once no backend of `applicationName` is left on this database. */
@@ -205,6 +229,14 @@ async function startableCard(): Promise<string> {
     .send({ operationId: uuidv7(), title: 'Card', assigneeUserId: user.userId });
   expect(created.status).toBe(200);
   return resultEnvelope.parse(created.body).data.cardId;
+}
+
+async function boardOf(cardId: string): Promise<string> {
+  const { rows } = await client.query<{ board_id: string }>(
+    'SELECT board_id FROM cards WHERE id = $1',
+    [cardId],
+  );
+  return rows[0]?.board_id ?? '';
 }
 
 /** `card.start` of `cardId` at version 0, as one client request: a retry sends it again. */
@@ -248,6 +280,33 @@ async function committed(cardId: string, operationId: string) {
 }
 
 /** True once a new connection to `url` is refused: the listener no longer admits requests. */
+/**
+ * A raw HTTP/1.1 connection to `url` kept alive by one answered request: the connection a
+ * reverse proxy holds open to the API between requests.
+ */
+async function keepAliveConnection(url: string) {
+  const { hostname, port } = new URL(url);
+  const socket = connect(Number(port), hostname);
+  const received: string[] = [];
+  socket.on('data', (chunk: Buffer) => received.push(chunk.toString('latin1')));
+  socket.on('error', () => undefined);
+  const closed = once(socket, 'close');
+  socket.write(`GET /health/live HTTP/1.1\r\nHost: ${hostname}\r\nConnection: keep-alive\r\n\r\n`);
+  await until('the keep-alive probe is answered', () => received.join('').includes('\r\n\r\n'));
+  expect(received.join('')).toMatch(/^HTTP\/1\.1 200/);
+  received.length = 0;
+  cleanups.push(async () => {
+    socket.destroy();
+    await closed;
+  });
+  return {
+    socket,
+    closed,
+    /** What the server sent after the probe's answer. */
+    later: () => received.join(''),
+  };
+}
+
 const refuses = (url: string): Promise<boolean> =>
   fetch(`${url}/health/live`).then(
     () => false,
@@ -386,7 +445,7 @@ describe('SIGTERM (V-15 graceful shutdown)', () => {
       const waiterPid = await childWaitingOn(
         holder.pid,
         API_PROCESS_APPLICATION_NAME,
-        'card_changes',
+        CHANGE_INSERT,
       );
 
       const stopping = child.stop();
@@ -405,6 +464,52 @@ describe('SIGTERM (V-15 graceful shutdown)', () => {
         changes: ['CREATED', 'STARTED'],
         receipts: ['APPLIED'],
       });
+    },
+    SHUTDOWN_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'admits no new command on a keep-alive connection opened before SIGTERM',
+    async () => {
+      const child = await apiChild();
+      const cardId = await startableCard();
+      const boardId = await boardOf(cardId);
+      const connection = await keepAliveConnection(child.url);
+      const command = await startCommand(cardId);
+      const holder = await holdNextChange(cardId);
+      const answer = command.send(child.url).then((response) => response);
+      await childWaitingOn(holder.pid, API_PROCESS_APPLICATION_NAME, CHANGE_INSERT);
+
+      const stopping = child.stop();
+      await until('the API refuses new connections', () => refuses(child.url));
+      // A command sent on the old connection after shutdown began.
+      const lateOperationId = uuidv7();
+      const body = JSON.stringify({
+        operationId: lateOperationId,
+        title: 'Late card',
+        assigneeUserId: user.userId,
+      });
+      connection.socket.write(
+        [
+          `POST /boards/${boardId}/cards HTTP/1.1`,
+          'Host: 127.0.0.1',
+          'Content-Type: application/json',
+          `Content-Length: ${String(Buffer.byteLength(body))}`,
+          `Cookie: ${cookie(user.token)}`,
+          '',
+          body,
+        ].join('\r\n'),
+      );
+      await connection.closed;
+      await holder.abandon();
+
+      expectStarted(await answer, cardId);
+      expect(await stopping).toBe(0);
+      expect(connection.later()).not.toMatch(/^HTTP\/1\.1 2/);
+      const { rows } = await client.query('SELECT 1 FROM operation_receipts WHERE id = $1', [
+        lateOperationId,
+      ]);
+      expect(rows).toEqual([]);
     },
     SHUTDOWN_TEST_TIMEOUT_MS,
   );
@@ -448,7 +553,7 @@ describe('SIGKILL (V-15 forced kill)', () => {
         () => 'answered',
         () => 'lost',
       );
-      await childWaitingOn(holder.pid, API_PROCESS_APPLICATION_NAME, 'card_changes');
+      await childWaitingOn(holder.pid, API_PROCESS_APPLICATION_NAME, CHANGE_INSERT);
 
       await killed.kill();
       expect(await lost).toBe('lost');
@@ -490,7 +595,11 @@ describe('SIGKILL (V-15 forced kill)', () => {
         holder.query('SELECT 1 FROM jobs WHERE id = $1 FOR UPDATE', [mail.jobId]),
       );
       smtp.release();
-      const recordPid = await childWaitingOn(holder.pid, WORKER_PROCESS_APPLICATION_NAME, 'jobs');
+      const recordPid = await childWaitingOn(
+        holder.pid,
+        WORKER_PROCESS_APPLICATION_NAME,
+        JOB_RECORD,
+      );
 
       await killed.kill();
       // A statement that already reached PostgreSQL finishes without its client, so the record
@@ -519,6 +628,105 @@ describe('SIGKILL (V-15 forced kill)', () => {
       expect(repeated?.body).toBe(original?.body);
       // No fresh token and no moved expiry: the repeat is the same email, not a new one.
       expect(await tokensOf(mail.userId)).toEqual(issued);
+    },
+    SHUTDOWN_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'gives one outcome to a retry sent while the killed transaction still holds its locks',
+    async () => {
+      const killed = await apiChild();
+      const other = await apiChild();
+      const cardId = await startableCard();
+      const command = await startCommand(cardId);
+      const holder = await holdNextChange(cardId);
+      void command.send(killed.url).catch(() => undefined);
+      const orphanPid = await childWaitingOn(
+        holder.pid,
+        API_PROCESS_APPLICATION_NAME,
+        CHANGE_INSERT,
+      );
+
+      await killed.kill();
+      // The client sends the same request again at once, to another process, while the killed
+      // process's transaction is still open in PostgreSQL.
+      const retry = command.send(other.url).then((response) => response);
+      const retryPid = await otherWaiter(API_PROCESS_APPLICATION_NAME, orphanPid);
+      expect((await waitUntilBlocked(testDb().prisma, retryPid)).blockingPids).toEqual([orphanPid]);
+      await holder.abandon();
+
+      expectStarted(await retry, cardId);
+      expectStarted(await command.send(other.url), cardId);
+      expect(await committed(cardId, command.operationId)).toEqual({
+        version: 1,
+        changes: ['CREATED', 'STARTED'],
+        receipts: ['APPLIED'],
+      });
+      expect(await other.stop()).toBe(0);
+    },
+    SHUTDOWN_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'commits nothing of a job transaction it kills, and the job finishes once after its lease',
+    async () => {
+      await settleOtherJobs();
+      // Creating a card records a change and enqueues the job that verifies its anchor: one
+      // transaction that marks the anchor verified and enqueues the finalizer.
+      const cardId = await startableCard();
+      const { rows: jobs } = await client.query<{ id: string; change_id: string }>(
+        `SELECT id, payload->>'changeId' AS change_id FROM jobs
+          WHERE type = 'VERIFY_CHANGE_ANCHOR' AND payload->>'cardId' = $1`,
+        [cardId],
+      );
+      expect(jobs).toHaveLength(1);
+      const { id: jobId, change_id: changeId } = jobs[0] ?? { id: '', change_id: '' };
+      const anchor = async () => {
+        const verified = await client.query<{ verified: boolean }>(
+          'SELECT anchor_verified AS verified FROM card_changes WHERE id = $1',
+          [changeId],
+        );
+        const finalizers = await client.query(
+          `SELECT 1 FROM jobs WHERE type = 'FINALIZE_CHANGE_WINDOW' AND payload->>'changeId' = $1`,
+          [changeId],
+        );
+        return { verified: verified.rows[0]?.verified, finalizers: finalizers.rows.length };
+      };
+      // The handler's last write is the finalizer job, keyed by the change's deadline, which
+      // the provisional deadline already holds when it is the later one. An uncommitted row with
+      // that key makes the handler wait after it has marked the anchor verified.
+      const holder = await holdTransaction((holder) =>
+        holder.query(
+          `INSERT INTO jobs (id, type, payload, status, idempotency_key, run_after, max_attempts)
+           SELECT $1, 'FINALIZE_CHANGE_WINDOW', '{}'::jsonb, 'PENDING',
+                  'FINALIZE_CHANGE_WINDOW:' || id || ':'
+                    || floor(extract(epoch FROM dispute_closes_at) * 1000)::bigint,
+                  now(), 1
+             FROM card_changes WHERE id = $2`,
+          [uuidv7(), changeId],
+        ),
+      );
+      const killed = await workerChild();
+      await childWaitingOn(holder.pid, WORKER_PROCESS_APPLICATION_NAME, JOB_INSERT);
+
+      await killed.kill();
+      // The orphaned backend's insert goes on, finds its client gone and rolls back.
+      await holder.abandon();
+      await noBackendsOf(WORKER_PROCESS_APPLICATION_NAME);
+      expect(await anchor()).toEqual({ verified: false, finalizers: 0 });
+      expect(await jobRow(jobId)).toEqual({ status: 'RUNNING', attempts: 1 });
+      await client.query(
+        `UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1`,
+        [jobId],
+      );
+
+      const next = await workerChild();
+      await until('the job is recorded', async () => {
+        return (await jobRow(jobId))?.status === 'SUCCEEDED';
+      });
+      expect(await next.stop()).toBe(0);
+      expect(await jobRow(jobId)).toEqual({ status: 'SUCCEEDED', attempts: 2 });
+      expect(await anchor()).toEqual({ verified: true, finalizers: 1 });
     },
     SHUTDOWN_TEST_TIMEOUT_MS,
   );
