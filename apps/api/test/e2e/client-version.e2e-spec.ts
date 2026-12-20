@@ -8,6 +8,8 @@ import {
   CLIENT_VERSION_HEADER,
   ERROR_HTTP_STATUS,
   errorEnvelopeSchema,
+  operationReceiptSchema,
+  successEnvelopeSchema,
 } from '@workaholyx/contracts';
 import type { Response } from 'supertest';
 import { MINIMUM_CLIENT_VERSION } from '../../src/common/http/client-version.guard';
@@ -22,12 +24,15 @@ import {
   uniqueName,
   verifiedAccount,
 } from '../support/governance-app';
-import { closeSockets, connectSocket } from '../support/sockets';
+import { ask, closeSockets, connectSocket } from '../support/sockets';
 
 jest.setTimeout(120_000);
 
 const MINIMUM = 2;
 const OUTDATED = String(MINIMUM - 1);
+// System Design §6.1: a client that is no longer supported still reconciles its unknown
+// operations before it reloads, so this command stays open to it.
+const RECONCILE = 'POST /operations/:operationId/reconcile';
 
 setupGovernanceApp({ providers: [{ provide: MINIMUM_CLIENT_VERSION, useValue: MINIMUM }] });
 afterEach(closeSockets);
@@ -75,7 +80,8 @@ function expectOutdated(response: Response): void {
       {
         code: 'CLIENT_OUTDATED',
         field: null,
-        message: 'A new version of the app is available; save or copy your draft, then reload',
+        message:
+          'This version of the app is no longer supported. Save or copy your draft, then reload.',
       },
     ],
     code: 'CLIENT_OUTDATED',
@@ -83,6 +89,8 @@ function expectOutdated(response: Response): void {
   });
   expect(response.get('Set-Cookie')).toBeUndefined();
 }
+
+const operationReceiptEnvelope = successEnvelopeSchema(operationReceiptSchema);
 
 async function organizationsNamed(name: string): Promise<number> {
   const { rows } = await fixtureClient().query<{ count: string }>(
@@ -102,6 +110,7 @@ describe('the route list', () => {
         'GET /me',
         'POST /organizations',
         'POST /cards/:cardId/comments',
+        RECONCILE,
       ]),
     );
     expect(
@@ -114,7 +123,9 @@ describe('the route list', () => {
 
 describe('an outdated client', () => {
   it('is refused on every mutating route, before the session, the validation and any lookup', async () => {
-    const mutating = registeredRoutes().filter(({ method }) => method !== 'GET');
+    const mutating = registeredRoutes().filter(
+      ({ method, path }) => method !== 'GET' && `${method} ${path}` !== RECONCILE,
+    );
     for (const route of mutating) {
       const response = await send(route, OUTDATED);
       // No session, no body and unknown IDs: any later check would answer 401, 400 or 404.
@@ -172,6 +183,30 @@ describe('an outdated client', () => {
     expect(head.status).toBe(401);
   });
 
+  it.each([OUTDATED, 'not-a-version'])(
+    'reconciles an operation with version %j, the header ignored',
+    async (version) => {
+      const caller = await verifiedAccount();
+      const operationId = uuidv7();
+      const response = await as(caller.token)
+        .post(`/operations/${operationId}/reconcile`)
+        .set('X-Client-Version', version);
+      expect(response.status).toBe(200);
+      expect(operationReceiptEnvelope.parse(response.body).data).toMatchObject({
+        operationId,
+        status: 'NOT_APPLIED',
+      });
+    },
+  );
+
+  it('still needs a session to reconcile', async () => {
+    const response = await api()
+      .post(`/operations/${uuidv7()}/reconcile`)
+      .set('X-Client-Version', OUTDATED);
+    expect(response.status).toBe(401);
+    expect(errorEnvelopeSchema.parse(response.body).code).toBe('UNAUTHENTICATED');
+  });
+
   it('opens a socket', async () => {
     const reader = await verifiedAccount();
     const socket = await connectSocket({
@@ -179,6 +214,20 @@ describe('an outdated client', () => {
       headers: { 'X-Client-Version': OUTDATED },
     });
     expect(socket.connected).toBe(true);
+  });
+
+  it('subscribes over long polling, whose messages are POST requests', async () => {
+    const reader = await verifiedAccount();
+    const socket = await connectSocket({
+      token: reader.token,
+      transport: 'polling',
+      headers: { 'X-Client-Version': OUTDATED },
+    });
+    // An unknown board: any acknowledgement shows the POST reached the gateway.
+    expect(await ask(socket, 'subscribe', { scope: 'board', id: uuidv7() })).toEqual({
+      ok: false,
+      code: 'NOT_FOUND',
+    });
   });
 });
 
