@@ -7,6 +7,8 @@
 //
 // No test sleeps: a lease expires by an UPDATE in database time, and every wait polls a state
 // (a log line, a lock wait, a job row) with a deadline.
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { randomBytes } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { once } from 'node:events';
 import { connect, createServer, type AddressInfo, type Socket } from 'node:net';
@@ -43,6 +45,7 @@ import {
 import { backendActivity, waitUntilBlocked } from '../support/barrier';
 import {
   cardContextRef,
+  insertAttachment,
   insertBoard,
   insertCardChange,
   insertWorkspace,
@@ -58,7 +61,10 @@ const resultEnvelope = successEnvelopeSchema(
 const MAIL_FROM = 'workaholyx@example.test';
 const SHUTDOWN_TEST_TIMEOUT_MS = 60_000;
 /** The key ring the worker child inherits from this process's environment. */
-const EMAILED_TOKEN_KEYS = parseEnvironment(process.env).emailedTokenKeys;
+const ENVIRONMENT = parseEnvironment(process.env);
+const EMAILED_TOKEN_KEYS = ENVIRONMENT.emailedTokenKeys;
+// Node's default keep-alive timeout, which the API does not change.
+const KEEP_ALIVE_TIMEOUT_MS = 5_000;
 
 let client: Client;
 let user: Account;
@@ -87,8 +93,8 @@ afterAll(async () => {
   }
 }, BUILD_AND_START_TIMEOUT_MS);
 
-async function apiChild(): Promise<ApiProcess> {
-  const child = await startApiProcess(testDb().url);
+async function apiChild(env: Record<string, string> = {}): Promise<ApiProcess> {
+  const child = await startApiProcess(testDb().url, env);
   children.push(child);
   // Its first request is slower; no test may spend that time inside a held transaction, which
   // Prisma rolls back after 5 s.
@@ -308,12 +314,26 @@ function rawConnection(url: string) {
     },
     /** True once one whole answer (headers and a body of its Content-Length) has arrived. */
     answered: (): boolean => {
-      const answer = text();
-      const end = answer.indexOf('\r\n\r\n');
-      const length = /^content-length: *(\d+)$/im.exec(answer.slice(0, end))?.[1];
-      return end >= 0 && length !== undefined && answer.length - end - 4 >= Number(length);
+      const end = answerEnd(text());
+      return end !== undefined && text().length >= end;
     },
+    /** The body of the first answer, as bytes. */
+    body: (): Buffer => {
+      const answer = text();
+      const end = answerEnd(answer) ?? answer.length;
+      return Buffer.from(answer.slice(answer.indexOf('\r\n\r\n') + 4, end), 'latin1');
+    },
+    /** What the server sent after the first whole answer: a second answer would be here. */
+    afterAnswer: (): string => text().slice(answerEnd(text()) ?? text().length),
   };
+}
+
+/** Where the first answer in `received` ends, once its headers have arrived. */
+function answerEnd(received: string): number | undefined {
+  const headersEnd = received.indexOf('\r\n\r\n');
+  if (headersEnd < 0) return undefined;
+  const length = /^content-length: *(\d+)$/im.exec(received.slice(0, headersEnd))?.[1];
+  return length === undefined ? undefined : headersEnd + 4 + Number(length);
 }
 
 /** A request of `user` as raw HTTP/1.1 bytes, asking to keep the connection open. */
@@ -354,6 +374,88 @@ async function receiptsFor(operationId: string): Promise<unknown[]> {
     [operationId],
   );
   return rows;
+}
+
+/** An active file of `cardId` with `size` random bytes, stored in the Compose MinIO. */
+async function storedFile(cardId: string, size: number) {
+  const bytes = randomBytes(size);
+  const attachmentId = uuidv7();
+  const objectKey = `attachments/cards/${cardId}/${attachmentId}`;
+  const { s3 } = ENVIRONMENT;
+  const storage = new S3Client({
+    region: s3.region,
+    endpoint: s3.endpoint,
+    forcePathStyle: s3.forcePathStyle,
+    credentials: s3.credentials === undefined ? undefined : { ...s3.credentials },
+  });
+  try {
+    await storage.send(new PutObjectCommand({ Bucket: s3.bucket, Key: objectKey, Body: bytes }));
+  } finally {
+    storage.destroy();
+  }
+  await insertAttachment(client, { id: attachmentId, cardId, sizeBytes: size, objectKey });
+  return { attachmentId, bytes };
+}
+
+const HOLD_AFTER_BYTES = 64 * 1024;
+
+/**
+ * A TCP proxy to the Compose MinIO for the API child. After `hold()`, the first answer to pass
+ * 64 KiB stops there until `release()`: a download whose storage read is still running.
+ */
+async function startStorageProxy() {
+  const { endpoint } = ENVIRONMENT.s3;
+  if (endpoint === undefined) throw new Error('The storage proxy needs S3_ENDPOINT.');
+  const target = new URL(endpoint);
+  const holding = Promise.withResolvers<undefined>();
+  const released = Promise.withResolvers<undefined>();
+  let armed = false;
+  let passed = 0;
+  const sockets: Socket[] = [];
+  const server = createServer((downstream) => {
+    const upstream = connect(Number(target.port), target.hostname);
+    sockets.push(downstream, upstream);
+    let pending = Promise.resolve();
+    downstream.pipe(upstream);
+    upstream.on('data', (chunk: Buffer) => {
+      if (armed) {
+        passed += chunk.length;
+        if (passed > HOLD_AFTER_BYTES) {
+          armed = false;
+          upstream.pause();
+          holding.resolve(undefined);
+          pending = released.promise.then(() => {
+            downstream.write(chunk);
+            upstream.resume();
+          });
+          return;
+        }
+      }
+      downstream.write(chunk);
+    });
+    upstream.on('end', () => void pending.then(() => downstream.end()));
+    upstream.on('error', () => downstream.destroy());
+    downstream.on('error', () => upstream.destroy());
+    downstream.on('close', () => upstream.destroy());
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  cleanups.push(async () => {
+    released.resolve(undefined);
+    for (const socket of sockets) socket.destroy();
+    server.close();
+    await once(server, 'close');
+  });
+  return {
+    url: `http://127.0.0.1:${String((server.address() as AddressInfo).port)}`,
+    holding: holding.promise,
+    hold: (): void => {
+      armed = true;
+    },
+    release: (): void => {
+      released.resolve(undefined);
+    },
+  };
 }
 
 /** True once a new connection to `url` is refused: the listener no longer admits requests. */
@@ -551,9 +653,9 @@ describe('SIGTERM (V-15 graceful shutdown)', () => {
     SHUTDOWN_TEST_TIMEOUT_MS,
   );
 
-  it(
-    'admits no second command on the keep-alive connection of the command in flight at SIGTERM',
-    async () => {
+  it.each<NodeJS.Signals>(['SIGTERM', 'SIGINT', 'SIGHUP'])(
+    'on %s, answers the command in flight with Connection: close and admits none queued behind it',
+    async (signal) => {
       const child = await apiChild();
       const cardId = await startableCard();
       const boardId = await boardOf(cardId);
@@ -569,27 +671,68 @@ describe('SIGTERM (V-15 graceful shutdown)', () => {
       );
       await childWaitingOn(holder.pid, API_PROCESS_APPLICATION_NAME, CHANGE_INSERT);
 
-      const stopping = child.stop();
+      const stopping = child.stop(signal);
       await until('the API refuses new connections', () => refuses(child.url));
-      await holder.abandon();
-      await until('the held command is answered', connection.answered);
-      expect(connection.text()).toMatch(/^HTTP\/1\.1 200/);
-      // The client is told not to send another request on this connection.
-      expect(connection.text()).toMatch(/^Connection: close$/im);
-      connection.mark();
-      // The next command on the same connection, as a proxy reusing its upstream connection.
+      // The next command on the same connection, pipelined behind the one in flight, as a proxy
+      // reusing its upstream connection does.
       const late = lateCard(boardId);
       connection.send(late.raw);
+      await until('the API drops the queued command', () =>
+        child.output().includes('"event":"http.request_dropped"'),
+      );
+      await holder.abandon();
 
       expect(await stopping).toBe(0);
       await connection.closed;
-      expect(connection.text()).not.toMatch(/HTTP\/1\.1 2/);
+      expect(connection.text()).toMatch(/^HTTP\/1\.1 200/);
+      expect(connection.text()).toMatch(/^Connection: close$/im);
+      expect(connection.afterAnswer()).toBe('');
       expect(await receiptsFor(late.operationId)).toEqual([]);
+      // Dropped before any handler: not even the request logger saw it.
+      expect(child.output()).not.toContain('"route":"/boards/:boardId/cards"');
       expect(await committed(cardId, command.operationId)).toEqual({
         version: 1,
         changes: ['CREATED', 'STARTED'],
         receipts: ['APPLIED'],
       });
+      expect(child.output()).toMatch(/"event":"http\.shutdown_started"[^\n]*"running":1/);
+    },
+    SHUTDOWN_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'lets a download streaming at SIGTERM finish, admits no command queued behind it and then closes',
+    async () => {
+      const storage = await startStorageProxy();
+      const child = await apiChild({ S3_ENDPOINT: storage.url });
+      const cardId = await startableCard();
+      const boardId = await boardOf(cardId);
+      const file = await storedFile(cardId, 4_000_000);
+      const connection = rawConnection(child.url);
+      storage.hold();
+      connection.send(rawRequest('GET', `/attachments/${file.attachmentId}/content`));
+      await storage.holding;
+      await until('the download headers arrive', () => connection.text().includes('\r\n\r\n'));
+
+      const stopping = child.stop();
+      await until('the API refuses new connections', () => refuses(child.url));
+      const late = lateCard(boardId);
+      connection.send(late.raw);
+      storage.release();
+      await until('the download is complete', connection.answered);
+      const completed = Date.now();
+      await connection.closed;
+
+      // Its headers left before the signal, announcing keep-alive: the connection must still
+      // close at once, not after the keep-alive timeout.
+      expect(Date.now() - completed).toBeLessThan(KEEP_ALIVE_TIMEOUT_MS / 2);
+      expect(connection.text()).toMatch(/^HTTP\/1\.1 200/);
+      expect(connection.body().equals(file.bytes)).toBe(true);
+      expect(connection.afterAnswer()).toBe('');
+      expect(await stopping).toBe(0);
+      expect(await receiptsFor(late.operationId)).toEqual([]);
+      // Dropped before any handler: not even the request logger saw it.
+      expect(child.output()).not.toContain('"route":"/boards/:boardId/cards"');
     },
     SHUTDOWN_TEST_TIMEOUT_MS,
   );

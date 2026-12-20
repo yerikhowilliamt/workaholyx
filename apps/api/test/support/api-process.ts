@@ -59,8 +59,8 @@ export async function buildApi(script = 'build'): Promise<void> {
 export interface ApiProcess {
   /** The base URL of its HTTP listener, on the loopback address. */
   readonly url: string;
-  /** Sends SIGTERM and resolves with the exit code once the process has ended. */
-  stop(): Promise<number | null>;
+  /** Sends `signal` (SIGTERM by default) and resolves with the exit code once it has ended. */
+  stop(signal?: NodeJS.Signals): Promise<number | null>;
   /** Sends SIGKILL and resolves once the process has ended. */
   kill(): Promise<void>;
   /** Everything the process has written to stdout and stderr so far. */
@@ -138,8 +138,8 @@ function handle(child: Child): Omit<ApiProcess, 'url'> {
       if (child.process.exitCode === null) child.process.kill('SIGKILL');
       await child.exited;
     },
-    async stop() {
-      if (child.process.exitCode === null) child.process.kill('SIGTERM');
+    async stop(signal: NodeJS.Signals = 'SIGTERM') {
+      if (child.process.exitCode === null) child.process.kill(signal);
       await child.exited;
       return child.process.exitCode;
     },
