@@ -16,6 +16,7 @@ import {
   setupGovernanceApp,
   testDb,
   useBarrier,
+  workspaceActorIn,
 } from '../support/governance-app';
 import {
   authorizePurge,
@@ -434,15 +435,61 @@ describe('after the authorization every admitting command is refused (System Des
   );
 
   // The gate comes after the caller's authority: a person who may not send the command is told so,
-  // and learns nothing about the card's deletion.
-  it('keeps FORBIDDEN before the gate', async () => {
-    const { card } = await requested();
-    await authorizePurge(card.cardId);
-    const response = await as(s.reviewer.token)
-      .post(`/cards/${card.cardId}/start`)
-      .send(await bodyFor(s.reviewer, card.cardId));
-    expectError(response, 'FORBIDDEN', 403);
-  });
+  // and learns nothing about the card's deletion. One row per code path, each sent by someone the
+  // path's own rule refuses.
+  interface Caller {
+    readonly token: string;
+    readonly userId: string;
+  }
+  const cardCommandBy =
+    (name: keyof typeof VIEWED, caller: () => Caller) => async (card: PreparedCard) => {
+      const command = VIEWED[name];
+      const client = as(caller().token);
+      const path = command.path(card);
+      const body = await bodyFor(caller(), card.cardId, command.fields(card));
+      return ('method' in command ? client.patch(path) : client.post(path)).send(body);
+    };
+  const commentBy = (kind: 'edit' | 'delete') => async (card: PreparedCard) => {
+    const client = as(s.reviewer.token);
+    const body = {
+      operationId: uuidv7(),
+      expectedVersionNo: 1,
+      contextRef: await commentContextRef(fixtureClient(), s.reviewer.userId, card.commentId, {
+        version: 1,
+      }),
+      ...(kind === 'edit' ? { body: recordSecret(`Comment ${uuidv7()}`) } : {}),
+    };
+    return (
+      kind === 'edit'
+        ? client.patch(`/comments/${card.commentId}`)
+        : client.post(`/comments/${card.commentId}/delete`)
+    ).send(body);
+  };
+  const NOT_THEIRS = {
+    'start by the reviewer': cardCommandBy('start', () => s.reviewer),
+    'cancel by the assignee': cardCommandBy('cancel', () => s.assignee),
+    'edit-metadata by the assignee': cardCommandBy('edit-metadata', () => s.assignee),
+    'replace-assignment by the assignee': cardCommandBy('replace-assignment', () => s.assignee),
+    'request-deletion by the assignee': cardCommandBy('request-deletion', () => s.assignee),
+    'attachment-remove by the reviewer': cardCommandBy('attachment-remove', () => s.reviewer),
+    'comment-edit by the reviewer': commentBy('edit'),
+    'comment-delete by the reviewer': commentBy('delete'),
+    'comment-create by a member who holds no assignment': async (card: PreparedCard) => {
+      const member = await workspaceActorIn(s.workspaceId, s.organizationId, 'workspace member');
+      return as(member.token)
+        .post(`/cards/${card.cardId}/comments`)
+        .send({ operationId: uuidv7(), body: recordSecret(`Comment ${uuidv7()}`) });
+    },
+  } satisfies Record<string, (card: PreparedCard) => Promise<Response>>;
+
+  it.each(Object.keys(NOT_THEIRS) as (keyof typeof NOT_THEIRS)[])(
+    'keeps FORBIDDEN before the gate for %s',
+    async (name) => {
+      const { card } = await requested();
+      await authorizePurge(card.cardId);
+      expectError(await NOT_THEIRS[name](card), 'FORBIDDEN', 403);
+    },
+  );
 
   it('refuses a claim and a transfer of a case that closed earlier', async () => {
     const card = await preparedCard(s);

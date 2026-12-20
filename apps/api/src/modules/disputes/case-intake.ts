@@ -330,13 +330,13 @@ async function deletionStateOf(
 
 /**
  * 409 CARD_BEING_DELETED once the card's purge is authorized (System Design §5.4.2 step 1): the
- * gate no command, comment or objection passes. Every card, comment and file command calls it
- * after the workspace and board checks and before the hold, its observed context and its
- * classification, so a card behind the gate gives that one answer whatever the caller saw; it is
- * also the whole admission check of the paths that stay open while a request is only pending
- * (comments, manual disputes, the recording of a conflict, claim and transfer). The card's row
- * lock is held, which the authorization takes too, so the answer cannot change before the command
- * ends.
+ * gate no command, comment or objection passes. Every card and comment command calls it after the
+ * workspace and board checks, and a file finalization or removal right after the caller's
+ * authority; always before the hold, the observed context and the classification, so a card
+ * behind the gate gives that one answer whatever the caller saw; it is also the whole admission
+ * check of the paths that stay open while a request is only pending (comments, manual disputes,
+ * the recording of a conflict, claim and transfer). The card's row lock is held, which the
+ * authorization takes too, so the answer cannot change before the command ends.
  */
 export async function requireNotBeingDeleted(db: PolicyDb, cardId: string): Promise<void> {
   if ((await deletionStateOf(db, cardId)) === 'PURGE_AUTHORIZED') {
