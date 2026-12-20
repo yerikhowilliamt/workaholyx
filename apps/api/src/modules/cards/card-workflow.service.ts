@@ -7,7 +7,7 @@ import type {
 } from '@workaholyx/contracts';
 import { AppConfig } from '../../common/config/config.module';
 import { ApiException } from '../../common/http/exception.filter';
-import { requireAdmitted, registerConflict } from '../disputes/case-intake';
+import { requireAdmitted, requireNotBeingDeleted, registerConflict } from '../disputes/case-intake';
 import { executeOnce, type Intent, payloadHash } from '../operations/receipts';
 import type { Prisma } from '../../generated/prisma/client';
 import {
@@ -155,6 +155,7 @@ export class CardWorkflowService {
       await requireAssigned(tx, workspace.id, card, step.role, userId);
       if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
       if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
+      await requireNotBeingDeleted(tx, cardId);
       await requireNotHeld(tx, workspace.id, card);
       if (step.reviewRequired !== 'either' && step.reviewRequired !== card.reviewRequired) {
         throw new ApiException('CARD_TRANSITION_NOT_ALLOWED');
@@ -203,6 +204,7 @@ export class CardWorkflowService {
       await requireWorkspaceOwner(tx, workspace, userId);
       if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
       if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
+      await requireNotBeingDeleted(tx, cardId);
       await classifyStale(
         tx,
         cardId,

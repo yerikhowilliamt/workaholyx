@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import type { CardMetadataEditRequest, CardStatus } from '@workaholyx/contracts';
 import { AppConfig } from '../../common/config/config.module';
 import { ApiException } from '../../common/http/exception.filter';
-import { registerConflict, requireAdmitted } from '../disputes/case-intake';
+import { registerConflict, requireAdmitted, requireNotBeingDeleted } from '../disputes/case-intake';
 import { executeOnce, type Intent, payloadHash } from '../operations/receipts';
 import {
   clockAfterLocks,
@@ -83,6 +83,7 @@ export class CardMetadataService {
             await requireWorkspaceOwner(tx, scope.workspace, userId);
             if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
             if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
+            await requireNotBeingDeleted(tx, cardId);
             await requireNotHeld(tx, scope.workspace.id, card);
             const current = await metadataOf(tx, cardId);
             const locked = !EDITABLE.includes(card.status);

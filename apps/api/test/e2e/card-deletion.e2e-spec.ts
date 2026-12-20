@@ -158,7 +158,9 @@ describe('which card may be asked for (FR-33)', () => {
     expect((await requestDeletion(s, cardId)).status).toBe(200);
     expectError(await requestDeletion(s, cardId), 'DELETION_NOT_ALLOWED', 409);
     await authorizePurge(cardId);
-    expectError(await requestDeletion(s, cardId), 'DELETION_NOT_ALLOWED', 409);
+    // Behind the purge gate every command of the card gives that one answer (System Design
+    // §5.4.2 step 1), the request included.
+    expectError(await requestDeletion(s, cardId), 'CARD_BEING_DELETED', 409);
     expect(await requestCount(cardId)).toBe(1);
   });
 

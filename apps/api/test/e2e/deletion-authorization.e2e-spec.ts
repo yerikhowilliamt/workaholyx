@@ -12,6 +12,7 @@ import {
   expectRecorded,
   fixtureClient,
   lockWaiterPid,
+  recordSecret,
   setupGovernanceApp,
   testDb,
   useBarrier,
@@ -23,14 +24,22 @@ import {
   COMMENTS,
   disputeTheRequest,
   HELD,
+  type PreparedCard,
   preparedCard,
   requestDeletion,
   requestOf,
   runFinalizer,
   type DeletionScene,
   deletionScene,
+  versionOf,
 } from '../support/deletion-scene';
-import { insertDisputeCase, insertDisputeDecision, setChangeWindow } from '../support/fixtures';
+import {
+  cardContextRef,
+  commentContextRef,
+  insertDisputeCase,
+  insertDisputeDecision,
+  setChangeWindow,
+} from '../support/fixtures';
 
 jest.setTimeout(60_000);
 
@@ -293,6 +302,117 @@ describe('after the authorization every admitting command is refused (System Des
       409,
     );
   });
+
+  // The gate comes before the observed context and the classification, so a card behind it gives
+  // one answer to every command whatever view the caller holds: an expired token would otherwise
+  // be CONTEXT_EXPIRED, and a view from before the request STALE_FINAL (the request's change is
+  // final and overlaps the status).
+  const VIEWED = {
+    start: { by: 'assignee', path: (c) => `/cards/${c.cardId}/start`, fields: () => ({}) },
+    cancel: {
+      by: 'owner',
+      path: (c) => `/cards/${c.cardId}/cancel`,
+      fields: () => ({ reason: recordSecret(`Reason ${uuidv7()}`) }),
+    },
+    'edit-metadata': {
+      by: 'owner',
+      method: 'patch',
+      path: (c) => `/cards/${c.cardId}`,
+      fields: () => ({ priority: 'HIGH' }),
+    },
+    'replace-assignment': {
+      by: 'owner',
+      path: (c) => `/cards/${c.cardId}/replace-assignment`,
+      fields: () => ({ role: 'ASSIGNEE', newUserId: s.otherOwner.userId }),
+    },
+    'request-deletion': {
+      by: 'owner',
+      path: (c) => `/cards/${c.cardId}/request-deletion`,
+      fields: () => ({}),
+    },
+    'attachment-finalize': {
+      by: 'assignee',
+      path: (c) => `/cards/${c.cardId}/attachments`,
+      fields: (c) => ({ uploadAttemptId: c.uploadAttemptId }),
+    },
+    'attachment-remove': {
+      by: 'assignee',
+      path: (c) => `/attachments/${c.attachmentId}/remove`,
+      fields: () => ({}),
+    },
+  } satisfies Record<
+    string,
+    {
+      readonly by: 'assignee' | 'owner';
+      readonly method?: 'patch';
+      readonly path: (card: PreparedCard) => string;
+      readonly fields: (card: PreparedCard) => Record<string, unknown>;
+    }
+  >;
+  type Viewed = (typeof VIEWED)[keyof typeof VIEWED];
+
+  const sendViewed = (command: Viewed, card: PreparedCard, body: Record<string, unknown>) => {
+    const client = as(s[command.by].token);
+    const path = command.path(card);
+    return ('method' in command ? client.patch(path) : client.post(path)).send(body);
+  };
+
+  const twentyMinutesAgo = () => new Date(Date.now() - 20 * 60_000);
+
+  it.each(Object.keys(VIEWED) as (keyof typeof VIEWED)[])(
+    'refuses %s with CARD_BEING_DELETED from an expired view',
+    async (name) => {
+      const command = VIEWED[name];
+      const { card } = await requested();
+      await authorizePurge(card.cardId);
+      const expectedVersion = await versionOf(card.cardId);
+      const body = {
+        operationId: uuidv7(),
+        expectedVersion,
+        contextRef: await cardContextRef(fixtureClient(), s[command.by].userId, card.cardId, {
+          version: expectedVersion,
+          issuedAt: twentyMinutesAgo(),
+        }),
+        ...command.fields(card),
+      };
+      expectError(await sendViewed(command, card, body), 'CARD_BEING_DELETED', 409);
+    },
+  );
+
+  it.each(['edit', 'delete'] as const)(
+    'refuses a comment %s with CARD_BEING_DELETED from an expired view',
+    async (kind) => {
+      const { card } = await requested();
+      await authorizePurge(card.cardId);
+      const body = {
+        operationId: uuidv7(),
+        expectedVersionNo: 1,
+        contextRef: await commentContextRef(fixtureClient(), s.assignee.userId, card.commentId, {
+          version: 1,
+          issuedAt: twentyMinutesAgo(),
+        }),
+        ...(kind === 'edit' ? { body: recordSecret(`Comment ${uuidv7()}`) } : {}),
+      };
+      const client = as(s.assignee.token);
+      const sent =
+        kind === 'edit'
+          ? client.patch(`/comments/${card.commentId}`)
+          : client.post(`/comments/${card.commentId}/delete`);
+      expectError(await sent.send(body), 'CARD_BEING_DELETED', 409);
+    },
+  );
+
+  it.each(Object.keys(VIEWED) as (keyof typeof VIEWED)[])(
+    'refuses %s with CARD_BEING_DELETED from a view read before the request',
+    async (name) => {
+      const command = VIEWED[name];
+      const card = await preparedCard(s);
+      const body = await bodyFor(s[command.by], card.cardId, command.fields(card));
+      expect((await requestDeletion(s, card.cardId)).status).toBe(200);
+      await authorizePurge(card.cardId);
+      expectError(await sendViewed(command, card, body), 'CARD_BEING_DELETED', 409);
+    },
+  );
 
   it('refuses a claim and a transfer of a case that closed earlier', async () => {
     const card = await preparedCard(s);

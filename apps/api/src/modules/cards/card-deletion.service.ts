@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import type { CardRequestDeletionRequest } from '@workaholyx/contracts';
 import { AppConfig } from '../../common/config/config.module';
 import { ApiException } from '../../common/http/exception.filter';
-import { registerConflict } from '../disputes/case-intake';
+import { registerConflict, requireNotBeingDeleted } from '../disputes/case-intake';
 import { executeOnce, type Intent, payloadHash } from '../operations/receipts';
 import {
   clockAfterLocks,
@@ -64,6 +64,7 @@ export class CardDeletionService {
             await requireWorkspaceOwner(tx, scope.workspace, userId);
             if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
             if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
+            await requireNotBeingDeleted(tx, cardId);
             await classifyStale(
               tx,
               cardId,
@@ -86,10 +87,10 @@ export class CardDeletionService {
                       ),
               },
             );
-            // The request is not an admitting path: a repeat once a request is active answers
-            // DELETION_NOT_ALLOWED, while a request based on an older version that conflicts with
-            // a change still open is recorded as an objection (registerConflict), which refuses
-            // it with CARD_BEING_DELETED once the purge is authorized.
+            // The request is not an admitting path: a repeat while a request is pending answers
+            // DELETION_NOT_ALLOWED (an authorized one was refused by the gate above), and a
+            // request based on an older version that conflicts with a change still open is
+            // recorded as an objection (registerConflict).
             const [state] = await tx.$queryRaw<
               { openCase: boolean; started: boolean; activeRequest: boolean }[]
             >`

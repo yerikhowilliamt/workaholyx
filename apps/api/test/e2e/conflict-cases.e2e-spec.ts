@@ -9,10 +9,12 @@ import { waitUntilBlocked } from '../support/barrier';
 import {
   appGet,
   as,
+  expectCommentRecorded,
   expectError,
   expectNoSecretLogged,
   expectRecorded,
   fixtureClient,
+  idleInTransactionPid,
   logged,
   logMark,
   lockWaiterPid,
@@ -28,6 +30,7 @@ import {
 } from '../support/governance-app';
 import {
   cardContextRef,
+  commentContextRef,
   insertBoard,
   insertDisputeCase,
   insertDisputeDecision,
@@ -967,6 +970,71 @@ describe('two conflicts at the card gate', () => {
     expect(objections).toHaveLength(2);
     // The time is sampled after the locks (§4.4): the waiter registers after the holder released.
     expect(objections[1]?.registeredAt.getTime()).toBeGreaterThanOrEqual(releasedAt);
+  });
+
+  // FR-31 and the partial unique index of open cases (ERD §5.2) from two different doors: the
+  // comment edit holds the board FOR SHARE, so it waits behind the dispute's FOR UPDATE, finds its
+  // conflict, and is run again under the dispute's chain (System Design §4.8.3), joining its case.
+  it('a comment conflict waits for a manual dispute in flight and joins its case', async () => {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await step(s.assignee, cardId, 'start');
+    const started = await lastChange(cardId);
+    const commented = await as(s.assignee.token)
+      .post(`/cards/${cardId}/comments`)
+      .send({ operationId: uuidv7(), body: recordSecret(`Comment ${uuidv7()}`) });
+    expect(commented.status).toBe(200);
+    const { commentId } = (commented.body as { data: { commentId: string } }).data;
+    // The author's view of version 1, then an edit from another tab: a change that can still be
+    // disputed, which the edit from version 1 conflicts with.
+    const fromVersionOne = {
+      operationId: uuidv7(),
+      expectedVersionNo: 1,
+      body: recordSecret(`Comment ${uuidv7()}`),
+      contextRef: await commentContextRef(fixtureClient(), s.assignee.userId, commentId, {
+        version: 1,
+      }),
+    };
+    const edited = await as(s.assignee.token)
+      .patch(`/comments/${commentId}`)
+      .send({
+        operationId: uuidv7(),
+        expectedVersionNo: 1,
+        body: recordSecret(`Comment ${uuidv7()}`),
+        contextRef: await commentContextRef(fixtureClient(), s.assignee.userId, commentId),
+      });
+    expect(edited.status).toBe(200);
+
+    const barrier = useBarrier();
+    const held = barrier.checkpoint('dispute before COMMIT', 'beforeCommit', {
+      label: 'card.dispute',
+    });
+    const dispute = as(s.reviewer.token)
+      .post(`/cards/${cardId}/disputes`)
+      .send({
+        operationId: uuidv7(),
+        targetChangeId: started.id,
+        reason: recordSecret(`Reason ${uuidv7()}`),
+        expectedOutcome: recordSecret(`Outcome ${uuidv7()}`),
+      })
+      .then((response) => response);
+    await held.reached;
+    const holderPid = await idleInTransactionPid();
+    const editing = as(s.assignee.token)
+      .patch(`/comments/${commentId}`)
+      .send(fromVersionOne)
+      .then((response) => response);
+    const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+    expect(wait.blockingPids).toEqual([holderPid]);
+    held.release();
+
+    const disputed = expectRecorded(await dispute);
+    const recorded = expectCommentRecorded(await editing);
+    expect(recorded.caseId).toBe(disputed.caseId);
+    expect(await casesOf(cardId)).toEqual([
+      expect.objectContaining({ origin: 'MANUAL', status: 'OPEN', revision: 1 }),
+    ]);
+    expect(await objectionsOf(cardId)).toHaveLength(2);
   });
 });
 
