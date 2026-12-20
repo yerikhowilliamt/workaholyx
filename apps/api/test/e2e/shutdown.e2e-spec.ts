@@ -279,34 +279,84 @@ async function committed(cardId: string, operationId: string) {
   };
 }
 
-/** True once a new connection to `url` is refused: the listener no longer admits requests. */
 /**
- * A raw HTTP/1.1 connection to `url` kept alive by one answered request: the connection a
- * reverse proxy holds open to the API between requests.
+ * A raw HTTP/1.1 connection to `url` that stays open between requests, as the connection a
+ * reverse proxy holds to the API. `mark()` starts a new reading of what the server sends.
  */
-async function keepAliveConnection(url: string) {
+function rawConnection(url: string) {
   const { hostname, port } = new URL(url);
   const socket = connect(Number(port), hostname);
   const received: string[] = [];
+  let from = 0;
   socket.on('data', (chunk: Buffer) => received.push(chunk.toString('latin1')));
   socket.on('error', () => undefined);
   const closed = once(socket, 'close');
-  socket.write(`GET /health/live HTTP/1.1\r\nHost: ${hostname}\r\nConnection: keep-alive\r\n\r\n`);
-  await until('the keep-alive probe is answered', () => received.join('').includes('\r\n\r\n'));
-  expect(received.join('')).toMatch(/^HTTP\/1\.1 200/);
-  received.length = 0;
   cleanups.push(async () => {
     socket.destroy();
     await closed;
   });
+  const text = (): string => received.join('').slice(from);
   return {
-    socket,
     closed,
-    /** What the server sent after the probe's answer. */
-    later: () => received.join(''),
+    send: (raw: string): void => {
+      if (!socket.destroyed) socket.write(raw);
+    },
+    /** What the server sent since the last `mark()`. */
+    text,
+    mark: (): void => {
+      from = received.join('').length;
+    },
+    /** True once one whole answer (headers and a body of its Content-Length) has arrived. */
+    answered: (): boolean => {
+      const answer = text();
+      const end = answer.indexOf('\r\n\r\n');
+      const length = /^content-length: *(\d+)$/im.exec(answer.slice(0, end))?.[1];
+      return end >= 0 && length !== undefined && answer.length - end - 4 >= Number(length);
+    },
   };
 }
 
+/** A request of `user` as raw HTTP/1.1 bytes, asking to keep the connection open. */
+function rawRequest(method: 'GET' | 'POST', path: string, body?: unknown): string {
+  const payload = body === undefined ? '' : JSON.stringify(body);
+  return [
+    `${method} ${path} HTTP/1.1`,
+    'Host: 127.0.0.1',
+    'Connection: keep-alive',
+    `Cookie: ${cookie(user.token)}`,
+    ...(body === undefined
+      ? []
+      : [
+          'Content-Type: application/json',
+          `Content-Length: ${String(Buffer.byteLength(payload))}`,
+        ]),
+    '',
+    payload,
+  ].join('\r\n');
+}
+
+/** A card creation on `boardId` with a new operation ID, sent after shutdown began. */
+function lateCard(boardId: string): { operationId: string; raw: string } {
+  const operationId = uuidv7();
+  return {
+    operationId,
+    raw: rawRequest('POST', `/boards/${boardId}/cards`, {
+      operationId,
+      title: 'Late card',
+      assigneeUserId: user.userId,
+    }),
+  };
+}
+
+async function receiptsFor(operationId: string): Promise<unknown[]> {
+  const { rows } = await client.query<{ one: number }>(
+    'SELECT 1 AS one FROM operation_receipts WHERE id = $1',
+    [operationId],
+  );
+  return rows;
+}
+
+/** True once a new connection to `url` is refused: the listener no longer admits requests. */
 const refuses = (url: string): Promise<boolean> =>
   fetch(`${url}/health/live`).then(
     () => false,
@@ -474,7 +524,11 @@ describe('SIGTERM (V-15 graceful shutdown)', () => {
       const child = await apiChild();
       const cardId = await startableCard();
       const boardId = await boardOf(cardId);
-      const connection = await keepAliveConnection(child.url);
+      const connection = rawConnection(child.url);
+      connection.send(rawRequest('GET', '/health/live'));
+      await until('the keep-alive probe is answered', connection.answered);
+      expect(connection.text()).toMatch(/^HTTP\/1\.1 200/);
+      connection.mark();
       const command = await startCommand(cardId);
       const holder = await holdNextChange(cardId);
       const answer = command.send(child.url).then((response) => response);
@@ -482,34 +536,60 @@ describe('SIGTERM (V-15 graceful shutdown)', () => {
 
       const stopping = child.stop();
       await until('the API refuses new connections', () => refuses(child.url));
-      // A command sent on the old connection after shutdown began.
-      const lateOperationId = uuidv7();
-      const body = JSON.stringify({
-        operationId: lateOperationId,
-        title: 'Late card',
-        assigneeUserId: user.userId,
-      });
-      connection.socket.write(
-        [
-          `POST /boards/${boardId}/cards HTTP/1.1`,
-          'Host: 127.0.0.1',
-          'Content-Type: application/json',
-          `Content-Length: ${String(Buffer.byteLength(body))}`,
-          `Cookie: ${cookie(user.token)}`,
-          '',
-          body,
-        ].join('\r\n'),
-      );
-      await connection.closed;
+      const late = lateCard(boardId);
+      connection.send(late.raw);
+      // Released before anything else is awaited: a late command that was admitted then
+      // commits and fails the assertions below instead of waiting for the test's time limit.
       await holder.abandon();
 
       expectStarted(await answer, cardId);
       expect(await stopping).toBe(0);
-      expect(connection.later()).not.toMatch(/^HTTP\/1\.1 2/);
-      const { rows } = await client.query('SELECT 1 FROM operation_receipts WHERE id = $1', [
-        lateOperationId,
-      ]);
-      expect(rows).toEqual([]);
+      await connection.closed;
+      expect(connection.text()).not.toMatch(/HTTP\/1\.1 2/);
+      expect(await receiptsFor(late.operationId)).toEqual([]);
+    },
+    SHUTDOWN_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'admits no second command on the keep-alive connection of the command in flight at SIGTERM',
+    async () => {
+      const child = await apiChild();
+      const cardId = await startableCard();
+      const boardId = await boardOf(cardId);
+      const command = await startCommand(cardId);
+      const holder = await holdNextChange(cardId);
+      const connection = rawConnection(child.url);
+      connection.send(
+        rawRequest('POST', `/cards/${cardId}/start`, {
+          operationId: command.operationId,
+          expectedVersion: 0,
+          contextRef: await cardContextRef(client, user.userId, cardId, { version: 0 }),
+        }),
+      );
+      await childWaitingOn(holder.pid, API_PROCESS_APPLICATION_NAME, CHANGE_INSERT);
+
+      const stopping = child.stop();
+      await until('the API refuses new connections', () => refuses(child.url));
+      await holder.abandon();
+      await until('the held command is answered', connection.answered);
+      expect(connection.text()).toMatch(/^HTTP\/1\.1 200/);
+      // The client is told not to send another request on this connection.
+      expect(connection.text()).toMatch(/^Connection: close$/im);
+      connection.mark();
+      // The next command on the same connection, as a proxy reusing its upstream connection.
+      const late = lateCard(boardId);
+      connection.send(late.raw);
+
+      expect(await stopping).toBe(0);
+      await connection.closed;
+      expect(connection.text()).not.toMatch(/HTTP\/1\.1 2/);
+      expect(await receiptsFor(late.operationId)).toEqual([]);
+      expect(await committed(cardId, command.operationId)).toEqual({
+        version: 1,
+        changes: ['CREATED', 'STARTED'],
+        receipts: ['APPLIED'],
+      });
     },
     SHUTDOWN_TEST_TIMEOUT_MS,
   );

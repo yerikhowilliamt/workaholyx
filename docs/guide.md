@@ -918,7 +918,7 @@ Both are unauthenticated infrastructure probes, outside the envelope, with `Cach
 
 System Design §9.2 V-15; proven with the built API and worker as child processes in `test/e2e/shutdown.e2e-spec.ts`.
 
-- **API, SIGTERM or SIGINT:** closing the Socket.IO server disconnects every socket and also closes the HTTP listener, so a new connection is refused at once while the requests already running finish, their transactions included. Only then is the database pool closed, and the process exits 0. The API sets no time limit of its own: a request still running when the 30 s stop grace period ends is killed.
+- **API, SIGTERM or SIGINT:** from the signal on, no connection takes a new request: a request that arrives on an open keep-alive connection is dropped unprocessed (the client reconciles it by its `operationId`), and the answer of a request already running carries `Connection: close`. Closing the Socket.IO server disconnects every socket and also closes the HTTP listener, so a new connection is refused at once while the requests already running finish, their transactions included. Only then is the database pool closed, and the process exits 0. The API sets no time limit of its own: a request still running when the 30 s stop grace period ends is killed.
 - **API, SIGKILL:** PostgreSQL rolls back the open transaction, so nothing of a command that had not committed stays (no receipt, no change, no version). The client's retry with the same `operationId` runs the command once, and a further retry gets the stored answer. A single statement that had already reached PostgreSQL still finishes without its client.
 - **Worker:** see "The runner" and "Shutdown" under "Jobs" below.
 
