@@ -7,7 +7,7 @@ import { pipeline } from 'node:stream';
 import { Inject, Injectable } from '@nestjs/common';
 import { PrismaService } from '../../common/database/prisma.service';
 import { ApiException } from '../../common/http/exception.filter';
-import { StorageService } from '../../common/storage/storage.service';
+import { type StoredObject, StorageService } from '../../common/storage/storage.service';
 import { requireNotBeingDeleted } from '../disputes/case-intake';
 import { requireWorkspaceMember } from '../organizations/access';
 import { inReadOnlySnapshot } from '../workspaces/board-summary.service';
@@ -113,7 +113,8 @@ export class AttachmentDownloadService {
    * RANGE_NOT_SATISFIABLE, 503 DOWNLOAD_CAPACITY_REACHED when every slot is taken (after the
    * read rule, so a caller who may not read the file is never told the server is busy), 503
    * STORAGE_UNAVAILABLE. After it, a storage failure aborts the response and is logged; a client
-   * that leaves, or a response idle for the limit, closes the storage stream and frees the slot.
+   * that leaves (even while the storage read is pending), or a response idle for the limit,
+   * closes the storage stream and frees the slot.
    */
   async send(
     userId: string,
@@ -142,9 +143,16 @@ export class AttachmentDownloadService {
     }
     if (this.inFlight >= this.limits.slots) throw new ApiException('DOWNLOAD_CAPACITY_REACHED');
     this.inFlight += 1;
+    // The slot and the storage body are released here unless pipeline took both over: pipeline
+    // calls back only once it is running, and it refuses a response that is already closed.
+    let object: StoredObject | undefined;
+    let handedOver = false;
     try {
       const startedAt = Date.now();
-      const object = await this.storage.get(file.objectKey, range);
+      object = await this.storage.get(file.objectKey, range);
+      // The client can leave while the storage read is pending; the S3 socket is lent out until
+      // the body is read or destroyed, so a leave here closes the body and answers nothing.
+      if (res.destroyed) return;
       res.statusCode = range === undefined ? 200 : 206;
       res.setHeader('Content-Type', file.contentType);
       res.setHeader('Content-Length', String(object.contentLength));
@@ -180,9 +188,12 @@ export class AttachmentDownloadService {
         this.inFlight -= 1;
         if (error && cause === 'storage') this.storage.bodyFailed(startedAt);
       });
-    } catch (error) {
-      this.inFlight -= 1;
-      throw error;
+      handedOver = true;
+    } finally {
+      if (!handedOver) {
+        object?.body.destroy();
+        this.inFlight -= 1;
+      }
     }
   }
 }

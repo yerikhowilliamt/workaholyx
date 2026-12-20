@@ -20,12 +20,17 @@ import { type ClientRequest, get as httpGet } from 'node:http';
 import { PassThrough } from 'node:stream';
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
-import { StorageService, StorageUnavailable } from '../../src/common/storage/storage.service';
+import {
+  type StoredObject,
+  StorageService,
+  StorageUnavailable,
+} from '../../src/common/storage/storage.service';
 import {
   AttachmentDownloadService,
   DEFAULT_DOWNLOAD_LIMITS,
   DOWNLOAD_LIMITS,
 } from '../../src/modules/discussion/attachment-download.service';
+import { DiscussionModule } from '../../src/modules/discussion/discussion.module';
 import { cardContextRef, insertBoard } from '../support/fixtures';
 import {
   account,
@@ -38,6 +43,8 @@ import {
   expectFields,
   expectNoSecretLogged,
   fixtureClient,
+  logged,
+  logMark,
   ownedWorkspace,
   rateLimiter,
   recordSecret,
@@ -536,8 +543,17 @@ describe('the download limit', () => {
     await waitFor(() => inFlight() === 0, 'every slot to be freed');
   });
 
-  it('the limits are those of the plan: 16 slots and a 30 s idle timeout', () => {
+  it('the application wires 16 downloads per process and a 30 s idle timeout, without a test override', () => {
     expect(DEFAULT_DOWNLOAD_LIMITS).toEqual({ slots: 16, idleTimeoutMs: 30_000 });
+    // The spec's own app replaces the provider, so the module's wiring is read directly.
+    const providers = Reflect.getMetadata('providers', DiscussionModule) as {
+      provide?: unknown;
+      useValue?: unknown;
+    }[];
+    expect(providers.find((provider) => provider.provide === DOWNLOAD_LIMITS)?.useValue).toEqual({
+      slots: 16,
+      idleTimeoutMs: 30_000,
+    });
   });
 
   it('with every slot held, the next authorised download answers DOWNLOAD_CAPACITY_REACHED without a storage call', async () => {
@@ -618,6 +634,33 @@ describe('the download limit', () => {
     open[0]?.request.destroy();
     await waitFor(() => inFlight() === 0, 'the slot to be freed');
     await waitFor(() => bodies[0]?.destroyed === true, 'the storage body to be closed');
+  });
+
+  it('a client that leaves while the storage read is pending frees its slot, closes the storage body and logs no error', async () => {
+    const s = await setup();
+    const file = await addFile(s);
+    const send = jest.spyOn(appGet(AttachmentDownloadService), 'send');
+    const read = Promise.withResolvers<StoredObject>();
+    const get = jest
+      .spyOn(appGet(StorageService), 'get')
+      .mockImplementationOnce(() => read.promise);
+    const mark = logMark();
+    open.push(startDownload(s.owner.token, file.attachmentId));
+    await waitFor(() => get.mock.calls.length === 1, 'the storage read to start');
+    expect(inFlight()).toBe(1);
+
+    open[0]?.request.destroy();
+    await waitFor(
+      () => send.mock.calls[0]?.[3].destroyed === true,
+      'the server to see the client leave',
+    );
+    const body = new PassThrough();
+    bodies.push(body);
+    read.resolve({ body, contentLength: 5, contentType: 'text/plain', contentRange: undefined });
+
+    await waitFor(() => inFlight() === 0, 'the slot to be freed');
+    await waitFor(() => body.destroyed, 'the storage body to be closed');
+    expect(logged('http.exception', mark).filter((line) => Number(line.level) >= 50)).toEqual([]);
   });
 
   it.each(['sends nothing', 'sends part of the file'] as const)(
