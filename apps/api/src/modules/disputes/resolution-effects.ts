@@ -410,7 +410,7 @@ export interface ApplyInput {
  * dispute window and finality `NOT_APPLICABLE` (FR-30: a resolution starts no appeal window), and
  * it names no file (ERD §2.3 `attachmentId` is for the file's own add and remove). Applies the
  * revert, marks the challenged change and every later change it replaces `SUPERSEDED` by it, and
- * advances the card's version. The caller holds the board and card rows FOR UPDATE, which also
+ * advances the card's version, unless the plan only writes a comment. The caller holds the board and card rows FOR UPDATE, which also
  * keeps every other writer of the card's files out. Returns the change ID and the new version.
  */
 export async function applyRevert(
@@ -423,7 +423,12 @@ export async function applyRevert(
     SELECT status::text AS status, column_position AS "columnPosition"
       FROM cards WHERE id = ${cardId}::uuid`;
   if (card === undefined) throw new Error('The locked card was not read back.');
-  const version = input.version + 1;
+  // A comment is not core card data (ERD §2.3 `cards.version`, System Design D-22): a plan that
+  // only writes one leaves the version, as a comment command does.
+  const commentOnly =
+    plan.steps.length > 0 &&
+    plan.steps.every((step) => step.kind === 'COMMENT_EDIT' || step.kind === 'COMMENT_DELETE');
+  const version = commentOnly ? input.version : input.version + 1;
   const toStatus = plan.steps.find((step) => step.kind === 'STATUS')?.to ?? null;
 
   // A resolution that edits or deletes a comment names it (ERD §2.3); the new version of an edit
@@ -527,7 +532,9 @@ export async function applyRevert(
     UPDATE card_changes SET finality = 'SUPERSEDED', superseded_by_change_id = ${changeId}::uuid
      WHERE id = ANY(${[plan.targetChangeId, ...plan.supersedes]}::uuid[])
        AND finality IN ('OPEN', 'UNDER_CASE')`;
-  await tx.$executeRaw`
-    UPDATE cards SET version = ${version}, updated_at = ${at} WHERE id = ${cardId}::uuid`;
+  if (!commentOnly) {
+    await tx.$executeRaw`
+      UPDATE cards SET version = ${version}, updated_at = ${at} WHERE id = ${cardId}::uuid`;
+  }
   return { changeId, version };
 }

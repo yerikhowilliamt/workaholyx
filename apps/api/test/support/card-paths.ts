@@ -292,11 +292,24 @@ export const CARD_PATHS = {
       { event: 'CONFLICT_DETECTED', to: 'workspace owner' },
     ],
   },
-  // Joining the open case adds its row lock after the card's and leaves the revision as it is.
+  // Joining the open case adds its row lock after the card's. It leaves the revision as it is,
+  // unless the change it puts under the case is the card's outcome, whose finality is
+  // summary-visible (the `(outcome)` row).
   'card.conflict.join': {
     label: 'card.cancel',
     locks: [...CARD_WRITE_LOCKS, { level: 'entity', table: 'dispute_cases', mode: 'UPDATE' }],
     advancesBoardRevision: false,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'CARD_BEING_DELETED'],
+    notifies: [
+      { event: 'CONFLICT_WARNING', to: 'target actor' },
+      { event: 'CONFLICT_DETECTED', to: 'workspace owner' },
+    ],
+  },
+  'card.conflict.join (outcome)': {
+    label: 'card.cancel',
+    locks: [...CARD_WRITE_LOCKS, { level: 'entity', table: 'dispute_cases', mode: 'UPDATE' }],
+    advancesBoardRevision: true,
     invalidates: ['board', 'card', 'notifications'],
     checks: ['FORBIDDEN', 'WORKSPACE_NOT_ACTIVE', 'BOARD_ARCHIVED', 'CARD_BEING_DELETED'],
     notifies: [
@@ -329,6 +342,25 @@ export const CARD_PATHS = {
     label: 'card.dispute',
     locks: [...CARD_WRITE_LOCKS, { level: 'entity', table: 'dispute_cases', mode: 'UPDATE' }],
     advancesBoardRevision: false,
+    invalidates: ['board', 'card', 'notifications'],
+    checks: [
+      'FORBIDDEN',
+      'WORKSPACE_NOT_ACTIVE',
+      'BOARD_ARCHIVED',
+      'STALE_FINAL',
+      'CARD_BEING_DELETED',
+    ],
+    // The path's scene has two active owners: each is told once.
+    notifies: [
+      { event: 'MANUAL_DISPUTE_SUBMITTED', to: 'workspace owner' },
+      { event: 'MANUAL_DISPUTE_SUBMITTED', to: 'workspace owner' },
+    ],
+  },
+  // Joining with a dispute of the card's outcome moves the outcome's finality on the summary.
+  'card.dispute (join, outcome)': {
+    label: 'card.dispute',
+    locks: [...CARD_WRITE_LOCKS, { level: 'entity', table: 'dispute_cases', mode: 'UPDATE' }],
+    advancesBoardRevision: true,
     invalidates: ['board', 'card', 'notifications'],
     checks: [
       'FORBIDDEN',
@@ -415,11 +447,21 @@ export const CARD_PATHS = {
   // new comments on one card do not wait for each other. It records no change and is not
   // summary-visible. The hold of an invalid assignment does not stop a comment (FR-20).
   // B10.6: the worker's two window jobs take the command's chain below the workspace (System
-  // Design §4.8.3 "Finalizer, anchor verification"); the worker sends no realtime signal, and
-  // the board revision moves only when the finalized change is the card's outcome.
+  // Design §4.8.3 "Finalizer, anchor verification"); the worker sends no realtime signal. The
+  // finalizer moves the board revision when the finalized change is the card's outcome; the
+  // anchor, when it moves the deadline of the outcome or of an active deletion request, which
+  // the summary shows (BG.2).
   'job.VERIFY_CHANGE_ANCHOR': {
     locks: WINDOW_JOB_LOCKS,
     advancesBoardRevision: false,
+    invalidates: [],
+    checks: [],
+    notifies: [],
+  },
+  'job.VERIFY_CHANGE_ANCHOR (summary-visible extension)': {
+    label: 'job.VERIFY_CHANGE_ANCHOR',
+    locks: WINDOW_JOB_LOCKS,
+    advancesBoardRevision: true,
     invalidates: [],
     checks: [],
     notifies: [],

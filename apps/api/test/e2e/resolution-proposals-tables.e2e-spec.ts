@@ -251,8 +251,10 @@ describe('selecting the author’s edit or deletion of a comment', () => {
       attachmentId: null,
       closesAt: null,
       finality: 'NOT_APPLICABLE',
+      // A comment is not core card data: the resolution leaves the card's version (ERD §2.3
+      // `cards.version`, System Design D-22).
       fromVersion: version,
-      toVersion: version + 1,
+      toVersion: version,
     });
     const [versionRow] = await testDb().prisma.$queryRaw<{ id: string; versionNo: number }[]>`
       SELECT id, version_no AS "versionNo" FROM comment_versions
@@ -262,7 +264,7 @@ describe('selecting the author’s edit or deletion of a comment', () => {
       finality: 'SUPERSEDED',
       supersededBy: resolution?.id,
     });
-    expect(await versionOf(found.cardId)).toBe(version + 1);
+    expect(await versionOf(found.cardId)).toBe(version);
     expect(await boardRevisionOf(found.cardId)).toBe(board + 1);
     // The impact names the comment, never its text.
     expect(effectsOf(preview)).toEqual([{ element: `COMMENT:${found.commentId}`, to: null }]);
@@ -271,8 +273,12 @@ describe('selecting the author’s edit or deletion of a comment', () => {
 
   it('deletes the comment and keeps every version when the competing deletion is selected', async () => {
     const found = await commentCase(s, 'delete');
+    const version = await versionOf(found.cardId);
 
     const { preview } = await decide(s, found.caseId, [select(found.objectionId)]);
+
+    // ERD §2.3 `cards.version`: a comment deletion is not core card data.
+    expect(await versionOf(found.cardId)).toBe(version);
 
     expect(await commentOf(found.commentId)).toMatchObject({ currentVersionNo: 2, deleted: true });
     expect((await commentOf(found.commentId)).bodies).toHaveLength(2);
@@ -961,7 +967,7 @@ describe('what a decision over a comment or a file leaves behind', () => {
     expect(JSON.stringify(changes.body)).not.toContain(found.proposedText);
   });
 
-  it('advances the board revision once for one decision over a comment and a file', async () => {
+  it('advances the board revision once for one decision over a comment and a file, and the version once for the file', async () => {
     const scene = await deletionScene();
     const card = await preparedCard(scene);
     const { cardId } = card;
@@ -995,7 +1001,11 @@ describe('what a decision over a comment or a file leaves behind', () => {
       SELECT count(DISTINCT decision_id)::integer AS n FROM card_changes
        WHERE card_id = ${cardId}::uuid AND change_type = 'RESOLUTION_APPLIED'`;
     expect(decisions?.n).toBe(1);
-    expect(await versionOf(cardId)).toBe(version + 2);
+    // The file's removal is core card data, the comment's edit is not (ERD §2.3 `cards.version`).
+    expect(await versionOf(cardId)).toBe(version + 1);
+    expect(resolutions.map(({ fromVersion, toVersion }) => toVersion - fromVersion).sort()).toEqual(
+      [0, 1],
+    );
     expect(await boardRevisionOf(cardId)).toBe(board + 1);
   });
 });

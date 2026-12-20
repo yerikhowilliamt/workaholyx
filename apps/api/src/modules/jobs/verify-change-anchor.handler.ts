@@ -9,7 +9,9 @@ import type { JobHandler } from './job-runner';
 // recorded (track_commit_timestamp) and sets `dispute_closes_at = max(dispute_closes_at, commit +
 // 168 hours)`, so the window is never shorter than seven days after the commit, and marks the
 // anchor verified. It takes the same locks as a command (board, then card, FOR UPDATE), so it
-// cannot interleave with a registration against the same change.
+// cannot interleave with a registration against the same change. A later deadline on the card's
+// outcome or on its active deletion request moves a summary field (`finalAt`,
+// `earliestDeletionAt`), so it advances `boardRevision` (System Design 4.8.3 "Board revision").
 
 /** The handler's last_error code. `retry` runs the job again after the backoff. */
 export const VERIFY_ANCHOR_CODE = Object.freeze({
@@ -37,6 +39,10 @@ interface AnchorRow {
   readonly anchorVerified: boolean;
   readonly closesAt: Date | null;
   readonly commitKnown: boolean;
+  /** The verified deadline is later than the provisional one. */
+  readonly extends: boolean | null;
+  /** The change is the card's outcome or the change of its active deletion request. */
+  readonly onSummary: boolean;
 }
 
 /**
@@ -67,9 +73,18 @@ export function createVerifyChangeAnchorHandler(deps: {
       async ({ tx, lockRows }) => {
         await lockRows('board', 'boards', [card.boardId], 'UPDATE');
         await lockRows('card', 'cards', [ids.cardId], 'UPDATE');
+        // Both flags are read under the card lock, which every writer of the change, the card's
+        // outcome and its deletion request holds, so the UPDATE below sees the same row.
         const [row] = await tx.$queryRaw<AnchorRow[]>`
           SELECT anchor_verified AS "anchorVerified", dispute_closes_at AS "closesAt",
-                 ${commitTime} IS NOT NULL AS "commitKnown"
+                 ${commitTime} IS NOT NULL AS "commitKnown",
+                 ${commitTime} + make_interval(hours => ${DISPUTE_WINDOW_HOURS}::integer)
+                   > dispute_closes_at AS "extends",
+                 EXISTS (SELECT 1 FROM cards c
+                          WHERE c.id = card_changes.card_id AND c.outcome_change_id = card_changes.id)
+                   OR EXISTS (SELECT 1 FROM card_deletion_requests dr
+                               WHERE dr.change_id = card_changes.id
+                                 AND dr.status IN ('PENDING', 'PURGE_AUTHORIZED')) AS "onSummary"
             FROM card_changes
            WHERE id = ${ids.changeId}::uuid AND card_id = ${ids.cardId}::uuid`;
         if (row === undefined || row.anchorVerified || row.closesAt === null) {
@@ -92,6 +107,10 @@ export function createVerifyChangeAnchorHandler(deps: {
            WHERE id = ${ids.changeId}::uuid AND anchor_verified = false
           RETURNING dispute_closes_at AS "closesAt"`;
         if (anchored === undefined) return { outcome: 'succeeded' } as const;
+        if (row.extends === true && row.onSummary) {
+          await tx.$executeRaw`
+            UPDATE boards SET board_revision = board_revision + 1 WHERE id = ${card.boardId}::uuid`;
+        }
         await enqueueJob(tx, finalizeChangeWindowJob(ids.changeId, ids.cardId, anchored.closesAt));
         return { outcome: 'succeeded' } as const;
       },

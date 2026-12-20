@@ -894,6 +894,49 @@ describe('what a manual dispute does (AC-23, AC-37)', () => {
     expect((await changesOf(cardId)).map((change) => change.closesAt)).toEqual(closesBefore);
   });
 
+  // System Design §4.8.3 "Board revision": the outcome's finality is a summary field.
+  describe('on the outcome of a DONE card', () => {
+    async function approvedCard(s: Setup) {
+      const { cardId, started } = await startedCard(s);
+      await step(s.assignee, cardId, 'submit', { workSummary: recordSecret(`Done ${uuidv7()}`) });
+      await step(s.reviewer, cardId, 'begin-review');
+      await step(s.reviewer, cardId, 'approve');
+      const [card] = await testDb().prisma.$queryRaw<{ outcome: string }[]>`
+        SELECT outcome_change_id AS outcome FROM cards WHERE id = ${cardId}::uuid`;
+      if (card === undefined) throw new Error('The card has no outcome.');
+      return { cardId, started, outcome: card.outcome };
+    }
+    const finalityOf = async (changeId: string): Promise<string | undefined> => {
+      const [row] = await testDb().prisma.$queryRaw<{ finality: string }[]>`
+        SELECT finality::text AS finality FROM card_changes WHERE id = ${changeId}::uuid`;
+      return row?.finality;
+    };
+
+    it('advances the board revision once when the dispute joins the open case', async () => {
+      const s = await setup();
+      const { cardId, started, outcome } = await approvedCard(s);
+      const first = expectRecorded(await dispute(s.assignee, cardId, disputeBody(started.id)));
+      const revision = await boardRevision(s.boardId);
+
+      const joined = expectRecorded(await dispute(s.reviewer, cardId, disputeBody(outcome)));
+
+      expect(joined.caseId).toBe(first.caseId);
+      expect(await finalityOf(outcome)).toBe('UNDER_CASE');
+      expect(await boardRevision(s.boardId)).toBe(revision + 1);
+    });
+
+    it('advances the board revision once when the dispute opens the case', async () => {
+      const s = await setup();
+      const { cardId, outcome } = await approvedCard(s);
+      const revision = await boardRevision(s.boardId);
+
+      expectRecorded(await dispute(s.assignee, cardId, disputeBody(outcome)));
+
+      expect(await finalityOf(outcome)).toBe('UNDER_CASE');
+      expect(await boardRevision(s.boardId)).toBe(revision + 1);
+    });
+  });
+
   it('refuses a late objection on another change while the case is open', async () => {
     const s = await setup();
     const { cardId, started } = await startedCard(s);
