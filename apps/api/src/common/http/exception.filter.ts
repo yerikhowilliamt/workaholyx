@@ -72,6 +72,7 @@ const MESSAGES = {
   ATTACHMENT_NOT_ACTIVE: 'The file is no longer active; refresh the card',
   STORAGE_UNAVAILABLE: 'File storage is unavailable; try again',
   UPLOAD_CAPACITY_REACHED: 'Too many uploads at once; try again shortly',
+  DOWNLOAD_CAPACITY_REACHED: 'Too many downloads at once; try again shortly',
   UPLOAD_ATTEMPT_UNUSABLE: 'The upload can no longer be added; upload the file again',
   RANGE_NOT_SATISFIABLE: 'The requested range cannot be served',
   CLIENT_OUTDATED:

@@ -3,7 +3,9 @@
 // and a removed one kept for retention, the bytes streamed from the private object with the
 // headers that keep a file from running as a page; a purged file and every caller who cannot read
 // the card are refused, on every request, a range request included. One byte range is served
-// with 206; several ranges or an unsatisfiable one answer 416 without a storage call. Files are
+// with 206; several ranges or an unsatisfiable one answer 416 without a storage call. A process
+// streams at most 16 downloads at once (the storage bodies are held open by a seam on the
+// storage read), and a response idle for the limit is ended. Files are
 // made through the upload and finalization routes. Filenames and file contents are recorded
 // secrets: none may reach a log line.
 import {
@@ -14,15 +16,24 @@ import {
   successEnvelopeSchema,
   uploadAttemptResultSchema,
 } from '@workaholyx/contracts';
+import { type ClientRequest, get as httpGet } from 'node:http';
+import { PassThrough } from 'node:stream';
 import type { Response } from 'supertest';
 import { uuidv7 } from '../../src/common/ids/uuidv7';
-import { StorageService } from '../../src/common/storage/storage.service';
+import { StorageService, StorageUnavailable } from '../../src/common/storage/storage.service';
+import {
+  AttachmentDownloadService,
+  DEFAULT_DOWNLOAD_LIMITS,
+  DOWNLOAD_LIMITS,
+} from '../../src/modules/discussion/attachment-download.service';
 import { cardContextRef, insertBoard } from '../support/fixtures';
 import {
   account,
   api,
   appGet,
+  appPort,
   as,
+  cookie,
   expectError,
   expectFields,
   expectNoSecretLogged,
@@ -41,7 +52,10 @@ import {
 
 jest.setTimeout(30_000);
 
-setupGovernanceApp();
+// The slots are the real ones; the idle timeout is an object the download-limit tests change, so a
+// held body outlives the test's own steps and the idle tests do not wait 30 s.
+const downloadLimits = { ...DEFAULT_DOWNLOAD_LIMITS };
+setupGovernanceApp({ providers: [{ provide: DOWNLOAD_LIMITS, useValue: downloadLimits }] });
 
 afterEach(() => {
   jest.restoreAllMocks();
@@ -434,6 +448,204 @@ describe('refusals before the file is read', () => {
     expect((await download(s.reviewer.token, file.attachmentId)).status).toBe(200);
     expectRefused(await download(s.reviewer.token, file.attachmentId), 'RATE_LIMITED', 429);
     expect((await download(s.owner.token, file.attachmentId)).status).toBe(200);
+  });
+});
+
+/** Polls an in-process condition (never a fixed sleep) until it holds, or fails after 10 s. */
+async function waitFor(condition: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}.`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+/** What a raw download saw: no status when the connection closed before the headers. */
+interface Held {
+  readonly request: ClientRequest;
+  readonly result: Promise<{ status: number | undefined; body: Buffer; complete: boolean }>;
+}
+
+/** A download written to its own connection, whose answer the test reads when it wants to. */
+function startDownload(token: string, attachmentId: string): Held {
+  let request: ClientRequest | undefined;
+  const result = new Promise<Awaited<Held['result']>>((resolve) => {
+    let status: number | undefined;
+    let complete = false;
+    const chunks: Buffer[] = [];
+    request = httpGet({
+      host: '127.0.0.1',
+      port: appPort(),
+      path: `/attachments/${attachmentId}/content`,
+      headers: { Cookie: cookie(token) },
+      agent: false,
+    });
+    request.on('response', (response) => {
+      status = response.statusCode;
+      response.on('data', (chunk: Buffer) => chunks.push(chunk));
+      response.on('end', () => {
+        complete = true;
+      });
+      response.on('error', () => undefined);
+    });
+    request.on('error', () => undefined);
+    request.on('close', () => {
+      resolve({ status, body: Buffer.concat(chunks), complete });
+    });
+  });
+  if (request === undefined) throw new Error('The request was not started.');
+  return { request, result };
+}
+
+describe('the download limit', () => {
+  const inFlight = (): number => appGet(AttachmentDownloadService).downloadsInFlight;
+  const open: Held[] = [];
+  const bodies: PassThrough[] = [];
+
+  /** The next `count` storage reads answer a body that stays open until the test ends it. */
+  function holdStorageBodies(count: number): jest.SpyInstance {
+    const get = jest.spyOn(appGet(StorageService), 'get');
+    for (let index = 0; index < count; index += 1) {
+      get.mockImplementationOnce(() => {
+        const body = new PassThrough();
+        bodies.push(body);
+        return Promise.resolve({
+          body,
+          contentLength: 5,
+          contentType: 'text/plain',
+          contentRange: undefined,
+        });
+      });
+    }
+    return get;
+  }
+
+  /** Starts `count` downloads of the file and waits until every one holds a slot. */
+  async function holdDownloads(token: string, attachmentId: string, count: number): Promise<void> {
+    for (let index = 0; index < count; index += 1) open.push(startDownload(token, attachmentId));
+    await waitFor(() => inFlight() === count, `${String(count)} downloads held`);
+  }
+
+  beforeEach(() => {
+    downloadLimits.idleTimeoutMs = 60_000;
+  });
+
+  afterEach(async () => {
+    for (const held of open.splice(0)) held.request.destroy();
+    for (const body of bodies.splice(0)) body.destroy();
+    await waitFor(() => inFlight() === 0, 'every slot to be freed');
+  });
+
+  it('the limits are those of the plan: 16 slots and a 30 s idle timeout', () => {
+    expect(DEFAULT_DOWNLOAD_LIMITS).toEqual({ slots: 16, idleTimeoutMs: 30_000 });
+  });
+
+  it('with every slot held, the next authorised download answers DOWNLOAD_CAPACITY_REACHED without a storage call', async () => {
+    const s = await setup();
+    const file = await addFile(s);
+    const get = holdStorageBodies(DEFAULT_DOWNLOAD_LIMITS.slots);
+    await holdDownloads(s.owner.token, file.attachmentId, DEFAULT_DOWNLOAD_LIMITS.slots);
+    expect(get).toHaveBeenCalledTimes(DEFAULT_DOWNLOAD_LIMITS.slots);
+
+    const refused = await download(s.reviewer.token, file.attachmentId);
+    expectRefused(refused, 'DOWNLOAD_CAPACITY_REACHED', 503);
+    expect(get).toHaveBeenCalledTimes(DEFAULT_DOWNLOAD_LIMITS.slots);
+    expect(inFlight()).toBe(DEFAULT_DOWNLOAD_LIMITS.slots);
+  });
+
+  it('a caller who may not read the file gets the read answer while every slot is held', async () => {
+    const s = await setup();
+    const file = await addFile(s);
+    const purged = await addFile(s);
+    await removeFile(s, purged);
+    await fixtureClient().query(
+      "UPDATE attachments SET state = 'PURGED', purged_at = now() WHERE id = $1",
+      [purged.attachmentId],
+    );
+    holdStorageBodies(DEFAULT_DOWNLOAD_LIMITS.slots);
+    await holdDownloads(s.owner.token, file.attachmentId, DEFAULT_DOWNLOAD_LIMITS.slots);
+
+    const stranger = await workspaceActorIn(s.workspaceId, s.organizationId, 'none');
+    expectRefused(await download(stranger.token, file.attachmentId), 'NOT_FOUND', 404);
+    const deactivated = await workspaceActorIn(
+      s.workspaceId,
+      s.organizationId,
+      'deactivated in workspace',
+    );
+    expectRefused(await download(deactivated.token, file.attachmentId), 'FORBIDDEN', 403);
+    expectRefused(await download(s.owner.token, uuidv7()), 'NOT_FOUND', 404);
+    expectRefused(await download(s.owner.token, purged.attachmentId), 'NOT_FOUND', 404);
+  });
+
+  it('an unsatisfiable range answers 416 while every slot is held', async () => {
+    const s = await setup();
+    const file = await addFile(s);
+    holdStorageBodies(DEFAULT_DOWNLOAD_LIMITS.slots);
+    await holdDownloads(s.owner.token, file.attachmentId, DEFAULT_DOWNLOAD_LIMITS.slots);
+    const response = await download(s.owner.token, file.attachmentId, 'bytes=9999-');
+    expectRefused(response, 'RANGE_NOT_SATISFIABLE', 416);
+  });
+
+  it('a finished download frees its slot', async () => {
+    const s = await setup();
+    const file = await addFile(s);
+    holdStorageBodies(DEFAULT_DOWNLOAD_LIMITS.slots);
+    await holdDownloads(s.owner.token, file.attachmentId, DEFAULT_DOWNLOAD_LIMITS.slots);
+    expectRefused(
+      await download(s.reviewer.token, file.attachmentId),
+      'DOWNLOAD_CAPACITY_REACHED',
+      503,
+    );
+
+    bodies[0]?.end('hello');
+    // The bodies are handed out in the order the reads reached storage, not the order the requests
+    // were started, so the one that finishes is whichever download owns the ended body.
+    const finished = await Promise.race(open.map((held) => held.result));
+    expect(finished).toMatchObject({ status: 200, complete: true });
+    expect(finished.body.toString()).toBe('hello');
+    await waitFor(() => inFlight() === DEFAULT_DOWNLOAD_LIMITS.slots - 1, 'the slot to be freed');
+
+    expectServed(await download(s.reviewer.token, file.attachmentId), file);
+  });
+
+  it('a client that leaves frees its slot and closes the storage body', async () => {
+    const s = await setup();
+    const file = await addFile(s);
+    holdStorageBodies(1);
+    await holdDownloads(s.owner.token, file.attachmentId, 1);
+    bodies[0]?.write('he');
+
+    open[0]?.request.destroy();
+    await waitFor(() => inFlight() === 0, 'the slot to be freed');
+    await waitFor(() => bodies[0]?.destroyed === true, 'the storage body to be closed');
+  });
+
+  it.each(['sends nothing', 'sends part of the file'] as const)(
+    'a body that %s for the idle timeout is ended and its storage body closed',
+    async (behaviour) => {
+      const s = await setup();
+      const file = await addFile(s);
+      downloadLimits.idleTimeoutMs = 1000;
+      holdStorageBodies(1);
+      await holdDownloads(s.owner.token, file.attachmentId, 1);
+      if (behaviour === 'sends part of the file') bodies[0]?.write('he');
+
+      const ended = await open[0]?.result;
+      expect(ended?.complete).toBe(false);
+      expect(ended?.status).toBe(behaviour === 'sends nothing' ? undefined : 200);
+      await waitFor(() => bodies[0]?.destroyed === true, 'the storage body to be closed');
+      await waitFor(() => inFlight() === 0, 'the slot to be freed');
+    },
+  );
+
+  it('a storage failure before the first byte frees its slot', async () => {
+    const s = await setup();
+    const file = await addFile(s);
+    jest
+      .spyOn(appGet(StorageService), 'get')
+      .mockRejectedValueOnce(new StorageUnavailable('FAILED'));
+    expectRefused(await download(s.owner.token, file.attachmentId), 'STORAGE_UNAVAILABLE', 503);
+    expect(inFlight()).toBe(0);
   });
 });
 
