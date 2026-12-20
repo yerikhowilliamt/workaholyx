@@ -74,6 +74,7 @@ const MESSAGES = {
   UPLOAD_CAPACITY_REACHED: 'Too many uploads at once; try again shortly',
   UPLOAD_ATTEMPT_UNUSABLE: 'The upload can no longer be added; upload the file again',
   RANGE_NOT_SATISFIABLE: 'The requested range cannot be served',
+  CLIENT_OUTDATED: 'A new version of the app is available; save or copy your draft, then reload',
 } as const satisfies Record<ErrorCode, string>;
 
 /**

@@ -69,6 +69,7 @@ export const ErrorCode = {
   UPLOAD_CAPACITY_REACHED: 'UPLOAD_CAPACITY_REACHED',
   UPLOAD_ATTEMPT_UNUSABLE: 'UPLOAD_ATTEMPT_UNUSABLE',
   RANGE_NOT_SATISFIABLE: 'RANGE_NOT_SATISFIABLE',
+  CLIENT_OUTDATED: 'CLIENT_OUTDATED',
 } as const;
 
 export const errorCodeSchema = z.enum(ErrorCode);
@@ -141,6 +142,8 @@ export const ERROR_HTTP_STATUS = {
   UPLOAD_CAPACITY_REACHED: 503,
   UPLOAD_ATTEMPT_UNUSABLE: 409,
   RANGE_NOT_SATISFIABLE: 416,
+  // Not 426: RFC 9110 §15.5.22 requires an Upgrade header naming a protocol, and there is none.
+  CLIENT_OUTDATED: 409,
 } as const satisfies Record<ErrorCode, number>;
 
 /**
