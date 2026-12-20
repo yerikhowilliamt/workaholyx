@@ -606,7 +606,7 @@ The elements are the status, the four metadata fields, the two assignments and e
 | `CARD_UNDER_CASE` | the card has an open case: the workflow steps, the cancel, the edit, the move, the finalization and the removal of a file and the request for deletion are refused; the replacement of an assignment is 403 `NOT_CASE_HANDLER` for anyone but the case's handler, whose repair of an invalid assignment is the one exception |
 | `CARD_DELETION_PENDING` | the card's request for deletion is `PENDING`: the same commands as `CARD_UNDER_CASE` and the replacement of an assignment are refused, the request itself excepted (it answers `DELETION_NOT_ALLOWED`) |
 | `CARD_BEING_DELETED` | the request is `PURGE_AUTHORIZED`: every command, comment, dispute, claim, transfer and decision of the card is refused, the request for deletion included, before the observed context and the classification are read |
-| `DELETION_NOT_ALLOWED` | `request-deletion` for a card that is not in To Do, was ever started, or already has a request that is pending or authorized |
+| `DELETION_NOT_ALLOWED` | `request-deletion` for a card that is not in To Do, was ever started, or already has a pending request (an authorized one answers `CARD_BEING_DELETED`) |
 | `CARD_FIELDS_LOCKED` | an edit of a card past In Progress |
 | `CARD_UNCHANGED` | an edit that changes no field |
 | `ORDER_STALE` | a move against another board revision or neighbors that do not fit |

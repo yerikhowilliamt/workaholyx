@@ -414,6 +414,36 @@ describe('after the authorization every admitting command is refused (System Des
     },
   );
 
+  // The gate comes before the hold too: the reviewer's membership ended, so every assignment of the
+  // card is on hold (FR-20), and the card still answers CARD_BEING_DELETED. Its own scene, because
+  // the ended membership would hold the shared scene's cards.
+  it.each(['start', 'edit-metadata', 'attachment-finalize', 'attachment-remove'] as const)(
+    'refuses %s with CARD_BEING_DELETED, not ASSIGNMENT_ON_HOLD, on a held card',
+    async (name) => {
+      const held = await deletionScene();
+      const card = await preparedCard(held);
+      expect((await requestDeletion(held, card.cardId)).status).toBe(200);
+      await authorizePurge(card.cardId);
+      await fixtureClient().query(
+        `UPDATE workspace_memberships SET status = 'ENDED', end_reason = 'LEFT', ended_at = now()
+          WHERE id = $1`,
+        [held.reviewer.workspaceEpisodeId],
+      );
+      expectError(await HELD[name](held, card), 'CARD_BEING_DELETED', 409);
+    },
+  );
+
+  // The gate comes after the caller's authority: a person who may not send the command is told so,
+  // and learns nothing about the card's deletion.
+  it('keeps FORBIDDEN before the gate', async () => {
+    const { card } = await requested();
+    await authorizePurge(card.cardId);
+    const response = await as(s.reviewer.token)
+      .post(`/cards/${card.cardId}/start`)
+      .send(await bodyFor(s.reviewer, card.cardId));
+    expectError(response, 'FORBIDDEN', 403);
+  });
+
   it('refuses a claim and a transfer of a case that closed earlier', async () => {
     const card = await preparedCard(s);
     const { caseId } = await insertDisputeCase(fixtureClient(), {

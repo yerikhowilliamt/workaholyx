@@ -31,9 +31,10 @@ export class CardDeletionService {
   /**
    * Requests the permanent deletion of a card that was never started, for an effective Workspace
    * Owner. Applied: one DELETION_REQUESTED change opens the seven-day window and a `PENDING`
-   * request holds the card; `version` and `boardRevision` advance. 409 DELETION_NOT_ALLOWED for a
-   * card that is not `TO_DO`, was ever started, or has a request that is pending or authorized;
-   * 409 CARD_UNDER_CASE while it has an open case. Nobody is notified: FR-25 names no such event.
+   * request holds the card; `version` and `boardRevision` advance. 409 CARD_BEING_DELETED once a
+   * request of the card is authorized; 409 DELETION_NOT_ALLOWED for a card that is not `TO_DO`, was
+   * ever started, or has a pending request; 409 CARD_UNDER_CASE while it has an open case. Nobody
+   * is notified: FR-25 names no such event.
    */
   request(
     userId: string,
