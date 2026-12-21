@@ -20,6 +20,7 @@ import { assertLocalDocker, LOAD_PROJECT, loadLocalState } from './probes.ts';
 
 /** The code's own values, so the plans are of its statements (explain.spec.ts ties them to it). */
 export const CODE_VALUES = Object.freeze({
+  historyPage: 25,
   claimBatch: 5,
   leaseSeconds: 60,
   receiptRetentionSeconds: 7 * 86_400,
@@ -176,7 +177,7 @@ export const SHAPES: readonly Shape[] = [
   },
   {
     id: 'Q-06',
-    variant: 'card history page of 100',
+    variant: 'card history page of 25',
     source: 'cards/card-history.service.ts page',
     write: false,
     sql: (c) => `SELECT ch.id, ch.sequence, ch.change_type::text AS change_type,
@@ -211,7 +212,7 @@ export const SHAPES: readonly Shape[] = [
           LEFT JOIN attachments file ON file.id = ch.attachment_id
          WHERE ch.card_id = ${u(c.cardId)} AND ch.sequence > 0
          ORDER BY ch.sequence
-         LIMIT 101`,
+         LIMIT ${String(CODE_VALUES.historyPage + 1)}`,
   },
   {
     id: 'Q-07',

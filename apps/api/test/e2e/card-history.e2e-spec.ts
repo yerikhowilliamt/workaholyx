@@ -340,7 +340,16 @@ describe('GET /cards/:cardId/changes', () => {
     const page = expectPage(first);
     expect(page.items).toHaveLength(25);
     expect(page.nextCursor).not.toBeNull();
-    expect(JSON.stringify(first.body).length).toBeLessThan(3_200_000);
+    // The page after sequence 2 is 25 edits that each carry both texts: the largest page the route can
+    // send. The first page starts with the small CREATED change, so it is lighter than the worst one.
+    const small = expectPage(await history(card.owner.token, card.cardId, { limit: '2' }));
+    const worst = await history(card.owner.token, card.cardId, {
+      cursor: small.nextCursor ?? '',
+    });
+    expect(expectPage(worst).items).toHaveLength(25);
+    const worstBytes = JSON.stringify(worst.body).length;
+    expect(worstBytes).toBeGreaterThan(2_900_000);
+    expect(worstBytes).toBeLessThan(3_200_000);
     const rest = expectPage(
       await history(card.owner.token, card.cardId, { cursor: page.nextCursor ?? '' }),
     );

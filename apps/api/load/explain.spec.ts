@@ -1,3 +1,4 @@
+import { HISTORY_PAGE_LIMIT } from '@workaholyx/contracts';
 import { CONFIGURED_VALUES } from '../src/common/config/configured-values';
 import { JOB_RUNNER_DEFAULTS } from '../src/modules/jobs/job-runner';
 import { MAINTENANCE_TICK_DEFAULTS } from '../src/modules/retention/maintenance-tick';
@@ -65,6 +66,9 @@ describe('the statements', () => {
   });
 
   it("uses the code's own batch sizes, lease, retention and horizons", () => {
+    expect(CODE_VALUES.historyPage).toBe(HISTORY_PAGE_LIMIT.max);
+    const history = SHAPES.find((shape) => shape.id === 'Q-06');
+    expect(history?.sql(ctx)).toContain(`LIMIT ${String(HISTORY_PAGE_LIMIT.max + 1)}`);
     expect(CODE_VALUES.claimBatch).toBe(JOB_RUNNER_DEFAULTS.batchSize);
     expect(CODE_VALUES.leaseSeconds).toBe(JOB_RUNNER_DEFAULTS.leaseSeconds);
     expect(CODE_VALUES.sweepBatch).toBe(MAINTENANCE_TICK_DEFAULTS.batchSize);
