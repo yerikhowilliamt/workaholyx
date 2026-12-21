@@ -1,8 +1,9 @@
 // Graceful shutdown and forced kill (System Design §9.2 V-15) on the built API and worker started
 // as separate processes (api-process.ts). The in-process barrier cannot reach a child, so each
 // test holds the child with a controlled dependency instead: a transaction of this test whose
-// uncommitted row or row lock the child's statement waits on, as PostgreSQL shows, or an SMTP
-// server of this test that holds its reply. Every outcome is read from PostgreSQL after the
+// uncommitted row or row lock the child's statement waits on, as PostgreSQL shows, an SMTP
+// server of this test that holds its reply, or a proxy of this test in front of MinIO that holds
+// a storage answer. Every outcome is read from PostgreSQL after the
 // process has ended.
 //
 // No test sleeps: a lease expires by an UPDATE in database time, and every wait polls a state
@@ -289,9 +290,9 @@ async function committed(cardId: string, operationId: string) {
  * A raw HTTP/1.1 connection to `url` that stays open between requests, as the connection a
  * reverse proxy holds to the API. `mark()` starts a new reading of what the server sends.
  */
-function rawConnection(url: string) {
+function rawConnection(url: string, { allowHalfOpen = false } = {}) {
   const { hostname, port } = new URL(url);
-  const socket = connect(Number(port), hostname);
+  const socket = connect({ port: Number(port), host: hostname, allowHalfOpen });
   const received: string[] = [];
   let from = 0;
   socket.on('data', (chunk: Buffer) => received.push(chunk.toString('latin1')));
@@ -356,7 +357,7 @@ function rawRequest(method: 'GET' | 'POST', path: string, body?: unknown): strin
 }
 
 /** A card creation on `boardId` with a new operation ID, sent after shutdown began. */
-function lateCard(boardId: string): { operationId: string; raw: string } {
+function lateCard(boardId: string, fillerBytes = 0): { operationId: string; raw: string } {
   const operationId = uuidv7();
   return {
     operationId,
@@ -364,9 +365,21 @@ function lateCard(boardId: string): { operationId: string; raw: string } {
       operationId,
       title: 'Late card',
       assigneeUserId: user.userId,
+      ...(fillerBytes > 0 ? { filler: 'x'.repeat(fillerBytes) } : {}),
     }),
   };
 }
+
+/** True when `promise` settles within `ms`. */
+const settlesWithin = (promise: Promise<unknown>, ms: number): Promise<boolean> =>
+  Promise.race([
+    promise.then(() => true),
+    new Promise<boolean>((resolve) => {
+      setTimeout(() => {
+        resolve(false);
+      }, ms).unref();
+    }),
+  ]);
 
 async function receiptsFor(operationId: string): Promise<unknown[]> {
   const { rows } = await client.query<{ one: number }>(
@@ -708,7 +721,8 @@ describe('SIGTERM (V-15 graceful shutdown)', () => {
       const cardId = await startableCard();
       const boardId = await boardOf(cardId);
       const file = await storedFile(cardId, 4_000_000);
-      const connection = rawConnection(child.url);
+      // A client that keeps its side open after the server's FIN, as some proxies do.
+      const connection = rawConnection(child.url, { allowHalfOpen: true });
       storage.hold();
       connection.send(rawRequest('GET', `/attachments/${file.attachmentId}/content`));
       await storage.holding;
@@ -716,20 +730,19 @@ describe('SIGTERM (V-15 graceful shutdown)', () => {
 
       const stopping = child.stop();
       await until('the API refuses new connections', () => refuses(child.url));
-      const late = lateCard(boardId);
+      // A body the server never reads: it must not hold the connection open either.
+      const late = lateCard(boardId, 1_000_000);
       connection.send(late.raw);
       storage.release();
       await until('the download is complete', connection.answered);
-      const completed = Date.now();
-      await connection.closed;
 
-      // Its headers left before the signal, announcing keep-alive: the connection must still
-      // close at once, not after the keep-alive timeout.
-      expect(Date.now() - completed).toBeLessThan(KEEP_ALIVE_TIMEOUT_MS / 2);
+      // Its headers left before the signal, announcing keep-alive: the server must still end the
+      // connection at once, not after the keep-alive timeout or never.
+      expect(await settlesWithin(stopping, KEEP_ALIVE_TIMEOUT_MS)).toBe(true);
+      expect(await stopping).toBe(0);
       expect(connection.text()).toMatch(/^HTTP\/1\.1 200/);
       expect(connection.body().equals(file.bytes)).toBe(true);
       expect(connection.afterAnswer()).toBe('');
-      expect(await stopping).toBe(0);
       expect(await receiptsFor(late.operationId)).toEqual([]);
       // Dropped before any handler: not even the request logger saw it.
       expect(child.output()).not.toContain('"route":"/boards/:boardId/cards"');
