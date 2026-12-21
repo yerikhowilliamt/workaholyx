@@ -291,7 +291,7 @@ describe('the resolution change (FR-30, AC-42)', () => {
     const changesAfter = await testDb().prisma.$queryRaw<{ n: bigint }[]>`
       SELECT count(*) AS n FROM card_changes WHERE card_id = ${cardId}::uuid`;
     expect(Number(changesAfter[0]?.n)).toBe(Number(changesBefore[0]?.n) + 1);
-    const history = await as(s.owner.token).get(`/cards/${cardId}/changes`).query({ limit: '50' });
+    const history = await as(s.owner.token).get(`/cards/${cardId}/changes`).query({ limit: '25' });
     const items = (expectOk(history).body as { data: { changeType: string }[] }).data;
     expect(items.map((item) => item.changeType)).toEqual(
       expect.arrayContaining(['STARTED', 'RESOLUTION_APPLIED']),
@@ -559,7 +559,7 @@ describe('a granted correction on a file (FR-22)', () => {
     });
     const page = await as(s.owner.token)
       .get(`/cards/${card.cardId}/changes`)
-      .query({ limit: '50' });
+      .query({ limit: '25' });
     const item = (
       expectOk(page).body as {
         data: { id: string; attachment: { id: string; state: string } | null }[];

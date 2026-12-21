@@ -22,9 +22,9 @@ import {
   cardTransitionRequestSchema,
   type CreateCardRequest,
   createCardRequestSchema,
+  historyPageQuerySchema,
   idParamSchema,
   type PageQuery,
-  pageQuerySchema,
 } from '@workaholyx/contracts';
 import { RateLimit, type RateLimitOptions } from '../../common/http/rate-limit';
 import type { Page } from '../organizations/organizations.service';
@@ -211,7 +211,7 @@ export class CardsController {
   changes(
     @CurrentUser() session: FoundSession,
     @Param('cardId', { schema: idParamSchema }) cardId: string,
-    @Query({ schema: pageQuerySchema }) query: PageQuery,
+    @Query({ schema: historyPageQuerySchema }) query: PageQuery,
   ): Promise<Page<CardHistoryItem>> {
     return this.history.page(session.userId, cardId, query);
   }
