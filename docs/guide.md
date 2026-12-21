@@ -360,6 +360,60 @@ Test files that exercise a failing dependency do it without stopping a Compose s
 
 **Source:** `apps/api/jest.config.ts`, `apps/api/test/integration/global-setup.ts`, `global-teardown.ts`, `database.ts`, `apps/api/test/support/` (`schema.ts`, `fixtures.ts`, `accounts-app.ts`, `governance-app.ts`, `operations-app.ts`, `card-paths.ts`, `api-process.ts`, `google-id-tokens.ts`, `mailpit.ts`), `apps/api/test/integration/schema/`, `apps/api/test/e2e/lock-paths.e2e-spec.ts`, `apps/api/test/e2e/notifications.e2e-spec.ts`, `apps/api/test/e2e/notifications-written.e2e-spec.ts`, `system-design.md` §4.8.3 and §9.2.
 
+### Load test (V-13)
+
+`apps/api/load/` holds the tools of the V-13 load verification (System Design §9.2): `dataset.ts` builds a reproducible dataset through the API, `driver.ts` runs 15 simulated users against it and prints the report, `measure.ts` holds the latency and sample arithmetic. They run with Node's type stripping (`pnpm --filter @workaholyx/api run load ...`), need no build and add no package. They refuse any target that is not on this machine: V-13 never runs against a deployed host.
+
+**The stack** is `deploy/compose.yml` with `compose.local.yml` and `compose.load.yml`: locally built images, MinIO, Mailpit (the build reads the verification and invitation emails from it), every service limited to `cpus: 2` (the two vCPUs of the t4g.small; the sum over all services can pass two, and the report flags it), the memory limits of `compose.yml`, and Caddy on `127.0.0.1:8080` with `Caddyfile.load` (plain HTTP, every route forwarded, a per-user client address). CPU burst credits are not modelled.
+
+```bash
+cd deploy
+LOAD_ENV=$(mktemp)    # fake values only; compose.yml needs them to interpolate
+cat >"$LOAD_ENV" <<'EOF'
+RELEASE_SHA=0000000000000000000000000000000000000000
+API_DIGEST=sha256:0000000000000000000000000000000000000000000000000000000000000000
+MIGRATE_DIGEST=sha256:0000000000000000000000000000000000000000000000000000000000000000
+POSTGRES_PASSWORD=loadDbPasswordNotSecret0001
+SITE_ADDRESS=localhost
+S3_REGION=us-east-1
+S3_BUCKET_ATTACHMENTS=workaholyx-attachments-load
+S3_BUCKET_OPERATIONS=workaholyx-operations-load
+EMAILED_TOKEN_KEYS=1:d29ya2Fob2x5eC1sb2FkLXRva2VuLWtleS0xLW5vdC1hLXNlY3JldA
+EOF
+load() { docker compose -p workaholyx-load -f compose.yml -f compose.local.yml -f compose.load.yml --env-file "$LOAD_ENV" "$@"; }
+(cd .. && docker buildx build --load -f apps/api/Dockerfile -t workaholyx-api:load . \
+  && docker buildx build --load -f apps/api/Dockerfile --target migrate -t workaholyx-migrate:load .)
+load up -d --wait postgres
+load --profile migrate run --rm -T --no-deps migrate
+load up -d minio && load up -d --wait caddy api worker mailpit
+```
+
+The load stack shares no volume with the development stack, and its Mailpit (`127.0.0.1:18025`) has its own port. Mailpit runs in the worker's network namespace and the worker reaches it as `localhost`, because the worker requires STARTTLS for any other SMTP host; recreating the worker therefore recreates Mailpit. `docker compose -p workaholyx-load ps` must show every service `healthy` before the build.
+
+**Build and drive:**
+
+```bash
+pnpm --filter @workaholyx/api run load dataset --label a      # prints the plan hash and the read-back shape hash
+pnpm --filter @workaholyx/api run load run --label a --users 3 --duration 120 --warmup 0     # the dry run
+pnpm --filter @workaholyx/api run load run --label a --duration 900 --warmup 120             # the V-13 run
+```
+
+`dataset` writes its state (IDs, fake addresses) to `$LOAD_STATE_DIR`, default `<tmpdir>/workaholyx-load/<label>.json`. The label makes the accounts unique, so the same seed can be built twice in one database: the plan hash and the shape hash must then be equal, and `shapeMatchesPlan` must be `true`. A dry run with fewer than 15 users stalls its workflow steps after a few minutes: the cards wait in review for reviewers who are not running. `--drop-observer <n>` closes the socket of user `n` a quarter of the way into the measured time (at most 30 seconds in), to show that a change nobody sees is counted as never observed.
+
+**The dataset.** One organization, one workspace that requires review, one board, 15 users, 50 cards, a fixed seed. Users 0 to 4 are Workspace Owners (only owners create, edit and move cards), users 5 to 9 are members with reviewer eligibility, users 10 to 14 are members. Each user is the assignee of 3 or 4 cards and each card has one of the five reviewers. The cards are built to To Do (40%), In Progress (30%), Awaiting Review (15%) and In Review (15%); they carry 1 to 3 comments each, and 12 cards carry one text file of 16 KB to 256 KB. Every text is generated from a word list.
+
+**The method of the V-13 run, fixed before it starts.**
+
+- **Users and time.** 15 users, each with its own session, client address and one Socket.IO connection subscribed to the board. 2 minutes of warm-up (not counted), 15 minutes measured, then the writes stop and the run waits 10 seconds for the last observations.
+- **Rates per user** (open loop, jittered 20% from the seed): 1 workflow step and 1 comment per minute, 2 reads of a card and its comment page per minute, 1 file upload every 5 minutes, 1 file download every 2 minutes; each owner also makes 3 metadata edits and 2 moves per minute. The workflow steps cycle without ever finishing a card: start, submit, begin review, request revision, submit again. Every command is preceded by a read of its card; each board signal makes each user refetch the board summary once (signals that arrive during a refetch are merged into one more refetch).
+- **What the rates add up to.** About 40 summary-visible changes a minute (15 workflow steps, 15 edits and 10 moves), each with 14 eligible deliveries, so about 8,400 eligible deliveries in the measured time. Comments and files are background load: they do not change the board summary, so they are not measured as deliveries. The mix stays inside the rate limits (`card.write` 432 of 600 an hour for an owner, uploads 12 of 60, downloads 30 of 600), which a test checks.
+- **The measure** (NFR-01, AC-15). A change starts when its command's answer is read, which is after COMMIT. It ends when a refetch of an observer completes and shows it: a card at or above the answered version, or a board revision at or above the answered one for a move. One clock on one machine, so there is no clock alignment error; the figures include the driver's own scheduling. A change an observer never sees is a failure, not a late delivery; the writer is not an observer of its change. Pass: at least 95% of the eligible deliveries within 2 seconds and none never observed.
+- **Recorded beside it:** every 5 seconds the connections of `pg_stat_activity` by state and wait event (lock waits show there; the API's own pool queue does not), and `docker stats` of every service of the stack (CPU and memory); the driver's own refusals by code (an `ORDER_STALE` of a move that raced another change is expected under contention and is reported, not hidden); the host, the Docker VM and the load average at the start and the end.
+
+**Limits of the method.** It runs on a workstation with a Docker VM, not on the t4g.small: the numbers approximate the deployment topology and do not prove its capacity. TLS is not terminated, the browser is not measured (V-13 browser parts are not covered), and no result is claimed for more than one workspace or an unstable network (System Design §9.2).
+
+**Stop the stack** when done: `load down -v --remove-orphans` removes the containers, the networks and the volumes of this project only (`-p workaholyx-load`); never run it with another project name, and do not run any of these commands on the host.
+
 ## 7. The barrier helper
 
 `apps/api/test/support/barrier.ts` forces an exact interleaving of two transactions. The transaction helper exposes three named hook points inside every transaction: `beforeLock` (after the lock-order check, before the lock statement), `afterLock` (rows are locked) and `beforeCommit` (work done, before COMMIT). The barrier pauses a transaction at one of them until the test releases it. There are no hooks outside tests.

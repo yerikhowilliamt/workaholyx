@@ -7,9 +7,12 @@
     "emitDecoratorMetadata": true,
     // Required by ts-jest with module "nodenext"; ts-jest then transpiles without type-checking.
     "isolatedModules": true,
+    // The load tools (load/) run under Node's type stripping, which needs the .ts extension in a
+    // relative import; this lets the compiler and Jest accept it.
+    "rewriteRelativeImportExtensions": true,
     "types": ["node", "jest"],
     "noEmit": true
   },
   // Covers everything lint and typecheck must see; tsconfig.build.json narrows it for emit.
-  "include": ["src", "test", "jest.config.ts", "prisma.config.ts", "spikes"]
+  "include": ["src", "test", "load", "jest.config.ts", "prisma.config.ts", "spikes"]
 }

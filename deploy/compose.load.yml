@@ -1,0 +1,56 @@
+# Local V-13 load stack, used with compose.yml and compose.local.yml, never on the host:
+#   docker compose -p workaholyx-load -f compose.yml -f compose.local.yml -f compose.load.yml \
+#     --env-file <load env> ...
+# What it changes from the smoke stack: locally built images tagged :load, every service limited
+# to two CPUs (the t4g.small's vCPUs; the sum over all services can still pass two, which
+# the load report flags), Caddy on 127.0.0.1:8080 with Caddyfile.load (plain HTTP, every route), no
+# published API port, and Mailpit, which the dataset build reads the verification and invitation
+# emails from. The memory limits stay those of compose.yml.
+#
+# Mailpit shares the worker's network namespace and the worker reaches it as localhost: the worker
+# requires STARTTLS for any other SMTP host (a token must not cross a network in clear), and
+# Mailpit has no certificate a client would trust. Recreating the worker therefore recreates it.
+name: workaholyx-load
+
+services:
+  caddy:
+    cpus: 2
+    # Replaces the published ports 80 and 443 and the production Caddyfile.
+    ports: !override
+      - "127.0.0.1:8080:80"
+    volumes: !override
+      - ./Caddyfile.load:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+  api:
+    image: workaholyx-api:load
+    cpus: 2
+    ports: !reset []
+
+  worker:
+    image: workaholyx-api:load
+    cpus: 2
+    environment:
+      SMTP_URL: smtp://localhost:1025
+      MAIL_FROM: load@load.test
+    # Mailpit's HTTP API, which the dataset build polls (the port belongs to the shared namespace).
+    ports:
+      - "127.0.0.1:18025:8025"
+
+  migrate:
+    image: workaholyx-migrate:load
+
+  postgres:
+    cpus: 2
+
+  mailpit:
+    image: axllent/mailpit:v1.31.4
+    network_mode: "service:worker"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    mem_limit: 128m

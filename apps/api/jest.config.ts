@@ -40,7 +40,7 @@ const config: Config = {
     {
       displayName: 'unit',
       testEnvironment: 'node',
-      testMatch: ['<rootDir>/src/**/*.spec.ts'],
+      testMatch: ['<rootDir>/src/**/*.spec.ts', '<rootDir>/load/**/*.spec.ts'],
       transform: { '^.+\\.ts$': ['ts-jest', {}] },
       setupFiles: ['reflect-metadata'],
       moduleNameMapper,
