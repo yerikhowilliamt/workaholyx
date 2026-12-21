@@ -128,6 +128,37 @@ export const API_APPLICATION = 'workaholyx-api';
 /** The `application_name` of the worker's database connections, set in compose.load.yml. */
 export const WORKER_APPLICATION = 'workaholyx-worker';
 
+/** What the driver knows about one observer when the run ends. */
+export interface ObserverState {
+  readonly user: number;
+  readonly disconnects: readonly { afterSeconds: number; reason: string }[];
+  readonly revoked: number;
+  readonly refetchErrors: number;
+  readonly dropped: boolean;
+  /** A board read was still running when the report was built. */
+  readonly refetching: boolean;
+}
+
+/**
+ * One row per observer: its never-observed count and every cause the driver can see, so a missing
+ * delivery can be put down to a lost socket, a revoked room, a failed read, a read that had not
+ * finished when the wait ended, or (when none of them applies) a signal the server never sent.
+ */
+export function observerRows(
+  states: readonly ObserverState[],
+  unseenByObserver: Readonly<Record<number, number>>,
+) {
+  return states.map((state) => ({
+    user: state.user,
+    neverObserved: unseenByObserver[state.user] ?? 0,
+    disconnects: state.disconnects,
+    subscriptionsRevoked: state.revoked,
+    refetchErrors: state.refetchErrors,
+    refetchRunningAtEnd: state.refetching,
+    droppedOnPurpose: state.dropped,
+  }));
+}
+
 export interface ConnectionRow {
   readonly application: string;
   readonly state: string;

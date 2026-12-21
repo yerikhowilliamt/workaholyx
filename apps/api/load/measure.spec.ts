@@ -3,6 +3,7 @@ import {
   CPU_LIMIT_PERCENT,
   Concurrency,
   Recorder,
+  observerRows,
   WORKER_APPLICATION,
   parseDockerStats,
   parsePgActivity,
@@ -102,6 +103,23 @@ describe('attribution', () => {
     recorder.recordObservation(observation(1, 50, 1, { 'card-a': 2 }));
     expect(recorder.unseenByObserver()).toEqual({ 0: 0, 1: 0, 2: 2 });
     expect(recorder.summary().neverObserved).toBe(2);
+  });
+});
+
+describe('observer rows', () => {
+  it('marks an observer whose board read was still running when the wait ended', () => {
+    const state = { disconnects: [], revoked: 0, refetchErrors: 0, dropped: false };
+    const rows = observerRows(
+      [
+        { ...state, user: 0, refetching: true },
+        { ...state, user: 1, refetching: false },
+      ],
+      { 0: 3 },
+    );
+    expect(rows).toEqual([
+      expect.objectContaining({ user: 0, neverObserved: 3, refetchRunningAtEnd: true }),
+      expect.objectContaining({ user: 1, neverObserved: 0, refetchRunningAtEnd: false }),
+    ]);
   });
 });
 
