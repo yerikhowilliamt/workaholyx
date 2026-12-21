@@ -412,6 +412,18 @@ pnpm --filter @workaholyx/api run load run --label a --duration 900 --warmup 120
 
 **Limits of the method.** It runs on a workstation with a Docker VM, not on the t4g.small: the numbers approximate the deployment topology and do not prove its capacity. TLS is not terminated, the browser is not measured (V-13 browser parts are not covered), and no result is claimed for more than one workspace or an unstable network (System Design §9.2).
 
+**After the run: the query plans, two probes and a backup.** `docs/verification/v-13-load.md` is built from these. Run them from `apps/api` on the same stack and label, after the load (they write to the dataset and would disturb the measurement), one after the other:
+
+```bash
+node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON load/explain.ts --label a [--runs 5]   # JSON: the 26 shapes of ERD Q-01 to Q-18
+node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON load/probes.ts history --label a        # page size and cost of the card history read
+node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON load/probes.ts uploads --label <fresh>  # memory with four upload bodies held, and the fifth refused
+```
+
+`explain.ts` runs each query inside `BEGIN ... ROLLBACK` (ANALYZE executes the statement), prints the plans with text literals masked, and counts the rows of `jobs` and `operation_receipts` before and after to show nothing was left. `probes.ts history` edits only cards that still accept an edit and reads the card's largest page; `probes.ts uploads` needs cards in To Do or In Progress with room for a file (a card that the run filled or moved on refuses), so give it a label built after the run. A refused upload attempt counts against the account's hourly limit; the probe uses five accounts for that reason. All three refuse a target that is not on this machine.
+
+For the backup during the load, run `deploy/backup.sh --project workaholyx-load --env-file "$LOAD_ENV"` about halfway through the measured time with an `aws` shim first on `PATH`: take the shim from section K16 of `deploy/smoke-test.sh` (it uploads to the MinIO container, which is `$(load ps -q minio)`, as `AWS_SHIM_MINIO`; give it `AWS_SHIM_LOG` and its own `TMPDIR`). Note the exit code, the seconds and the dump's size.
+
 **Stop the stack** when done: `load down --remove-orphans` removes the containers and the networks of this project (`-p workaholyx-load`) and keeps its volumes; a new dataset label then builds on the old data without a clash. Removing the volumes (`down -v`) deletes data and needs the project owner's approval each time: ask for it, never run it on your own. Never run these commands with another project name, and do not run any of them on the host.
 
 ## 7. The barrier helper
