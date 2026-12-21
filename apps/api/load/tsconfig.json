@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    // Node's type stripping needs the .ts extension in a relative import. The option lives here and
+    // not in ../tsconfig.json because `prisma generate` reads that file: with the option set it
+    // writes the generated client's imports with .ts, not .js, and the build and Jest expect .js.
+    "rewriteRelativeImportExtensions": true
+  },
+  "include": ["."]
+}

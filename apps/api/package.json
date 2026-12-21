@@ -7,7 +7,7 @@
     "start": "node --env-file-if-exists=../../.env dist/main.js",
     "start:worker": "node --env-file-if-exists=../../.env dist/worker.js",
     "restore": "node --env-file-if-exists=../../.env dist/restore.js",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p load/tsconfig.json",
     "test": "NODE_OPTIONS=--experimental-vm-modules node --no-compilation-cache node_modules/jest/bin/jest.js",
     "spike:prisma": "prisma generate --config spikes/prisma/prisma.config.ts && NODE_OPTIONS=--experimental-vm-modules jest --config '{\"rootDir\":\"spikes/prisma\",\"testEnvironment\":\"node\",\"testMatch\":[\"<rootDir>/*.int-spec.ts\"],\"transform\":{\"^.+\\\\.ts$\":\"ts-jest\"},\"transformIgnorePatterns\":[\"/node_modules/(?!\\\\.prisma-spike/)\"],\"moduleNameMapper\":{\"^(\\\\.{1,2}/.*)\\\\.js$\":\"$1\"}}'",
     "migrate": "prisma migrate deploy",

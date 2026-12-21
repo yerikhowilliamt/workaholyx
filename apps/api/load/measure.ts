@@ -98,6 +98,13 @@ export class Recorder {
     }
   }
 
+  /** The never-observed deliveries of each observer: tells a lost signal from one lost observer. */
+  unseenByObserver(): Record<number, number> {
+    return Object.fromEntries(
+      [...this.#unseen].map(([observer, unseen]) => [observer, unseen.size]),
+    );
+  }
+
   summary(): LatencySummary {
     const sorted = [...this.#latencies].sort((a, b) => a - b);
     let neverObserved = 0;
@@ -116,46 +123,89 @@ export class Recorder {
   }
 }
 
+/** The `application_name` of the API's database connections, set in compose.load.yml. */
+export const API_APPLICATION = 'workaholyx-api';
+/** The `application_name` of the worker's database connections, set in compose.load.yml. */
+export const WORKER_APPLICATION = 'workaholyx-worker';
+
 export interface ConnectionRow {
+  readonly application: string;
   readonly state: string;
   readonly waitEventType: string;
   readonly waitEvent: string;
   readonly count: number;
 }
 
-/** The output of `psql -At` for `state|wait_event_type|wait_event|count` rows. */
+/** The output of `psql -At` for `application_name|state|wait_event_type|wait_event|count` rows. */
 export function parsePgActivity(text: string): ConnectionRow[] {
   return text
     .split('\n')
     .filter((line) => line.trim() !== '')
     .map((line) => {
-      const [state = '', waitEventType = '', waitEvent = '', count = '0'] = line.split('|');
-      return { state, waitEventType, waitEvent, count: Number(count) };
+      const [application = '', state = '', waitEventType = '', waitEvent = '', count = '0'] =
+        line.split('|');
+      return { application, state, waitEventType, waitEvent, count: Number(count) };
     });
+}
+
+/** One process's database connections over the samples. */
+export interface ConnectionUse {
+  readonly maxConnections: number;
+  /** The most connections that were not idle at once: a query running or a transaction open. */
+  readonly maxInUse: number;
 }
 
 export interface DbSummary {
   readonly samples: number;
+  /** Every client backend except the sampler's own. */
   readonly maxConnections: number;
   readonly maxActive: number;
+  readonly api: ConnectionUse & {
+    readonly poolMax: number;
+    /**
+     * Samples in which every connection of the API's pool was in use: a request that arrives then
+     * waits for a connection. A saturation proxy for pool wait, not a measured wait time (that
+     * needs instrumentation inside the API).
+     */
+    readonly samplesAtPoolMax: number;
+  };
+  readonly worker: ConnectionUse;
   /** Samples in which at least one backend waited for a lock (wait event type `Lock`). */
   readonly samplesWithLockWait: number;
   /** The largest number of backends seen in each wait event of the type `Lock` or `LWLock`. */
   readonly maxByWaitEvent: Readonly<Record<string, number>>;
 }
 
-export function summarizeDb(samples: readonly (readonly ConnectionRow[])[]): DbSummary {
+export function summarizeDb(
+  samples: readonly (readonly ConnectionRow[])[],
+  poolMax: number,
+): DbSummary {
   const maxByWaitEvent: Record<string, number> = {};
   let maxConnections = 0;
   let maxActive = 0;
   let samplesWithLockWait = 0;
+  let samplesAtPoolMax = 0;
+  const api = { maxConnections: 0, maxInUse: 0 };
+  const worker = { maxConnections: 0, maxInUse: 0 };
   for (const rows of samples) {
     let total = 0;
     let active = 0;
     let lockWait = false;
+    const apiNow = { connections: 0, inUse: 0 };
+    const workerNow = { connections: 0, inUse: 0 };
     for (const row of rows) {
       total += row.count;
       if (row.state === 'active') active += row.count;
+      const mine =
+        row.application === API_APPLICATION
+          ? apiNow
+          : row.application === WORKER_APPLICATION
+            ? workerNow
+            : null;
+      if (mine !== null) {
+        mine.connections += row.count;
+        if (row.state !== 'idle' && row.state !== '') mine.inUse += row.count;
+      }
       if (row.waitEventType === 'Lock') lockWait = true;
       if (row.waitEventType === 'Lock' || row.waitEventType === 'LWLock') {
         const key = `${row.waitEventType}:${row.waitEvent}`;
@@ -165,14 +215,61 @@ export function summarizeDb(samples: readonly (readonly ConnectionRow[])[]): DbS
     maxConnections = Math.max(maxConnections, total);
     maxActive = Math.max(maxActive, active);
     if (lockWait) samplesWithLockWait += 1;
+    api.maxConnections = Math.max(api.maxConnections, apiNow.connections);
+    api.maxInUse = Math.max(api.maxInUse, apiNow.inUse);
+    worker.maxConnections = Math.max(worker.maxConnections, workerNow.connections);
+    worker.maxInUse = Math.max(worker.maxInUse, workerNow.inUse);
+    if (apiNow.inUse >= poolMax) samplesAtPoolMax += 1;
   }
   return {
     samples: samples.length,
     maxConnections,
     maxActive,
+    api: { ...api, poolMax, samplesAtPoolMax },
+    worker,
     samplesWithLockWait,
     maxByWaitEvent,
   };
+}
+
+/**
+ * Transfers (uploads and downloads) in flight at once: V-13 records their concurrency beside the
+ * load. `enter` returns the function that ends the transfer; `sample` is called with the other
+ * samplers so the report also shows the in-flight count at those moments.
+ */
+export class Concurrency {
+  readonly #now: Record<string, number> = {};
+  readonly #max: Record<string, number> = {};
+  #maxTotal = 0;
+  readonly #atSamples: number[] = [];
+
+  enter(kind: string): () => void {
+    this.#now[kind] = (this.#now[kind] ?? 0) + 1;
+    this.#max[kind] = Math.max(this.#max[kind] ?? 0, this.#now[kind]);
+    this.#maxTotal = Math.max(this.#maxTotal, this.total());
+    let left = false;
+    return () => {
+      if (left) return;
+      left = true;
+      this.#now[kind] = (this.#now[kind] ?? 1) - 1;
+    };
+  }
+
+  total(): number {
+    return Object.values(this.#now).reduce((sum, count) => sum + count, 0);
+  }
+
+  sample(): void {
+    this.#atSamples.push(this.total());
+  }
+
+  summary() {
+    return {
+      maxByKind: { ...this.#max },
+      maxTotal: this.#maxTotal,
+      atSamples: [...this.#atSamples],
+    };
+  }
 }
 
 export interface ContainerStat {
@@ -219,13 +316,20 @@ export function parseDockerStats(text: string, namePrefix: string): ContainerSta
 /** Two cores: the t4g.small the stack stands in for (System Design §7.2). */
 export const CPU_LIMIT_PERCENT = 200;
 
+/**
+ * The services that run on the host: only these count against two cores. MinIO stands in for S3
+ * and Mailpit for the mail provider, which are outside the host; they are still listed per container.
+ */
+export const HOST_SERVICES: ReadonlySet<string> = new Set(['caddy', 'api', 'worker', 'postgres']);
+
 export interface ContainerSummary {
   readonly samples: number;
   readonly perContainer: Readonly<
     Record<string, { maxCpuPercent: number; maxMemBytes: number; memLimitBytes: number }>
   >;
+  /** The most CPU the host services (HOST_SERVICES) used together in one sample. */
   readonly maxTotalCpuPercent: number;
-  /** Samples whose containers together used more than two cores. */
+  /** Samples whose host services together used more than two cores. */
   readonly samplesAboveTwoCores: number;
 }
 
@@ -241,7 +345,7 @@ export function summarizeContainers(
   for (const containers of samples) {
     let total = 0;
     for (const stat of containers) {
-      total += stat.cpuPercent;
+      if (HOST_SERVICES.has(stat.name.replace(/-\d+$/, ''))) total += stat.cpuPercent;
       const seen = perContainer[stat.name] ?? {
         maxCpuPercent: 0,
         maxMemBytes: 0,

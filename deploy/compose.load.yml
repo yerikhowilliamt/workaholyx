@@ -1,11 +1,14 @@
 # Local V-13 load stack, used with compose.yml and compose.local.yml, never on the host:
 #   docker compose -p workaholyx-load -f compose.yml -f compose.local.yml -f compose.load.yml \
 #     --env-file <load env> ...
-# What it changes from the smoke stack: locally built images tagged :load, every service limited
-# to two CPUs (the t4g.small's vCPUs; the sum over all services can still pass two, which
-# the load report flags), Caddy on 127.0.0.1:8080 with Caddyfile.load (plain HTTP, every route), no
-# published API port, and Mailpit, which the dataset build reads the verification and invitation
-# emails from. The memory limits stay those of compose.yml.
+# What it changes from the smoke stack: locally built images tagged :load, caddy, api, worker and
+# postgres each limited to two CPUs (the t4g.small's vCPUs; their sum can still pass two, which the
+# load report flags), Caddy on 127.0.0.1:8080 with Caddyfile.load (plain HTTP, every route), no
+# published API port, an application_name on the API's and the worker's database connections (so
+# the report can tell the API's pool from the worker's), and Mailpit, which the dataset build reads
+# the verification and invitation emails from. MinIO and Mailpit stand in for services outside the
+# host: they have no CPU limit and the report does not count them against two cores. The memory
+# limits stay those of compose.yml.
 #
 # Mailpit shares the worker's network namespace and the worker reaches it as localhost: the worker
 # requires STARTTLS for any other SMTP host (a token must not cross a network in clear), and
@@ -27,11 +30,14 @@ services:
     image: workaholyx-api:load
     cpus: 2
     ports: !reset []
+    environment:
+      DATABASE_URL: postgresql://workaholyx:${POSTGRES_PASSWORD:?see app.env.example}@postgres:5432/workaholyx?application_name=workaholyx-api
 
   worker:
     image: workaholyx-api:load
     cpus: 2
     environment:
+      DATABASE_URL: postgresql://workaholyx:${POSTGRES_PASSWORD:?see app.env.example}@postgres:5432/workaholyx?application_name=workaholyx-worker
       SMTP_URL: smtp://localhost:1025
       MAIL_FROM: load@load.test
     # Mailpit's HTTP API, which the dataset build polls (the port belongs to the shared namespace).

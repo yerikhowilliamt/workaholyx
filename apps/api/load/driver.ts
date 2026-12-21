@@ -6,7 +6,8 @@
 //   pnpm --filter @workaholyx/api run load dataset --label a
 //   pnpm --filter @workaholyx/api run load run --label a --users 3 --duration 120 --warmup 0      # dry run
 //   pnpm --filter @workaholyx/api run load run --label a --duration 900 --warmup 120             # the V-13 run
-//   ... --drop-observer 1    closes that user's socket on purpose: its changes count as never observed
+//   ... --drop-observer 1    closes that user's socket on purpose: the other users' changes then count as
+//                            never observed by it (the report marks it as dropped on purpose)
 //
 // It refuses any target that is not on this machine: V-13 never runs against a deployed host.
 import { execFile } from 'node:child_process';
@@ -30,6 +31,7 @@ import {
 import {
   type ContainerStat,
   type ConnectionRow,
+  Concurrency,
   Recorder,
   parseDockerStats,
   parsePgActivity,
@@ -56,6 +58,12 @@ export const RATES = Object.freeze({
   ownerEditPerMinute: 3,
   ownerMovePerMinute: 2,
 });
+
+/**
+ * The API's database pool size: the pg driver's default, because PrismaService passes no `max`.
+ * shortcut: copied here, not read from the API; update it if the API ever sets a pool size.
+ */
+const API_POOL_MAX = 10;
 
 /** Requests per hour that count against the card write limit, the upload limit and the download limit. */
 export function hourlyBudget(rates: typeof RATES, owner: boolean) {
@@ -109,6 +117,11 @@ interface Participant {
   refetching: boolean;
   dirty: boolean;
   observing: boolean;
+  /** What happened to this observer's socket and board reads: the cause of a never-observed change. */
+  disconnects: { afterSeconds: number; reason: string }[];
+  revoked: number;
+  refetchErrors: number;
+  dropped: boolean;
 }
 
 interface Counter {
@@ -174,7 +187,15 @@ export async function runLoad(state: DatasetState, options: RunOptions) {
     refetching: false,
     dirty: false,
     observing: true,
+    disconnects: [],
+    revoked: 0,
+    refetchErrors: 0,
+    dropped: false,
   }));
+  const driverStarted = performance.now();
+  const secondsSinceStart = (): number => Math.round((performance.now() - driverStarted) / 1000);
+  let finishing = false;
+  const concurrency = new Concurrency();
   const recorder = new Recorder(participants.map((p) => p.index));
   const counters = new Map<string, Counter>();
   const counter = (kind: string): Counter => {
@@ -209,18 +230,23 @@ export async function runLoad(state: DatasetState, options: RunOptions) {
     fileCount.set(cardId, ids.length);
   };
 
-  async function refresh(p: Participant): Promise<Snapshot | null> {
+  /**
+   * Reads the board summary. Only a refetch caused by a signal (or the first read) is an observation
+   * of a delivery: a read an owner makes for a move would show a change whose signal never arrived.
+   */
+  async function refresh(p: Participant, observe = true): Promise<Snapshot | null> {
     const started = performance.now();
     const answer = await p.api.call('GET', `/boards/${state.boardId}`);
     if (answer.status !== 200) {
       counter('summary').errors += 1;
+      p.refetchErrors += 1;
       return null;
     }
     const snapshot = parseSummary(answer.data);
     const at = performance.now();
     summaryReadMs.push(at - started);
     p.snapshot = snapshot;
-    if (p.observing) {
+    if (p.observing && observe) {
       recorder.recordObservation({
         observer: p.index,
         at,
@@ -247,6 +273,7 @@ export async function runLoad(state: DatasetState, options: RunOptions) {
         } while (dirty() && p.observing);
       } catch {
         counter('summary').errors += 1;
+        p.refetchErrors += 1;
       } finally {
         p.refetching = false;
       }
@@ -277,6 +304,18 @@ export async function runLoad(state: DatasetState, options: RunOptions) {
     if (!ack.ok) throw new Error('The board subscription was refused');
     socket.on('invalidate', (signal: { scope: string; id: string }) => {
       if (signal.scope === 'board' && signal.id === state.boardId) scheduleRefetch(p);
+    });
+    // Either event silently stops this observer's refetches; the report names it, so a never-observed
+    // change can be told from a signal the server never sent.
+    socket.on('disconnect', (reason: string) => {
+      if (finishing) return;
+      p.disconnects.push({
+        afterSeconds: secondsSinceStart(),
+        reason: p.dropped ? 'dropped on purpose' : reason,
+      });
+    });
+    socket.on('subscription.revoked', () => {
+      p.revoked += 1;
     });
   }
 
@@ -413,7 +452,7 @@ export async function runLoad(state: DatasetState, options: RunOptions) {
 
   const move = (p: Participant) =>
     perform('move', async () => {
-      const fresh = await refresh(p);
+      const fresh = await refresh(p, false);
       const column = pick((fresh?.columns ?? []).filter((candidate) => candidate.ids.length >= 3));
       const movedId = pick(column?.ids ?? []);
       if (fresh === null || column === undefined || movedId === undefined) return 'skipped';
@@ -482,18 +521,18 @@ export async function runLoad(state: DatasetState, options: RunOptions) {
       if (card === undefined) return 'skipped';
       const size = 16_384 + Math.floor(random() * 496) * 1024;
       const name = `load-upload-${String(Date.now())}.txt`;
-      const response = await p.api.raw(
-        'POST',
-        `/cards/${card.id}/upload-attempts?filename=${name}`,
-        {
+      const done = concurrency.enter('upload');
+      let response: Response;
+      let attempt: { code: string; data?: { uploadAttemptId: string } };
+      try {
+        response = await p.api.raw('POST', `/cards/${card.id}/upload-attempts?filename=${name}`, {
           body: new Uint8Array(fileBytes(name, size)),
           type: 'application/octet-stream',
-        },
-      );
-      const attempt = (await response.json()) as {
-        code: string;
-        data?: { uploadAttemptId: string };
-      };
+        });
+        attempt = (await response.json()) as typeof attempt;
+      } finally {
+        done();
+      }
       if (response.status !== 200 || attempt.data === undefined) return { refused: attempt.code };
       let outcome: 'ok' | 'skipped' | { refused: string } = 'skipped';
       await withCard(card.id, async () => {
@@ -516,8 +555,14 @@ export async function runLoad(state: DatasetState, options: RunOptions) {
       const pool = [...attachments.values()].flat();
       const id = pick(pool);
       if (id === undefined) return 'skipped';
-      const response = await p.api.raw('GET', `/attachments/${id}/content`);
-      await response.arrayBuffer();
+      const done = concurrency.enter('download');
+      let response: Response;
+      try {
+        response = await p.api.raw('GET', `/attachments/${id}/content`);
+        await response.arrayBuffer();
+      } finally {
+        done();
+      }
       return response.status === 200 || response.status === 206
         ? 'ok'
         : { refused: String(response.status) };
@@ -555,9 +600,11 @@ export async function runLoad(state: DatasetState, options: RunOptions) {
           '-d',
           'workaholyx',
           '-Atc',
-          "SELECT coalesce(state,''), coalesce(wait_event_type,''), coalesce(wait_event,''), count(*) FROM pg_stat_activity WHERE datname = 'workaholyx' AND backend_type = 'client backend' GROUP BY 1, 2, 3",
+          // Not the sampler's own backend; the application name tells the API's pool from the worker's.
+          "SELECT coalesce(application_name,''), coalesce(state,''), coalesce(wait_event_type,''), coalesce(wait_event,''), count(*) FROM pg_stat_activity WHERE datname = 'workaholyx' AND backend_type = 'client backend' AND pid <> pg_backend_pid() GROUP BY 1, 2, 3, 4",
         ]);
         dbSamples.push(parsePgActivity(text));
+        concurrency.sample();
         containerSamples.push(
           parseDockerStats(
             await dockerLines(['stats', '--no-stream', '--format', 'json']),
@@ -615,6 +662,7 @@ export async function runLoad(state: DatasetState, options: RunOptions) {
     const dropped = participants.find((p) => p.index === options.dropObserver);
     if (dropped !== undefined) {
       dropped.observing = false;
+      dropped.dropped = true;
       dropped.socket?.disconnect();
     }
     await sleep(options.durationSeconds * 1000 - (Date.now() - measuredFrom));
@@ -626,10 +674,12 @@ export async function runLoad(state: DatasetState, options: RunOptions) {
   for (const stop of stoppers) stop();
   await sleep(options.graceSeconds * 1000);
   for (const timer of timers) clearInterval(timer);
+  finishing = true;
   for (const p of participants) p.socket?.disconnect();
   const finishedAt = Date.now();
 
   const latency = recorder.summary();
+  const unseenByObserver = recorder.unseenByObserver();
   const kinds = Object.fromEntries(counters);
   const sortedReads = [...summaryReadMs].sort((a, b) => a - b);
   const sortedCommands = [...commandMs].sort((a, b) => a - b);
@@ -640,7 +690,7 @@ export async function runLoad(state: DatasetState, options: RunOptions) {
       loadAverageStart: loadAverageStart.map((value) => Number(value.toFixed(2))),
       loadAverageEnd: loadavg().map((value) => Number(value.toFixed(2))),
       containerCpuLimit:
-        'cpus: 2 per service; total checked against two cores (CPU burst credits are not modelled)',
+        'cpus: 2 on caddy, api, worker and postgres; their total is checked against two cores. MinIO and Mailpit are listed but not counted (CPU burst credits are not modelled)',
     },
     run: {
       datasetPlanHash: state.planHash,
@@ -653,10 +703,19 @@ export async function runLoad(state: DatasetState, options: RunOptions) {
       wallSeconds: Math.round((finishedAt - startedAt) / 1000),
     },
     latency,
+    observers: participants.map((p) => ({
+      user: p.index,
+      neverObserved: unseenByObserver[p.index] ?? 0,
+      disconnects: p.disconnects,
+      subscriptionsRevoked: p.revoked,
+      refetchErrors: p.refetchErrors,
+      droppedOnPurpose: p.dropped,
+    })),
+    transfers: concurrency.summary(),
     requests: kinds,
     boardReadMs: { p50: percentile(sortedReads, 50), p95: percentile(sortedReads, 95) },
     commandMs: { p50: percentile(sortedCommands, 50), p95: percentile(sortedCommands, 95) },
-    database: summarizeDb(dbSamples),
+    database: summarizeDb(dbSamples, API_POOL_MAX),
     containers: summarizeContainers(containerSamples),
   };
 }
