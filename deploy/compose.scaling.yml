@@ -2,13 +2,16 @@
 # second API process, Redis between them and Caddy routing each long-polling session to one process.
 #   docker compose -p workaholyx-load -f compose.yml -f compose.local.yml -f compose.load.yml \
 #     -f compose.scaling.yml --env-file <load env> ...
-# The env file adds REDIS_PASSWORD (a fake value). The deployed environment stays one API process
-# without Redis; the API refuses a REDIS_URL without a password unless its host is a loopback
-# address, so the Redis here needs one even on a local network.
+# The env file adds REDIS_PASSWORD (a fake value of letters and digits: it is put into the URL as
+# written). The deployed environment stays one API process without Redis. The API refuses a
+# REDIS_URL without a password unless its host is a loopback address, so the URL here carries one;
+# that check cannot see whether Redis requires it, which is why Redis below runs with requirepass.
 #
 # The two APIs are one service scaled to two containers (api-1, api-2): they share every setting,
 # and the load report counts both under "api". Their database connections share one
-# application_name, so the report's API pool figure covers both processes.
+# application_name, so the report's API pool figure covers both processes. Every in-memory limit
+# (rate windows, sockets per account, upload and download slots) is counted by each API on its
+# own, so a client whose requests reach both gets up to twice each limit.
 name: workaholyx-load
 
 services:

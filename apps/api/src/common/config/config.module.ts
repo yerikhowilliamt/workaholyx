@@ -247,14 +247,28 @@ const environmentSchema = z
         .url({ protocol: /^rediss?$/ })
         .refine((value) => URL.parse(value)?.hostname !== '', { message: 'must name a host' })
         // Any client of the adapter's Redis can read every socket's handshake headers and forge
-        // signals, so only the machine's own Redis (local development, tests) may be open.
+        // signals, so a URL for another machine must carry a password. That proves only that one
+        // is written: a Redis without requirepass or an ACL accepts any password the client sends
+        // (HELLO 3 AUTH), so the Redis itself must require it.
         .refine(
           (value) => {
             const url = URL.parse(value);
             return url?.password !== '' || isLoopbackHost(url.hostname);
           },
           { message: 'must hold a password unless the host is localhost, 127.0.0.0/8 or [::1]' },
-        ),
+        )
+        // The Redis client percent-decodes the credentials and reads the path as a database number,
+        // and throws on either without naming the variable; refuse both here instead.
+        .refine(
+          (value) => {
+            const url = URL.parse(value);
+            return decodes(url?.username) && decodes(url?.password);
+          },
+          { message: 'credentials must be percent-encoded' },
+        )
+        .refine((value) => /^(\/\d*)?$/.test(URL.parse(value)?.pathname ?? ''), {
+          message: 'path must be empty or a database number',
+        }),
     ),
   })
   .superRefine((env, context) => {
