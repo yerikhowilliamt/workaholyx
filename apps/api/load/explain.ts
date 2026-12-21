@@ -1,6 +1,6 @@
-// The plans of the 18 query shapes of ERD §5.4 on the V-13 dataset (roadmap: EXPLAIN (ANALYZE,
-// BUFFERS) for Q-01 to Q-18). Each shape is the SQL of the code that runs it, with the dataset's
-// IDs written in as literals: the pg adapter sends an unnamed statement, so PostgreSQL plans it for
+// The plans of the 18 query shapes of ERD §5.4 on the V-13 dataset (ERD §5.4: every index is
+// validated with EXPLAIN (ANALYZE, BUFFERS) on it). Each shape is the SQL of the code that runs
+// it, with the dataset's IDs and the code's own limits and horizons written in as literals: the pg adapter sends an unnamed statement, so PostgreSQL plans it for
 // the values it holds, which is what this does too. A shape with no caller in the code is written
 // from the ERD and says so in its `source`.
 //
@@ -8,22 +8,35 @@
 //   (from apps/api, like the probes: it adds no script to package.json)
 //
 // Every statement runs inside BEGIN ... ROLLBACK, because ANALYZE executes it: a shape that writes
-// (the job claim, the purge deletes) leaves nothing behind, and the report counts the rows of
-// `jobs` and `operation_receipts` before and after to show it. Text of the dataset (an email) is
-// masked in the printed plans; IDs, enum codes and times are kept. It refuses any target that is
-// not this machine's load stack.
+// (the job claim, the deletes, the invitations Q-16 inserts to have rows to find) leaves nothing
+// behind, and the report counts the rows of `jobs`, `operation_receipts` and `invitations` before
+// and after to show it. Text of the dataset (an email) is
+// masked in the printed plans; IDs, enum codes and times are kept. It refuses an API address that
+// is not on this machine, any Compose project but the load stack's, and a Docker client that
+// points at another host.
 import { spawn } from 'node:child_process';
 import { type DatasetState } from './dataset.ts';
-import { loadLocalState } from './probes.ts';
+import { assertLocalDocker, LOAD_PROJECT, loadLocalState } from './probes.ts';
 
-/** What a shape needs from the dataset: IDs only, plus one email for the sign-in lookup. */
+/** The code's own values, so the plans are of its statements (explain.spec.ts ties them to it). */
+export const CODE_VALUES = Object.freeze({
+  claimBatch: 5,
+  leaseSeconds: 60,
+  receiptRetentionSeconds: 7 * 86_400,
+  receiptIdHorizonSeconds: 25 * 3_600,
+  sweepBatch: 1_000,
+  succeededJobSeconds: 7 * 86_400,
+});
+
+const AGO = (seconds: number): string => `now() - ${String(seconds)} * interval '1 second'`;
+
+/** What a shape needs from the dataset: its IDs. */
 export interface Ctx {
   readonly organizationId: string;
   readonly workspaceId: string;
   readonly boardId: string;
   readonly ownerId: string;
   readonly memberId: string;
-  readonly memberEmail: string;
   readonly cardId: string;
   readonly cardIds: readonly string[];
   readonly changeId: string;
@@ -36,11 +49,12 @@ export interface Shape {
   readonly source: string;
   /** Whether the statement writes: it is rolled back, never skipped. */
   readonly write: boolean;
+  /** Statements run first in the same transaction, to give the statement rows to find. */
+  readonly prepare?: (c: Ctx) => string;
   readonly sql: (c: Ctx) => string;
 }
 
 const u = (id: string): string => `'${id}'::uuid`;
-const text = (value: string): string => `'${value.replace(/'/g, "''")}'`;
 
 const READABLE = (userId: string): string => `(
     EXISTS (SELECT 1 FROM organization_memberships ao
@@ -310,18 +324,18 @@ export const SHAPES: readonly Shape[] = [
   {
     id: 'Q-14',
     variant: 'job claim (UPDATE, rolled back)',
-    source: 'jobs/job-runner.ts claim; all job types, batch 10, lease 60 s',
+    source: 'jobs/job-runner.ts claim; all job types, batch 5, lease 60 s',
     write: true,
     sql: () => `WITH expired AS (
           SELECT id, attempts >= max_attempts AS exhausted FROM jobs
            WHERE status = 'RUNNING' AND lease_expires_at <= now()
              AND type = ANY(enum_range(NULL::job_type))
-           ORDER BY lease_expires_at, id LIMIT 10 FOR UPDATE SKIP LOCKED
+           ORDER BY lease_expires_at, id LIMIT ${String(CODE_VALUES.claimBatch)} FOR UPDATE SKIP LOCKED
         ), due AS (
           SELECT id, false AS exhausted FROM jobs
            WHERE status IN ('PENDING', 'FAILED_RETRYABLE') AND run_after <= now()
              AND type = ANY(enum_range(NULL::job_type))
-           ORDER BY run_after, id LIMIT 10 - (SELECT count(*) FROM expired) FOR UPDATE SKIP LOCKED
+           ORDER BY run_after, id LIMIT ${String(CODE_VALUES.claimBatch)} - (SELECT count(*) FROM expired) FOR UPDATE SKIP LOCKED
         ), picked AS (
           SELECT id, exhausted FROM expired UNION ALL SELECT id, exhausted FROM due
         )
@@ -330,20 +344,36 @@ export const SHAPES: readonly Shape[] = [
                attempts = j.attempts + CASE WHEN p.exhausted THEN 0 ELSE 1 END,
                lease_generation = j.lease_generation + 1,
                lease_owner = CASE WHEN p.exhausted THEN NULL ELSE 'explain' END,
-               lease_expires_at = CASE WHEN p.exhausted THEN NULL ELSE now() + 60 * interval '1 second' END,
+               lease_expires_at = CASE WHEN p.exhausted THEN NULL
+                 ELSE now() + ${String(CODE_VALUES.leaseSeconds)} * interval '1 second' END,
+               last_error = CASE WHEN p.exhausted THEN 'LEASE_EXPIRED' ELSE j.last_error END,
                completed_at = CASE WHEN p.exhausted THEN now() END
           FROM picked p WHERE j.id = p.id
-        RETURNING j.id, j.type, j.payload, j.status, j.attempts`,
+        RETURNING j.id, j.type, j.payload, j.status, j.attempts,
+                  j.max_attempts AS "maxAttempts", j.lease_generation AS "leaseGeneration"`,
   },
   {
     id: 'Q-15',
-    variant: 'receipts past retention',
-    source: 'retention/retention-sweeps.ts (the receipts sweep, 7 days and the ID horizon)',
-    write: false,
-    sql: () => `SELECT id FROM operation_receipts
-       WHERE created_at < now() - interval '7 days'
-         AND uuid_extract_timestamp(id) < now() - interval '8 days'
-       LIMIT 500`,
+    variant: 'receipts past retention (DELETE, rolled back)',
+    source:
+      'retention/retention-sweeps.ts sweepRetention receipts: retention 7 days, the ID horizon 24 hours plus the 1-hour margin, a batch of 1,000',
+    write: true,
+    sql: () => `DELETE FROM operation_receipts WHERE id IN (
+      SELECT id FROM operation_receipts
+       WHERE created_at < ${AGO(CODE_VALUES.receiptRetentionSeconds)}
+         AND uuid_extract_timestamp(id) < ${AGO(CODE_VALUES.receiptIdHorizonSeconds)}
+       LIMIT ${String(CODE_VALUES.sweepBatch)})`,
+  },
+  {
+    id: 'Q-15',
+    variant: 'succeeded jobs past retention (DELETE, rolled back)',
+    source:
+      'retention/retention-sweeps.ts sweepRetention jobs: succeeded jobs kept 7 days, a batch of 1,000',
+    write: true,
+    sql: () => `DELETE FROM jobs WHERE id IN (
+      SELECT id FROM jobs
+       WHERE status = 'SUCCEEDED' AND completed_at < ${AGO(CODE_VALUES.succeededJobSeconds)}
+       LIMIT ${String(CODE_VALUES.sweepBatch)})`,
   },
   {
     id: 'Q-15',
@@ -363,12 +393,33 @@ export const SHAPES: readonly Shape[] = [
   },
   {
     id: 'Q-16',
-    variant: 'pending invitations of an email',
+    variant: 'pending invitations of the caller (first page)',
     source:
-      'ERD §5.4 Q-16 (the sign-in lookup); the list queries of organizations/invitations.service.ts filter by scope',
+      'organizations/invitations.service.ts listMine (ERD Q-16), without a cursor; 5,000 pending invitations of other addresses and 2 of the member are inserted in the transaction first and the table is analyzed there, because the dataset accepts every invitation',
     write: false,
-    sql: (c) => `SELECT i.id FROM invitations i
-     WHERE i.email = ${text(c.memberEmail)} AND i.status = 'PENDING' AND i.expires_at > now()`,
+    prepare: (c) => `INSERT INTO invitations (id, organization_id, workspace_id, email, role,
+        inviter_user_id, token_verifier, token_key_version, status, expires_at, created_at)
+      SELECT gen_random_uuid(), ${u(c.organizationId)}, NULL, ('other-' || n || '@load.invalid')::citext,
+             'MEMBER', ${u(c.ownerId)}, decode(md5(n::text) || md5('v' || n), 'hex'), 1, 'PENDING',
+             now() + interval '7 days', now()
+        FROM generate_series(1, 5000) n;
+      INSERT INTO invitations (id, organization_id, workspace_id, email, role,
+        inviter_user_id, token_verifier, token_key_version, status, expires_at, created_at)
+      SELECT gen_random_uuid(), ${u(c.organizationId)}, s.workspace_id,
+             (SELECT email FROM users WHERE id = ${u(c.memberId)}), 'MEMBER', ${u(c.ownerId)},
+             decode(md5('m' || s.k) || md5('w' || s.k), 'hex'), 1, 'PENDING',
+             now() + interval '7 days', now()
+        FROM (VALUES (1, NULL::uuid), (2, ${u(c.workspaceId)})) AS s(k, workspace_id);
+      ANALYZE invitations;`,
+    sql: (c) => `SELECT i.id, o.id AS "organizationId", o.name AS "organizationName",
+             w.id AS "workspaceId", w.name AS "workspaceName", i.role::text AS role,
+             i.expires_at AS "expiresAt", i.created_at AS "createdAt"
+        FROM invitations i JOIN organizations o ON o.id = i.organization_id
+        LEFT JOIN workspaces w ON w.id = i.workspace_id
+       WHERE i.email = (SELECT email FROM users WHERE id = ${u(c.memberId)})
+         AND i.status = 'PENDING' AND i.expires_at > now()
+       ORDER BY i.created_at, i.id
+       LIMIT 51`,
   },
   {
     id: 'Q-17',
@@ -396,8 +447,9 @@ export const SHAPES: readonly Shape[] = [
 ];
 
 /** The script one psql session runs for a shape: the statement is rolled back whatever it does. */
-export function wrapExplain(sql: string): string {
-  return `BEGIN;\nEXPLAIN (ANALYZE, BUFFERS) ${sql.trim().replace(/;+\s*$/, '')};\nROLLBACK;\n`;
+export function wrapExplain(sql: string, prepare?: string): string {
+  const first = prepare === undefined ? '' : `${prepare.trim().replace(/;+\s*$/, '')};\n`;
+  return `BEGIN;\n${first}EXPLAIN (ANALYZE, BUFFERS) ${sql.trim().replace(/;+\s*$/, '')};\nROLLBACK;\n`;
 }
 
 const KEEP_LITERAL =
@@ -508,7 +560,6 @@ async function context(project: string, state: DatasetState): Promise<Ctx> {
     boardId: state.boardId,
     ownerId: owner.userId,
     memberId: member.userId,
-    memberEmail: member.email,
     cardId: card.id,
     cardIds: state.cards.map((c) => c.id),
     changeId,
@@ -524,12 +575,14 @@ async function main(): Promise<void> {
   const label = flag('label');
   if (label === undefined) throw new Error('usage: explain.ts --label <label> [--runs 5]');
   const runs = Number(flag('runs') ?? 5);
-  const project = flag('project') ?? 'workaholyx-load';
+  const project = LOAD_PROJECT;
+  await assertLocalDocker();
   const state = await loadLocalState(label);
   const ctx = await context(project, state);
   const before = {
     jobs: await count(project, 'jobs'),
     receipts: await count(project, 'operation_receipts'),
+    invitations: await count(project, 'invitations'),
   };
   const shapes: unknown[] = [];
   const seqTables = new Set<string>();
@@ -538,13 +591,13 @@ async function main(): Promise<void> {
     const planning: number[] = [];
     let plan = '';
     for (let i = 0; i < runs; i += 1) {
-      const output = await psql(project, wrapExplain(shape.sql(ctx)));
+      const output = await psql(project, wrapExplain(shape.sql(ctx), shape.prepare?.(ctx)));
       const timing = parseTiming(output);
       times.push(timing.executionMs);
       planning.push(timing.planningMs);
       plan = output
         .split('\n')
-        .filter((line) => line !== 'BEGIN' && line !== 'ROLLBACK' && line !== '')
+        .filter((line) => !/^(BEGIN|ROLLBACK|ANALYZE|INSERT \d+ \d+|)$/.test(line))
         .join('\n');
     }
     const seq = seqScanTables(plan);
@@ -573,9 +626,10 @@ async function main(): Promise<void> {
   const after = {
     jobs: await count(project, 'jobs'),
     receipts: await count(project, 'operation_receipts'),
+    invitations: await count(project, 'invitations'),
   };
   process.stdout.write(
-    `${JSON.stringify({ label, project, runs, rowCountsBefore: before, rowCountsAfter: after, unchanged: before.jobs === after.jobs && before.receipts === after.receipts, tableRows, shapes }, null, 2)}\n`,
+    `${JSON.stringify({ label, project, runs, rowCountsBefore: before, rowCountsAfter: after, unchanged: JSON.stringify(before) === JSON.stringify(after), tableRows, shapes }, null, 2)}\n`,
   );
 }
 

@@ -1,4 +1,8 @@
+import { CONFIGURED_VALUES } from '../src/common/config/configured-values';
+import { JOB_RUNNER_DEFAULTS } from '../src/modules/jobs/job-runner';
+import { MAINTENANCE_TICK_DEFAULTS } from '../src/modules/retention/maintenance-tick';
 import {
+  CODE_VALUES,
   type Ctx,
   SHAPES,
   maskLiterals,
@@ -15,7 +19,6 @@ const ctx: Ctx = {
   boardId: UUID,
   ownerId: UUID,
   memberId: UUID,
-  memberEmail: "o'brien@load.test",
   cardId: UUID,
   cardIds: [UUID, UUID],
   changeId: UUID,
@@ -27,7 +30,7 @@ describe('the statements', () => {
       'BEGIN;\nEXPLAIN (ANALYZE, BUFFERS) SELECT 1;\nROLLBACK;\n',
     );
     for (const shape of SHAPES) {
-      const script = wrapExplain(shape.sql(ctx));
+      const script = wrapExplain(shape.sql(ctx), shape.prepare?.(ctx));
       expect(script.startsWith('BEGIN;\n')).toBe(true);
       expect(script.endsWith(';\nROLLBACK;\n')).toBe(true);
     }
@@ -47,9 +50,36 @@ describe('the statements', () => {
     }
   });
 
-  it('writes a quote of the email as a doubled quote', () => {
+  it("runs a shape's preparation inside the transaction, before the plan", () => {
+    expect(wrapExplain('SELECT 1', 'INSERT INTO t VALUES (1);')).toBe(
+      'BEGIN;\nINSERT INTO t VALUES (1);\nEXPLAIN (ANALYZE, BUFFERS) SELECT 1;\nROLLBACK;\n',
+    );
+  });
+
+  it('plans the statement of the invitations list, on an index that is not empty', () => {
     const q16 = SHAPES.find((shape) => shape.id === 'Q-16');
-    expect(q16?.sql(ctx)).toContain("'o''brien@load.test'");
+    expect(q16?.sql(ctx)).toContain('i.email = (SELECT email FROM users WHERE id =');
+    expect(q16?.sql(ctx)).toContain('JOIN organizations o');
+    expect(q16?.prepare?.(ctx)).toContain("'PENDING'");
+    expect(q16?.prepare?.(ctx)).toContain('ANALYZE invitations');
+  });
+
+  it("uses the code's own batch sizes, lease, retention and horizons", () => {
+    expect(CODE_VALUES.claimBatch).toBe(JOB_RUNNER_DEFAULTS.batchSize);
+    expect(CODE_VALUES.leaseSeconds).toBe(JOB_RUNNER_DEFAULTS.leaseSeconds);
+    expect(CODE_VALUES.sweepBatch).toBe(MAINTENANCE_TICK_DEFAULTS.batchSize);
+    expect(CODE_VALUES.receiptRetentionSeconds).toBe(
+      CONFIGURED_VALUES.operationIds.receiptRetentionSeconds,
+    );
+    // The sweep keeps an ID for its horizon plus a one-hour margin (retention-sweeps.ts).
+    expect(CODE_VALUES.receiptIdHorizonSeconds).toBe(
+      CONFIGURED_VALUES.operationIds.maxAgeSeconds + 3_600,
+    );
+    const claim = SHAPES.find((shape) => shape.variant.startsWith('job claim'));
+    expect(claim?.sql(ctx)).toContain(`LIMIT ${String(JOB_RUNNER_DEFAULTS.batchSize)} FOR UPDATE`);
+    const sweep = SHAPES.find((shape) => shape.variant.startsWith('receipts past retention'));
+    expect(sweep?.sql(ctx)).toContain(`LIMIT ${String(MAINTENANCE_TICK_DEFAULTS.batchSize)}`);
+    expect(sweep?.sql(ctx)).toContain(String(CODE_VALUES.receiptIdHorizonSeconds));
   });
 });
 

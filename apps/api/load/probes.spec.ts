@@ -1,10 +1,15 @@
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { HISTORY_PAGE_LIMIT } from '@workaholyx/contracts';
 import {
+  assertLocalDocker,
   DESCRIPTION_LENGTH,
   descriptionOf,
+  HISTORY_PAGE_ITEMS,
+  isLocalDockerHost,
   jsonBytes,
+  LOAD_PROJECT,
   loadLocalState,
   summarizeMemory,
 } from './probes.ts';
@@ -63,5 +68,28 @@ describe('loadLocalState', () => {
     await expect(loadLocalState('local')).resolves.toMatchObject({
       baseUrl: 'http://127.0.0.1:8080',
     });
+  });
+});
+
+describe('what the tools may reach', () => {
+  it("reads the history at the route's largest page", () => {
+    expect(HISTORY_PAGE_ITEMS).toBe(HISTORY_PAGE_LIMIT.max);
+  });
+
+  it('works on the load stack only', () => {
+    expect(LOAD_PROJECT).toBe('workaholyx-load');
+  });
+
+  it('refuses a Docker client that is not on this machine', async () => {
+    expect(isLocalDockerHost('unix:///var/run/docker.sock')).toBe(true);
+    expect(isLocalDockerHost('npipe:////./pipe/docker_engine')).toBe(true);
+    expect(isLocalDockerHost('ssh://deploy@203.0.113.9')).toBe(false);
+    expect(isLocalDockerHost('tcp://203.0.113.9:2375')).toBe(false);
+    await expect(assertLocalDocker({ DOCKER_HOST: 'tcp://203.0.113.9:2375' })).rejects.toThrow(
+      'local socket',
+    );
+    await expect(
+      assertLocalDocker({ DOCKER_HOST: 'unix:///var/run/docker.sock' }),
+    ).resolves.toBeUndefined();
   });
 });
