@@ -297,7 +297,13 @@ function rawConnection(url: string, { allowHalfOpen = false } = {}) {
   let from = 0;
   socket.on('data', (chunk: Buffer) => received.push(chunk.toString('latin1')));
   socket.on('error', () => undefined);
-  const closed = once(socket, 'close');
+  // Not `once(socket, 'close')`: that rejects on the 'error' event, and a server that closes a
+  // connection holding a body it never read ends it with a reset, which is expected here.
+  const closed = new Promise<void>((resolve) =>
+    socket.once('close', () => {
+      resolve();
+    }),
+  );
   cleanups.push(async () => {
     socket.destroy();
     await closed;
