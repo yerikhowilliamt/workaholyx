@@ -3,7 +3,13 @@ import {
   ATTACHMENT_UPLOAD_LIMIT,
 } from '../src/modules/discussion/attachments.controller';
 import { CARD_WRITE_LIMIT } from '../src/modules/cards/cards.controller';
-import { RATES, assertLoopback, hourlyBudget } from './driver.ts';
+import {
+  RATES,
+  TRANSPORT_OPTIONS,
+  assertLoopback,
+  hourlyBudget,
+  parseTransport,
+} from './driver.ts';
 
 const perHour = (limit: { limit: number; windowSeconds: number }): number =>
   limit.limit * (3600 / limit.windowSeconds);
@@ -42,5 +48,23 @@ describe('the target', () => {
     expect(() => {
       assertLoopback(url);
     }).toThrow('on this machine');
+  });
+});
+
+describe('the transport', () => {
+  it('reads websocket and polling and refuses anything else', () => {
+    expect(parseTransport('websocket')).toBe('websocket');
+    expect(parseTransport('polling')).toBe('polling');
+    for (const name of ['Polling', 'websocket,polling', '']) {
+      expect(() => parseTransport(name)).toThrow('--transport must be websocket or polling');
+    }
+  });
+
+  it('keeps polling on long-polling with the cookie jar, so a sticky cookie returns on each poll', () => {
+    expect(TRANSPORT_OPTIONS.polling).toEqual({ transports: ['polling'], withCredentials: true });
+    expect(TRANSPORT_OPTIONS.websocket).toEqual({
+      transports: ['websocket'],
+      withCredentials: false,
+    });
   });
 });

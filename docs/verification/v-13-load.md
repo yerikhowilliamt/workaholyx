@@ -1,4 +1,4 @@
-# V-13 load verification (Backend Gate, BG.8)
+# V-13 load verification (Backend Gate, BG.8 and BG.9)
 
 Evidence for System Design §9.2 V-13, PRD NFR-01 and AC-15, and for the index review of ERD §5.4 (every query Q-01 to Q-18 planned with `EXPLAIN (ANALYZE, BUFFERS)` on the V-13 dataset). It holds counts, times, sizes, IDs of the generated dataset and codes only: no title, comment, description, file name or email of the dataset. The tools that produced it are in `apps/api/load/`; how to run them is in `docs/guide.md`, section "Load test (V-13)".
 
@@ -163,3 +163,30 @@ Neither probe killed the container for memory or restarted it. The container's m
 - The backup's effect on latency is not separated (section 4).
 - Query plans were taken on a small dataset: they show the planner's choices and the cost at this size, and say nothing about the sizes at which an index starts to pay; the growth of `jobs` is an extrapolation (section 5).
 - The probes ran after the load on the same stack, so their memory baselines include what the run left in the process; the history probe's memory is sampled about every 1.7 seconds.
+
+## 9. Two API processes (BG.9)
+
+The bounded scaling experiment of System Design §3.1, run locally with the driver and the dataset of this document. It does not change the deployed environment, which stays one API process without Redis.
+
+**Topology.** The load stack of section 2 with `deploy/compose.scaling.yml`: the API service scaled to two containers (each `cpus: 2`, 384 MiB), Redis 8.6 with a password on the database network (no published port, 64 MiB), both APIs given a `REDIS_URL` with that password, and Caddy with `deploy/Caddyfile.scaling`, which sends each request to either API and keeps a long-polling session on the API that opened it (`lb_policy cookie`). The API refuses a `REDIS_URL` without a password unless its host is a loopback address; checked on this stack, the API and the worker each exited 1 with one `startup.failed` line naming `REDIS_URL` and not its value. Both APIs reported the Redis link `up` in readiness before the run, and a Redis client without the password was refused (`NOAUTH`).
+
+**Method.** That of section 1, unchanged except for the transport: every observer used HTTP long-polling only (`--transport polling`, no upgrade to WebSocket), the transport whose sessions live in one process. The driver's HTTP requests carry no routing cookie, so each one went to either API: a change committed through one process reached the observers held by the other through Redis. Images built from the working tree on top of commit `4faa348` (the Redis rule added, nothing else in `apps/api/src` differs). The dataset was built on a fresh database through the two APIs: plan hash and shape hash as in section 1, and the shape matched the plan. 2026-12-21, 19:37 to 19:54 local time (1,030 s); load average 2.46, 3.02, 3.99 at the start and 2.76, 2.53, 3.05 at the end; the development stack was running idle next to it.
+
+| Field | Two processes, long-polling |
+| --- | --- |
+| Changes made and answered | 483 |
+| Eligible deliveries | 6,762 |
+| Never observed | **0** (every one of the 15 observers: 0, no disconnect, no revoked subscription, no board-read error, no read still running at the end) |
+| Within 2 seconds | **6,762 of 6,762 (ratio 1)**, the lower-bound measure of section 1 |
+| Latency from answer to the observer's board read that shows the change | p50 52.6 ms, p95 106.2 ms, maximum 229.7 ms |
+| Board read | p50 47.2 ms, p95 99.0 ms |
+| Every successful driver action | p50 37.3 ms, p95 87.9 ms |
+| Requests | 128 downloads, 512 reads, 167 moves (4 refused `ORDER_STALE`), 253 edits, 141 workflow steps (109 skipped), 255 comments, 37 uploads (14 skipped); no request failed |
+
+**The sessions stayed on one process.** Caddy logged each Socket.IO request with the upstream that served it. Over the run: 15 sessions (one per observer), 7 on one API and 8 on the other, **0 sessions with a request served by the other API**; 10,323 Socket.IO requests, 10,308 answered 200 and 15 closed by the client when the run ended (499). An API that receives a poll for a session it does not hold answers 400, and the client then drops its connection; neither happened.
+
+**Negative control.** The same stack with Caddy on `lb_policy round_robin` and 3 users: each session's second poll reached the other API and was answered 400, and the driver could not connect (`xhr poll error`). The measurement above would therefore have shown a routing failure: sticky routing is required for long-polling with two processes, as System Design §3.1 says, and the cookie policy provides it.
+
+**Resources.** CPU at most 33% (one API) and 43% (the other) of 200% each, PostgreSQL 43%, worker 24%, Caddy 10%, Redis 5%; the host services together at most 112% of 200%, 0 samples above two cores (Redis is not counted, as MinIO and Mailpit are not). Memory at most 310 MB and 296 MB of 402.7 MB for the two APIs, worker 113 MB, PostgreSQL 151 MB, Redis 8 MB of 67 MB. The memory limits of this topology add up to 1,728 MiB (two APIs 768, worker 256, PostgreSQL 512, Caddy 128, Redis 64), against the 2 GiB of a t4g.small. The API connections were at most 20 (both pools of 10), at most 15 in use at once, 0 lock waits in 206 snapshots; the two APIs share one `application_name`, so the "every connection of the pool in use" count of section 4 does not apply per process. Redis served 2,591 publishes over the stack's life (the dataset build, the dry run, the control and the run), none rejected or failed, and neither API logged a failed publish.
+
+**Limits.** Two processes on one machine show process independence, not tolerance of a host failure (System Design §3.1). One run on one machine; the figures are not comparable to a WebSocket run on the same topology, which was not made. The routing evidence is Caddy's log of which upstream answered, not a count inside the APIs. A failed API process, which needs a new connection and a resynchronization, is not exercised here: the cross-process tests of the realtime module cover it with real processes and a real Redis.

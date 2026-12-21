@@ -634,8 +634,43 @@ describe('Redis URL', () => {
   it('reads redis and rediss addresses', () => {
     expect(parseEnvironment({ ...BASE_ENV, REDIS_URL }).redisUrl).toBe(REDIS_URL);
     expect(
-      parseEnvironment({ ...BASE_ENV, REDIS_URL: 'rediss://redis.example.test:6380' }).redisUrl,
-    ).toBe('rediss://redis.example.test:6380');
+      parseEnvironment({
+        ...BASE_ENV,
+        REDIS_URL: 'rediss://:fake-redis-password@redis.example.test',
+      }).redisUrl,
+    ).toBe('rediss://:fake-redis-password@redis.example.test');
+  });
+
+  it('refuses a URL without a password unless the host is a loopback address', () => {
+    for (const value of [
+      'redis://fake-redis.example.test:6379',
+      'rediss://fake-redis.example.test:6380',
+      'redis://fake-redis-user@fake-redis.example.test:6379',
+      'redis://fake-redis-user:@fake-redis.example.test:6379',
+      'redis://10.250.0.20:6379',
+      'redis://[::ffff:127.0.0.1]:6379',
+      'redis://127.1:6379',
+      'redis://localhost.fake-redis.example.test:6379',
+    ]) {
+      const run = (): Environment => parseEnvironment({ ...BASE_ENV, REDIS_URL: value });
+
+      expect(run).toThrow(
+        'REDIS_URL (invalid: must hold a password unless the host is localhost, 127.0.0.0/8 or [::1])',
+      );
+      expect(run).not.toThrow(/fake-redis|10\.250|ffff/);
+    }
+  });
+
+  it('accepts a loopback URL without a password', () => {
+    for (const value of [
+      'redis://localhost:6379',
+      'redis://127.0.0.1:56379',
+      'redis://127.0.0.2:6379',
+      'redis://[::1]:6379',
+      'rediss://LOCALHOST:6380',
+    ]) {
+      expect(parseEnvironment({ ...BASE_ENV, REDIS_URL: value }).redisUrl).toBe(value);
+    }
   });
 
   it('rejects another shape without printing it', () => {

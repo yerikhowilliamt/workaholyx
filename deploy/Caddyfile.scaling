@@ -1,0 +1,32 @@
+# Local two-process experiment only (compose.scaling.yml), never on a host. As Caddyfile.load
+# (plain HTTP, every route, a per-user client address taken from a header the client sends, which
+# is why it must stay local), with two API upstreams found by the service name.
+#
+# lb_policy cookie sets a cookie on the first answer that names the upstream; a request that
+# returns it goes to the same process, so a long-polling session's polls reach the process that
+# holds it. A request without the cookie (the load driver's HTTP calls) goes to either process.
+# The access log keeps the Socket.IO requests only, each with the upstream that served it, so a
+# session (its sid) can be shown to have stayed on one process.
+{
+	auto_https off
+	servers {
+		protocols h1
+	}
+}
+
+:80 {
+	@other not path /socket.io/*
+	log {
+		output file /data/socket-access.log
+		format json
+	}
+	log_skip @other
+	log_append upstream {http.reverse_proxy.upstream.hostport}
+
+	reverse_proxy {
+		dynamic a api 3000
+		lb_policy {$LB_POLICY:cookie}
+		header_up X-Request-Id {http.request.uuid}
+		header_up X-Forwarded-For {http.request.header.X-Load-Client}
+	}
+}

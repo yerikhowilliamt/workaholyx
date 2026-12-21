@@ -86,6 +86,16 @@ function parseTokenKeys(value: string): { keys: TokenKey[]; problems: string[] }
   return { keys, problems };
 }
 
+/**
+ * A URL hostname that names this machine. `redis:` is not a special scheme, so the URL parser
+ * neither lower-cases its host nor rewrites short IPv4 forms (`127.1`): those are refused, as is
+ * an IPv4-mapped IPv6 address, which the parser writes in hex.
+ */
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === 'localhost' || host === '[::1]' || (isIP(host) === 4 && host.startsWith('127.'));
+}
+
 /** Whether `text` is valid percent-encoding: a "%" that starts no escape is not. */
 function decodes(text = ''): boolean {
   try {
@@ -235,7 +245,16 @@ const environmentSchema = z
     REDIS_URL: optional(
       z
         .url({ protocol: /^rediss?$/ })
-        .refine((value) => URL.parse(value)?.hostname !== '', { message: 'must name a host' }),
+        .refine((value) => URL.parse(value)?.hostname !== '', { message: 'must name a host' })
+        // Any client of the adapter's Redis can read every socket's handshake headers and forge
+        // signals, so only the machine's own Redis (local development, tests) may be open.
+        .refine(
+          (value) => {
+            const url = URL.parse(value);
+            return url?.password !== '' || isLoopbackHost(url.hostname);
+          },
+          { message: 'must hold a password unless the host is localhost, 127.0.0.0/8 or [::1]' },
+        ),
     ),
   })
   .superRefine((env, context) => {

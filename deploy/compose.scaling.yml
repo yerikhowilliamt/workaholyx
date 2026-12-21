@@ -1,0 +1,50 @@
+# Local two-process experiment (System Design §3.1), never on the host: the V-13 load stack with a
+# second API process, Redis between them and Caddy routing each long-polling session to one process.
+#   docker compose -p workaholyx-load -f compose.yml -f compose.local.yml -f compose.load.yml \
+#     -f compose.scaling.yml --env-file <load env> ...
+# The env file adds REDIS_PASSWORD (a fake value). The deployed environment stays one API process
+# without Redis; the API refuses a REDIS_URL without a password unless its host is a loopback
+# address, so the Redis here needs one even on a local network.
+#
+# The two APIs are one service scaled to two containers (api-1, api-2): they share every setting,
+# and the load report counts both under "api". Their database connections share one
+# application_name, so the report's API pool figure covers both processes.
+name: workaholyx-load
+
+services:
+  caddy:
+    environment:
+      # cookie: each long-polling session stays on the process that opened it. round_robin is the
+      # negative control: polls then reach a process that does not know the session.
+      LB_POLICY: ${LB_POLICY:-cookie}
+    volumes: !override
+      - ./Caddyfile.scaling:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+  api:
+    scale: 2
+    environment:
+      REDIS_URL: redis://:${REDIS_PASSWORD:?a fake password for the local Redis}@redis:6379
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  redis:
+    # The development stack's image. No volume and no snapshot: the adapter keeps no state in it.
+    image: redis:8.6.10-trixie
+    command:
+      ["sh", "-c", 'exec redis-server --requirepass "$$REDIS_PASSWORD" --save '''' --appendonly no']
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?a fake password for the local Redis}
+    # The database network: reachable by the APIs, no outbound route and no published port.
+    networks:
+      - db
+    healthcheck:
+      test: ["CMD-SHELL", 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    cpus: 2
+    mem_limit: 64m

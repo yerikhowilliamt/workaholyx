@@ -8,6 +8,7 @@
 //   pnpm --filter @workaholyx/api run load run --label a --duration 900 --warmup 120             # the V-13 run
 //   ... --drop-observer 1    closes that user's socket on purpose: the other users' changes then count as
 //                            never observed by it (the report marks it as dropped on purpose)
+//   ... --transport polling  long-polling instead of WebSocket (the two-process experiment)
 //
 // It refuses any target that is not on this machine: V-13 never runs against a deployed host.
 import { execFile } from 'node:child_process';
@@ -89,6 +90,25 @@ export function assertLoopback(baseUrl: string): void {
   }
 }
 
+export type Transport = 'websocket' | 'polling';
+
+/**
+ * The Socket.IO options of each transport. `polling` keeps every observer on HTTP long-polling (no
+ * upgrade), the transport whose sessions live in one API process; `withCredentials` turns on the
+ * client's cookie jar, so each poll returns the cookie a sticky proxy set on the handshake. The jar
+ * then replaces the session cookie on the later polls, which is harmless: the session is checked on
+ * the handshake request, and the periodic check reads that request.
+ */
+export const TRANSPORT_OPTIONS = {
+  websocket: { transports: ['websocket'], withCredentials: false },
+  polling: { transports: ['polling'], withCredentials: true },
+} as const satisfies Record<Transport, { transports: [Transport]; withCredentials: boolean }>;
+
+export function parseTransport(name: string): Transport {
+  if (name === 'websocket' || name === 'polling') return name;
+  throw new Error('--transport must be websocket or polling');
+}
+
 interface SummaryCard {
   readonly id: string;
   readonly status: string;
@@ -159,6 +179,7 @@ interface RunOptions {
   readonly graceSeconds: number;
   readonly dropObserver: number | null;
   readonly project: string;
+  readonly transport: Transport;
 }
 
 async function dockerLines(args: readonly string[]): Promise<string> {
@@ -284,7 +305,8 @@ export async function runLoad(state: DatasetState, options: RunOptions) {
   async function connect(p: Participant): Promise<void> {
     const socket = io(state.baseUrl, {
       path: '/socket.io/',
-      transports: ['websocket'],
+      transports: [...TRANSPORT_OPTIONS[options.transport].transports],
+      withCredentials: TRANSPORT_OPTIONS[options.transport].withCredentials,
       extraHeaders: p.api.headers,
       forceNew: true,
       reconnection: false,
@@ -701,6 +723,7 @@ export async function runLoad(state: DatasetState, options: RunOptions) {
       measuredSeconds: options.durationSeconds,
       graceSeconds: options.graceSeconds,
       droppedObserver: options.dropObserver,
+      transport: options.transport,
       wallSeconds: Math.round((finishedAt - startedAt) / 1000),
     },
     latency,
@@ -764,6 +787,7 @@ async function main(): Promise<void> {
       dropObserver:
         flag(args, 'drop-observer') === undefined ? null : Number(flag(args, 'drop-observer')),
       project: flag(args, 'project') ?? 'workaholyx-load',
+      transport: parseTransport(flag(args, 'transport') ?? 'websocket'),
     });
     console.log(JSON.stringify(report, null, 2));
   } else {
