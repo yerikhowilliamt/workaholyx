@@ -21,24 +21,27 @@ readonly DAEMON_SETTINGS='{
 readonly DEPLOY_DIR=/srv/workaholyx
 # Caddy needs no AWS access, but with hop limit 2 every container reaches the instance role through
 # the metadata address. Caddy's fixed address is the one in compose.yml (the smoke test compares
-# them). IPv4 only: the VPC has no IPv6 block and the compose networks are IPv4, so the IPv6 metadata
-# address is out of reach.
+# them); compose.yml drops Caddy's NET_RAW, so it cannot send from another address. IPv4 only: the
+# VPC has no IPv6 block and the compose networks are IPv4, so the IPv6 metadata address is out of
+# reach.
 readonly CADDY_ADDRESS=10.250.0.10
 readonly METADATA_ADDRESS=169.254.169.254
 readonly METADATA_RULE="DOCKER-USER -s $CADDY_ADDRESS/32 -d $METADATA_ADDRESS/32 -j DROP"
 readonly METADATA_UNIT_FILE=/etc/systemd/system/workaholyx-metadata-block.service
 # Container traffic to the metadata address passes FORWARD, where DOCKER-USER comes first and Docker
 # never removes its rules. The ruleset is in memory only, so the unit adds the rule again at every
-# Docker start (after a reboot too), and only when it is missing.
+# Docker start (after a reboot too), and only when it is missing. It runs before Docker, because
+# Docker restarts containers while it starts; so it creates DOCKER-USER and the FORWARD jump itself.
 readonly METADATA_UNIT="[Unit]
 Description=Drop traffic from the Caddy container to the instance metadata address
-After=docker.service
-Requires=docker.service
+Before=docker.service
 PartOf=docker.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+ExecStart=/bin/sh -c 'iptables -w -N DOCKER-USER 2>/dev/null || true'
+ExecStart=/bin/sh -c 'iptables -w -C FORWARD -j DOCKER-USER 2>/dev/null || iptables -w -I FORWARD -j DOCKER-USER'
 ExecStart=/bin/sh -c 'iptables -w -C $METADATA_RULE 2>/dev/null || iptables -w -I $METADATA_RULE'
 
 [Install]

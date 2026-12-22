@@ -62,6 +62,10 @@ services:
     networks:
       edge:
         ipv4_address: *caddy-address
+    # Without raw sockets no process here can send from an address other than its own, which the
+    # metadata rule of bootstrap-host.sh needs to keep Caddy off the instance role.
+    cap_drop:
+      - NET_RAW
     depends_on:
       api:
         condition: service_healthy

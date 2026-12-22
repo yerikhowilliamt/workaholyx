@@ -208,6 +208,9 @@ blocked=$(sed -n 's/^readonly CADDY_ADDRESS=//p' "$DEPLOY_DIR/bootstrap-host.sh"
 caddy_address=$(model '.services.caddy.networks.edge.ipv4_address')
 check "the metadata rule of bootstrap-host.sh names Caddy's address: $blocked, compose.yml $caddy_address" \
   [ "$blocked" = "$caddy_address" ]
+# With raw sockets Caddy could send from another edge address and pass that rule.
+caddy_cap_drop=$(model '.services.caddy.cap_drop // [] | join(",")')
+check "caddy drops NET_RAW: cap_drop $caddy_cap_drop" [ "$caddy_cap_drop" = NET_RAW ]
 hardened=$(model '[.services | to_entries[] | select(.value.read_only == true) | "\(.key):\(.value.tmpfs | join(","))"] | sort | join(" ")')
 check "read-only root with a /tmp tmpfs: $hardened" [ "$hardened" = "api:/tmp:size=16m,mode=1777 worker:/tmp:size=16m,mode=1777" ]
 limits=$(model '[.services | to_entries[] | "\(.key)=\(.value.mem_limit)"] | sort | join(" ")')
@@ -233,6 +236,9 @@ body=$(cat "$tmp/live.body")
 check "GET https://localhost/health/live: $status $body" [ "$status $body" = '200 {"status":"up"}' ]
 request live-head -I https://localhost/health/live
 check "HEAD https://localhost/health/live: $status" [ "$status" = 200 ]
+# CAP_NET_RAW is bit 13 of the effective set; an unread value counts as set.
+capeff=$(compose exec -T caddy sed -n 's/^CapEff:[[:space:]]*//p' /proc/1/status || true)
+check "Caddy runs without CAP_NET_RAW: CapEff $capeff" [ $((0x${capeff:-2000} & 0x2000)) = 0 ]
 
 section "K2 everything else: 404 from Caddy, never reaching the API"
 before=$(api_info_count)
