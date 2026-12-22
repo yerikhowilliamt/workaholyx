@@ -211,6 +211,13 @@ check "the metadata rule of bootstrap-host.sh names Caddy's address: $blocked, c
 # With raw sockets Caddy could send from another edge address and pass that rule.
 caddy_cap_drop=$(model '.services.caddy.cap_drop // [] | join(",")')
 check "caddy drops NET_RAW: cap_drop $caddy_cap_drop" [ "$caddy_cap_drop" = NET_RAW ]
+# The unit must add the rule before Docker restarts containers at boot, chain and jump included.
+unit_lines=$(sed -n '/^readonly METADATA_UNIT=/,/^WantedBy=docker.service"$/p' "$DEPLOY_DIR/bootstrap-host.sh" |
+  grep -E '^(Before|After|Requires|ExecStart)=' | tr '\n' '|' || true)
+# shellcheck disable=SC2016 # the unit text names the variable, not its value
+expected_unit_lines='Before=docker.service|ExecStart=/bin/sh -c '"'"'iptables -w -N DOCKER-USER 2>/dev/null || true'"'"'|ExecStart=/bin/sh -c '"'"'iptables -w -C FORWARD -j DOCKER-USER 2>/dev/null || iptables -w -I FORWARD -j DOCKER-USER'"'"'|ExecStart=/bin/sh -c '"'"'iptables -w -C $METADATA_RULE 2>/dev/null || iptables -w -I $METADATA_RULE'"'"'|'
+check "the metadata unit runs before Docker and creates the chain, the FORWARD jump and the rule" \
+  [ "$unit_lines" = "$expected_unit_lines" ]
 hardened=$(model '[.services | to_entries[] | select(.value.read_only == true) | "\(.key):\(.value.tmpfs | join(","))"] | sort | join(" ")')
 check "read-only root with a /tmp tmpfs: $hardened" [ "$hardened" = "api:/tmp:size=16m,mode=1777 worker:/tmp:size=16m,mode=1777" ]
 limits=$(model '[.services | to_entries[] | "\(.key)=\(.value.mem_limit)"] | sort | join(" ")')
@@ -236,9 +243,10 @@ body=$(cat "$tmp/live.body")
 check "GET https://localhost/health/live: $status $body" [ "$status $body" = '200 {"status":"up"}' ]
 request live-head -I https://localhost/health/live
 check "HEAD https://localhost/health/live: $status" [ "$status" = 200 ]
-# CAP_NET_RAW is bit 13 of the effective set; an unread value counts as set.
+# CAP_NET_RAW is bit 13 of the effective set; a value that is not 16 hex digits fails.
 capeff=$(compose exec -T caddy sed -n 's/^CapEff:[[:space:]]*//p' /proc/1/status || true)
-check "Caddy runs without CAP_NET_RAW: CapEff $capeff" [ $((0x${capeff:-2000} & 0x2000)) = 0 ]
+without_net_raw() { matches "$1" '^[0-9a-f]{16}$' && [ $((0x$1 & 0x2000)) = 0 ]; }
+check "Caddy runs without CAP_NET_RAW: CapEff $capeff" without_net_raw "$capeff"
 
 section "K2 everything else: 404 from Caddy, never reaching the API"
 before=$(api_info_count)

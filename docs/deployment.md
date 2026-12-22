@@ -427,7 +427,7 @@ If `deploy.sh` stops, it prints the reason and records nothing in `releases.log`
 Migrations only move forward. A rollback deploys an earlier release with the same migrations; it never restores the database. Restoring a backup is §3.10 and is not a way to roll back, because it discards every change made after the backup.
 
 1. **[read-only]** On the operator's machine: `git diff --name-only <earlier-sha> <running-sha> -- apps/api/prisma/migrations`.
-2. Empty output: **[state-changing]** copy the files of `<earlier-sha>` (§3.3) and run `deploy.sh <earlier-sha>`. `releases.log` lists the digests each release ran with; if the digests pulled now differ, the tag was republished: stop.
+2. Empty output: **[state-changing]** copy the files of `<earlier-sha>` (§3.3) and run `deploy.sh <earlier-sha>`. `releases.log` lists the digests each release ran with; if the digests pulled now differ, the tag was republished: stop. Then run the three Caddy lines of §3.7 "After every release". A release before the Backend Gate release brings its own `compose.yml`, which does not drop Caddy's `NET_RAW`: after a rollback to it the `CapEff` line prints `00000000a80425fb`, and Caddy can reach the instance role from another address until a later release is deployed. Tell the project owner before such a rollback.
 3. Any output: no rollback. Fix forward with a new release.
 
 The first release has nothing to roll back to.
