@@ -618,8 +618,9 @@ check "a running container whose healthcheck fails is not used: exit $code, 'no 
 section "K17 rollback: the previous release's API and worker on the head schema"
 # compose.yml pins the head images; this file puts the previous release's API image under both
 # services. The database keeps every head migration (K10). This is the state every deploy passes
-# through, between the migration and the start of the new release; a rollback is allowed only across
-# identical migrations, so it is never this state, and it also runs no migrate of the previous release.
+# through, between the migration and the start of the new release. The operator's rollback (the
+# runbook's rollback step) is allowed only across identical migrations and runs the earlier release's
+# own migrate, so it never reaches this state; this section runs no migrate of the previous release.
 cat >"$tmp/previous.yml" <<EOF
 services:
   api:

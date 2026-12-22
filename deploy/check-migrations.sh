@@ -9,7 +9,10 @@
 # What it does not cover: a constraint or a NOT NULL column without a default added to an existing
 # table (ADD CONSTRAINT CHECK, UNIQUE or FOREIGN KEY, CREATE UNIQUE INDEX) can still make the previous
 # release's writes fail. Ship that kind of change one release after the code that fills the column,
-# as the attachment-change CHECK was, and have the review confirm it.
+# as the attachment-change CHECK was, and have the review confirm it. It reads statements, not data,
+# so a new enum value that a migration writes into existing rows is not checked either: the previous
+# release's client refuses to read a value it does not know. Backfill a new value one release after
+# the code that reads it.
 #
 # Usage: check-migrations.sh <previous release commit> [<migrations folder>]
 # The folder defaults to apps/api/prisma/migrations of this repository; the second argument lets a
