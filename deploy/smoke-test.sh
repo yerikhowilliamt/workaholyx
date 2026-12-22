@@ -144,8 +144,9 @@ leftovers=$(
 if [ -n "$leftovers" ]; then
   die "$PROJECT from an earlier run still exists; inspect it, then remove it with: docker compose -p $PROJECT down -v --remove-orphans"
 fi
-if ! docker pull --quiet "$PREVIOUS_API_IMAGE" >/dev/null 2>&1; then
-  die "cannot pull $PREVIOUS_API_IMAGE: run docker login ghcr.io with a token that has the read:packages scope, on a linux/arm64 Docker engine"
+if ! pull_output=$(docker pull --quiet "$PREVIOUS_API_IMAGE" 2>&1); then
+  printf '%s\n' "$pull_output" | tail -n 3 >&2
+  die "cannot pull $PREVIOUS_API_IMAGE (the docker error is above): for an unauthorized answer run docker login ghcr.io with a token that has the read:packages scope; the image is linux/arm64 only"
 fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/workaholyx-smoke.XXXXXX")
 
@@ -616,7 +617,9 @@ check "a running container whose healthcheck fails is not used: exit $code, 'no 
 
 section "K17 rollback: the previous release's API and worker on the head schema"
 # compose.yml pins the head images; this file puts the previous release's API image under both
-# services. The database keeps every head migration (K10), so this is the state of a rollback.
+# services. The database keeps every head migration (K10). This is the state every deploy passes
+# through, between the migration and the start of the new release; a rollback is allowed only across
+# identical migrations, so it is never this state, and it also runs no migrate of the previous release.
 cat >"$tmp/previous.yml" <<EOF
 services:
   api:

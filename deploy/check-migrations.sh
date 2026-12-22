@@ -6,6 +6,11 @@
 # like that waits for its contract step, after the rollback window, and then needs the project
 # owner's decision.
 #
+# What it does not cover: a constraint or a NOT NULL column without a default added to an existing
+# table (ADD CONSTRAINT CHECK, UNIQUE or FOREIGN KEY, CREATE UNIQUE INDEX) can still make the previous
+# release's writes fail. Ship that kind of change one release after the code that fills the column,
+# as the attachment-change CHECK was, and have the review confirm it.
+#
 # Usage: check-migrations.sh <previous release commit> [<migrations folder>]
 # The folder defaults to apps/api/prisma/migrations of this repository; the second argument lets a
 # test point it at a throwaway folder outside the repository.
@@ -38,7 +43,7 @@ known=$(git -C "$REPO_ROOT" ls-tree --name-only "$previous" "$MIGRATIONS_PATH/" 
 readonly WORD_END='([^[:alnum:]_]|$)'
 readonly RULES="DROP|(^|[^[:alnum:]_])DROP$WORD_END
 RENAME|(^|[^[:alnum:]_])RENAME$WORD_END
-column type change|ALTER[[:space:]]+COLUMN[[:space:]]+[^[:space:]]+[[:space:]]+(SET[[:space:]]+DATA[[:space:]]+)?TYPE$WORD_END
+column type change|ALTER[[:space:]]+[^[:space:]]+[[:space:]]+(SET[[:space:]]+DATA[[:space:]]+)?TYPE$WORD_END
 SET NOT NULL|SET[[:space:]]+NOT[[:space:]]+NULL"
 
 checked=0
@@ -49,8 +54,10 @@ for dir in "$folder"/*/; do
   if grep -qxF "$name" <<<"$known"; then continue; fi
   [ -f "$dir/migration.sql" ] || usage "new migration folder without migration.sql: $name"
   checked=$((checked + 1))
-  # Comments out, one statement per line, whitespace squeezed.
-  statements=$(sed 's/--.*$//' "$dir/migration.sql" | tr '\n' ' ' | tr ';' '\n' | tr -s '[:blank:]' ' ')
+  # Comments out, one statement per line, whitespace squeezed. "ALTER COLUMN" is read as "ALTER" (the
+  # same statement, since COLUMN is optional), so one rule sees both forms of a type change.
+  statements=$(sed 's/--.*$//' "$dir/migration.sql" | tr '\n' ' ' | tr ';' '\n' | tr -s '[:blank:]' ' ' |
+    sed -E 's/([Aa][Ll][Tt][Ee][Rr]) [Cc][Oo][Ll][Uu][Mm][Nn] /\1 /g')
   while IFS='|' read -r rule regex; do
     matched=$(printf '%s\n' "$statements" | grep -Ei -- "$regex" | cut -c1-140 || true)
     [ -z "$matched" ] && continue
