@@ -4,16 +4,24 @@
 # workaholyx-ec2-smoke in the deploy order (PostgreSQL, migrate, then the rest), checks the static
 # settings of compose.yml, routing, published ports, health, the API's own routes, startup
 # failures, request IDs, probe logging, the environment the API and worker get, worker memory,
-# graceful stop, database durability and one run of backup.sh (the AWS CLI replaced by a shim that
-# uploads to MinIO), and on every exit removes that project with its volumes.
-# Needs docker with Compose v2, jq, curl and git; binds host ports 80, 443 and 127.0.0.1:3000 while
-# it runs. Exits 0 only if every check passed.
+# graceful stop, database durability, one run of backup.sh (the AWS CLI replaced by a shim that
+# uploads to MinIO), a rollback (the previous release's API and worker on the head schema, then the
+# API checks again) and the additive-migration check, and on every exit removes that project with
+# its volumes.
+# Needs docker with Compose v2, jq, curl and git, and a login to ghcr.io (a token with only the
+# read:packages scope: `docker login ghcr.io`), because the previous release's image is pulled from
+# the private registry; binds host ports 80, 443 and 127.0.0.1:3000 while it runs. Exits 0 only if
+# every check passed.
 # Runs under bash 3.2 (macOS) and bash 5.
 set -euo pipefail
 
 readonly PROJECT=workaholyx-ec2-smoke
 readonly API_IMAGE=workaholyx-api:smoke
 readonly MIGRATE_IMAGE=workaholyx-migrate:smoke
+# The release a rollback returns to: its commit, and the digest of its API image (the one the publish
+# job printed). Update both after every release; linux/arm64 only, like every published image.
+readonly PREVIOUS_RELEASE=c5890926950802b32af73a4ff387ef2be95532ab
+readonly PREVIOUS_API_IMAGE=ghcr.io/yerikhowilliamt/workaholyx-api@sha256:52e6a9b5244b4ab19e35eee11933e0e405db00ec45f0c0cd7a2c4a03839ddda8
 DEPLOY_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$DEPLOY_DIR/.." && pwd)
 readonly DEPLOY_DIR REPO_ROOT
@@ -38,6 +46,7 @@ failures=0
 owns_project=0
 tmp=""
 status=""
+override=""
 
 section() { printf '\n== %s\n' "$*"; }
 pass() { printf 'PASS  %s\n' "$*"; }
@@ -59,7 +68,7 @@ matches() { [[ $1 =~ $2 ]]; }
 
 compose() {
   docker compose -p "$PROJECT" -f "$DEPLOY_DIR/compose.yml" -f "$DEPLOY_DIR/compose.local.yml" \
-    --env-file "$tmp/smoke.env" "$@"
+    ${override:+-f "$override"} --env-file "$tmp/smoke.env" "$@"
 }
 
 cleanup() {
@@ -134,6 +143,9 @@ leftovers=$(
 )
 if [ -n "$leftovers" ]; then
   die "$PROJECT from an earlier run still exists; inspect it, then remove it with: docker compose -p $PROJECT down -v --remove-orphans"
+fi
+if ! docker pull --quiet "$PREVIOUS_API_IMAGE" >/dev/null 2>&1; then
+  die "cannot pull $PREVIOUS_API_IMAGE: run docker login ghcr.io with a token that has the read:packages scope, on a linux/arm64 Docker engine"
 fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/workaholyx-smoke.XXXXXX")
 
@@ -274,28 +286,35 @@ ready=$(jq -c '{status, database: .checks.database.status, storage: .checks.stor
 check "GET http://127.0.0.1:3000/health/ready: $status $ready" \
   [ "$status $ready" = '200 {"status":"ready","database":"up","storage":"up"}' ]
 
+# own_routes <label>: the API's own routes on 127.0.0.1:3000, run for the head image (K11) and again for
+# the previous release (K17), with the same expectations.
+own_routes() {
+  local label=$1
+  # envelope <name>: status, code and the sorted field paths of that response's JSON body (an error
+  # that names no field has field null, which is left out).
+  envelope() { jq -c '{status, code, fields: ([.errors[]?.field | strings] | sort)}' "$tmp/$1.body" 2>/dev/null || true; }
+  request login -X POST -H 'Content-Type: application/json' --data '{}' http://127.0.0.1:3000/auth/login
+  check "[$label] POST /auth/login {}: $status $(envelope login)" \
+    [ "$status $(envelope login)" = '400 {"status":400,"code":"VALIDATION_ERROR","fields":["body.email","body.password"]}' ]
+  # The origin check compares with PUBLIC_ORIGIN, so these two show the value the API received.
+  request own-origin -X POST -H 'Origin: https://localhost' -H 'Content-Type: application/json' --data '{}' \
+    http://127.0.0.1:3000/auth/login
+  check "[$label] POST /auth/login from Origin https://localhost (PUBLIC_ORIGIN): $status" [ "$status" = 400 ]
+  request other-origin -X POST -H 'Origin: https://smoke-other-origin.invalid' -H 'Content-Type: application/json' \
+    --data '{}' http://127.0.0.1:3000/auth/login
+  check "[$label] POST /auth/login from another origin: $status $(envelope other-origin)" \
+    [ "$status $(envelope other-origin)" = '403 {"status":403,"code":"FORBIDDEN","fields":[]}' ]
+  request me http://127.0.0.1:3000/me
+  check "[$label] GET /me without a session: $status $(envelope me)" \
+    [ "$status $(envelope me)" = '401 {"status":401,"code":"UNAUTHENTICATED","fields":[]}' ]
+  # No GOOGLE_CLIENT_ID in this environment: the Google routes are off.
+  request google -X POST -H 'Content-Type: application/json' --data '{}' http://127.0.0.1:3000/auth/google
+  check "[$label] POST /auth/google without GOOGLE_CLIENT_ID: $status $(envelope google)" \
+    [ "$status $(envelope google)" = '404 {"status":404,"code":"NOT_FOUND","fields":[]}' ]
+}
+
 section "K11 the API's own routes on 127.0.0.1:3000"
-# envelope <name>: status, code and the sorted field paths of that response's JSON body (an error
-# that names no field has field null, which is left out).
-envelope() { jq -c '{status, code, fields: ([.errors[]?.field | strings] | sort)}' "$tmp/$1.body" 2>/dev/null || true; }
-request login -X POST -H 'Content-Type: application/json' --data '{}' http://127.0.0.1:3000/auth/login
-check "POST /auth/login {}: $status $(envelope login)" \
-  [ "$status $(envelope login)" = '400 {"status":400,"code":"VALIDATION_ERROR","fields":["body.email","body.password"]}' ]
-# The origin check compares with PUBLIC_ORIGIN, so these two show the value the API received.
-request own-origin -X POST -H 'Origin: https://localhost' -H 'Content-Type: application/json' --data '{}' \
-  http://127.0.0.1:3000/auth/login
-check "POST /auth/login from Origin https://localhost (PUBLIC_ORIGIN): $status" [ "$status" = 400 ]
-request other-origin -X POST -H 'Origin: https://smoke-other-origin.invalid' -H 'Content-Type: application/json' \
-  --data '{}' http://127.0.0.1:3000/auth/login
-check "POST /auth/login from another origin: $status $(envelope other-origin)" \
-  [ "$status $(envelope other-origin)" = '403 {"status":403,"code":"FORBIDDEN","fields":[]}' ]
-request me http://127.0.0.1:3000/me
-check "GET /me without a session: $status $(envelope me)" \
-  [ "$status $(envelope me)" = '401 {"status":401,"code":"UNAUTHENTICATED","fields":[]}' ]
-# No GOOGLE_CLIENT_ID in this environment: the Google routes are off.
-request google -X POST -H 'Content-Type: application/json' --data '{}' http://127.0.0.1:3000/auth/google
-check "POST /auth/google without GOOGLE_CLIENT_ID: $status $(envelope google)" \
-  [ "$status $(envelope google)" = '404 {"status":404,"code":"NOT_FOUND","fields":[]}' ]
+own_routes "head"
 
 section "K12 jose loads in the runtime image"
 # jose is an ES module that the compiled CommonJS loads with require(); the API would not start
@@ -594,6 +613,41 @@ if [ "$code" != 0 ] && grep -q 'no healthy postgres container' "$tmp/backup.out"
 fi
 check "a running container whose healthcheck fails is not used: exit $code, 'no healthy postgres container', nothing uploaded" \
   [ "$ignored" = ok ]
+
+section "K17 rollback: the previous release's API and worker on the head schema"
+# compose.yml pins the head images; this file puts the previous release's API image under both
+# services. The database keeps every head migration (K10), so this is the state of a rollback.
+cat >"$tmp/previous.yml" <<EOF
+services:
+  api:
+    image: $PREVIOUS_API_IMAGE
+  worker:
+    image: $PREVIOUS_API_IMAGE
+EOF
+override=$tmp/previous.yml
+up_wait 180 postgres caddy api worker
+previous_id=$(docker image inspect --format '{{.Id}}' "$PREVIOUS_API_IMAGE")
+for service in api worker; do
+  container=$(compose ps -q "$service")
+  revision=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$container")
+  check "$service runs the previous release's image: revision ${revision:0:12}, image ${previous_id:7:12}" \
+    [ "$revision $(docker inspect --format '{{.Image}}' "$container")" = "$PREVIOUS_RELEASE $previous_id" ]
+done
+check "the database still holds every head migration: $(psql_query "$MIGRATIONS_SQL")" \
+  [ "$(psql_query "$MIGRATIONS_SQL")" = "$again" ]
+states=$(compose ps -a --format json | jq -s -r 'flatten
+  | map(select(.Service == "api" or .Service == "worker") | "\(.Service)=\(.Health)") | sort | join(" ")')
+check "$states" [ "$states" = "api=healthy worker=healthy" ]
+request live-previous https://localhost/health/live
+check "GET https://localhost/health/live: $status" [ "$status" = 200 ]
+request ready-previous http://127.0.0.1:3000/health/ready
+ready=$(jq -c '{status, database: .checks.database.status, storage: .checks.storage.status}' "$tmp/ready-previous.body" 2>/dev/null || true)
+check "GET http://127.0.0.1:3000/health/ready: $status $ready" \
+  [ "$status $ready" = '200 {"status":"ready","database":"up","storage":"up"}' ]
+own_routes "previous release"
+
+section "K18 every migration since the previous release is additive"
+check "check-migrations.sh $PREVIOUS_RELEASE" "$DEPLOY_DIR/check-migrations.sh" "$PREVIOUS_RELEASE"
 
 section "Result"
 if [ "$failures" -gt 0 ]; then
