@@ -202,6 +202,12 @@ members=$(model '[.services | to_entries[] | .key as $service | (.value.networks
 check "network members: $members" [ "$members" = "db:api db:migrate db:postgres db:worker edge:api edge:caddy egress:worker" ]
 edge=$(model '"caddy \(.services.caddy.networks.edge.ipv4_address) in \(.networks.edge.ipam.config[0].subnet), dynamic \(.networks.edge.ipam.config[0].ip_range), db internal \(.networks.db.internal)"')
 check "$edge" [ "$edge" = "caddy 10.250.0.10 in 10.250.0.0/24, dynamic 10.250.0.128/25, db internal true" ]
+# bootstrap-host.sh drops traffic from Caddy's address to the instance metadata address; a Caddy that
+# moves without it would reach the instance role again.
+blocked=$(sed -n 's/^readonly CADDY_ADDRESS=//p' "$DEPLOY_DIR/bootstrap-host.sh")
+caddy_address=$(model '.services.caddy.networks.edge.ipv4_address')
+check "the metadata rule of bootstrap-host.sh names Caddy's address: $blocked, compose.yml $caddy_address" \
+  [ "$blocked" = "$caddy_address" ]
 hardened=$(model '[.services | to_entries[] | select(.value.read_only == true) | "\(.key):\(.value.tmpfs | join(","))"] | sort | join(" ")')
 check "read-only root with a /tmp tmpfs: $hardened" [ "$hardened" = "api:/tmp:size=16m,mode=1777 worker:/tmp:size=16m,mode=1777" ]
 limits=$(model '[.services | to_entries[] | "\(.key)=\(.value.mem_limit)"] | sort | join(" ")')
@@ -283,9 +289,10 @@ check "PostgreSQL is unreachable from the host: port bindings $bindings, docker 
 
 section "K5 /health/ready on 127.0.0.1:3000"
 request ready http://127.0.0.1:3000/health/ready
-ready=$(jq -c '{status, database: .checks.database.status, storage: .checks.storage.status}' "$tmp/ready.body" 2>/dev/null || true)
+# No REDIS_URL here, as on the host: realtime is not_configured.
+ready=$(jq -c '{status, database: .checks.database.status, storage: .checks.storage.status, realtime: .checks.realtime.status}' "$tmp/ready.body" 2>/dev/null || true)
 check "GET http://127.0.0.1:3000/health/ready: $status $ready" \
-  [ "$status $ready" = '200 {"status":"ready","database":"up","storage":"up"}' ]
+  [ "$status $ready" = '200 {"status":"ready","database":"up","storage":"up","realtime":"not_configured"}' ]
 
 # own_routes <label>: the API's own routes on 127.0.0.1:3000, run for the head image (K11) and again for
 # the previous release (K17), with the same expectations.
