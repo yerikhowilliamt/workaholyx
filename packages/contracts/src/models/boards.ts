@@ -149,9 +149,12 @@ export const boardSummarySchema = z.strictObject({
 export type BoardSummary = z.output<typeof boardSummarySchema>;
 
 /**
- * `GET /boards/:boardId/revision`: the revision probe (ADR-0006). A client that may have missed a
- * signal compares it with the last `boardRevision` it saw and refetches the summary when it is
- * higher.
+ * `GET /boards/:boardId/revision`: the revision probe (ADR-0006). It covers only the changes that
+ * advance the revision, among them those a background job makes, which send no signal: a client
+ * with the board open compares it with the last `boardRevision` it saw, on focus and at a bounded
+ * interval, and refetches the summary when it is higher. A client that reconnects or regains
+ * focus refetches the summary instead of trusting the comparison alone, because a hold, a label
+ * or the review policy changes without advancing the revision.
  */
 export const boardRevisionSchema = z.strictObject({
   boardId: z.uuid(),

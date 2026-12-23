@@ -290,12 +290,20 @@ async function committed(cardId: string, operationId: string) {
  * A raw HTTP/1.1 connection to `url` that stays open between requests, as the connection a
  * reverse proxy holds to the API. `mark()` starts a new reading of what the server sends.
  */
-function rawConnection(url: string, { allowHalfOpen = false } = {}) {
+function rawConnection(url: string, { allowHalfOpen = false, slowRead = false } = {}) {
   const { hostname, port } = new URL(url);
   const socket = connect({ port: Number(port), host: hostname, allowHalfOpen });
   const received: string[] = [];
   let from = 0;
-  socket.on('data', (chunk: Buffer) => received.push(chunk.toString('latin1')));
+  socket.on('data', (chunk: Buffer) => {
+    received.push(chunk.toString('latin1'));
+    // A client that reads slowly leaves bytes of the server's close unread in the kernel, which
+    // is how a reset can cut an answer short.
+    if (slowRead) {
+      socket.pause();
+      setTimeout(() => socket.resume(), 5);
+    }
+  });
   socket.on('error', () => undefined);
   // Not `once(socket, 'close')`: that rejects on the 'error' event, and a server that closes a
   // connection holding a body it never read ends it with a reset, which is expected here.
@@ -728,7 +736,7 @@ describe('SIGTERM (V-15 graceful shutdown)', () => {
       const boardId = await boardOf(cardId);
       const file = await storedFile(cardId, 4_000_000);
       // A client that keeps its side open after the server's FIN, as some proxies do.
-      const connection = rawConnection(child.url, { allowHalfOpen: true });
+      const connection = rawConnection(child.url, { allowHalfOpen: true, slowRead: true });
       storage.hold();
       connection.send(rawRequest('GET', `/attachments/${file.attachmentId}/content`));
       await storage.holding;

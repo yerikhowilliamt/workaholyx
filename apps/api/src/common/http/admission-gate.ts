@@ -33,8 +33,14 @@ export function createAdmissionGate(): {
             'Request dropped: the API is shutting down',
           ),
         );
-        // Behind a running request, the connection is closed after that answer (below).
-        if (!busy.has(socket)) socket.destroy();
+        if (!busy.has(socket)) {
+          socket.destroy();
+          return;
+        }
+        // Behind a running request, the connection is closed after that answer (below). Its
+        // body is read and discarded: bytes still unread in the kernel turn the close into a
+        // reset, which cuts the running answer short at a slow client.
+        request.resume();
         return;
       }
       running.add(response);
@@ -48,8 +54,8 @@ export function createAdmissionGate(): {
         }
         busy.delete(socket);
         // Closed fully once the answer is flushed: an answer whose headers left before the
-        // signal announced keep-alive, and neither a client that keeps its side open nor a
-        // pipelined body nobody reads may hold the connection, and with it the shutdown.
+        // signal announced keep-alive, and a client that keeps its side open may not hold the
+        // connection, and with it the shutdown.
         if (stopping) socket.destroySoon();
       });
       next();

@@ -11,8 +11,10 @@ function connection() {
 
 function exchange(socket: ReturnType<typeof connection>, headersSent = false) {
   const response = Object.assign(new EventEmitter(), { headersSent, setHeader: jest.fn() });
+  const resume = jest.fn();
   return {
-    request: { socket, method: 'POST' } as unknown as IncomingMessage,
+    resume,
+    request: { socket, method: 'POST', resume } as unknown as IncomingMessage,
     response,
     asResponse: response as unknown as ServerResponse,
     next: jest.fn(),
@@ -39,6 +41,19 @@ describe('createAdmissionGate', () => {
     gate.middleware(late.request, late.asResponse, late.next);
     expect(late.next).not.toHaveBeenCalled();
     expect(socket.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads and discards the body of a request dropped behind a running answer', () => {
+    const gate = createAdmissionGate();
+    const socket = connection();
+    const running = exchange(socket);
+    gate.middleware(running.request, running.asResponse, running.next);
+    gate.stop();
+    const late = exchange(socket);
+    gate.middleware(late.request, late.asResponse, late.next);
+    // Unread bytes would turn the close after the answer into a reset that cuts it short.
+    expect(late.resume).toHaveBeenCalledTimes(1);
+    expect(running.resume).not.toHaveBeenCalled();
   });
 
   it('keeps a running answer when a request arrives behind it, then closes the connection', () => {
