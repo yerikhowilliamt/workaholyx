@@ -2,7 +2,7 @@
 
 This is the contract a frontend is built against. It describes what the backend serves, taken from the code. Where the code and this document differ, the code wins and this document is the bug. Details that fill a page of their own are in `docs/guide.md` section 8, named where they are needed; the Zod schemas in `packages/contracts` are the exact request and response shapes.
 
-**The freeze.** After the Backend Gate the v1 contract is frozen. `packages/contracts/src/api-v1.snapshot.json` lists the 88 routes, the 66 error codes with their HTTP status and the Socket.IO event names, and `apps/api/test/e2e/api-contract.e2e-spec.ts` fails when the running API differs from it. The test freezes names and statuses, not the shape of a body: a change to a schema in `packages/contracts` is as much a contract change (`docs/guide.md` section 13, "The API v1 freeze"). An unknown that this document cannot settle is marked **UNKNOWN — confirmation required**.
+**The freeze.** After the Backend Gate the v1 contract is frozen. `packages/contracts/src/api-v1.snapshot.json` lists the 88 routes, the 66 error codes with their HTTP status and the Socket.IO event names, and `apps/api/test/e2e/api-contract.e2e-spec.ts` fails when the running API differs from it. The snapshot holds the route method and path, each error code with its HTTP status, and the event names. It does not hold success statuses, the success codes `OK` and `DISPUTE_RECORDED`, header, cookie or query names, or the shape of a body: a change to a schema in `packages/contracts` is as much a contract change (`docs/guide.md` section 13, "The API v1 freeze"). An unknown that this document cannot settle is marked **UNKNOWN — confirmation required**.
 
 ## 1. Backend Overview
 
@@ -19,7 +19,7 @@ Workaholyx is a real-time Kanban application for teams. The structure is Organiz
 - **Authentication:** a session cookie (section 4). **Authorization:** decided on the server per request (section 5).
 - **Responses:** every JSON response uses one envelope (section 6). Files and the health routes are the exceptions.
 - **Pagination:** cursor based, no page number or total (section 13).
-- **Commands:** card, comment and file commands carry an `operationId` so that a retry gets the same answer (section 25).
+- **Commands:** card, comment, file, dispute and case commands (the case preview excepted) carry an `operationId` so that a retry gets the same answer (section 25).
 - **Files:** uploaded and downloaded through the API in separate requests; no presigned URL exists (section 16).
 - **Realtime:** a signal says "something you may read changed"; the client then reads over HTTP (section 17).
 - **Same origin.** The API never sends a CORS header, and it refuses a state-changing request (any method but `GET` and `HEAD`) whose `Origin` is not the configured public origin or whose `Sec-Fetch-Site` is not `same-origin` or `none` (403 `FORBIDDEN`). A browser frontend therefore has to call the API from the same origin as `PUBLIC_ORIGIN`. How the frontend and the API are served under one origin in the deployed environment: **UNKNOWN — confirmation required.**
@@ -37,7 +37,7 @@ Frontend configuration: the API base URL (the page's own origin), and the consta
 ## 4. Authentication Contract
 
 - **Mechanism:** an opaque session cookie named `__Host-workaholyx-session`, set by the API with `Path=/; HttpOnly; Secure; SameSite=Lax`. The frontend never reads it; the browser sends it. There is no token in a header, no refresh endpoint and no refresh behaviour.
-- **Sign in:** `POST /auth/register` (201), `POST /auth/login` (200) and `POST /auth/google` (201 for a new account, 200 for an existing one) set the cookie and return the current user. Every sign-in starts a new session and revokes the one the request presented.
+- **Sign in:** `POST /auth/register` (201), `POST /auth/login` (200) and `POST /auth/google` (201 for a new account, 200 for an existing one) set the cookie and return the current user. Login and Google sign-in start a new session and revoke the one the request presented; registration starts a session and reads no cookie.
 - **Sign out:** `POST /auth/logout` answers 204 and clears the cookie.
 - **Current user:** `GET /me` answers `{ id, name, email, emailVerified, hasPassword, googleLinked }`; it works for an unverified email.
 - **Lifetime:** 30 days absolute and 7 days idle (System Design §6.2). A session that ended is 401 `UNAUTHENTICATED` on the next request; the frontend sends the person to sign in.
@@ -82,7 +82,7 @@ The server decides on every request; the frontend shows, hides or disables an ac
 
 ## 7. API Endpoint Catalog
 
-Every route also answers 400 `VALIDATION_ERROR` for a bad request, 403 `FORBIDDEN` for a refused origin, 429 `RATE_LIMITED` where it has a limit, and, unless it is marked `public`, 401 `UNAUTHENTICATED` and 403 `EMAIL_NOT_VERIFIED`. "Access: verified session" means a signed-in user with a verified email. A state-changing route also answers 409 `CLIENT_OUTDATED` to an outdated client (section 26) unless it is marked as accepted from one. Request and response names are the schema or type names of `packages/contracts`, or the type a handler returns (a few are service types described in `docs/guide.md` section 8). "Limit" names the constant of the route's rate limit (values in section 26).
+Every route also answers 400 `VALIDATION_ERROR` for a bad request, 403 `FORBIDDEN` for a refused origin, 429 `RATE_LIMITED` where it has a limit, and, unless it is marked `public`, 401 `UNAUTHENTICATED` and 403 `EMAIL_NOT_VERIFIED`. "Access: verified session" means a signed-in user with a verified email. A state-changing route also answers 409 `CLIENT_OUTDATED` to an outdated client (section 26) unless it is marked as accepted from one. Request and response names are the schema or type names of `packages/contracts`, or the type a handler returns (a few are service types described in `docs/guide.md` section 8). "Limit" names the route's rate limit (the values of every limit are in section 26).
 
 ### Health (2)
 
@@ -95,139 +95,139 @@ Every route also answers 400 `VALIDATION_ERROR` for a bad request, 403 `FORBIDDE
 
 | Route | Access | Success | Request | Response | Limit |
 | --- | --- | --- | --- | --- | --- |
-| `POST /auth/email-verification/confirm` | public | 204 | body `emailVerificationConfirmRequestSchema` | none | auth.email-verification.confirm.ip |
-| `POST /auth/google` | public | 201 | body `googleCredentialRequestSchema` | `CurrentUserModel` | auth.google.ip |
-| `POST /auth/login` | public | 200 | body `loginRequestSchema` | `CurrentUserModel` | auth.login.ip |
+| `POST /auth/email-verification/confirm` | public | 204 | body `emailVerificationConfirmRequestSchema` | none | `auth.email-verification.confirm.ip` |
+| `POST /auth/google` | public | 201 | body `googleCredentialRequestSchema` | `CurrentUserModel` | `auth.google.ip` |
+| `POST /auth/login` | public | 200 | body `loginRequestSchema` | `CurrentUserModel` | `auth.login.ip` |
 | `POST /auth/logout` | session, email may be unverified | 204 | none | none | none |
-| `POST /auth/password-reset` | public | 202 | body `passwordResetRequestSchema` | none | auth.password-reset.ip |
-| `POST /auth/password-reset/confirm` | public | 204 | body `passwordResetConfirmRequestSchema` | none | auth.password-reset.confirm.ip |
-| `POST /auth/register` | public | 201 | body `registerRequestSchema` | `CurrentUserModel` | auth.register.ip |
+| `POST /auth/password-reset` | public | 202 | body `passwordResetRequestSchema` | none | `auth.password-reset.ip` |
+| `POST /auth/password-reset/confirm` | public | 204 | body `passwordResetConfirmRequestSchema` | none | `auth.password-reset.confirm.ip` |
+| `POST /auth/register` | public | 201 | body `registerRequestSchema` | `CurrentUserModel` | `auth.register.ip` |
 | `GET /me` | session, email may be unverified | 200 | none | `CurrentUserModel` | none |
-| `POST /me/email-verification` | session, email may be unverified | 202 | none | none | me.email-verification.account |
-| `POST /me/google-link` | verified session | 200 | body `googleCredentialRequestSchema` | `CurrentUserModel` | GOOGLE_LINK_ACCOUNT_LIMIT |
-| `POST /me/google-link/start` | verified session | 200 | none | `GoogleLinkStart` | GOOGLE_LINK_ACCOUNT_LIMIT |
-| `POST /me/password` | verified session | 204 | body `addPasswordRequestSchema` | none | PASSWORD_ACCOUNT_LIMIT |
-| `PUT /me/password` | verified session | 204 | body `changePasswordRequestSchema` | none | PASSWORD_ACCOUNT_LIMIT |
+| `POST /me/email-verification` | session, email may be unverified | 202 | none | none | `me.email-verification.account` |
+| `POST /me/google-link` | verified session | 200 | body `googleCredentialRequestSchema` | `CurrentUserModel` | `me.google-link.account` |
+| `POST /me/google-link/start` | verified session | 200 | none | `GoogleLinkStart` | `me.google-link.account` |
+| `POST /me/password` | verified session | 204 | body `addPasswordRequestSchema` | none | `me.password.account` |
+| `PUT /me/password` | verified session | 204 | body `changePasswordRequestSchema` | none | `me.password.account` |
 
 ### Organizations (5)
 
 | Route | Access | Success | Request | Response | Limit |
 | --- | --- | --- | --- | --- | --- |
 | `GET /organizations` | verified session | 200 | query `pageQuerySchema` | cursor page or model (see `docs/guide.md` section 8) | none |
-| `POST /organizations` | verified session | 201 | body `createOrganizationRequestSchema` | `Organization` | organizations.create |
+| `POST /organizations` | verified session | 201 | body `createOrganizationRequestSchema` | `Organization` | `organizations.create` |
 | `GET /organizations/:organizationId` | verified session | 200 | none | `Organization` | none |
-| `PATCH /organizations/:organizationId` | verified session | 200 | body `updateOrganizationRequestSchema` | `Organization` | GOVERNANCE_WRITE_LIMIT |
+| `PATCH /organizations/:organizationId` | verified session | 200 | body `updateOrganizationRequestSchema` | `Organization` | `governance.write` |
 | `GET /organizations/:organizationId/members` | verified session | 200 | query `pageQuerySchema` | cursor page or model (see `docs/guide.md` section 8) | none |
 
 ### Invitations (10)
 
 | Route | Access | Success | Request | Response | Limit |
 | --- | --- | --- | --- | --- | --- |
-| `POST /invitations/accept` | verified session | 200 | body `acceptInvitationRequestSchema` | `InvitationAcceptance` | INVITATION_ACCEPT_LIMIT |
+| `POST /invitations/accept` | verified session | 200 | body `acceptInvitationRequestSchema` | `InvitationAcceptance` | `invitations.accept` |
 | `GET /me/invitations` | verified session | 200 | query `pageQuerySchema` | cursor page or model (see `docs/guide.md` section 8) | none |
 | `GET /organizations/:organizationId/invitations` | verified session | 200 | query `pageQuerySchema` | cursor page or model (see `docs/guide.md` section 8) | none |
-| `POST /organizations/:organizationId/invitations` | verified session | 201 | body `createInvitationRequestSchema` | `Invitation` | INVITATION_SEND_LIMIT |
-| `POST /organizations/:organizationId/invitations/:invitationId/cancel` | verified session | 200 | none | `Invitation` | GOVERNANCE_WRITE_LIMIT |
-| `POST /organizations/:organizationId/invitations/:invitationId/resend` | verified session | 201 | none | `Invitation` | INVITATION_SEND_LIMIT |
+| `POST /organizations/:organizationId/invitations` | verified session | 201 | body `createInvitationRequestSchema` | `Invitation` | `invitations.send` |
+| `POST /organizations/:organizationId/invitations/:invitationId/cancel` | verified session | 200 | none | `Invitation` | `governance.write` |
+| `POST /organizations/:organizationId/invitations/:invitationId/resend` | verified session | 201 | none | `Invitation` | `invitations.send` |
 | `GET /workspaces/:workspaceId/invitations` | verified session | 200 | query `pageQuerySchema` | cursor page or model (see `docs/guide.md` section 8) | none |
-| `POST /workspaces/:workspaceId/invitations` | verified session | 201 | body `createInvitationRequestSchema` | `Invitation` | INVITATION_SEND_LIMIT |
-| `POST /workspaces/:workspaceId/invitations/:invitationId/cancel` | verified session | 200 | none | `Invitation` | GOVERNANCE_WRITE_LIMIT |
-| `POST /workspaces/:workspaceId/invitations/:invitationId/resend` | verified session | 201 | none | `Invitation` | INVITATION_SEND_LIMIT |
+| `POST /workspaces/:workspaceId/invitations` | verified session | 201 | body `createInvitationRequestSchema` | `Invitation` | `invitations.send` |
+| `POST /workspaces/:workspaceId/invitations/:invitationId/cancel` | verified session | 200 | none | `Invitation` | `governance.write` |
+| `POST /workspaces/:workspaceId/invitations/:invitationId/resend` | verified session | 201 | none | `Invitation` | `invitations.send` |
 
 ### Memberships (9)
 
 | Route | Access | Success | Request | Response | Limit |
 | --- | --- | --- | --- | --- | --- |
-| `POST /organizations/:organizationId/leave` | verified session | 204 | none | none | GOVERNANCE_WRITE_LIMIT |
-| `POST /organizations/:organizationId/members/:membershipId/deactivate` | verified session | 200 | none | `AdministeredMember` | GOVERNANCE_WRITE_LIMIT |
-| `POST /organizations/:organizationId/members/:membershipId/reactivate` | verified session | 200 | none | `AdministeredMember` | GOVERNANCE_WRITE_LIMIT |
-| `POST /organizations/:organizationId/members/:membershipId/remove` | verified session | 200 | none | `AdministeredMember` | GOVERNANCE_WRITE_LIMIT |
-| `POST /workspaces/:workspaceId/leave` | verified session | 204 | none | none | GOVERNANCE_WRITE_LIMIT |
+| `POST /organizations/:organizationId/leave` | verified session | 204 | none | none | `governance.write` |
+| `POST /organizations/:organizationId/members/:membershipId/deactivate` | verified session | 200 | none | `AdministeredMember` | `governance.write` |
+| `POST /organizations/:organizationId/members/:membershipId/reactivate` | verified session | 200 | none | `AdministeredMember` | `governance.write` |
+| `POST /organizations/:organizationId/members/:membershipId/remove` | verified session | 200 | none | `AdministeredMember` | `governance.write` |
+| `POST /workspaces/:workspaceId/leave` | verified session | 204 | none | none | `governance.write` |
 | `GET /workspaces/:workspaceId/members` | verified session | 200 | query `pageQuerySchema` | cursor page or model (see `docs/guide.md` section 8) | none |
-| `POST /workspaces/:workspaceId/members/:membershipId/deactivate` | verified session | 200 | none | `AdministeredWorkspaceMember` | GOVERNANCE_WRITE_LIMIT |
-| `POST /workspaces/:workspaceId/members/:membershipId/reactivate` | verified session | 200 | none | `AdministeredWorkspaceMember` | GOVERNANCE_WRITE_LIMIT |
-| `POST /workspaces/:workspaceId/members/:membershipId/remove` | verified session | 200 | none | `AdministeredWorkspaceMember` | GOVERNANCE_WRITE_LIMIT |
+| `POST /workspaces/:workspaceId/members/:membershipId/deactivate` | verified session | 200 | none | `AdministeredWorkspaceMember` | `governance.write` |
+| `POST /workspaces/:workspaceId/members/:membershipId/reactivate` | verified session | 200 | none | `AdministeredWorkspaceMember` | `governance.write` |
+| `POST /workspaces/:workspaceId/members/:membershipId/remove` | verified session | 200 | none | `AdministeredWorkspaceMember` | `governance.write` |
 
 ### Workspaces (8)
 
 | Route | Access | Success | Request | Response | Limit |
 | --- | --- | --- | --- | --- | --- |
 | `GET /organizations/:organizationId/workspaces` | verified session | 200 | query `pageQuerySchema` | cursor page or model (see `docs/guide.md` section 8) | none |
-| `POST /organizations/:organizationId/workspaces` | verified session | 201 | body `createWorkspaceRequestSchema` | `WorkspaceDetail` | workspaces.create |
+| `POST /organizations/:organizationId/workspaces` | verified session | 201 | body `createWorkspaceRequestSchema` | `WorkspaceDetail` | `workspaces.create` |
 | `GET /workspaces/:workspaceId` | verified session | 200 | none | `WorkspaceDetail` | none |
-| `PATCH /workspaces/:workspaceId` | verified session | 200 | body `updateWorkspaceRequestSchema` | `WorkspaceDetail` | WORKSPACE_WRITE_LIMIT |
+| `PATCH /workspaces/:workspaceId` | verified session | 200 | body `updateWorkspaceRequestSchema` | `WorkspaceDetail` | `workspace.write` |
 | `GET /workspaces/:workspaceId/deletion-records` | verified session | 200 | query `pageQuerySchema` | cursor page of `DeletionRecord` | none |
-| `POST /workspaces/:workspaceId/members/:membershipId/grant-reviewer` | verified session | 200 | none | `WorkspaceMember` | WORKSPACE_WRITE_LIMIT |
-| `POST /workspaces/:workspaceId/members/:membershipId/revoke-reviewer` | verified session | 200 | none | `WorkspaceMember` | WORKSPACE_WRITE_LIMIT |
-| `PATCH /workspaces/:workspaceId/status-labels` | verified session | 200 | body `updateStatusLabelsRequestSchema` | `StatusLabels` | WORKSPACE_WRITE_LIMIT |
+| `POST /workspaces/:workspaceId/members/:membershipId/grant-reviewer` | verified session | 200 | none | `WorkspaceMember` | `workspace.write` |
+| `POST /workspaces/:workspaceId/members/:membershipId/revoke-reviewer` | verified session | 200 | none | `WorkspaceMember` | `workspace.write` |
+| `PATCH /workspaces/:workspaceId/status-labels` | verified session | 200 | body `updateStatusLabelsRequestSchema` | `StatusLabels` | `workspace.write` |
 
 ### Boards (8)
 
 | Route | Access | Success | Request | Response | Limit |
 | --- | --- | --- | --- | --- | --- |
 | `GET /boards/:boardId` | verified session | 200 | none | `BoardSummary` | none |
-| `PATCH /boards/:boardId` | verified session | 200 | body `updateBoardRequestSchema` | `Board` | WORKSPACE_WRITE_LIMIT |
-| `POST /boards/:boardId/archive` | verified session | 200 | none | `Board` | WORKSPACE_WRITE_LIMIT |
-| `PUT /boards/:boardId/preference` | verified session | 200 | body `updateBoardPreferenceRequestSchema` | `BoardPreference` | WORKSPACE_WRITE_LIMIT |
-| `POST /boards/:boardId/restore` | verified session | 200 | none | `Board` | WORKSPACE_WRITE_LIMIT |
+| `PATCH /boards/:boardId` | verified session | 200 | body `updateBoardRequestSchema` | `Board` | `workspace.write` |
+| `POST /boards/:boardId/archive` | verified session | 200 | none | `Board` | `workspace.write` |
+| `PUT /boards/:boardId/preference` | verified session | 200 | body `updateBoardPreferenceRequestSchema` | `BoardPreference` | `workspace.write` |
+| `POST /boards/:boardId/restore` | verified session | 200 | none | `Board` | `workspace.write` |
 | `GET /boards/:boardId/revision` | verified session | 200 | none | `BoardRevision` | none |
 | `GET /workspaces/:workspaceId/boards` | verified session | 200 | query `pageQuerySchema` | cursor page or model (see `docs/guide.md` section 8) | none |
-| `POST /workspaces/:workspaceId/boards` | verified session | 201 | body `createBoardRequestSchema` | `Board` | WORKSPACE_WRITE_LIMIT |
+| `POST /workspaces/:workspaceId/boards` | verified session | 201 | body `createBoardRequestSchema` | `Board` | `workspace.write` |
 
 ### Operations (1)
 
 | Route | Access | Success | Request | Response | Limit |
 | --- | --- | --- | --- | --- | --- |
-| `POST /operations/:operationId/reconcile` | verified session (accepted from an outdated client) | 200 | none | `OperationReceipt` | operations.reconcile |
+| `POST /operations/:operationId/reconcile` | verified session (accepted from an outdated client) | 200 | none | `OperationReceipt` | `operations.reconcile` |
 
 ### Cards (14)
 
 | Route | Access | Success | Request | Response | Limit |
 | --- | --- | --- | --- | --- | --- |
-| `POST /boards/:boardId/cards` | verified session | 200 | body `createCardRequestSchema` | `CardCommandResult` | CARD_WRITE_LIMIT |
+| `POST /boards/:boardId/cards` | verified session | 200 | body `createCardRequestSchema` | `CardCommandResult` | `card.write` |
 | `GET /cards/:cardId` | verified session | 200 | none | `CardDetail` | none |
-| `PATCH /cards/:cardId` | verified session | 200 | body `cardMetadataEditRequestSchema` | `CardCommandAnswer` | CARD_WRITE_LIMIT |
-| `POST /cards/:cardId/approve` | verified session | 200 | body `cardTransitionRequestSchema` | `CardCommandAnswer` | CARD_WRITE_LIMIT |
-| `POST /cards/:cardId/begin-review` | verified session | 200 | body `cardTransitionRequestSchema` | `CardCommandAnswer` | CARD_WRITE_LIMIT |
-| `POST /cards/:cardId/cancel` | verified session | 200 | body `cardCancelRequestSchema` | `CardCommandAnswer` | CARD_WRITE_LIMIT |
+| `PATCH /cards/:cardId` | verified session | 200 | body `cardMetadataEditRequestSchema` | `CardCommandAnswer` | `card.write` |
+| `POST /cards/:cardId/approve` | verified session | 200 | body `cardTransitionRequestSchema` | `CardCommandAnswer` | `card.write` |
+| `POST /cards/:cardId/begin-review` | verified session | 200 | body `cardTransitionRequestSchema` | `CardCommandAnswer` | `card.write` |
+| `POST /cards/:cardId/cancel` | verified session | 200 | body `cardCancelRequestSchema` | `CardCommandAnswer` | `card.write` |
 | `GET /cards/:cardId/changes` | verified session | 200 | query `historyPageQuerySchema` | cursor page of `CardHistoryItem` | none |
-| `POST /cards/:cardId/complete` | verified session | 200 | body `cardSubmissionRequestSchema` | `CardCommandAnswer` | CARD_WRITE_LIMIT |
-| `POST /cards/:cardId/move` | verified session | 200 | body `cardMoveRequestSchema` | `CardMoveResult` | CARD_WRITE_LIMIT |
-| `POST /cards/:cardId/replace-assignment` | verified session | 200 | body `cardReplaceAssignmentRequestSchema` | `CardCommandAnswer` | CARD_WRITE_LIMIT |
-| `POST /cards/:cardId/request-deletion` | verified session | 200 | body `cardRequestDeletionRequestSchema` | `CardCommandAnswer` | CARD_WRITE_LIMIT |
-| `POST /cards/:cardId/request-revision` | verified session | 200 | body `cardRevisionRequestSchema` | `CardCommandAnswer` | CARD_WRITE_LIMIT |
-| `POST /cards/:cardId/start` | verified session | 200 | body `cardTransitionRequestSchema` | `CardCommandAnswer` | CARD_WRITE_LIMIT |
-| `POST /cards/:cardId/submit` | verified session | 200 | body `cardSubmissionRequestSchema` | `CardCommandAnswer` | CARD_WRITE_LIMIT |
+| `POST /cards/:cardId/complete` | verified session | 200 | body `cardSubmissionRequestSchema` | `CardCommandAnswer` | `card.write` |
+| `POST /cards/:cardId/move` | verified session | 200 | body `cardMoveRequestSchema` | `CardMoveResult` | `card.write` |
+| `POST /cards/:cardId/replace-assignment` | verified session | 200 | body `cardReplaceAssignmentRequestSchema` | `CardCommandAnswer` | `card.write` |
+| `POST /cards/:cardId/request-deletion` | verified session | 200 | body `cardRequestDeletionRequestSchema` | `CardCommandAnswer` | `card.write` |
+| `POST /cards/:cardId/request-revision` | verified session | 200 | body `cardRevisionRequestSchema` | `CardCommandAnswer` | `card.write` |
+| `POST /cards/:cardId/start` | verified session | 200 | body `cardTransitionRequestSchema` | `CardCommandAnswer` | `card.write` |
+| `POST /cards/:cardId/submit` | verified session | 200 | body `cardSubmissionRequestSchema` | `CardCommandAnswer` | `card.write` |
 
 ### Disputes and cases (6)
 
 | Route | Access | Success | Request | Response | Limit |
 | --- | --- | --- | --- | --- | --- |
-| `POST /cards/:cardId/disputes` | verified session | 200 | body `manualDisputeRequestSchema` | `Recorded<DisputeRecordedResult>` | CARD_WRITE_LIMIT |
+| `POST /cards/:cardId/disputes` | verified session | 200 | body `manualDisputeRequestSchema` | `Recorded<DisputeRecordedResult>` | `card.write` |
 | `GET /cases/:caseId` | verified session | 200 | none | `DisputeCase` | none |
-| `POST /cases/:caseId/claim` | verified session | 200 | body `claimCaseRequestSchema` | `CaseHandlerResult` | CARD_WRITE_LIMIT |
+| `POST /cases/:caseId/claim` | verified session | 200 | body `claimCaseRequestSchema` | `CaseHandlerResult` | `card.write` |
 | `POST /cases/:caseId/preview` | verified session | 200 | body `previewCaseRequestSchema` | `CasePreview` | none |
-| `POST /cases/:caseId/resolve` | verified session | 200 | body `resolveCaseRequestSchema` | `CaseResolutionResult` | CARD_WRITE_LIMIT |
-| `POST /cases/:caseId/transfer` | verified session | 200 | body `transferCaseRequestSchema` | `CaseHandlerResult` | CARD_WRITE_LIMIT |
+| `POST /cases/:caseId/resolve` | verified session | 200 | body `resolveCaseRequestSchema` | `CaseResolutionResult` | `card.write` |
+| `POST /cases/:caseId/transfer` | verified session | 200 | body `transferCaseRequestSchema` | `CaseHandlerResult` | `card.write` |
 
 ### Comments (5)
 
 | Route | Access | Success | Request | Response | Limit |
 | --- | --- | --- | --- | --- | --- |
 | `GET /cards/:cardId/comments` | verified session | 200 | query `pageQuerySchema` | cursor page of `CommentItem` | none |
-| `POST /cards/:cardId/comments` | verified session | 200 | body `createCommentRequestSchema` | `CommentCommandResult` | CARD_WRITE_LIMIT |
-| `PATCH /comments/:commentId` | verified session | 200 | body `editCommentRequestSchema` | `CommentCommandAnswer` | CARD_WRITE_LIMIT |
-| `POST /comments/:commentId/delete` | verified session | 200 | body `deleteCommentRequestSchema` | `CommentCommandAnswer` | CARD_WRITE_LIMIT |
+| `POST /cards/:cardId/comments` | verified session | 200 | body `createCommentRequestSchema` | `CommentCommandResult` | `card.write` |
+| `PATCH /comments/:commentId` | verified session | 200 | body `editCommentRequestSchema` | `CommentCommandAnswer` | `card.write` |
+| `POST /comments/:commentId/delete` | verified session | 200 | body `deleteCommentRequestSchema` | `CommentCommandAnswer` | `card.write` |
 | `GET /comments/:commentId/versions` | verified session | 200 | query `pageQuerySchema` | cursor page of `CommentVersionItem` | none |
 
 ### Attachments (4)
 
 | Route | Access | Success | Request | Response | Limit |
 | --- | --- | --- | --- | --- | --- |
-| `GET /attachments/:attachmentId/content` | verified session | 200 or 206 | none | none (see notes) | ATTACHMENT_DOWNLOAD_LIMIT |
-| `POST /attachments/:attachmentId/remove` | verified session | 200 | body `removeAttachmentRequestSchema` | `CardCommandResult or the `DISPUTE_RECORDED` answer` | CARD_WRITE_LIMIT |
-| `POST /cards/:cardId/attachments` | verified session | 200 | body `finalizeAttachmentRequestSchema` | `FinalizeAttachmentResult or the `DISPUTE_RECORDED` answer` | CARD_WRITE_LIMIT |
-| `POST /cards/:cardId/upload-attempts` | verified session | 200 | query `uploadAttemptQuerySchema` | `UploadAttemptResult` | ATTACHMENT_UPLOAD_LIMIT |
+| `GET /attachments/:attachmentId/content` | verified session | 200 or 206 | none | none (see notes) | `attachment.download` |
+| `POST /attachments/:attachmentId/remove` | verified session | 200 | body `removeAttachmentRequestSchema` | `CardCommandResult` or the `DISPUTE_RECORDED` answer | `card.write` |
+| `POST /cards/:cardId/attachments` | verified session | 200 | body `finalizeAttachmentRequestSchema` | `FinalizeAttachmentResult` or the `DISPUTE_RECORDED` answer | `card.write` |
+| `POST /cards/:cardId/upload-attempts` | verified session | 200 | query `uploadAttemptQuerySchema` | `UploadAttemptResult` | `attachment.upload` |
 
 ### Notifications (3)
 
@@ -353,19 +353,19 @@ Not present.
 - **Upload is two requests.** (1) `POST /cards/:cardId/upload-attempts?filename=<name>`: the body is the file's raw bytes, with a `Content-Length`. The API checks access, detects the format from the bytes, checks the extension, and stores a temporary attempt that expires after 15 minutes: it answers `{ uploadAttemptId, expiresAt, sizeBytes, contentType }`. (2) `POST /cards/:cardId/attachments` with `{ operationId, expectedVersion, contextRef, uploadAttemptId }` turns the attempt into the card's file: `{ cardId, version, attachmentId }`.
 - **Limits:** at most 10,000,000 bytes (413 `FILE_TOO_LARGE`, from the declared length); formats PDF, PNG, JPEG, WEBP, DOCX, XLSX, PPTX, TXT and CSV (415 `FILE_TYPE_NOT_SUPPORTED` otherwise; the client's `Content-Type` is ignored, the stored `contentType` is the server's); at most 5 active files per card; an attempt counts against `attachment.upload` (60 per hour per account). At most four upload bodies are read at once per API process: a fifth is 503 `UPLOAD_CAPACITY_REACHED`; try again.
 - **Download:** `GET /attachments/:attachmentId/content` streams the bytes (status 200, or 206 for one `Range: bytes=a-b`, `a-` or `-n`; several ranges, a malformed one or one past the end is 416 `RANGE_NOT_SATISFIABLE`). Headers include `Content-Disposition: attachment` with the file name, `X-Content-Type-Options: nosniff` and `Cache-Control: private, no-store`. Access is checked on every request. A `REMOVED` file still downloads through its ID; a `PURGED` one is 404.
-- **Download limit:** one API process streams at most 16 downloads at once; the 17th is 503 `DOWNLOAD_CAPACITY_REACHED` (retry later), and `attachment.download` allows 600 per hour per account. A storage failure before the first byte is 503 `STORAGE_UNAVAILABLE`; after it the connection is aborted, so the client must treat a short body as a failure.
+- **Download limit:** one API process streams at most 16 downloads at once; the 17th is 503 `DOWNLOAD_CAPACITY_REACHED` (retry later), and `attachment.download` allows 600 per hour per account. A storage failure before the first byte is 503 `STORAGE_UNAVAILABLE`; after it the connection is aborted, so the client must treat a short body as a failure. A download that moves no byte for 30 seconds is destroyed by the server, so the client sees a short body too: treat it the same way.
 - **Remove:** `POST /attachments/:attachmentId/remove` with `{ operationId, expectedVersion, contextRef }`: a Workspace Owner removes any active file; the assignee or reviewer only a file they uploaded.
 
 ## 17. Real-Time Communication
 
-- **Connect:** Socket.IO on the API's own host, path `/socket.io/`, default namespace, long polling and WebSocket. The browser sends the session cookie with the handshake; there is no token in the message. A refused handshake is a `connect_error` whose message is the code: `FORBIDDEN` (origin), `RATE_LIMITED`, `UNAUTHENTICATED`, `EMAIL_NOT_VERIFIED`. A person may hold at most 10 sockets and 20 subscriptions per socket, may send at most 60 `subscribe` or `unsubscribe` messages per 60 seconds per socket, and a message is at most 4096 bytes.
-- **Rooms:** after connecting, the client sends `subscribe` with `{ scope, id }` for `organization`, `workspace`, `board` or `card`, and gets an ack `{ ok: true }` or `{ ok: false, code }` (the code the scope's read route would answer, or `VALIDATION_ERROR`, `RATE_LIMITED`, `INTERNAL_ERROR`). A person's own room is joined automatically.
+- **Connect:** Socket.IO on the API's own host, path `/socket.io/`, default namespace, long polling and WebSocket. The browser sends the session cookie with the handshake; there is no token in the message. A refused handshake is a `connect_error` whose message is the code: `FORBIDDEN` (origin), `RATE_LIMITED`, `UNAUTHENTICATED`, `EMAIL_NOT_VERIFIED`, and `INTERNAL_ERROR` when the check itself fails. A person may hold at most 10 sockets and 20 subscriptions per socket, may send at most 60 `subscribe` or `unsubscribe` messages per 60 seconds per socket, and a message is at most 4096 bytes.
+- **Rooms:** after connecting, the client sends `subscribe` with `{ scope, id }` for `organization`, `workspace`, `board` or `card`, and must pass an acknowledgement callback: a `subscribe` or `unsubscribe` without one is ignored and the room is not joined. The ack is `{ ok: true }` or `{ ok: false, code }` (the code the scope's read route would answer, or `VALIDATION_ERROR`, `RATE_LIMITED`, `INTERNAL_ERROR`). A person's own room is joined automatically.
 
 | Event | Direction | Payload | When | Frontend reaction |
 | --- | --- | --- | --- | --- |
 | `subscribe` | client to server | `{ scope, id }` | a screen opens | wait for the ack; on a refusal show not found or not allowed |
 | `unsubscribe` | client to server | `{ scope, id }` | a screen closes | none |
-| `invalidate` | server to client | `{ scope, id, boardRevision }` (`scope` also `notifications`) | after a commit that changes something the person may read | read the thing again over HTTP; keep the highest `boardRevision` seen |
+| `invalidate` | server to client | `{ scope, id, boardRevision }` (`scope` also `notifications`) | after a commit that changes something the person may read | read the thing again over HTTP; keep the highest `boardRevision` seen (it is null for every scope but `board`) |
 | `subscription.revoked` | server to client | `{ scope, id }` | the person lost access to the room | stop showing it, show access lost, subscribe again only after access returns |
 
 - A signal holds IDs and a revision only, never data. Signals are best effort and not ordered across commits.
@@ -451,15 +451,43 @@ The meaning of each code is documented where its route is, in `docs/guide.md` se
 
 ## 25. Idempotency & Duplicate Requests
 
-- Every card command, every comment command and every file command carries `operationId`: a UUIDv7 in lowercase canonical form, generated by the client. A duplicate with the same actor, command and payload gets the stored answer and does nothing again (a stored refusal is answered again too). The same ID with another actor, command or payload is 409 `OPERATION_ID_REUSED`.
+- Every card command, comment command, file command, dispute command and case command (claim, transfer, resolve; the case preview writes nothing and has none) carries `operationId`: a UUIDv7 in lowercase canonical form, generated by the client. A duplicate with the same actor, command and payload gets the stored answer and does nothing again (a stored refusal is answered again too). The same ID with another actor, command or payload is 409 `OPERATION_ID_REUSED`.
 - An ID older than 24 hours or more than 10 minutes ahead of the server clock is 400 `OPERATION_EXPIRED` and stores nothing; correct the client clock from the `Date` header.
 - **Reconcile:** `POST /operations/:operationId/reconcile` (no body) answers the receipt `{ operationId, status, outcomeCode, resultRef, registeredAt }`. If the command never arrived, the server records it as `NOT_APPLIED` so it can never apply later, and a later send with that ID is 409 `OPERATION_NOT_APPLIED`; send the command again with a new ID if it is still wanted. It is open to an outdated client.
-- The routes without an `operationId` (account routes, invitations, memberships, workspace and board settings, archive and restore, notification read) are not receipted: a repeat is answered by the current state (for example 409 `MEMBERSHIP_STATE_CONFLICT`).
+- The routes without an `operationId` (account routes, invitations, memberships, workspace and board settings, archive and restore, case preview, notification read) are not receipted: a repeat is answered by the current state (for example 409 `MEMBERSHIP_STATE_CONFLICT`).
 
 ## 26. Backend Constraints Frontend Must Respect
 
 - **Client guard.** Send `X-Client-Version: 1` (`CLIENT_VERSION`) on every request. A state-changing request from a client below `MIN_CLIENT_VERSION` (now 1) is refused with 409 `CLIENT_OUTDATED` before any lookup; a header that is not a positive integer is 400. A missing header counts as current. On `CLIENT_OUTDATED` stop sending commands, reconcile any operation whose answer was lost, show the "Client outdated" banner, keep the draft and offer a reload; never retry the command. `GET`, `HEAD`, the socket and `POST /operations/:operationId/reconcile` ignore the header.
-- **Rate limits** (fixed windows, per process): sign-up 10 per hour per IP address; sign-in 30 per 10 minutes per IP address and 10 per 10 minutes per email; organization creation 10 per hour; workspace creation 10 per hour; invitations 30 per hour; `workspace.write` 120 per hour; `governance.write` 120 per hour; `card.write` 600 per hour (cards, comments, files, disputes); `operations.reconcile` 120 per hour; `attachment.upload` 60 per hour; `attachment.download` 600 per hour; socket connection 60 per minute per address. The refusal is 429 `RATE_LIMITED` with `Retry-After`. The other per-route limits are in `docs/guide.md` section 8.
+- **Rate limits** (fixed windows, per process; a refusal is 429 `RATE_LIMITED` with `Retry-After`). Every limit, by the name the catalog's Limit column uses:
+
+| Limit | Counted per | Requests | Window |
+| --- | --- | --- | --- |
+| `attachment.download` | account | 600 | 3600 s |
+| `attachment.upload` | account | 60 | 3600 s |
+| `auth.email-verification.confirm.ip` | ip | 30 | 600 s |
+| `auth.google.ip` | ip | 30 | 600 s |
+| `auth.login.email` | email | 10 | 600 s |
+| `auth.login.ip` | ip | 30 | 600 s |
+| `auth.password-reset.confirm.ip` | ip | 10 | 600 s |
+| `auth.password-reset.email` | email | 5 | 3600 s |
+| `auth.password-reset.ip` | ip | 10 | 3600 s |
+| `auth.register.ip` | ip | 10 | 3600 s |
+| `card.write` | account | 600 | 3600 s |
+| `governance.write` | account | 120 | 3600 s |
+| `invitations.accept` | account | 20 | 600 s |
+| `invitations.send` | account | 30 | 3600 s |
+| `me.email-verification.account` | account | 5 | 3600 s |
+| `me.google-link.account` | account | 20 | 3600 s |
+| `me.password.account` | account | 10 | 3600 s |
+| `operations.reconcile` | account | 120 | 3600 s |
+| `organizations.create` | account | 10 | 3600 s |
+| `realtime.connect` | ip | 60 | 60 s |
+| `realtime.message` | socket | 60 | 60 s |
+| `workspace.write` | account | 120 | 3600 s |
+| `workspaces.create` | account | 10 | 3600 s |
+
+  `by` is the counted key: the client address (`ip`), the account, or the email address (sign-in and reset requests also count per email: `auth.login.email` and `auth.password-reset.email`).
 - **Sizes:** JSON body 100 kb; file 10,000,000 bytes; socket message 4096 bytes; 5 files per card; 10 sockets per person; 20 subscriptions per socket; a dispute has at most 10 evidence items.
 - **State:** a pending workspace, an archived board and a card under a case, a pending deletion or being deleted refuse the commands named in section 11.
 - **Origin:** same origin (section 2).
@@ -473,9 +501,9 @@ The meaning of each code is documented where its route is, in `docs/guide.md` se
 | Error codes and statuses | section 19 | `packages/contracts/src/errors.ts` | Consistent: generated from the snapshot, which the test compares with the source |
 | Socket events | section 17 | `apps/api/src/modules/realtime/` | Consistent: the test compares the names with the source |
 | Envelope | section 6 | `packages/contracts/src/envelope.ts` | Consistent |
-| Request and response bodies | `packages/contracts` schemas | handlers | Not frozen by the test (names and statuses only); a body change is still an approval item |
+| Request and response bodies | `packages/contracts` schemas | handlers | Not in the snapshot (it holds routes, error codes with status, and event names); a body change is still an approval item |
 | Pagination limits | section 13 | `PAGE_LIMIT`, `HISTORY_PAGE_LIMIT` | Consistent |
-| Rate limit values | section 26 | `@RateLimit` constants | Consistent with the guide at the time of writing; the values are not in the snapshot |
+| Rate limit values | section 26 | the `declareRateLimit` and `@RateLimit` declarations | Consistent: read from the code when this document was written; not in the snapshot |
 
 ## 28. Frontend Agent Instructions
 
@@ -494,5 +522,4 @@ The meaning of each code is documented where its route is, in `docs/guide.md` se
 - **UNKNOWN — confirmation required:** the production API base URL and how the frontend is served under the API's origin (section 2, section 3).
 - **UNKNOWN — confirmation required:** whether the deployed environment enables Google sign-in (section 4).
 - **UNKNOWN — confirmation required:** how the `__Host-` and `Secure` session cookie behaves over plain `http://localhost` in each browser; use the local HTTPS or the browser's localhost exception your team agrees on.
-- **UNKNOWN — confirmation required:** the rate-limit values of routes not listed in section 26 are in `docs/guide.md` section 8 and are not frozen by the snapshot.
 - The response shapes of a few list routes (`ReturnType<…>` entries in the catalog) are documented in `docs/guide.md` section 8, not in this document.

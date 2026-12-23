@@ -1,8 +1,8 @@
 // The freeze of API v1: the routes the application serves, the error codes with their HTTP
 // status and the Socket.IO event names must equal the committed snapshot
 // (packages/contracts/src/api-v1.snapshot.json). After the Backend Gate a change to any of them
-// is an approval item, so it fails here until the slice whose Scope names the change updates the
-// snapshot:
+// is an approval item, so it fails here until the project owner has approved the change and the
+// snapshot is updated:
 //
 //   UPDATE_API_CONTRACT=1 pnpm --filter @workaholyx/api test --selectProjects e2e --testPathPatterns api-contract
 //   pnpm exec prettier --write packages/contracts/src/api-v1.snapshot.json
