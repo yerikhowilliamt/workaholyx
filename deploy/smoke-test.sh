@@ -20,8 +20,8 @@ readonly API_IMAGE=workaholyx-api:smoke
 readonly MIGRATE_IMAGE=workaholyx-migrate:smoke
 # The release a rollback returns to: its commit, and the digest of its API image (the one the publish
 # job printed). Update both after every release; linux/arm64 only, like every published image.
-readonly PREVIOUS_RELEASE=c5890926950802b32af73a4ff387ef2be95532ab
-readonly PREVIOUS_API_IMAGE=ghcr.io/yerikhowilliamt/workaholyx-api@sha256:52e6a9b5244b4ab19e35eee11933e0e405db00ec45f0c0cd7a2c4a03839ddda8
+readonly PREVIOUS_RELEASE=32f1b10ed79491ce42503bea53378cbd41d7a82b
+readonly PREVIOUS_API_IMAGE=ghcr.io/yerikhowilliamt/workaholyx-api@sha256:b6e961d8cb5b2257b860a4741d01974b14fa89d5edd457992fab9a309a69463c
 DEPLOY_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$DEPLOY_DIR/.." && pwd)
 readonly DEPLOY_DIR REPO_ROOT
