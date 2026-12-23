@@ -297,16 +297,17 @@ function rawConnection(url: string, { allowHalfOpen = false, slowRead = false } 
   let from = 0;
   socket.on('data', (chunk: Buffer) => {
     received.push(chunk.toString('latin1'));
-    // A client that reads slowly leaves bytes of the server's close unread in the kernel, which
-    // is how a reset can cut an answer short.
+    // A client that reads slowly leaves the answer's tail and the queued body unread in the
+    // kernel when the server closes, which is how a reset can cut the answer short.
     if (slowRead) {
       socket.pause();
       setTimeout(() => socket.resume(), 5);
     }
   });
   socket.on('error', () => undefined);
-  // Not `once(socket, 'close')`: that rejects on the 'error' event, and a server that closes a
-  // connection holding a body it never read ends it with a reset, which is expected here.
+  // Not `once(socket, 'close')`: that rejects on the 'error' event, and a server that destroys a
+  // connection with no answer running, while it holds a body it never read, ends it with a reset,
+  // which is expected here.
   const closed = new Promise<void>((resolve) =>
     socket.once('close', () => {
       resolve();
@@ -744,7 +745,8 @@ describe('SIGTERM (V-15 graceful shutdown)', () => {
 
       const stopping = child.stop();
       await until('the API refuses new connections', () => refuses(child.url));
-      // A body the server never reads: it must not hold the connection open either.
+      // A body that arrives behind the running answer: the server reads and discards it, and it
+      // must neither cut the answer nor hold the connection open.
       const late = lateCard(boardId, 1_000_000);
       connection.send(late.raw);
       storage.release();
