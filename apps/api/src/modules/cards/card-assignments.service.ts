@@ -2,7 +2,11 @@ import { Injectable } from '@nestjs/common';
 import type { CardReplaceAssignmentRequest } from '@workaholyx/contracts';
 import { AppConfig } from '../../common/config/config.module';
 import { ApiException } from '../../common/http/exception.filter';
-import { registerConflict, requireAdmittedOrHandlerRepair } from '../disputes/case-intake';
+import {
+  registerConflict,
+  requireAdmittedOrHandlerRepair,
+  requireNotBeingDeleted,
+} from '../disputes/case-intake';
 import { executeOnce, type Intent, payloadHash } from '../operations/receipts';
 import {
   clockAfterLocks,
@@ -94,6 +98,7 @@ export class CardAssignmentsService {
               await requireWorkspaceOwner(tx, scope.workspace, userId);
               if (card.workspaceStatus !== 'ACTIVE') throw new ApiException('WORKSPACE_NOT_ACTIVE');
               if (card.boardStatus !== 'ACTIVE') throw new ApiException('BOARD_ARCHIVED');
+              await requireNotBeingDeleted(tx, cardId);
               // Judged on the current state, and on the state at the base: the status and the
               // assignments the later changes replaced. Valid at the base and invalid now only
               // because of a later change is step 4 of System Design §4.8.2 (a conflict with that

@@ -3,6 +3,10 @@ import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR, APP_PIPE } from '@nestjs/core';
 import { ConfigModule } from './common/config/config.module';
 import { DatabaseModule } from './common/database/database.module';
 import { HealthModule } from './common/health/health.module';
+import {
+  ClientVersionGuard,
+  minimumClientVersionProvider,
+} from './common/http/client-version.guard';
 import { EnvelopeInterceptor } from './common/http/envelope.interceptor';
 import { HttpExceptionFilter } from './common/http/exception.filter';
 import { OriginGuard } from './common/http/origin.guard';
@@ -21,7 +25,8 @@ import { SessionGuard } from './modules/identity/session.guard';
 import { WorkspacesModule } from './modules/workspaces/workspaces.module';
 
 // Global guards and interceptors run in the order they are registered: origin check, per-IP
-// limits (so 401 answers count), session, then per-account limits.
+// limits (so 401 and outdated-client answers count), client version, session, then per-account
+// limits.
 @Module({
   imports: [
     LoggerModule,
@@ -46,6 +51,8 @@ import { WorkspacesModule } from './modules/workspaces/workspaces.module';
     { provide: APP_FILTER, useClass: HttpExceptionFilter },
     { provide: APP_GUARD, useClass: OriginGuard },
     { provide: APP_GUARD, useClass: RateLimitGuard },
+    minimumClientVersionProvider,
+    { provide: APP_GUARD, useClass: ClientVersionGuard },
     { provide: APP_GUARD, useClass: SessionGuard },
   ],
 })

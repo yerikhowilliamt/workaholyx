@@ -1,0 +1,20 @@
+# Local V-13 load stack only (compose.load.yml), never on a host: plain HTTP on :80, every route
+# forwarded to the API (the production Caddyfile forwards only /health/live). The driver gives each
+# simulated user its own client address in X-Load-Client; it becomes X-Forwarded-For, which the API
+# trusts because the request comes from Caddy's fixed address, so the per-address limits of the
+# API apply per user as they would for 15 real clients. This is why the file must stay local: it
+# trusts a header the client sends.
+{
+	auto_https off
+	servers {
+		protocols h1
+	}
+}
+
+:80 {
+	reverse_proxy api:3000 {
+		# The API adopts the ID because it trusts Caddy's address, as in production.
+		header_up X-Request-Id {http.request.uuid}
+		header_up X-Forwarded-For {http.request.header.X-Load-Client}
+	}
+}

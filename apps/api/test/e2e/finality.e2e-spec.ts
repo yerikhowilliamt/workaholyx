@@ -52,7 +52,10 @@ import {
   insertBoard,
   insertCard,
   insertCardChange,
+  insertCardDeletionRequest,
   insertDisputeCase,
+  insertDisputeDecision,
+  insertFinishedCard,
   setChangeWindow,
 } from '../support/fixtures';
 import type { Response } from 'supertest';
@@ -254,6 +257,108 @@ describe('anchor verification (V-16)', () => {
 
     expect(await changeOf(changeId)).toEqual(before);
     expect(await jobsOf('FINALIZE_CHANGE_WINDOW')).toEqual([]);
+  });
+
+  // System Design 4.8.3 "Board revision": the outcome's `finalAt` and a pending deletion's
+  // `earliestDeletionAt` are summary fields, so a later deadline on either advances the revision.
+  describe('the board revision', () => {
+    const boardOf = async (cardId: string): Promise<string> => {
+      const [row] = await testDb().prisma.$queryRaw<{ boardId: string }[]>`
+        SELECT board_id AS "boardId" FROM cards WHERE id = ${cardId}::uuid`;
+      return row?.boardId ?? '';
+    };
+    const outcomeCard = async (outcome: 'OPEN' | 'UNDER_CASE' = 'OPEN') => {
+      const { workspaceId, owner } = await ownedWorkspace();
+      const boardId = await insertBoard(fixtureClient(), {
+        workspaceId,
+        createdByUserId: owner.userId,
+        name: uniqueBoardName(),
+      });
+      const { cardId, outcomeChangeId } = await insertFinishedCard(fixtureClient(), {
+        boardId,
+        workspaceId,
+        userId: owner.userId,
+        outcome,
+      });
+      return { cardId, changeId: outcomeChangeId, boardId };
+    };
+    const deletionCard = async (status: 'PENDING' | 'PURGE_AUTHORIZED') => {
+      const { cardId, changeId } = await insertCardDeletionRequest(fixtureClient(), { status });
+      return { cardId, changeId, boardId: await boardOf(cardId) };
+    };
+    const decisionOn = async (cardId: string): Promise<string> => {
+      const { caseId } = await insertDisputeCase(fixtureClient(), {
+        cardId,
+        status: 'CLOSED',
+        closedAt: new Date(),
+      });
+      return (await insertDisputeDecision(fixtureClient(), { caseId })).decisionId;
+    };
+    const createdChange = async () => {
+      const { cardId, changeId, boardId } = await plainCard();
+      return { cardId, changeId, boardId };
+    };
+
+    it.each([
+      ['the outcome', () => outcomeCard()],
+      // finalAt is shown whatever the outcome's finality, so a case does not hide the extension.
+      ['an outcome under a case', () => outcomeCard('UNDER_CASE')],
+      ['a pending deletion request', () => deletionCard('PENDING')],
+      ['an authorized deletion request', () => deletionCard('PURGE_AUTHORIZED')],
+    ] as const)('advances once when the anchor moves the deadline of %s', async (_, scene) => {
+      const { cardId, changeId, boardId } = await scene();
+      // A deadline earlier than commit + 168 h, so the run extends it.
+      await setWindow(changeId, `now() + interval '167 hours'`, false);
+      const start = await boardRevision(boardId);
+
+      expect(await runVerify(changeId, cardId)).toEqual({ outcome: 'succeeded' });
+      expect(await boardRevision(boardId)).toBe(start + 1);
+
+      // A second run moves nothing, so the revision stays.
+      expect(await runVerify(changeId, cardId)).toEqual({ outcome: 'succeeded' });
+      expect(await boardRevision(boardId)).toBe(start + 1);
+    });
+
+    it('keeps the revision when the anchor leaves the outcome deadline where it was', async () => {
+      const { cardId, changeId, boardId } = await outcomeCard();
+      await setWindow(changeId, `now() + interval '200 days'`, false);
+      const start = await boardRevision(boardId);
+
+      expect(await runVerify(changeId, cardId)).toEqual({ outcome: 'succeeded' });
+
+      expect((await changeOf(changeId)).anchorVerified).toBe(true);
+      expect(await boardRevision(boardId)).toBe(start);
+    });
+
+    it.each([
+      ['a change that is no summary field', createdChange],
+      [
+        'a rejected deletion request',
+        async () => {
+          const found = await deletionCard('PENDING');
+          // Rejected by a decision (ERD 5.2 needs one): only the status matters to the handler.
+          await fixtureClient().query(
+            `UPDATE card_deletion_requests SET status = 'REJECTED',
+                    rejected_by_decision_id = $2 WHERE change_id = $1`,
+            [found.changeId, await decisionOn(found.cardId)],
+          );
+          return found;
+        },
+      ],
+    ] as const)('keeps the revision when the anchor extends %s', async (_, scene) => {
+      const { cardId, changeId, boardId } = await scene();
+      await setWindow(changeId, `now() + interval '167 hours'`, false);
+      const before = await changeOf(changeId);
+      const start = await boardRevision(boardId);
+
+      expect(await runVerify(changeId, cardId)).toEqual({ outcome: 'succeeded' });
+
+      const [moved] = await testDb().prisma.$queryRaw<{ later: boolean }[]>`
+        SELECT dispute_closes_at > ${before.closesText}::timestamptz AS later
+          FROM card_changes WHERE id = ${changeId}::uuid`;
+      expect(moved?.later).toBe(true);
+      expect(await boardRevision(boardId)).toBe(start);
+    });
   });
 
   it('answers a malformed payload dead and treats a vanished change or card as done', async () => {

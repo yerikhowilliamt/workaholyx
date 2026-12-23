@@ -368,7 +368,7 @@ export class BoardsService {
 
   /**
    * The board's current revision for a reader of its workspace, with the answers of
-   * `GET /boards/:boardId` and no lock (ADR-0006: the probe that repairs a missed signal).
+   * `GET /boards/:boardId` and no lock (ADR-0006: the probe that repairs a change that advanced the revision with no signal, or a signal that was lost).
    */
   async revision(userId: string, boardId: string): Promise<BoardRevision> {
     const [row] = await this.prisma.$queryRaw<{ workspaceId: string; boardRevision: bigint }[]>`

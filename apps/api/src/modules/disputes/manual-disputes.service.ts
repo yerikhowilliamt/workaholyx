@@ -9,6 +9,7 @@ import { ApiException } from '../../common/http/exception.filter';
 import { type Recorded, recorded } from '../../common/http/envelope.interceptor';
 import { CardCommandsService, refusalOf } from '../cards/card-commands.service';
 import { findCardScope, lockCard, requireAssigned } from '../cards/card-policy';
+import { isTimely, windowOpenAt } from '../cards/card-staleness';
 import { executeOnce, type Intent, payloadHash } from '../operations/receipts';
 import { type PolicyDb, requireWorkspaceMember } from '../organizations/access';
 import { registerManualDispute, requireNotBeingDeleted } from './case-intake';
@@ -28,15 +29,12 @@ const NOT_DISPUTABLE: readonly string[] = [
   'RESOLUTION_APPLIED',
 ];
 
-/** The finalities a change may be challenged in, as in `settleConflict`. */
-const DISPUTABLE: readonly string[] = ['OPEN', 'UNDER_CASE'];
-
 type EvidenceKind = 'commentVersionId' | 'attachmentId' | 'cardChangeId';
 
 interface TargetRow {
   readonly changeType: string;
   readonly finality: string;
-  /** Timely at the registration time: the anchor is unverified (counts as open), or before the close. */
+  /** `windowOpenAt` the registration time. */
   readonly windowOpen: boolean;
 }
 
@@ -53,17 +51,14 @@ export async function requireDisputableTarget(
 ): Promise<void> {
   const [target] = await db.$queryRaw<TargetRow[]>`
     SELECT ch.change_type::text AS "changeType", ch.finality::text AS finality,
-           COALESCE(NOT ch.anchor_verified OR ${registeredAt}::timestamptz < ch.dispute_closes_at,
-                    false) AS "windowOpen"
+           ${windowOpenAt(registeredAt)} AS "windowOpen"
       FROM card_changes ch
      WHERE ch.id = ${targetChangeId}::uuid AND ch.card_id = ${cardId}::uuid`;
   if (target === undefined) throw new ApiException('NOT_FOUND', 'body.targetChangeId');
   if (NOT_DISPUTABLE.includes(target.changeType)) {
     throw new ApiException('DISPUTE_TARGET_INVALID', 'body.targetChangeId');
   }
-  if (!DISPUTABLE.includes(target.finality) || !target.windowOpen) {
-    throw new ApiException('STALE_FINAL');
-  }
+  if (!isTimely(target)) throw new ApiException('STALE_FINAL');
 }
 
 /**

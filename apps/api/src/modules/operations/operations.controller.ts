@@ -1,6 +1,7 @@
 import { Controller, HttpCode, Param, Post } from '@nestjs/common';
 import { type OperationReceipt, operationIdSchema } from '@workaholyx/contracts';
 import { PrismaService } from '../../common/database/prisma.service';
+import { AllowOutdatedClient } from '../../common/http/client-version.guard';
 import { ApiException } from '../../common/http/exception.filter';
 import { RateLimit } from '../../common/http/rate-limit';
 import { ApiLogger } from '../../common/logging/logger.module';
@@ -24,6 +25,7 @@ export class OperationsController {
   ) {}
 
   @Post(':operationId/reconcile')
+  @AllowOutdatedClient()
   @HttpCode(200)
   @RateLimit({ name: 'operations.reconcile', by: 'account', limit: 120, windowSeconds: 3600 })
   async reconcile(

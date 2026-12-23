@@ -4,10 +4,10 @@
 // for retention download alike (AC-45); a purged file is gone.
 import type { ServerResponse } from 'node:http';
 import { pipeline } from 'node:stream';
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { PrismaService } from '../../common/database/prisma.service';
 import { ApiException } from '../../common/http/exception.filter';
-import { StorageService } from '../../common/storage/storage.service';
+import { type StoredObject, StorageService } from '../../common/storage/storage.service';
 import { requireNotBeingDeleted } from '../disputes/case-intake';
 import { requireWorkspaceMember } from '../organizations/access';
 import { inReadOnlySnapshot } from '../workspaces/board-summary.service';
@@ -70,20 +70,51 @@ export function contentDisposition(filename: string): string {
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 
+/** Provider token of the download limits, so a test can shorten the idle timeout. */
+export const DOWNLOAD_LIMITS = Symbol('DOWNLOAD_LIMITS');
+
+export interface DownloadLimits {
+  /** Downloads one API process streams at once. */
+  readonly slots: number;
+  /** How long a response may go without a byte moving before it is ended. */
+  readonly idleTimeoutMs: number;
+}
+
+/**
+ * Security settings, not System Design §6.2 values. A slow reader keeps its S3 socket borrowed for
+ * as long as its response lives, and the process shares 50 sockets (the SDK default) among
+ * downloads, uploads, finalization and readiness: 16 downloads leave the rest to the others.
+ */
+export const DEFAULT_DOWNLOAD_LIMITS: DownloadLimits = Object.freeze({
+  slots: 16,
+  idleTimeoutMs: 30_000,
+});
+
 @Injectable()
 export class AttachmentDownloadService {
+  private inFlight = 0;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
+    @Inject(DOWNLOAD_LIMITS) private readonly limits: DownloadLimits,
   ) {}
+
+  /** Downloads this process streams now: from the storage read to the end of the response. */
+  get downloadsInFlight(): number {
+    return this.inFlight;
+  }
 
   /**
    * Streams the file, or the range asked for, to `res`. Before the first byte every refusal
    * throws and answers the error envelope: 404 NOT_FOUND for an unknown or purged file, the
    * answers of requireWorkspaceMember for a caller who cannot read the card, 409
    * CARD_BEING_DELETED once the card's purge is authorized, 416
-   * RANGE_NOT_SATISFIABLE, 503 STORAGE_UNAVAILABLE. After it, a storage failure aborts the
-   * response and is logged; a client that leaves closes the storage stream, and is not logged.
+   * RANGE_NOT_SATISFIABLE, 503 DOWNLOAD_CAPACITY_REACHED when every slot is taken (after the
+   * read rule, so a caller who may not read the file is never told the server is busy), 503
+   * STORAGE_UNAVAILABLE. After it, a storage failure aborts the response and is logged; a client
+   * that leaves (even while the storage read is pending), or a response idle for the limit,
+   * closes the storage stream and frees the slot.
    */
   async send(
     userId: string,
@@ -110,37 +141,59 @@ export class AttachmentDownloadService {
       res.setHeader('Content-Range', `bytes */${String(file.sizeBytes)}`);
       throw new ApiException('RANGE_NOT_SATISFIABLE');
     }
-    const startedAt = Date.now();
-    const object = await this.storage.get(file.objectKey, range);
-    res.statusCode = range === undefined ? 200 : 206;
-    res.setHeader('Content-Type', file.contentType);
-    res.setHeader('Content-Length', String(object.contentLength));
-    if (range !== undefined) {
-      res.setHeader(
-        'Content-Range',
-        `bytes ${String(range.start)}-${String(range.end)}/${String(file.sizeBytes)}`,
-      );
+    if (this.inFlight >= this.limits.slots) throw new ApiException('DOWNLOAD_CAPACITY_REACHED');
+    this.inFlight += 1;
+    // The slot and the storage body are released here unless pipeline took both over: pipeline
+    // calls back only once it is running, and it refuses a response that is already closed.
+    let object: StoredObject | undefined;
+    let handedOver = false;
+    try {
+      const startedAt = Date.now();
+      object = await this.storage.get(file.objectKey, range);
+      // The client can leave while the storage read is pending; the S3 socket is lent out until
+      // the body is read or destroyed, so a leave here closes the body and answers nothing.
+      if (res.destroyed) return;
+      res.statusCode = range === undefined ? 200 : 206;
+      res.setHeader('Content-Type', file.contentType);
+      res.setHeader('Content-Length', String(object.contentLength));
+      if (range !== undefined) {
+        res.setHeader(
+          'Content-Range',
+          `bytes ${String(range.start)}-${String(range.end)}/${String(file.sizeBytes)}`,
+        );
+      }
+      res.setHeader('Content-Disposition', contentDisposition(file.filename));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+      res.setHeader('Cache-Control', 'private, no-store');
+      // Whichever ends first names the cause: pipeline destroys the other stream with an error
+      // of its own, so the later event says nothing.
+      let cause: 'storage' | 'client' | undefined;
+      object.body.once('error', () => {
+        cause ??= 'storage';
+      });
+      res.once('close', () => {
+        if (!res.writableFinished) cause ??= 'client';
+      });
+      // The socket's inactivity timer sees both a reader that stopped and a body that stopped; a
+      // listener replaces Node's own destroy, so this one ends the response, which makes pipeline
+      // destroy the storage body and give its socket back.
+      res.setTimeout(this.limits.idleTimeoutMs, () => {
+        cause ??= 'client';
+        res.destroy();
+      });
+      // The one release: pipeline calls back once, after the response finished, the client left,
+      // the storage body failed or the idle timeout ended the response.
+      pipeline(object.body, res, (error) => {
+        this.inFlight -= 1;
+        if (error && cause === 'storage') this.storage.bodyFailed(startedAt);
+      });
+      handedOver = true;
+    } finally {
+      if (!handedOver) {
+        object?.body.destroy();
+        this.inFlight -= 1;
+      }
     }
-    res.setHeader('Content-Disposition', contentDisposition(file.filename));
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
-    res.setHeader('Cache-Control', 'private, no-store');
-    // Whichever ends first names the cause: pipeline destroys the other stream with an error of
-    // its own, so the later event says nothing.
-    let cause: 'storage' | 'client' | undefined;
-    object.body.once('error', () => {
-      cause ??= 'storage';
-    });
-    res.once('close', () => {
-      if (!res.writableFinished) cause ??= 'client';
-    });
-    // shortcut: nothing bounds the downloads running at once, per account or per process, and the
-    // response has no idle timeout, so a client that reads slowly holds one of the process's S3
-    // sockets (50 by the SDK default), shared with upload, finalization and readiness. Upgrade
-    // before the API routes are reachable from outside: a limit on simultaneous downloads, an idle
-    // timeout, or a separate client for downloads.
-    pipeline(object.body, res, (error) => {
-      if (error && cause === 'storage') this.storage.bodyFailed(startedAt);
-    });
   }
 }

@@ -2,7 +2,24 @@ import { z } from 'zod';
 import { assignmentRoleSchema, cardPrioritySchema } from '../models/boards.js';
 import { limitedText, TEXT_LIMITS } from '../text.js';
 import { contextRefSchema, operationIdSchema } from './operations.js';
-import { idParamSchema } from './organizations.js';
+import { idParamSchema, pageQuerySchema } from './organizations.js';
+
+/**
+ * The page size of `GET /cards/:cardId/changes`. Each change carries the text before and after
+ * an edit, so a page of 100 measured 6 to 12 MB at the largest text sizes; 25 keeps a page near
+ * 3 MB. Every other list keeps `PAGE_LIMIT`.
+ */
+export const HISTORY_PAGE_LIMIT = Object.freeze({ default: 25, max: 25 } as const);
+
+/** `pageQuerySchema` with the history's own `limit`: 1 to `HISTORY_PAGE_LIMIT.max`, default the same. */
+export const historyPageQuerySchema = pageQuerySchema.extend({
+  limit: z
+    .string()
+    .regex(/^[0-9]{1,4}$/)
+    .transform(Number)
+    .pipe(z.number().int().min(1).max(HISTORY_PAGE_LIMIT.max))
+    .default(HISTORY_PAGE_LIMIT.default),
+});
 
 // The column allows null; blank text says nothing, so it is stored null.
 const cardDescriptionSchema = limitedText(TEXT_LIMITS.cardDescription).transform((text) =>

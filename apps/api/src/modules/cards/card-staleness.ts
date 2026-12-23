@@ -178,21 +178,38 @@ export class ConflictFound extends Error {
   }
 }
 
-/** The finalities of a change a conflicting command may still be recorded against. */
+/** The finalities of a change that may still be challenged. */
 const DISPUTABLE: readonly string[] = ['OPEN', 'UNDER_CASE'];
 
 /**
+ * The SQL half of the timeliness rule, over a change aliased `ch`: true while its anchor is not
+ * verified (it counts as open, System Design §4.8.1) or `registeredAt` is before
+ * `dispute_closes_at`; a registration at the instant is late. Read as `windowOpen`.
+ */
+export const windowOpenAt = (registeredAt: string): Prisma.Sql =>
+  Prisma.sql`COALESCE(NOT ch.anchor_verified OR ${registeredAt}::timestamptz < ch.dispute_closes_at,
+                      false)`;
+
+/**
+ * Whether an objection against the change is timely (FR-35, FR-36, AC-37: one deadline per change,
+ * the same for a conflict and a manual dispute): its finality is OPEN or UNDER_CASE and its window
+ * was open at the registration time (`windowOpenAt`). Which change types may be challenged at all
+ * is each caller's own rule.
+ */
+export const isTimely = (change: {
+  readonly finality: string;
+  readonly windowOpen: boolean;
+}): boolean => DISPUTABLE.includes(change.finality) && change.windowOpen;
+
+/**
  * Steps 4 and 5 over `candidates`, the changes the command conflicts with, oldest first: the
- * earliest that is disputable (not a resolution, finality OPEN or UNDER_CASE, window open at
- * `registeredAt`) is the target (ConflictFound). With none, the earliest candidate decides: a
- * resolution cannot be disputed (STALE_REFRESH), any other is settled (STALE_FINAL).
+ * earliest that is disputable (not a resolution, and timely at `registeredAt`) is the target
+ * (ConflictFound). With none, the earliest candidate decides: a resolution cannot be disputed
+ * (STALE_REFRESH), any other is settled (STALE_FINAL).
  */
 export function settleConflict(candidates: readonly LaterChange[], registeredAt: string): never {
   const target = candidates.find(
-    (change) =>
-      change.changeType !== 'RESOLUTION_APPLIED' &&
-      DISPUTABLE.includes(change.finality) &&
-      change.windowOpen,
+    (change) => change.changeType !== 'RESOLUTION_APPLIED' && isTimely(change),
   );
   if (target !== undefined) throw new ConflictFound(target, registeredAt);
   const first = candidates[0];
@@ -309,8 +326,7 @@ export async function readChanges(
 ): Promise<LaterChange[]> {
   return db.$queryRaw<LaterChange[]>`
     SELECT ch.id, ch.actor_user_id AS "actorUserId", ch.finality::text AS finality,
-           COALESCE(NOT ch.anchor_verified OR ${registeredAt}::timestamptz < ch.dispute_closes_at,
-                    false) AS "windowOpen",
+           ${windowOpenAt(registeredAt)} AS "windowOpen",
            ch.change_type::text AS "changeType", ch.from_status::text AS "fromStatus",
            ARRAY(SELECT f.field::text FROM card_field_changes f
                   WHERE f.change_id = ch.id) AS fields,

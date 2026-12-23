@@ -1,4 +1,5 @@
-# Local smoke test override, used only by smoke-test.sh, never on the host:
+# Local override, used by smoke-test.sh and, with compose.load.yml, by the local load stack; never on
+# the host. The smoke test runs:
 #   docker compose -p workaholyx-ec2-smoke -f compose.yml -f compose.local.yml --env-file <smoke env> ...
 # Locally built images, SITE_ADDRESS=localhost (Caddy's internal CA), and MinIO with the bucket in
 # place of S3. compose.yml is interpolated first, so the smoke env still sets every variable it needs.
