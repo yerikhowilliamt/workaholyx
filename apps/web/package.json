@@ -3,10 +3,10 @@
   "version": "0.0.0",
   "private": true,
   "scripts": {
-    "build": "pnpm --filter @workaholyx/contracts build && next build",
-    "start": "next start --hostname localhost --port 3001",
-    "dev:web": "next dev --hostname localhost --port 3001",
-    "typecheck": "next typegen && tsc --noEmit -p tsconfig.json",
+    "build": "pnpm --filter @workaholyx/contracts build && NEXT_TELEMETRY_DISABLED=1 next build",
+    "start": "NEXT_TELEMETRY_DISABLED=1 next start --hostname localhost --port 3001",
+    "dev:web": "NEXT_TELEMETRY_DISABLED=1 next dev --hostname localhost --port 3001",
+    "typecheck": "NEXT_TELEMETRY_DISABLED=1 next typegen && tsc --noEmit -p tsconfig.json",
     "test": "jest",
     "test:browser": "playwright test"
   },

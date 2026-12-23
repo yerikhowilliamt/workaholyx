@@ -150,7 +150,8 @@ test('passes the answer through unchanged', async ({ page }) => {
   expect(await refused.text()).toBe(record.body);
 });
 
-for (const path of ['/', '/no-such-page']) {
+// The last one only starts like the image route, so it is a page.
+for (const path of ['/', '/no-such-page', '/_next/imagefoo']) {
   test(`sends the policy with a fresh nonce: ${path}`, async ({ request }) => {
     const nonces: (string | undefined)[] = [];
     for (let visit = 0; visit < 2; visit += 1) {

@@ -20,5 +20,5 @@ export function proxy(request: NextRequest): NextResponse {
 
 export const config = {
   // Not /api: Next.js would hold every request body in memory (next.config.ts).
-  matcher: '/((?!api/|_next/static/|_next/image).*)',
+  matcher: '/((?!api/|_next/static/|_next/image$).*)',
 };
