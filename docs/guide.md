@@ -2,7 +2,7 @@
 
 How to set up, run, test and extend Workaholyx. Each section ends with a **Source** line naming the files that are the truth for it. When a section and its source disagree, the source wins and this guide is the bug.
 
-Workaholyx is a real-time Kanban app. The backend is a NestJS API and worker on PostgreSQL, built first. The Next.js frontend (`apps/web`) is built only after the backend is finished and its API is frozen, so it does not exist yet.
+Workaholyx is a real-time Kanban app. The backend is a NestJS API and worker on PostgreSQL, built first. The Next.js frontend (`apps/web`) is built on the frozen API; so far it is a skeleton with one plain page.
 
 ## Contents
 
@@ -86,7 +86,13 @@ apps/api/                 NestJS 12: one codebase, two entrypoints
   prisma/                 schema.prisma and migrations
   test/                   integration and e2e tests, and test support code
   Dockerfile              API and worker image
-packages/contracts/       Zod schemas and inferred types shared with the future frontend
+apps/web/                 Next.js 16: the web app (App Router)
+  src/app/                pages; the root layout renders every page per request
+  src/proxy.ts            gives every page answer its security headers and nonce
+  src/lib/                code without a page: `security-headers.ts`
+  test/browser/           browser tests and the stack they run on
+  next.config.ts          the `/api` path to the API
+packages/contracts/       Zod schemas and inferred types shared with the web app
 deploy/                   production stack, its local smoke test and the host scripts (section 11)
 docs/                     approved design documents, the deployment runbook and this guide
 .github/workflows/        CI
@@ -162,12 +168,15 @@ Run everything from the repository root. The scripts in `package.json` are the t
 | Command | What it does | Needs the services? |
 | --- | --- | --- |
 | `pnpm install` | Installs dependencies, the git hook and the Prisma client | No |
-| `pnpm run dev` | Starts the local services, builds once, then runs the API and the worker together and restarts them when the code of `apps/api` or `packages/contracts` changes. Ctrl+C stops the API and the worker; the services keep running. | Starts them (Docker must be running) |
+| `pnpm run dev` | Starts the local services, builds once, then runs the API, the worker and the web app (`http://localhost:3001`) together. The API and the worker restart when the code of `apps/api` or `packages/contracts` changes; the web app shows a saved change without a restart. Ctrl+C stops all three; the services keep running. | Starts them (Docker must be running) |
 | `pnpm lint` | ESLint over the repository with type-aware rules; fails on any warning | No |
 | `pnpm format` | Prettier, write | No |
 | `pnpm format:check` | Prettier, check only. Markdown and `docs/` are not formatted. | No |
 | `pnpm typecheck` | `tsc --noEmit` in every package | No (the Prisma client must exist: run `pnpm install` first) |
-| `pnpm test` | Every package's `test` script: `contracts` and all three `apps/api` Jest projects | Yes |
+| `pnpm test` | Every package's `test` script: `contracts`, `web` and all three `apps/api` Jest projects | Yes |
+| `pnpm test:browser` | The browser tests of `apps/web` in Chromium and Firefox; builds the API and the web app first (section 6). Playwright arguments go without `--`, for example `--project=chromium` | Yes |
+| `pnpm --filter @workaholyx/web exec playwright install chromium firefox` | Downloads the test browsers, once per Playwright version | No |
+| `pnpm --filter @workaholyx/web build`, then `start` | Builds the web app (and `packages/contracts`) and serves it on `http://localhost:3001` | `start` needs the API for `/api` |
 | `pnpm --filter @workaholyx/api test --selectProjects unit` | Unit tests only | No |
 | `pnpm --filter @workaholyx/api test --selectProjects integration` | Integration tests only (also `e2e`) | Yes |
 | `pnpm --filter @workaholyx/api test --selectProjects integration --testPathPatterns job-runner` | The specs whose path matches the pattern | Yes |
@@ -189,7 +198,7 @@ Notes:
 - A fresh checkout needs the Prisma client before `typecheck` or `build`. `pnpm install` generates it; if you edit the schema or install produced nothing new, run the `postinstall` command above.
 - The commit hook runs `lint-staged`. CI sets `HUSKY=0` so installing there does not touch git configuration.
 
-**Source:** root `package.json`, `apps/api/package.json`, `packages/contracts/package.json`, `apps/api/jest.config.ts`.
+**Source:** root `package.json`, `apps/api/package.json`, `apps/web/package.json`, `packages/contracts/package.json`, `apps/api/jest.config.ts`.
 
 ## 4. Configuration
 
@@ -221,6 +230,8 @@ The API and the worker validate the environment at startup with the same schema.
 The API and worker connect to PostgreSQL at startup. If it is unreachable they exit with code 1 and write `Cannot connect to the database: <reason>` on a `startup.failed` line, never the URL or the password. The reason is the driver's one-line message, for example `Can't reach database server at 127.0.0.1:55432`, which names host, port and user; any other text is written as `unknown reason`. One connection attempt is abandoned after 5 s (`DATABASE_CONNECTION_TIMEOUT_MS`), also against a server that accepts and never answers. Start the services first.
 
 The validator is `apps/api/src/common/config/config.module.ts`. Adding a variable means adding it there, to `.env.example`, to the CI workflow's `integration` job if tests need it, and to this table.
+
+The web app reads one variable, `API_PROXY_TARGET`: where `/api` goes, by default `http://127.0.0.1:3000`. Next.js reads it in `next dev` and `next build` and writes it into the build, so `next start` ignores it. The web app does not read the root `.env`. `PUBLIC_ORIGIN` must be the web app's origin, `http://localhost:3001` locally: with an older value every sign-in from the browser is refused with 403 `FORBIDDEN`.
 
 ### Configured values (per release)
 
@@ -266,7 +277,7 @@ The runtime image carries no Prisma schema engine and cannot run `migrate`. A de
 
 ## 6. Tests
 
-`pnpm test` runs the `contracts` tests and the three Jest projects of `apps/api`:
+`pnpm test` runs the `contracts` and `web` unit tests and the three Jest projects of `apps/api`; `pnpm test:browser` runs the browser tests:
 
 | Project | Files | Uses services? | Purpose |
 | --- | --- | --- | --- |
@@ -274,8 +285,18 @@ The runtime image carries no Prisma schema engine and cannot run `migrate`. A de
 | `integration` | `apps/api/test/integration/**/*.int-spec.ts`, `apps/api/src/**/*.int-spec.ts` | PostgreSQL, MinIO, Mailpit, and Redis for the realtime part of `health.int-spec` | Database guarantees, transactions, health, worker readiness, tokens and sessions, the job runner, email delivery |
 | `e2e` | `apps/api/test/e2e/**/*.e2e-spec.ts` | PostgreSQL, MinIO, and Redis for `realtime-cross-process` | The real `AppModule` over HTTP: envelope, request ID, HTTP setup, origin check and rate limits, the account and Google routes, the organization, invitation and membership routes, the workspace and board routes, operation receipts and reconciliation, the card routes, the comments and files, the disputes and cases, the board archive, the notifications, the path table and the realtime sockets. `operations-cross-process.e2e-spec.ts` and `realtime-cross-process.e2e-spec.ts` also build the API and start it as other processes (below) |
 | `contracts` | `packages/contracts/src/**/*.spec.ts` | No | Zod schemas and rules |
+| `web` | `apps/web/src/**/*.spec.ts` | No | Pure logic of the web app |
+| browser (Playwright) | `apps/web/test/browser/**/*.browser.ts` | PostgreSQL, MinIO, Mailpit | What a person or a browser sees, in Chromium and Firefox: the `/api` path, the session cookie, the security headers |
 
 The integration and e2e projects read the root `.env` (the database, S3, `PUBLIC_ORIGIN`, `EMAILED_TOKEN_KEYS` and `SMTP_URL`), so `cp .env.example .env` and `docker compose up -d` (wait until the services are healthy, Redis included) come first. The tests never read `REDIS_URL` from `.env`: the harness clears it, and a spec that needs Redis sets its own from `REDIS_PORT`.
+
+### Browser tests
+
+`test/browser/stack.ts` starts everything once per run and stops it at the end, also after a failing test: its own database `workaholyx_test_<8 hex>_web`, the built API, the built worker and the built web app on free ports. The development database is never used. A process or a database that is left behind fails the run.
+
+- **The recorder.** Requests go from the web app to the API through a small forwarder on port 3100, which keeps what the API received and sent: `recorded()`. A test uses it to compare the API's side with the browser's. The port is fixed because Next.js writes the API's address into the build, and it is also the lock: a second run on the machine stops at once with `another browser test run is active on this machine`.
+- **Accounts.** `test/browser/accounts.ts`: `registeredAccount()` and `verifiedAccount()` create a new account through the API; `emailedToken(email, path)` reads the newest link from Mailpit. `clientAddress()` gives a test its own address, sent as `X-Forwarded-For`, so tests do not share the API's rate limits.
+- **Rules.** No retry and no fixed waiting time: a test waits for something it can see. Sign-ins and other steps under test go through the page; only the preparation calls the API directly. Traces, screenshots and videos stay off, because they hold session cookies.
 
 ### Test helpers for identity, jobs and email
 
@@ -1106,12 +1127,13 @@ Exit codes (`EXIT` in `restore-steps.ts`): 0 done; 1 refused or failed (`restore
 
 | Job | Runs |
 | --- | --- |
-| `checks` | `pnpm install --frozen-lockfile`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, then unit tests: `pnpm --filter @workaholyx/contracts test` and `pnpm --filter @workaholyx/api test --selectProjects unit` |
+| `checks` | `pnpm install --frozen-lockfile`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, then unit tests: `pnpm --filter @workaholyx/contracts test`, `pnpm --filter @workaholyx/web test` and `pnpm --filter @workaholyx/api test --selectProjects unit` |
 | `integration` | `docker compose up -d --wait postgres minio mailpit redis`, `docker compose run --rm --no-deps minio-init`, then `pnpm --filter @workaholyx/api test --selectProjects integration e2e` with `DATABASE_URL`, the `S3_*` variables, `PUBLIC_ORIGIN`, `EMAILED_TOKEN_KEYS`, `SMTP_URL` and `MAIL_FROM` (fake values) set at job level |
+| `browser` | After `checks`, beside `integration`: installs Chromium and Firefox, starts the same services and runs `pnpm test:browser`. No other job waits for it |
 | `image` | For `linux/amd64` and `linux/arm64` (one build per platform): builds the runtime image, runs a smoke test and fails if it contains a `schema-engine*` file, then builds the migrate image. On arm64 it also starts PostgreSQL with `docker compose up -d --wait postgres`, runs the migrate image on the empty database, and checks `prisma migrate status` and the `_prisma_migrations` row count against the migration folders |
 | `publish` | Only for a push to `main` or a manual run started on `main`; skipped for every other branch, pull request and manual run. After `image` passed on both architectures: logs in to `ghcr.io` with `GITHUB_TOKEN`, rebuilds the runtime and migrate images for `linux/arm64`, pushes them under the full commit SHA, reads both back and prints their digests and compressed sizes, then logs out (see "Published images") |
 
-CI starts PostgreSQL, MinIO, Mailpit and Redis from `docker-compose.yml`, so images and settings are defined once. The `integration` job sets no `REDIS_URL`: the application under test uses the in-memory realtime adapter, as on a laptop, and only the cross-process realtime specs reach the Compose Redis, through the address they build from `REDIS_PORT`. A change that passes locally with `pnpm lint`, `pnpm format:check`, `pnpm typecheck` and `pnpm test` should pass CI.
+CI starts PostgreSQL, MinIO, Mailpit and Redis from `docker-compose.yml`, so images and settings are defined once. The `integration` job sets no `REDIS_URL`: the application under test uses the in-memory realtime adapter, as on a laptop, and only the cross-process realtime specs reach the Compose Redis, through the address they build from `REDIS_PORT`. A change that passes locally with `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, `pnpm test` and `pnpm test:browser` should pass CI.
 
 ### The image
 
@@ -1291,6 +1313,8 @@ Two more rules apply to all changes:
 | `pnpm install` fails on an unreviewed build script | A new dependency ships an install script. It must be reviewed in `pnpm-workspace.yaml` (`allowBuilds`); adding a dependency needs approval. |
 | `pnpm install` times out on the registry | A slow link to the npm registry. Retry; the cache makes later runs fast. |
 | Port already in use on `docker compose up` | Something else holds 55432, 9000, 9001, 1025, 8025 or 56379. Stop it, or override the port in `.env`. |
+| Every sign-in from the web app answers 403 `FORBIDDEN` | `PUBLIC_ORIGIN` in `.env` is not the web app's origin: set it to `http://localhost:3001` and restart the API. |
+| `browserType.launch: Executable doesn't exist` | The test browsers are not installed: `pnpm --filter @workaholyx/web exec playwright install chromium firefox`. |
 | Jest `ExperimentalWarning` about VM Modules | Expected (see [section 3](#3-commands)). |
 | Test databases left behind after an interrupted run | Ctrl-C skips the global teardown. With no test run active, list them with `SELECT datname FROM pg_database WHERE datname LIKE 'workaholyx\_test\_%';` and drop each one with `DROP DATABASE "<name>" WITH (FORCE);`. |
 | `Exceeded timeout of 30000 ms` in an integration or e2e test | More than 30 s is not a slow setup (clone up to 3.4 s, `TRUNCATE` up to 4.9 s as measured): look for a hang, such as a lock never released or a promise never settled. Do not raise the limit to get green. |

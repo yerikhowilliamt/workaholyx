@@ -19,6 +19,7 @@ Smaller decisions and configured values (sessions, token derivation, membership 
 | [0007](0007-deletion-and-restore-never-revive-data-or-access.md) | Deletion journal and fail-closed restore | D-07, D-08, D-12, R-04, R-05 |
 | [0008](0008-single-host-docker-compose-ec2-then-lightsail.md) | Single host with Docker Compose: EC2, then Lightsail | D-05, D-06, D-14 |
 | [0009](0009-stored-refusals-name-their-field.md) | Stored refusals name their field; amends the receipt redaction rule of ADR-0004 | R-07 |
+| [0010](0010-browser-reaches-the-api-under-one-origin.md) | The browser reaches the API under `/api` on one origin; a proxy removes the prefix | System Design §3, §8.1 |
 
 ## Conventions
 

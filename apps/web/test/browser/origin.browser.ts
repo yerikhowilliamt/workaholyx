@@ -1,0 +1,229 @@
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import AxeBuilder from '@axe-core/playwright';
+import { expect, type Page, type Response, test } from '@playwright/test';
+import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
+import { clientAddress, registeredAccount, verifiedAccount } from './accounts';
+import { digest, recorded, type RecordedRequest, webOrigin } from './stack';
+
+const SESSION_COOKIE = '__Host-workaholyx-session';
+
+test.beforeEach(async ({ context }) => {
+  await context.setExtraHTTPHeaders({ 'X-Forwarded-For': clientAddress() });
+});
+
+/** Sends the request with the page's own fetch and returns the answer as the browser got it. */
+async function send(page: Page, method: string, path: string, body?: object): Promise<Response> {
+  const [response] = await Promise.all([
+    page.waitForResponse((candidate) => new URL(candidate.url()).pathname === path),
+    page.evaluate(
+      async (request) => {
+        const answer = await fetch(request.path, {
+          method: request.method,
+          headers: request.headers,
+          body: request.body,
+        });
+        // Chromium holds the answer back from the test until the page has read it.
+        await answer.arrayBuffer();
+      },
+      {
+        method,
+        path,
+        headers: {
+          [CLIENT_VERSION_HEADER]: String(CLIENT_VERSION),
+          ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      },
+    ),
+  ]);
+  return response;
+}
+
+/** What the API received and answered for this response, matched by its request ID. */
+async function recordOf(response: Response): Promise<RecordedRequest> {
+  const id = await response.headerValue('x-request-id');
+  const record = (await recorded()).find((candidate) => candidate.sent['x-request-id'] === id);
+  if (record === undefined) throw new Error('The API has no answer with this X-Request-Id.');
+  return record;
+}
+
+async function hasSessionCookie(page: Page): Promise<boolean> {
+  return (await page.context().cookies()).some((cookie) => cookie.name === SESSION_COOKIE);
+}
+
+test('signs in and out through /api', async ({ page }) => {
+  const { name, email, password } = await verifiedAccount();
+  await page.goto(webOrigin());
+
+  const signIn = await send(page, 'POST', '/api/auth/login', { email, password });
+  expect(signIn.status()).toBe(200);
+  expect(await hasSessionCookie(page)).toBe(true);
+  const received = await recordOf(signIn);
+  expect(received.path).toBe('/auth/login');
+  expect(received.received.origin).toBe(webOrigin());
+
+  const me = await send(page, 'GET', '/api/me');
+  expect(me.status()).toBe(200);
+  expect(await me.json()).toMatchObject({ data: { name, email, emailVerified: true } });
+
+  expect((await send(page, 'POST', '/api/auth/logout')).status()).toBe(204);
+  expect(await hasSessionCookie(page)).toBe(false);
+  expect((await send(page, 'GET', '/api/me')).status()).toBe(401);
+});
+
+test('refuses a sign-in sent from another origin', async ({ page }) => {
+  const { email, password } = await registeredAccount();
+  // A page of our own would be stopped by its policy (connect-src) before the API is asked.
+  const other = createServer((_req, res) => {
+    res.setHeader('Content-Type', 'text/html');
+    res.end('<!doctype html><title>Another site</title>');
+  });
+  other.listen(0, '127.0.0.1');
+  await once(other, 'listening');
+  try {
+    const otherOrigin = `http://127.0.0.1:${String((other.address() as AddressInfo).port)}`;
+    await page.goto(otherOrigin);
+    const before = (await recorded()).length;
+    await page.evaluate(
+      async ({ url, body }) => {
+        // What a hostile page can send without asking first (no CORS preflight).
+        await fetch(url, { method: 'POST', mode: 'no-cors', credentials: 'include', body });
+      },
+      { url: `${webOrigin()}/api/auth/login`, body: JSON.stringify({ email, password }) },
+    );
+
+    const requests = (await recorded()).slice(before);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({
+      method: 'POST',
+      path: '/auth/login',
+      received: { origin: otherOrigin, 'sec-fetch-site': 'cross-site' },
+      status: 403,
+    });
+    expect(JSON.parse(requests[0]?.body ?? '')).toMatchObject({ code: 'FORBIDDEN' });
+    expect(await hasSessionCookie(page)).toBe(false);
+  } finally {
+    other.closeAllConnections();
+    other.close();
+  }
+});
+
+test('passes the answer through unchanged', async ({ page }) => {
+  // Of the connection between two servers, not of the answer (RFC 9110 section 7.6.1), and the
+  // body's transfer form, which the web app may change.
+  const connectionHeaders = new Set(['connection', 'keep-alive', 'transfer-encoding']);
+
+  async function expectUnchanged(response: Response): Promise<RecordedRequest> {
+    const record = await recordOf(response);
+    expect(response.status()).toBe(record.status);
+    for (const [name, value] of Object.entries(record.sent)) {
+      if (connectionHeaders.has(name)) continue;
+      const got = await response.headerValue(name);
+      // The digest, so a failure never prints the session token.
+      expect(name === 'set-cookie' ? digest(got ?? '') : got, name).toBe(value);
+    }
+    return record;
+  }
+
+  const { email, password } = await registeredAccount();
+  await page.goto(webOrigin());
+
+  const signIn = await send(page, 'POST', '/api/auth/login', { email, password });
+  expect(await signIn.text()).toBe((await expectUnchanged(signIn)).body);
+  const cookie = (await signIn.headerValue('set-cookie')) ?? '';
+  expect(cookie.replace(/=[^;]+/, '=<token>')).toMatch(
+    /^__Host-workaholyx-session=<token>; .*Path=\/; .*HttpOnly; Secure; SameSite=Lax$/,
+  );
+
+  // The API's own limit of 10 sign-ins per email address in 10 minutes.
+  let refused = signIn;
+  for (let attempt = 0; attempt < 10 && refused.status() !== 429; attempt += 1) {
+    const wrong = { email, password: 'fake-wrong-password' };
+    refused = await send(page, 'POST', '/api/auth/login', wrong);
+  }
+  expect(refused.status()).toBe(429);
+  const record = await expectUnchanged(refused);
+  expect(Number(record.sent['retry-after'])).toBeGreaterThan(0);
+  expect(await refused.json()).toMatchObject({ code: 'RATE_LIMITED', status: 429, data: null });
+  expect(await refused.text()).toBe(record.body);
+});
+
+for (const path of ['/', '/no-such-page']) {
+  test(`sends the policy with a fresh nonce: ${path}`, async ({ request }) => {
+    const nonces: (string | undefined)[] = [];
+    for (let visit = 0; visit < 2; visit += 1) {
+      const headers = (await request.get(`${webOrigin()}${path}`)).headers();
+      nonces.push(/'nonce-([^']+)'/.exec(headers['content-security-policy'] ?? '')?.[1]);
+      expect(headers).toMatchObject({
+        'referrer-policy': 'no-referrer',
+        'x-content-type-options': 'nosniff',
+        'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+      });
+      expect(headers['x-powered-by']).toBeUndefined();
+    }
+    expect(nonces[0]).toMatch(/^[A-Za-z0-9+/]{22}==$/);
+    expect(nonces[1]).toMatch(/^[A-Za-z0-9+/]{22}==$/);
+    expect(nonces[1]).not.toBe(nonces[0]);
+  });
+}
+
+for (const path of ['/', '/no-such-page']) {
+  test(`runs its own scripts and logs no violation: ${path}`, async ({ page }) => {
+    const problems: string[] = [];
+    page.on('console', (message) => {
+      if (message.type() === 'error' || message.type() === 'warning') problems.push(message.text());
+    });
+    page.on('pageerror', (error) => problems.push(error.message));
+    await page.goto(`${webOrigin()}${path}`, { waitUntil: 'networkidle' });
+    // React marks the document once its scripts have run and taken over the page.
+    await expect
+      .poll(() =>
+        page.evaluate(() => Object.keys(document).some((key) => key.startsWith('__react'))),
+      )
+      .toBe(true);
+    // The browser reports the 404 of the document itself.
+    expect(problems.filter((text) => !text.includes('404'))).toEqual([]);
+  });
+}
+
+test('blocks an inline script without the nonce', async ({ page }) => {
+  // Text that reached the page's HTML as markup. A script that a trusted script adds is not the
+  // case: 'strict-dynamic' allows it on purpose.
+  await page.route(`${webOrigin()}/`, async (route) => {
+    const answer = await route.fetch();
+    const policy = answer.headers()['content-security-policy'] ?? '';
+    const nonce = /'nonce-([^']+)'/.exec(policy)?.[1] ?? '';
+    const scripts =
+      '<script>document.documentElement.dataset.injected = "yes"</script>' +
+      '<img src="data:," alt="" onerror="document.documentElement.dataset.injected = \'yes\'">' +
+      `<script nonce="${nonce}">document.documentElement.dataset.trusted = "yes"</script>`;
+    const body = (await answer.text()).replace('</body>', `${scripts}</body>`);
+    await route.fulfill({ response: answer, body });
+  });
+  const violations: string[] = [];
+  await page.exposeFunction('reportViolation', (directive: string) => violations.push(directive));
+  await page.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', (event) => {
+      (window as unknown as { reportViolation(directive: string): void }).reportViolation(
+        event.effectiveDirective,
+      );
+    });
+  });
+
+  await page.goto(webOrigin());
+  await expect.poll(() => violations.toSorted()).toEqual(['script-src-attr', 'script-src-elem']);
+  const { injected, trusted } = await page.evaluate(() => {
+    const { dataset } = document.documentElement;
+    return { injected: dataset.injected, trusted: dataset.trusted };
+  });
+  // The script with the nonce ran, so the others could have.
+  expect(trusted).toBe('yes');
+  expect(injected).toBeUndefined();
+});
+
+test('has no accessibility violation', async ({ page }) => {
+  await page.goto(webOrigin());
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+});

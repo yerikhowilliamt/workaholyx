@@ -1,0 +1,24 @@
+import { randomBytes } from 'node:crypto';
+import { type NextRequest, NextResponse } from 'next/server';
+import { securityHeaders } from './lib/security-headers';
+
+/**
+ * Gives every page answer its security headers with a fresh nonce. Next.js reads the nonce from
+ * the policy on the request and puts it on its own scripts, which works only for a page rendered
+ * per request (see the root layout).
+ */
+export function proxy(request: NextRequest): NextResponse {
+  const nonce = randomBytes(16).toString('base64');
+  const headers = securityHeaders(nonce, process.env.NODE_ENV === 'development');
+
+  const requestHeaders = new Headers(request.headers);
+  requestHeaders.set('Content-Security-Policy', headers['Content-Security-Policy'] ?? '');
+  const response = NextResponse.next({ request: { headers: requestHeaders } });
+  for (const [name, value] of Object.entries(headers)) response.headers.set(name, value);
+  return response;
+}
+
+export const config = {
+  // Not /api: Next.js would hold every request body in memory (next.config.ts).
+  matcher: '/((?!api/|_next/static/|_next/image).*)',
+};

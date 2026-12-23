@@ -1,0 +1,287 @@
+// The stack of the browser tests, started once per run by Playwright's global setup: its own
+// database, the built API and worker, and the built web app. Needs the Compose services and .env.
+//
+//   browser -> web app (next start) -> recorder (port 3100) -> API -> workaholyx_test_<8 hex>_web
+//
+// The recorder forwards every request unchanged and keeps what the API received and answered, so
+// a test can compare it with what the browser sent and got: see recorded().
+//
+// The recorder's port is fixed, because Next.js writes the API's address into the build. It is
+// also the lock: a second run on this machine fails on it before it can touch the first one's
+// build in .next.
+import { type ChildProcess, execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer, type IncomingHttpHeaders, request as httpRequest } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import createTemplate, {
+  databaseUrl,
+  quoteName,
+  runPrefix,
+  templateName,
+  withAdmin,
+} from '../../../api/test/integration/global-setup';
+import dropDatabases from '../../../api/test/integration/global-teardown';
+import { mailpitSmtpUrl } from '../../../api/test/support/mailpit';
+
+const WEB_DIR = path.resolve(__dirname, '../..');
+const API_DIR = path.resolve(WEB_DIR, '../api');
+const NEXT_BIN = path.join(WEB_DIR, 'node_modules/next/dist/bin/next');
+const LOOPBACK = '127.0.0.1';
+const RECORDER_PORT = 3100;
+const RECORDER_URL = `http://${LOOPBACK}:${String(RECORDER_PORT)}`;
+const RECORDS_PATH = '/__recorded';
+const READY_TIMEOUT_MS = 60_000;
+const STOP_TIMEOUT_MS = 15_000;
+
+/** One request as the API received it, and its answer as the API sent it. */
+export interface RecordedRequest {
+  readonly method: string;
+  readonly path: string;
+  readonly received: IncomingHttpHeaders;
+  readonly status: number;
+  /** The answer's headers; Set-Cookie as its digest, because it holds the session token. */
+  readonly sent: Readonly<Record<string, string>>;
+  readonly body: string;
+}
+
+/** The origin of the web app under test. Set by the global setup, before the tests start. */
+export function webOrigin(): string {
+  return fromSetup('WORKAHOLYX_TEST_WEB_ORIGIN');
+}
+
+/** The API itself, without the web app or the recorder in front of it. */
+export function apiUrl(): string {
+  return fromSetup('WORKAHOLYX_TEST_API_URL');
+}
+
+function fromSetup(name: string): string {
+  const value = process.env[name];
+  if (value === undefined) throw new Error(`${name} is not set: run pnpm test:browser.`);
+  return value;
+}
+
+/** Everything that reached the API through the web app so far, oldest first. */
+export async function recorded(): Promise<RecordedRequest[]> {
+  return (await (await fetch(`${RECORDER_URL}${RECORDS_PATH}`)).json()) as RecordedRequest[];
+}
+
+export function digest(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function withoutSecrets(headers: IncomingHttpHeaders): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(headers).map(([name, value]) => {
+      const text = Array.isArray(value) ? value.join('\n') : (value ?? '');
+      return [name, name === 'set-cookie' || name === 'cookie' ? digest(text) : text];
+    }),
+  );
+}
+
+async function startRecorder(apiPort: () => number): Promise<() => Promise<void>> {
+  const records: RecordedRequest[] = [];
+  const server = createServer((req, res) => {
+    if (req.url === RECORDS_PATH) {
+      res.end(JSON.stringify(records));
+      return;
+    }
+    const { method = '', url = '', headers } = req;
+    const upstream = httpRequest(
+      { host: LOOPBACK, port: apiPort(), method, path: url, headers },
+      (answer) => {
+        const chunks: Buffer[] = [];
+        answer.on('data', (chunk: Buffer) => chunks.push(chunk));
+        answer.on('end', () => {
+          const body = Buffer.concat(chunks);
+          const status = answer.statusCode ?? 0;
+          // Kept before the answer is passed on, so a test that has the answer finds the record.
+          records.push({
+            method,
+            path: url,
+            received: withoutSecrets(headers),
+            status,
+            sent: withoutSecrets(answer.headers),
+            body: body.toString(),
+          });
+          res.writeHead(status, answer.rawHeaders);
+          res.end(body);
+        });
+      },
+    );
+    upstream.on('error', () => res.destroy());
+    req.pipe(upstream);
+  });
+  server.listen(RECORDER_PORT, LOOPBACK);
+  try {
+    await once(server, 'listening');
+  } catch (error: unknown) {
+    throw new Error(
+      `Port ${String(RECORDER_PORT)} is in use: another browser test run is active on this machine.`,
+      { cause: error },
+    );
+  }
+  return async () => {
+    server.closeAllConnections();
+    server.close();
+    await once(server, 'close');
+  };
+}
+
+async function freePort(): Promise<number> {
+  const server = createServer();
+  server.listen(0, LOOPBACK);
+  await once(server, 'listening');
+  const { port } = server.address() as AddressInfo;
+  server.close();
+  await once(server, 'close');
+  return port;
+}
+
+/** Runs a build step; its output is part of the error, because compilers report on stdout. */
+async function build(command: string, args: string[], cwd: string, env = process.env) {
+  try {
+    await promisify(execFile)(command, args, { cwd, env });
+  } catch (error: unknown) {
+    const { stdout = '', stderr = '' } = error as { stdout?: string; stderr?: string };
+    throw new Error(`${command} ${args.join(' ')} failed:\n${stdout}${stderr}`, { cause: error });
+  }
+}
+
+interface Service {
+  readonly name: string;
+  readonly process: ChildProcess;
+  readonly output: () => string;
+}
+
+function start(name: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Service {
+  const child = spawn(process.execPath, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const output: string[] = [];
+  child.stdout.on('data', (chunk: Buffer) => output.push(chunk.toString()));
+  child.stderr.on('data', (chunk: Buffer) => output.push(chunk.toString()));
+  return { name, process: child, output: () => output.join('') };
+}
+
+function hasEnded({ process: child }: Service): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+async function until(service: Service, isReady: () => Promise<boolean>): Promise<void> {
+  const deadline = Date.now() + READY_TIMEOUT_MS;
+  while (!(await isReady())) {
+    if (hasEnded(service) || Date.now() > deadline) {
+      throw new Error(`The ${service.name} did not become ready:\n${service.output()}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+function answers(url: string): () => Promise<boolean> {
+  return () =>
+    fetch(url).then(
+      (response) => response.ok,
+      () => false,
+    );
+}
+
+/** Asks the process to end and waits for it; one that does not is killed, and that is an error. */
+async function stop(service: Service): Promise<void> {
+  if (hasEnded(service)) return;
+  const exited = once(service.process, 'exit');
+  const timer = setTimeout(() => service.process.kill('SIGKILL'), STOP_TIMEOUT_MS);
+  service.process.kill('SIGTERM');
+  await exited;
+  clearTimeout(timer);
+  if (service.process.signalCode === 'SIGKILL') {
+    throw new Error(`The ${service.name} ignored SIGTERM:\n${service.output()}`);
+  }
+}
+
+/**
+ * Starts the stack and returns the function that stops it, which Playwright also calls after a
+ * failing test. That function fails the run when a process or a database is left behind.
+ */
+export default async function startStack(): Promise<() => Promise<void>> {
+  const cleanups: (() => Promise<void>)[] = [];
+  // Newest first; every step runs, whatever the ones before it did.
+  const stopStack = async (): Promise<void> => {
+    const errors: unknown[] = [];
+    for (const cleanup of cleanups.splice(0).reverse()) {
+      await cleanup().catch((error: unknown) => errors.push(error));
+    }
+    if (errors.length > 0) throw new AggregateError(errors, 'The browser test stack did not stop');
+  };
+
+  try {
+    const [apiPort, webPort] = [await freePort(), await freePort()];
+    cleanups.push(await startRecorder(() => apiPort));
+
+    // Reads the root .env into process.env, where variables that are already set win.
+    await createTemplate();
+    cleanups.push(dropDatabases);
+    const database = `${runPrefix()}_web`;
+    await withAdmin((admin) =>
+      admin.query(
+        `CREATE DATABASE ${quoteName(database)} TEMPLATE ${quoteName(templateName(runPrefix()))}`,
+      ),
+    );
+
+    // The root .env is written for the API in development: its NODE_ENV and PORT are not Next.js's.
+    const webEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      NODE_ENV: 'production',
+      PORT: undefined,
+      NEXT_TELEMETRY_DISABLED: '1',
+      API_PROXY_TARGET: RECORDER_URL,
+    };
+    await build('pnpm', ['--filter', '@workaholyx/api', 'build'], WEB_DIR);
+    await build(process.execPath, [NEXT_BIN, 'build'], WEB_DIR, webEnv);
+
+    const origin = `http://localhost:${String(webPort)}`;
+    const apiEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      NODE_ENV: 'production',
+      PORT: String(apiPort),
+      DATABASE_URL: databaseUrl(database),
+      PUBLIC_ORIGIN: origin,
+      // The recorder is the API's peer, so a test can name its own client address in
+      // X-Forwarded-For and does not share the rate limits of the others.
+      TRUSTED_PROXY_ADDRESSES: LOOPBACK,
+      SMTP_URL: mailpitSmtpUrl(process.env.SMTP_URL),
+      GOOGLE_CLIENT_ID: '',
+      REDIS_URL: '',
+    };
+    const api = start('API', ['dist/main.js'], API_DIR, apiEnv);
+    cleanups.push(() => stop(api));
+    const worker = start('worker', ['dist/worker.js'], API_DIR, apiEnv);
+    cleanups.push(() => stop(worker));
+    const web = start(
+      'web app',
+      [NEXT_BIN, 'start', '--hostname', 'localhost', '--port', String(webPort)],
+      WEB_DIR,
+      webEnv,
+    );
+    cleanups.push(() => stop(web));
+
+    const url = `http://${LOOPBACK}:${String(apiPort)}`;
+    await Promise.all([
+      until(api, answers(`${url}/health/ready`)),
+      until(worker, () =>
+        Promise.resolve(worker.output().includes('"event":"job.runner_started"')),
+      ),
+      until(web, answers(origin)),
+    ]);
+
+    // Playwright's workers start later and inherit these.
+    process.env.WORKAHOLYX_TEST_WEB_ORIGIN = origin;
+    process.env.WORKAHOLYX_TEST_API_URL = url;
+    return stopStack;
+  } catch (error: unknown) {
+    await stopStack().catch((cleanupError: unknown) => {
+      console.error(cleanupError);
+    });
+    throw error;
+  }
+}

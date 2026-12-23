@@ -22,21 +22,22 @@ Workaholyx is a real-time Kanban application for teams. The structure is Organiz
 - **Commands:** card, comment, file, dispute and case commands (the case preview excepted) carry an `operationId` so that a retry gets the same answer (section 25).
 - **Files:** uploaded and downloaded through the API in separate requests; no presigned URL exists (section 16).
 - **Realtime:** a signal says "something you may read changed"; the client then reads over HTTP (section 17).
-- **Same origin.** The API never sends a CORS header, and it refuses a state-changing request (any method but `GET` and `HEAD`) whose `Origin` is not the configured public origin or whose `Sec-Fetch-Site` is not `same-origin` or `none` (403 `FORBIDDEN`). A browser frontend therefore has to call the API from the same origin as `PUBLIC_ORIGIN`. How the frontend and the API are served under one origin in the deployed environment: **UNKNOWN — confirmation required.**
+- **Same origin.** The API never sends a CORS header, and it refuses a state-changing request (any method but `GET` and `HEAD`) whose `Origin` is not the configured public origin or whose `Sec-Fetch-Site` is not `same-origin` or `none` (403 `FORBIDDEN`). A browser frontend therefore has to call the API from the same origin as `PUBLIC_ORIGIN`. A browser therefore calls every route below as `/api/<route>` on the page's origin, and a reverse proxy removes `/api` (ADR-0010). Next.js does this in development. The deployed environment does not serve the web app yet; there Caddy will do it.
 
 ## 3. Base URLs & Environment Configuration
 
 | Environment | Base URL | Prefix | Version |
 | --- | --- | --- | --- |
-| Local development | `http://localhost:3000` (`PORT` and `PUBLIC_ORIGIN` of `.env.example`) | none | none |
+| Local development, from a browser | `http://localhost:3001/api` (the web app; its origin is `PUBLIC_ORIGIN` of `.env.example`) | `/api`, removed by the proxy | none |
+| Local development, the API itself | `http://localhost:3000` (`PORT` of `.env.example`) | none | none |
 | Staging | none is documented | | |
-| Production | **UNKNOWN — confirmation required** (the deployed API's reverse proxy forwards only `/health/live` today, so no browser can reach the rest from outside) | none | none |
+| Production | `/api` on the web app's origin (ADR-0010). The host name is **UNKNOWN — confirmation required**: the web app is not released, and the deployed reverse proxy forwards only `/health/live` today | `/api`, removed by the proxy | none |
 
-Frontend configuration: the API base URL (the page's own origin), and the constants `CLIENT_VERSION` and `CLIENT_VERSION_HEADER` of `@workaholyx/contracts`. No secret is needed in a frontend.
+Frontend configuration: the API base URL (`/api` on the page's own origin), and the constants `CLIENT_VERSION` and `CLIENT_VERSION_HEADER` of `@workaholyx/contracts`. No secret is needed in a frontend.
 
 ## 4. Authentication Contract
 
-- **Mechanism:** an opaque session cookie named `__Host-workaholyx-session`, set by the API with `Path=/; HttpOnly; Secure; SameSite=Lax`. The frontend never reads it; the browser sends it. There is no token in a header, no refresh endpoint and no refresh behaviour.
+- **Mechanism:** an opaque session cookie named `__Host-workaholyx-session`, set by the API with `Path=/; HttpOnly; Secure; SameSite=Lax`. The frontend never reads it; the browser sends it. Chromium and Firefox store and send it over plain `http://localhost` too (tested with the versions of Playwright 1.66.1); Safari is not tested. There is no token in a header, no refresh endpoint and no refresh behaviour.
 - **Sign in:** `POST /auth/register` (201), `POST /auth/login` (200) and `POST /auth/google` (201 for a new account, 200 for an existing one) set the cookie and return the current user. Login and Google sign-in start a new session and revoke the one the request presented; registration starts a session and reads no cookie.
 - **Sign out:** `POST /auth/logout` answers 204 and clears the cookie.
 - **Current user:** `GET /me` answers `{ id, name, email, emailVerified, hasPassword, googleLinked }`; it works for an unverified email.
@@ -519,8 +520,7 @@ The meaning of each code is documented where its route is, in `docs/guide.md` se
 
 ## 29. Unknowns
 
-- **UNKNOWN — confirmation required:** the production API base URL and how the frontend is served under the API's origin (section 2, section 3).
+- **UNKNOWN — confirmation required:** the host name of the web app in production (section 3). How it reaches the API is decided: ADR-0010.
 - **UNKNOWN — confirmation required:** whether the deployed environment enables Google sign-in (section 4).
-- **UNKNOWN — confirmation required:** how the `__Host-` and `Secure` session cookie behaves over plain `http://localhost` in each browser; use the local HTTPS or the browser's localhost exception your team agrees on.
 - **UNKNOWN — confirmation required:** the interval of the periodic revision probe of an open board (section 17); System Design section 4.6 leaves it to validation, and the frontend phase chooses it.
 - The response shapes of a few list routes (`ReturnType<…>` entries in the catalog) are documented in `docs/guide.md` section 8, not in this document.
