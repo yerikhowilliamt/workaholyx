@@ -15,6 +15,8 @@ import {
   commandEnvelopeSchema,
   createCardRequestSchema,
   disputeRecordedResultSchema,
+  HISTORY_PAGE_LIMIT,
+  historyPageQuerySchema,
   openCaseSchema,
   pageQuerySchema,
   TEXT_LIMITS,
@@ -512,6 +514,19 @@ describe('card history (FR-24)', () => {
     expect(pageQuerySchema.safeParse({ order: 'desc' }).success).toBe(false);
     expect(pageQuerySchema.safeParse({ limit: '0' }).success).toBe(false);
     expect(pageQuerySchema.safeParse({ cursor: '7' }).success).toBe(false);
+  });
+
+  it('the history query takes 1 to 25 and defaults to 25; every other list keeps 1 to 100', () => {
+    expect(historyPageQuerySchema.parse({})).toEqual({ limit: HISTORY_PAGE_LIMIT.default });
+    expect(HISTORY_PAGE_LIMIT).toEqual({ default: 25, max: 25 });
+    expect(historyPageQuerySchema.safeParse({ limit: '25' }).success).toBe(true);
+    expect(historyPageQuerySchema.safeParse({ limit: '1', cursor: OPERATION }).success).toBe(true);
+    for (const limit of ['26', '100', '0']) {
+      expect(historyPageQuerySchema.safeParse({ limit }).success).toBe(false);
+    }
+    expect(historyPageQuerySchema.safeParse({ order: 'desc' }).success).toBe(false);
+    expect(pageQuerySchema.safeParse({ limit: '100' }).success).toBe(true);
+    expect(pageQuerySchema.parse({})).toEqual({ limit: 50 });
   });
 });
 

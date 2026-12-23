@@ -328,6 +328,36 @@ describe('GET /cards/:cardId/changes', () => {
     expect(pages.flat().map((item) => item.sequence)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   });
 
+  it('answers 25 changes by default and at most 25 at a time, and a page of the largest texts stays near 3 MB', async () => {
+    const card = await createdCard();
+    // The largest description the schema takes, in the characters JSON escapes at six bytes each.
+    let version = 0;
+    for (let edit = 0; edit < 26; edit += 1) {
+      const description = `${String.fromCharCode(1).repeat(9_999)}${String(edit % 10)}`;
+      version = await step(card.owner.token, card, version, '', { description });
+    }
+    const first = await history(card.owner.token, card.cardId);
+    const page = expectPage(first);
+    expect(page.items).toHaveLength(25);
+    expect(page.nextCursor).not.toBeNull();
+    // The page after sequence 2 is 25 edits that each carry both texts: the largest page the route can
+    // send. The first page starts with the small CREATED change, so it is lighter than the worst one.
+    const small = expectPage(await history(card.owner.token, card.cardId, { limit: '2' }));
+    const worst = await history(card.owner.token, card.cardId, {
+      cursor: small.nextCursor ?? '',
+    });
+    expect(expectPage(worst).items).toHaveLength(25);
+    const worstBytes = JSON.stringify(worst.body).length;
+    expect(worstBytes).toBeGreaterThan(2_900_000);
+    expect(worstBytes).toBeLessThan(3_200_000);
+    const rest = expectPage(
+      await history(card.owner.token, card.cardId, { cursor: page.nextCursor ?? '' }),
+    );
+    expect(rest.items.map((item) => item.sequence)).toEqual([26, 27]);
+    expect(rest.nextCursor).toBeNull();
+    expectPage(await history(card.owner.token, card.cardId, { limit: '25' }));
+  });
+
   it('keeps paging when a change is added between two pages, and shows it on a later page', async () => {
     const card = await createdCard();
     const version = await step(card.assignee.token, card, 0, 'start');
@@ -389,7 +419,7 @@ describe('GET /cards/:cardId/changes', () => {
       'query.cursor',
     ]);
     expectFields(await history(card.owner.token, card.cardId, { cursor: 'x' }), ['query.cursor']);
-    for (const limit of ['0', '101', 'ten', '-1']) {
+    for (const limit of ['0', '26', '101', 'ten', '-1']) {
       expectFields(await history(card.owner.token, card.cardId, { limit }), ['query.limit']);
     }
     expectFields(await history(card.owner.token, card.cardId, { order: 'desc' }), ['query.order']);

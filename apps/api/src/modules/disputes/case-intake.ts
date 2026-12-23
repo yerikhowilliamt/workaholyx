@@ -100,10 +100,10 @@ function proposalOf(command: string, body: ConflictInput['body']): string {
 }
 
 /**
- * The card's open case, or a new one of `origin`: the one place that writes the rule of at most one
- * open case per card (ERD §5.2, which backs it up). A new case advances `boardRevision`, since an
- * open case is summary-visible; joining one advances its `caseRevision`, which stales previews. The
- * card and its board are already locked FOR UPDATE by the caller's chain.
+ * The card's open case, or a new one of `origin`, and whether it is new: the one place that writes
+ * the rule of at most one open case per card (ERD §5.2, which backs it up). A new case advances
+ * `boardRevision`, since an open case is summary-visible; joining one advances its `caseRevision`,
+ * which stales previews. The card and its board are already locked FOR UPDATE by the caller's chain.
  */
 async function openOrJoinCase(
   { tx, lockRows }: TransactionContext,
@@ -113,7 +113,7 @@ async function openOrJoinCase(
     readonly origin: 'AUTOMATIC_CONFLICT' | 'MANUAL';
     readonly at: Prisma.Sql;
   },
-): Promise<string> {
+): Promise<{ readonly caseId: string; readonly opened: boolean }> {
   const { cardId, boardId, origin, at } = input;
   const [open] = await tx.$queryRaw<{ id: string }[]>`
     SELECT id FROM dispute_cases WHERE card_id = ${cardId}::uuid AND status = 'OPEN'`;
@@ -121,7 +121,7 @@ async function openOrJoinCase(
     await lockRows('entity', 'dispute_cases', [open.id], 'UPDATE');
     await tx.$executeRaw`
       UPDATE dispute_cases SET case_revision = case_revision + 1 WHERE id = ${open.id}::uuid`;
-    return open.id;
+    return { caseId: open.id, opened: false };
   }
   const caseId = uuidv7();
   await tx.$executeRaw`
@@ -129,7 +129,27 @@ async function openOrJoinCase(
     VALUES (${caseId}::uuid, ${cardId}::uuid, ${origin}::dispute_origin, 'OPEN', ${at})`;
   await tx.$executeRaw`
     UPDATE boards SET board_revision = board_revision + 1 WHERE id = ${boardId}::uuid`;
-  return caseId;
+  return { caseId, opened: true };
+}
+
+/**
+ * Puts the target change under the case. When it is the card's outcome, the summary's
+ * `outcome.finality` becomes `UNDER_CASE`, so a joined case advances `boardRevision` (System Design
+ * §4.8.3 "Board revision"); a new case has advanced it already, and the revision moves once.
+ */
+async function holdUnderCase(
+  tx: TransactionContext['tx'],
+  input: { readonly targetChangeId: string; readonly boardId: string; readonly opened: boolean },
+): Promise<void> {
+  const [held] = await tx.$queryRaw<{ outcome: boolean }[]>`
+    UPDATE card_changes ch SET finality = 'UNDER_CASE'
+      FROM cards c
+     WHERE ch.id = ${input.targetChangeId}::uuid AND ch.finality = 'OPEN' AND c.id = ch.card_id
+    RETURNING COALESCE(c.outcome_change_id = ch.id, false) AS outcome`;
+  if (!input.opened && held?.outcome === true) {
+    await tx.$executeRaw`
+      UPDATE boards SET board_revision = board_revision + 1 WHERE id = ${input.boardId}::uuid`;
+  }
 }
 
 /**
@@ -149,7 +169,8 @@ async function activeOwners(tx: TransactionContext['tx'], workspaceId: string): 
  *
  * Writes, in the command's transaction: the case (a new one advances `boardRevision`, since an
  * open case is summary-visible; joining one advances its `caseRevision`, which stales previews),
- * the objection at the time the window was judged, the target's finality `UNDER_CASE`, and the
+ * the objection at the time the window was judged, the target's finality `UNDER_CASE` (which
+ * advances `boardRevision` when a joined case takes the card's outcome), and the
  * notifications `CONFLICT_WARNING` to the target change's actor and `CONFLICT_DETECTED` to every
  * active Workspace Owner, never the proposer. Registers the signals for after COMMIT.
  */
@@ -164,7 +185,7 @@ export async function registerConflict(
   if (input.board === 'SHARE') throw new NeedsObjectionChain();
   const at = Prisma.sql`${found.registeredAt}::timestamptz`;
 
-  const caseId = await openOrJoinCase(context, {
+  const { caseId, opened } = await openOrJoinCase(context, {
     cardId,
     boardId,
     origin: 'AUTOMATIC_CONFLICT',
@@ -180,9 +201,7 @@ export async function registerConflict(
             ${input.actorUserId}::uuid, ${at},
             ${proposalOf(input.command, input.body)}::jsonb, ${input.body.contextRef},
             'ACCEPTED', ${at})`;
-  await tx.$executeRaw`
-    UPDATE card_changes SET finality = 'UNDER_CASE'
-     WHERE id = ${found.target.id}::uuid AND finality = 'OPEN'`;
+  await holdUnderCase(tx, { targetChangeId: found.target.id, boardId, opened });
 
   const event = {
     cardId,
@@ -253,7 +272,12 @@ export async function registerManualDispute(
   const { cardId, boardId, workspace } = input;
   const at = Prisma.sql`${input.registeredAt}::timestamptz`;
 
-  const caseId = await openOrJoinCase(context, { cardId, boardId, origin: 'MANUAL', at });
+  const { caseId, opened } = await openOrJoinCase(context, {
+    cardId,
+    boardId,
+    origin: 'MANUAL',
+    at,
+  });
 
   const objectionId = uuidv7();
   await tx.$executeRaw`
@@ -271,9 +295,7 @@ export async function registerManualDispute(
               ${'attachmentId' in item ? item.attachmentId : null}::uuid,
               ${'cardChangeId' in item ? item.cardChangeId : null}::uuid, ${at})`;
   }
-  await tx.$executeRaw`
-    UPDATE card_changes SET finality = 'UNDER_CASE'
-     WHERE id = ${input.targetChangeId}::uuid AND finality = 'OPEN'`;
+  await holdUnderCase(tx, { targetChangeId: input.targetChangeId, boardId, opened });
 
   const told = await recordNotifications(tx, {
     eventType: 'MANUAL_DISPUTE_SUBMITTED',
@@ -308,10 +330,13 @@ async function deletionStateOf(
 
 /**
  * 409 CARD_BEING_DELETED once the card's purge is authorized (System Design §5.4.2 step 1): the
- * gate no command, comment or objection passes. The check of the paths that stay open while a
- * request is only pending (comments, manual disputes, the recording of a conflict, claim and
- * transfer). The card's row lock is held, which the authorization takes too, so the answer cannot
- * change before the command ends.
+ * gate no command, comment or objection passes. Every card and comment command calls it after the
+ * workspace and board checks, and a file finalization or removal right after the caller's
+ * authority; always before the hold, the observed context and the classification, so a card
+ * behind the gate gives that one answer whatever the caller saw; it is also the whole admission
+ * check of the paths that stay open while a request is only pending (comments, manual disputes,
+ * the recording of a conflict, claim and transfer). The card's row lock is held, which the
+ * authorization takes too, so the answer cannot change before the command ends.
  */
 export async function requireNotBeingDeleted(db: PolicyDb, cardId: string): Promise<void> {
   if ((await deletionStateOf(db, cardId)) === 'PURGE_AUTHORIZED') {

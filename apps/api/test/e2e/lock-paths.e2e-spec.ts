@@ -48,6 +48,7 @@ import {
   insertBoard,
   insertCard,
   insertCardDeletionRecord,
+  insertCardDeletionRequest,
   insertDisputeCase,
   insertFinishedCard,
   insertNotification,
@@ -388,6 +389,41 @@ async function disputeScene() {
   return { ...scene, dispute };
 }
 
+/**
+ * A card the reviewer approved, so the approval is its outcome, in a workspace with a second
+ * owner, and the MANUAL case its assignee opened on the start: a registration against the outcome
+ * then joins that case and moves the summary's `outcome.finality` (System Design §4.8.3).
+ */
+async function outcomeScene() {
+  const scene = await cardScene();
+  const otherOwner = await workspaceActorIn(
+    scene.workspaceId,
+    scene.organizationId,
+    'workspace owner',
+  );
+  const cardId = await cardAt(scene, ['start', 'submit', 'begin-review']);
+  await command(scene.reviewer, cardId, 'approve', 3);
+  const [row] = await testDb().prisma.$queryRaw<{ outcome: string; started: string }[]>`
+    SELECT c.outcome_change_id AS outcome, ch.id AS started
+      FROM cards c JOIN card_changes ch ON ch.card_id = c.id AND ch.change_type = 'STARTED'
+     WHERE c.id = ${cardId}::uuid`;
+  if (row === undefined) throw new Error('The scene has no outcome.');
+  const dispute = (actor: Actor, targetChangeId: string) =>
+    expectStatus(
+      as(actor.token)
+        .post(`/cards/${cardId}/disputes`)
+        .send({
+          operationId: uuidv7(),
+          targetChangeId,
+          reason: recordSecret(`Reason ${uuidv7()}`),
+          expectedOutcome: recordSecret(`Outcome ${uuidv7()}`),
+        }),
+      200,
+    );
+  await dispute(scene.assignee, row.started);
+  return { ...scene, otherOwner, cardId, outcome: row.outcome, dispute };
+}
+
 /** The conflict scene after the owner's cancel opened the case of its card, which nobody handles. */
 async function caseScene() {
   const scene = await conflictScene();
@@ -578,9 +614,8 @@ async function commentConflictScene() {
  * A file the assignee added and then removed, and a way for the owner to send a removal based on
  * the version before that removal: it overlaps the removal, which the assignee made.
  */
-async function attachmentConflictScene() {
-  const scene = await cardScene();
-  const cardId = await scene.create();
+/** A card whose assignee added one file at version 1; returns the file's upload attempt. */
+async function attachedFile(scene: CardScene, cardId: string): Promise<string> {
   const upload = await expectStatus(
     as(scene.assignee.token)
       .post(`/cards/${cardId}/upload-attempts`)
@@ -601,6 +636,13 @@ async function attachmentConflictScene() {
       }),
     200,
   );
+  return uploadAttemptId;
+}
+
+async function attachmentConflictScene() {
+  const scene = await cardScene();
+  const cardId = await scene.create();
+  const uploadAttemptId = await attachedFile(scene, cardId);
   const held = await refFor(scene.owner, cardId, 1);
   await expectStatus(
     as(scene.assignee.token)
@@ -620,6 +662,46 @@ async function attachmentConflictScene() {
       200,
     );
   return { ...scene, conflict };
+}
+
+/**
+ * A card without review that its assignee added a file to, started and completed, so the
+ * completion is its outcome; the assignee's MANUAL case on the start is open. The owner's removal
+ * of the file from the started version conflicts with the outcome and joins that case (System
+ * Design §4.8.3).
+ */
+async function attachmentOutcomeScene() {
+  const scene = await cardScene(false);
+  const cardId = await scene.create();
+  const uploadAttemptId = await attachedFile(scene, cardId);
+  await command(scene.assignee, cardId, 'start', 1);
+  await command(scene.assignee, cardId, 'complete', 2, SUMMARY());
+  const [started] = await testDb().prisma.$queryRaw<{ id: string }[]>`
+    SELECT id FROM card_changes WHERE card_id = ${cardId}::uuid AND change_type = 'STARTED'`;
+  if (started === undefined) throw new Error('The scene has no start.');
+  await expectStatus(
+    as(scene.assignee.token)
+      .post(`/cards/${cardId}/disputes`)
+      .send({
+        operationId: uuidv7(),
+        targetChangeId: started.id,
+        reason: recordSecret(`Reason ${uuidv7()}`),
+        expectedOutcome: recordSecret(`Outcome ${uuidv7()}`),
+      }),
+    200,
+  );
+  const conflict = async () =>
+    expectStatus(
+      as(scene.owner.token)
+        .post(`/attachments/${uploadAttemptId}/remove`)
+        .send({
+          operationId: uuidv7(),
+          expectedVersion: 2,
+          contextRef: await refFor(scene.owner, cardId, 2),
+        }),
+      200,
+    );
+  return { ...scene, cardId, conflict };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -906,6 +988,30 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
     const scene = await cardScene();
     const cardId = await scene.create();
     const changeId = await createdChangeOf(cardId);
+    return {
+      boardId: scene.boardId,
+      act: async () => {
+        const handler = createVerifyChangeAnchorHandler({ prisma: testDb().prisma });
+        expect(await handler(windowJob('VERIFY_CHANGE_ANCHOR', changeId, cardId))).toEqual({
+          outcome: 'succeeded',
+        });
+      },
+    };
+  },
+  'job.VERIFY_CHANGE_ANCHOR (summary-visible extension)': async () => {
+    const scene = await cardScene();
+    const cardId = await scene.create();
+    await command(scene.owner, cardId, 'cancel', 0, { reason: recordSecret(`Reason ${uuidv7()}`) });
+    // The cancellation is the card's outcome; a deadline earlier than its commit + 168 h is one
+    // the anchor moves, as a commit held past the grace leaves it (V-16).
+    await fixtureClient().query(
+      `UPDATE card_changes SET dispute_closes_at = now() + interval '167 hours'
+        WHERE id = (SELECT outcome_change_id FROM cards WHERE id = $1)`,
+      [cardId],
+    );
+    const [card] = await testDb().prisma.$queryRaw<{ outcome: string }[]>`
+      SELECT outcome_change_id AS outcome FROM cards WHERE id = ${cardId}::uuid`;
+    const changeId = card?.outcome ?? '';
     return {
       boardId: scene.boardId,
       act: async () => {
@@ -1276,6 +1382,17 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
     await scene.conflict(scene.owner);
     return { boardId: scene.boardId, act: () => scene.conflict(scene.otherOwner) };
   },
+  'card.conflict.join (outcome)': async () => {
+    const scene = await outcomeScene();
+    // A cancellation from the version before the approval conflicts with the approval.
+    return {
+      boardId: scene.boardId,
+      act: () =>
+        command(scene.owner, scene.cardId, 'cancel', 3, {
+          reason: recordSecret(`Reason ${uuidv7()}`),
+        }),
+    };
+  },
   'card.dispute': async () => {
     const scene = await disputeScene();
     return { boardId: scene.boardId, act: () => scene.dispute() };
@@ -1284,6 +1401,10 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
     const scene = await disputeScene();
     await scene.conflict(scene.owner);
     return { boardId: scene.boardId, act: () => scene.dispute() };
+  },
+  'card.dispute (join, outcome)': async () => {
+    const scene = await outcomeScene();
+    return { boardId: scene.boardId, act: () => scene.dispute(scene.reviewer, scene.outcome) };
   },
   'case.claim': async () => {
     const scene = await caseScene();
@@ -1425,6 +1546,10 @@ const RUNNERS: Record<PathKey, () => Promise<Prepared>> = {
   'attachment.conflict.join': async () => {
     const scene = await attachmentConflictScene();
     await scene.conflict();
+    return { boardId: scene.boardId, act: () => scene.conflict() };
+  },
+  'attachment.conflict.join (outcome)': async () => {
+    const scene = await attachmentOutcomeScene();
     return { boardId: scene.boardId, act: () => scene.conflict() };
   },
   'attachment.upload': async () => {
@@ -1571,6 +1696,7 @@ const ROUTES: Record<PathKey, string> = {
   'jobs.claim': 'job claim',
   'job.SEND_EMAIL': 'job SEND_EMAIL',
   'job.VERIFY_CHANGE_ANCHOR': 'job VERIFY_CHANGE_ANCHOR',
+  'job.VERIFY_CHANGE_ANCHOR (summary-visible extension)': 'job VERIFY_CHANGE_ANCHOR',
   'job.FINALIZE_CHANGE_WINDOW': 'job FINALIZE_CHANGE_WINDOW',
   'job.FINALIZE_CHANGE_WINDOW (purge authorization)': 'job FINALIZE_CHANGE_WINDOW',
   'job.CLEAN_UPLOAD_ATTEMPT': 'job CLEAN_UPLOAD_ATTEMPT',
@@ -1596,8 +1722,10 @@ const ROUTES: Record<PathKey, string> = {
   'card.move': 'POST /cards/:cardId/move',
   'card.conflict.open': 'POST /cards/:cardId/cancel',
   'card.conflict.join': 'POST /cards/:cardId/cancel',
+  'card.conflict.join (outcome)': 'POST /cards/:cardId/cancel',
   'card.dispute': 'POST /cards/:cardId/disputes',
   'card.dispute (join)': 'POST /cards/:cardId/disputes',
+  'card.dispute (join, outcome)': 'POST /cards/:cardId/disputes',
   'case.claim': 'POST /cases/:caseId/claim',
   'case.transfer': 'POST /cases/:caseId/transfer',
   'case.resolve': 'POST /cases/:caseId/resolve',
@@ -1612,6 +1740,7 @@ const ROUTES: Record<PathKey, string> = {
   'comment.conflict.join': 'PATCH /comments/:commentId',
   'attachment.conflict.open': 'POST /attachments/:attachmentId/remove',
   'attachment.conflict.join': 'POST /attachments/:attachmentId/remove',
+  'attachment.conflict.join (outcome)': 'POST /attachments/:attachmentId/remove',
 };
 
 type ModuleEntry = { readonly module?: unknown; readonly imports?: unknown[] } | undefined;
@@ -1767,6 +1896,136 @@ describe('the path table', () => {
       revoked.mockRestore();
     },
   );
+});
+
+type OutcomeScene = Awaited<ReturnType<typeof outcomeScene>>;
+
+/** A state that one admission code answers, and who sends the command, by default the row's sender. */
+interface Refusal {
+  readonly prepare?: (scene: OutcomeScene) => Promise<unknown>;
+  readonly sender?: (scene: OutcomeScene) => Promise<Actor>;
+}
+
+const outsider = (scene: OutcomeScene) =>
+  workspaceActorIn(scene.workspaceId, scene.organizationId, 'workspace member');
+
+/** The admission refusals both card rows of the outcome scene list. */
+const CARD_WRITE_REFUSALS: Record<string, Refusal> = {
+  FORBIDDEN: { sender: outsider },
+  WORKSPACE_NOT_ACTIVE: {
+    prepare: (scene) =>
+      fixtureClient().query(
+        `UPDATE workspaces SET status = 'PENDING_ACTIVATION', activated_at = NULL WHERE id = $1`,
+        [scene.workspaceId],
+      ),
+  },
+  BOARD_ARCHIVED: {
+    prepare: (scene) =>
+      fixtureClient().query(
+        `UPDATE boards SET status = 'ARCHIVED', archived_at = now(), archived_by_user_id = $2
+          WHERE id = $1`,
+        [scene.boardId, scene.owner.userId],
+      ),
+  },
+  CARD_BEING_DELETED: {
+    prepare: (scene) =>
+      insertCardDeletionRequest(fixtureClient(), {
+        cardId: scene.cardId,
+        status: 'PURGE_AUTHORIZED',
+        purgeAuthorizedAt: new Date(),
+      }),
+  },
+};
+
+/**
+ * The `checks` column of the rows whose revision rule changed, each code answered by its path on a
+ * scene that triggers it. The codes the test knows must be the row's exactly, so a code added to or
+ * dropped from a row fails here. A job answers no admission code: its rows hold none.
+ */
+const ADMISSIONS: Partial<
+  Record<
+    PathKey,
+    {
+      readonly send: (scene: OutcomeScene, sender: Actor) => Promise<Response>;
+      readonly sender: (scene: OutcomeScene) => Actor;
+      readonly refusals: Record<string, Refusal>;
+    }
+  >
+> = {
+  'card.conflict.join (outcome)': {
+    send: async (scene, sender) =>
+      as(sender.token)
+        .post(`/cards/${scene.cardId}/cancel`)
+        .send({
+          operationId: uuidv7(),
+          expectedVersion: 3,
+          contextRef: await refFor(sender, scene.cardId, 3),
+          reason: recordSecret(`Reason ${uuidv7()}`),
+        })
+        .then((response) => response),
+    sender: (scene) => scene.owner,
+    refusals: CARD_WRITE_REFUSALS,
+  },
+  'card.dispute (join, outcome)': {
+    send: (scene, sender) =>
+      as(sender.token)
+        .post(`/cards/${scene.cardId}/disputes`)
+        .send({
+          operationId: uuidv7(),
+          targetChangeId: scene.outcome,
+          reason: recordSecret(`Reason ${uuidv7()}`),
+          expectedOutcome: recordSecret(`Outcome ${uuidv7()}`),
+        })
+        .then((response) => response),
+    sender: (scene) => scene.reviewer,
+    refusals: {
+      ...CARD_WRITE_REFUSALS,
+      STALE_FINAL: {
+        prepare: (scene) =>
+          setChangeWindow(fixtureClient(), scene.outcome, {
+            disputeClosesAt: new Date(Date.now() - 60_000),
+            anchorVerified: true,
+          }),
+      },
+    },
+  },
+};
+
+describe('the admission codes of the rows whose revision rule changed', () => {
+  it.each([
+    'job.VERIFY_CHANGE_ANCHOR',
+    'job.VERIFY_CHANGE_ANCHOR (summary-visible extension)',
+  ] as const)('%s: a job row holds no admission code', (key) => {
+    expect(PATHS[key].checks).toEqual([]);
+  });
+
+  const cases = Object.entries(ADMISSIONS).flatMap(([key, admission]) =>
+    Object.keys(admission.refusals).map((code) => [key as PathKey, code] as const),
+  );
+
+  it.each(Object.keys(ADMISSIONS) as PathKey[])(
+    '%s: the test knows exactly the codes of its row',
+    (key) => {
+      expect(Object.keys(ADMISSIONS[key]?.refusals ?? {}).sort()).toEqual(
+        [...PATHS[key].checks].sort(),
+      );
+    },
+  );
+
+  it.each(cases)('%s answers %s', async (key, code) => {
+    const admission = ADMISSIONS[key];
+    const refusal = admission?.refusals[code];
+    if (admission === undefined || refusal === undefined) throw new Error(`No ${code} on ${key}.`);
+    const scene = await outcomeScene();
+    await refusal.prepare?.(scene);
+    const sender =
+      refusal.sender === undefined ? admission.sender(scene) : await refusal.sender(scene);
+
+    const response = await admission.send(scene, sender);
+
+    expect(response.status).toBeGreaterThanOrEqual(400);
+    expect((response.body as { code?: string }).code).toBe(code);
+  });
 });
 
 /**

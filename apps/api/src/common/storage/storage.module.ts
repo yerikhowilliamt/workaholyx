@@ -1,5 +1,5 @@
 import { S3Client } from '@aws-sdk/client-s3';
-import { Inject, Module, type OnModuleDestroy } from '@nestjs/common';
+import { Inject, Module, type BeforeApplicationShutdown } from '@nestjs/common';
 import { AppConfig } from '../config/config.module';
 import { ApiLogger } from '../logging/logger.module';
 import { SecurityJournal } from './security-journal';
@@ -62,10 +62,12 @@ import {
   ],
   exports: [S3Client, StorageService, OperationsStorage, SecurityJournal],
 })
-export class StorageModule implements OnModuleDestroy {
+export class StorageModule implements BeforeApplicationShutdown {
   constructor(@Inject(S3Client) private readonly s3: S3Client) {}
 
-  onModuleDestroy(): void {
+  // After every module is destroyed, which includes closing the HTTP server once its running
+  // requests are done: a download still streaming at shutdown would otherwise be cut.
+  beforeApplicationShutdown(): void {
     this.s3.destroy();
   }
 }

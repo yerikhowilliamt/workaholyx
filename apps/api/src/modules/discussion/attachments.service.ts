@@ -30,7 +30,12 @@ import {
   statusBefore,
 } from '../cards/card-staleness';
 import { verifyCardContext } from '../cards/context-ref';
-import { registerConflict, requireAdmitted, withObjectionChain } from '../disputes/case-intake';
+import {
+  registerConflict,
+  requireAdmitted,
+  requireNotBeingDeleted,
+  withObjectionChain,
+} from '../disputes/case-intake';
 import { executeOnce, type Intent, type Outcome, payloadHash } from '../operations/receipts';
 import { clockAfterLocks, type PolicyDb, requireWorkspaceMember } from '../organizations/access';
 import {
@@ -150,6 +155,7 @@ export class AttachmentsService {
             const refusal = await outcomeOf(
               async () => {
                 await requireCommenter(tx, scope.workspace.id, card, userId);
+                await requireNotBeingDeleted(tx, cardId);
                 await requireFilesOpen(tx, scope.workspace.id, card);
                 const observed = await verifyCardContext(tx, this.config, userId, cardId, input);
                 const now = await attemptOf(tx, attachmentId, userId);
@@ -284,6 +290,7 @@ export class AttachmentsService {
           const refusal = await outcomeOf(
             async () => {
               await requireRemover(tx, scope.workspace.id, card, file.uploaderUserId, userId);
+              await requireNotBeingDeleted(tx, cardId);
               await requireFilesOpen(tx, scope.workspace.id, card);
               const observed = await verifyCardContext(tx, this.config, userId, cardId, input);
               const { refusalAtBase } = await classifyStale(

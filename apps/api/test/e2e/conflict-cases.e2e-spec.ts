@@ -9,10 +9,12 @@ import { waitUntilBlocked } from '../support/barrier';
 import {
   appGet,
   as,
+  expectCommentRecorded,
   expectError,
   expectNoSecretLogged,
   expectRecorded,
   fixtureClient,
+  idleInTransactionPid,
   logged,
   logMark,
   lockWaiterPid,
@@ -28,6 +30,7 @@ import {
 } from '../support/governance-app';
 import {
   cardContextRef,
+  commentContextRef,
   insertBoard,
   insertDisputeCase,
   insertDisputeDecision,
@@ -500,7 +503,10 @@ describe('step 4: a conflict with a change that can still be disputed is recorde
     const [kase] = await casesOf(cardId);
     const [objection] = await objectionsOf(cardId);
     expect(kase).toMatchObject({ origin: 'AUTOMATIC_CONFLICT', status: 'OPEN', revision: 0 });
-    expect(objection?.registeredAt.getTime()).toBeLessThanOrEqual(Date.now());
+    // Compared with the database's clock, which sampled it, not with Node's (see the gate case below).
+    const [clock] = await testDb().prisma.$queryRaw<{ now: Date }[]>`
+      SELECT clock_timestamp() AS now`;
+    expect(objection?.registeredAt.getTime()).toBeLessThanOrEqual(clock?.now.getTime() ?? 0);
     expect(objection?.target).toBe(started.id);
     expect(objection?.proposed.command).toBe('card.cancel');
     expect(await receiptOf(operationId)).toMatchObject({
@@ -950,7 +956,11 @@ describe('two conflicts at the card gate', () => {
     const waiter = await lockWaiterPid();
     const wait = await waitUntilBlocked(testDb().prisma, waiter);
     expect(wait.waitEventType).toBe('Lock');
-    const releasedAt = Date.now();
+    // The database's own clock: the registration time is sampled there, and the clocks of Node and of
+    // the database container differ by tens of milliseconds under load.
+    const [clock] = await testDb().prisma.$queryRaw<{ now: Date }[]>`
+      SELECT clock_timestamp() AS now`;
+    const releasedAt = clock?.now.getTime() ?? Number.POSITIVE_INFINITY;
     held.release();
 
     const answers = [expectRecorded(await first), expectRecorded(await second)];
@@ -960,6 +970,107 @@ describe('two conflicts at the card gate', () => {
     expect(objections).toHaveLength(2);
     // The time is sampled after the locks (§4.4): the waiter registers after the holder released.
     expect(objections[1]?.registeredAt.getTime()).toBeGreaterThanOrEqual(releasedAt);
+  });
+
+  // FR-31 and the partial unique index of open cases (ERD §5.2) from two different doors, a
+  // comment edit and a manual dispute, each held before COMMIT while the other waits for the card's
+  // chain. A comment edit holds the board FOR SHARE, so its conflict is run again under the board
+  // FOR UPDATE (System Design §4.8.3); whichever commits first opens the case, the other joins it.
+  /** A started card with a comment edited from another tab, and the two requests that race. */
+  async function twoDoors() {
+    const s = await setup();
+    const cardId = await newCard(s);
+    await step(s.assignee, cardId, 'start');
+    const started = await lastChange(cardId);
+    const commented = await as(s.assignee.token)
+      .post(`/cards/${cardId}/comments`)
+      .send({ operationId: uuidv7(), body: recordSecret(`Comment ${uuidv7()}`) });
+    expect(commented.status).toBe(200);
+    const { commentId } = (commented.body as { data: { commentId: string } }).data;
+    // The author's view of version 1, then an edit from another tab: a change that can still be
+    // disputed, which the edit from version 1 conflicts with.
+    const fromVersionOne = {
+      operationId: uuidv7(),
+      expectedVersionNo: 1,
+      body: recordSecret(`Comment ${uuidv7()}`),
+      contextRef: await commentContextRef(fixtureClient(), s.assignee.userId, commentId, {
+        version: 1,
+      }),
+    };
+    const edited = await as(s.assignee.token)
+      .patch(`/comments/${commentId}`)
+      .send({
+        operationId: uuidv7(),
+        expectedVersionNo: 1,
+        body: recordSecret(`Comment ${uuidv7()}`),
+        contextRef: await commentContextRef(fixtureClient(), s.assignee.userId, commentId),
+      });
+    expect(edited.status).toBe(200);
+    return {
+      cardId,
+      editFromVersionOne: () =>
+        as(s.assignee.token)
+          .patch(`/comments/${commentId}`)
+          .send(fromVersionOne)
+          .then((response) => response),
+      dispute: () =>
+        as(s.reviewer.token)
+          .post(`/cards/${cardId}/disputes`)
+          .send({
+            operationId: uuidv7(),
+            targetChangeId: started.id,
+            reason: recordSecret(`Reason ${uuidv7()}`),
+            expectedOutcome: recordSecret(`Outcome ${uuidv7()}`),
+          })
+          .then((response) => response),
+    };
+  }
+
+  it('a comment conflict waits for a manual dispute in flight and joins its case', async () => {
+    const { cardId, editFromVersionOne, dispute } = await twoDoors();
+    const barrier = useBarrier();
+    const held = barrier.checkpoint('dispute before COMMIT', 'beforeCommit', {
+      label: 'card.dispute',
+    });
+    const disputing = dispute();
+    await held.reached;
+    const holderPid = await idleInTransactionPid();
+    const editing = editFromVersionOne();
+    const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+    expect(wait.blockingPids).toEqual([holderPid]);
+    held.release();
+
+    const disputed = expectRecorded(await disputing);
+    const recorded = expectCommentRecorded(await editing);
+    expect(recorded.caseId).toBe(disputed.caseId);
+    expect(await casesOf(cardId)).toEqual([
+      expect.objectContaining({ origin: 'MANUAL', status: 'OPEN', revision: 1 }),
+    ]);
+    expect(await objectionsOf(cardId)).toHaveLength(2);
+  });
+
+  it('a manual dispute waits for a comment conflict in flight and joins its case', async () => {
+    const { cardId, editFromVersionOne, dispute } = await twoDoors();
+    const barrier = useBarrier();
+    // Only the second attempt commits: the first, under the board FOR SHARE, rolls back.
+    const held = barrier.checkpoint('comment rerun before COMMIT', 'beforeCommit', {
+      label: 'comment.edit',
+    });
+    const editing = editFromVersionOne();
+    await held.reached;
+    const holderPid = await idleInTransactionPid();
+    const disputing = dispute();
+    const wait = await waitUntilBlocked(testDb().prisma, await lockWaiterPid());
+    expect(wait.blockingPids).toEqual([holderPid]);
+    held.release();
+
+    const recorded = expectCommentRecorded(await editing);
+    const disputed = expectRecorded(await disputing);
+    expect(disputed.caseId).toBe(recorded.caseId);
+    expect(await casesOf(cardId)).toEqual([
+      expect.objectContaining({ origin: 'AUTOMATIC_CONFLICT', status: 'OPEN', revision: 1 }),
+    ]);
+    expect(await objectionsOf(cardId)).toHaveLength(2);
   });
 });
 

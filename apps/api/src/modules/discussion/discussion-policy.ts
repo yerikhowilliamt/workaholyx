@@ -160,10 +160,11 @@ const TAKES_FILES: readonly CardStatus[] = ['TO_DO', 'IN_PROGRESS'];
 export const takesFiles = (status: CardStatus): boolean => TAKES_FILES.includes(status);
 
 /**
- * The first rules a file command meets after the person's authority (requireCommenter: FR-22
- * names the same people as FR-23), in this order: an active workspace and board, and no
- * assignment on hold (a file is card data, held as a metadata edit is). They do not depend on
- * what the caller saw, so a command judges them before its observed context.
+ * Rules a file command meets after the person's authority (requireCommenter: FR-22 names the
+ * same people as FR-23), in this order: an active workspace and board, and no assignment on hold
+ * (a file is card data, held as a metadata edit is). They do not depend on what the caller saw,
+ * so a command judges them before its observed context. A finalization and a removal check the
+ * purge gate (requireNotBeingDeleted) before them; an upload attempt after them and the status.
  */
 export async function requireFilesOpen(
   db: PolicyDb,

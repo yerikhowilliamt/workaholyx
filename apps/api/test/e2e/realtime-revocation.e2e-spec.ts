@@ -7,6 +7,7 @@ import type { InvalidateSignal, RealtimeScope, SubscriptionRevoked } from '@work
 import { invalidateSignalSchema } from '@workaholyx/contracts';
 import type { Socket } from 'socket.io-client';
 import { PrismaService } from '../../src/common/database/prisma.service';
+import { RealtimePublisher } from '../../src/modules/realtime/realtime-publisher';
 import { RealtimeReauthorization } from '../../src/modules/realtime/reauthorization';
 import { RealtimeRevocation } from '../../src/modules/realtime/revocation';
 import {
@@ -587,24 +588,24 @@ describe('a revocation that cannot read the database', () => {
   });
 });
 
-describe('a revocation and a periodic pass that wait on the same check', () => {
-  /** Polls PostgreSQL until `count` backends of this database wait for a lock on `boards`. */
-  async function waitForWaitersOnBoards(count: number): Promise<void> {
-    const deadline = Date.now() + 10_000;
-    for (;;) {
-      const { rows } = await fixtureClient().query<{ waiting: number }>(
-        `SELECT count(*)::int AS waiting
-           FROM pg_locks l
-           JOIN pg_class c ON c.oid = l.relation
-          WHERE c.relname = 'boards' AND NOT l.granted
-            AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
-      );
-      if (rows[0]?.waiting === count) return;
-      if (Date.now() > deadline) throw new Error(`Never ${String(count)} waiters on boards.`);
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+/** Polls PostgreSQL until `count` backends of this database wait for a lock on `boards`. */
+async function waitForWaitersOnBoards(count: number): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const { rows } = await fixtureClient().query<{ waiting: number }>(
+      `SELECT count(*)::int AS waiting
+         FROM pg_locks l
+         JOIN pg_class c ON c.oid = l.relation
+        WHERE c.relname = 'boards' AND NOT l.granted
+          AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())`,
+    );
+    if (rows[0]?.waiting === count) return;
+    if (Date.now() > deadline) throw new Error(`Never ${String(count)} waiters on boards.`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
   }
+}
 
+describe('a revocation and a periodic pass that wait on the same check', () => {
   it('sends one subscription.revoked per room, whichever of them leaves it', async () => {
     const s = await scene();
     const member = await watch(s.member, s, ['board']);
@@ -630,6 +631,42 @@ describe('a revocation and a periodic pass that wait on the same check', () => {
     await flush(member);
 
     expect(member.revoked).toEqual([{ scope: 'board', id: s.boardId }]);
+  });
+});
+
+describe('a signal send against a revocation (V-10.4)', () => {
+  it('delivers a signal sent while the revocation waits as IDs only, and no signal after it', async () => {
+    const s = await scene();
+    const member = await watch(s.member, s, ['board']);
+    const signal: InvalidateSignal = { scope: 'board', id: s.boardId, boardRevision: 7 };
+    const locker = await openClient();
+    await locker.query('BEGIN');
+    await locker.query('LOCK TABLE boards IN ACCESS EXCLUSIVE MODE');
+    let removal: Promise<void>;
+    try {
+      removal = as(s.owner.token)
+        .post(`/workspaces/${s.workspaceId}/members/${s.memberEpisodeId}/remove`)
+        .expect(200)
+        .then(() => undefined);
+      // The removal is committed and its revocation waits to read the board, shown by PostgreSQL.
+      await waitForWaitersOnBoards(1);
+      appGet(RealtimePublisher).publish([signal]);
+      await flush(member);
+      // flush() also parses each signal with the strict schema: scope, ID and revision only.
+      expect(member.signals).toEqual([signal]);
+      expect(member.revoked).toEqual([]);
+    } finally {
+      await locker.query('COMMIT');
+      await locker.end();
+    }
+    await removal;
+    await flush(member);
+    expect(member.revoked).toEqual([{ scope: 'board', id: s.boardId }]);
+
+    member.signals.length = 0;
+    appGet(RealtimePublisher).publish([signal]);
+    await flush(member);
+    expect(member.signals).toEqual([]);
   });
 });
 

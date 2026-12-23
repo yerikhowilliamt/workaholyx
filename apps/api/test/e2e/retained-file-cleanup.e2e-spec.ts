@@ -267,7 +267,7 @@ describe('a settled removal on a card with no open case', () => {
     expect(await cleanupJobs(file.cardId)).toMatchObject([{ status: 'SUCCEEDED' }]);
     const page = await as(s.owner.token)
       .get(`/cards/${file.cardId}/changes`)
-      .query({ limit: '50' });
+      .query({ limit: '25' });
     const removal = (
       expectOk(page).body as { data: { id: string; attachment: { state: string } | null }[] }
     ).data.find((change) => change.id === file.removalId);

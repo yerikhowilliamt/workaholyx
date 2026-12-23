@@ -1,7 +1,11 @@
 import { type MiddlewareConsumer, Module, type NestModule, RequestMethod } from '@nestjs/common';
 import { StorageModule } from '../../common/storage/storage.module';
 import { CardsModule } from '../cards/cards.module';
-import { AttachmentDownloadService } from './attachment-download.service';
+import {
+  AttachmentDownloadService,
+  DEFAULT_DOWNLOAD_LIMITS,
+  DOWNLOAD_LIMITS,
+} from './attachment-download.service';
 import { AttachmentsController } from './attachments.controller';
 import { AttachmentsService } from './attachments.service';
 import { CommentsController } from './comments.controller';
@@ -20,6 +24,7 @@ import { closeUntilBodyRead, UploadAttemptsService } from './upload-attempts.ser
     UploadAttemptsService,
     AttachmentsService,
     AttachmentDownloadService,
+    { provide: DOWNLOAD_LIMITS, useValue: DEFAULT_DOWNLOAD_LIMITS },
   ],
 })
 export class DiscussionModule implements NestModule {

@@ -18,7 +18,8 @@
 //   await request(child.url).post(`/operations/${id}/reconcile`).set('Cookie', cookie(token));
 //
 // `env` adds or removes variables of the child (a `REDIS_URL` for the cross-process specs of
-// realtime); `kill()` ends it without a chance to clean up, as a crash does.
+// realtime); `kill()` ends it without a chance to clean up, as a crash does. startWorkerProcess
+// starts the built worker (dist/worker.js) the same way, for the shutdown clauses of V-15.
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
@@ -32,6 +33,8 @@ const READY_TIMEOUT_MS = 30_000;
 
 /** The `application_name` of every database connection of the API process. */
 export const API_PROCESS_APPLICATION_NAME = 'workaholyx-api-process';
+/** The `application_name` of every database connection of the worker process. */
+export const WORKER_PROCESS_APPLICATION_NAME = 'workaholyx-worker-process';
 /**
  * The time limit of the hook that builds and starts it. On the workstation the build script took
  * 77 s under a load average of 19 and about 3 s when idle.
@@ -56,8 +59,8 @@ export async function buildApi(script = 'build'): Promise<void> {
 export interface ApiProcess {
   /** The base URL of its HTTP listener, on the loopback address. */
   readonly url: string;
-  /** Sends SIGTERM and resolves with the exit code once the process has ended. */
-  stop(): Promise<number | null>;
+  /** Sends `signal` (SIGTERM by default) and resolves with the exit code once it has ended. */
+  stop(signal?: NodeJS.Signals): Promise<number | null>;
   /** Sends SIGKILL and resolves once the process has ended. */
   kill(): Promise<void>;
   /** Everything the process has written to stdout and stderr so far. */
@@ -74,20 +77,23 @@ async function freePort(): Promise<number> {
   return address.port;
 }
 
-/**
- * Starts `node dist/main.js` on `databaseUrl` and a free port and resolves once
- * `/health/ready` answers 200. Throws, with the process's output, if it exits first or is not
- * ready within 30 s.
- */
-export async function startApiProcess(
+interface Child {
+  readonly process: ChildProcess;
+  readonly output: () => string;
+  readonly exited: Promise<unknown>;
+}
+
+/** Spawns `node <entry>` in the API folder with the database tagged as `applicationName`. */
+function spawnChild(
+  entry: string,
   databaseUrl: string,
-  env: Record<string, string | undefined> = {},
-): Promise<ApiProcess> {
+  applicationName: string,
+  env: Record<string, string | undefined>,
+): Child {
   const database = new URL(databaseUrl);
-  database.searchParams.set('application_name', API_PROCESS_APPLICATION_NAME);
-  const port = await freePort();
+  database.searchParams.set('application_name', applicationName);
   const output: string[] = [];
-  const child: ChildProcess = spawn(process.execPath, ['dist/main.js'], {
+  const child: ChildProcess = spawn(process.execPath, [entry], {
     cwd: API_DIR,
     env: {
       ...process.env,
@@ -95,7 +101,6 @@ export async function startApiProcess(
       NODE_OPTIONS: undefined,
       NODE_ENV: undefined,
       DATABASE_URL: database.toString(),
-      PORT: String(port),
       PUBLIC_ORIGIN,
       GOOGLE_CLIENT_ID: undefined,
       REDIS_URL: undefined,
@@ -105,37 +110,82 @@ export async function startApiProcess(
   });
   child.stdout?.on('data', (chunk: Buffer) => output.push(chunk.toString()));
   child.stderr?.on('data', (chunk: Buffer) => output.push(chunk.toString()));
-  const exited = once(child, 'exit');
-  const url = `http://${LOOPBACK}:${String(port)}`;
+  return { process: child, output: () => output.join(''), exited: once(child, 'exit') };
+}
 
+/** Polls `isReady` until it is true; throws with the output if the child exits or 30 s pass. */
+async function untilReady(child: Child, name: string, isReady: () => Promise<boolean>) {
   const deadline = Date.now() + READY_TIMEOUT_MS;
   for (;;) {
-    if (child.exitCode !== null) {
-      throw new Error(`The API process exited with ${String(child.exitCode)}:\n${output.join('')}`);
+    if (child.process.exitCode !== null) {
+      throw new Error(
+        `The ${name} process exited with ${String(child.process.exitCode)}:\n${child.output()}`,
+      );
     }
-    const status = await fetch(`${url}/health/ready`).then(
-      (response) => response.status,
-      () => 0,
-    );
-    if (status === 200) break;
+    if (await isReady()) return;
     if (Date.now() > deadline) {
-      child.kill('SIGKILL');
-      throw new Error(`The API process was not ready within 30 s:\n${output.join('')}`);
+      child.process.kill('SIGKILL');
+      throw new Error(`The ${name} process was not ready within 30 s:\n${child.output()}`);
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
+}
 
+function handle(child: Child): Omit<ApiProcess, 'url'> {
   return {
-    url,
-    output: () => output.join(''),
+    output: child.output,
     async kill() {
-      if (child.exitCode === null) child.kill('SIGKILL');
-      await exited;
+      if (child.process.exitCode === null) child.process.kill('SIGKILL');
+      await child.exited;
     },
-    async stop() {
-      if (child.exitCode === null) child.kill('SIGTERM');
-      await exited;
-      return child.exitCode;
+    async stop(signal: NodeJS.Signals = 'SIGTERM') {
+      if (child.process.exitCode === null) child.process.kill(signal);
+      await child.exited;
+      return child.process.exitCode;
     },
   };
+}
+
+/**
+ * Starts `node dist/main.js` on `databaseUrl` and a free port and resolves once
+ * `/health/ready` answers 200. Throws, with the process's output, if it exits first or is not
+ * ready within 30 s.
+ */
+export async function startApiProcess(
+  databaseUrl: string,
+  env: Record<string, string | undefined> = {},
+): Promise<ApiProcess> {
+  const port = await freePort();
+  const child = spawnChild('dist/main.js', databaseUrl, API_PROCESS_APPLICATION_NAME, {
+    PORT: String(port),
+    ...env,
+  });
+  const url = `http://${LOOPBACK}:${String(port)}`;
+  await untilReady(child, 'API', () =>
+    fetch(`${url}/health/ready`).then(
+      (response) => response.status === 200,
+      () => false,
+    ),
+  );
+  return { url, ...handle(child) };
+}
+
+/** The built worker as a separate process: the same handle as the API's, without a URL. */
+export type WorkerProcess = Omit<ApiProcess, 'url'>;
+
+/**
+ * Starts `node dist/worker.js` on `databaseUrl` and resolves once its job runner has logged
+ * `job.runner_started`. Throws, with the process's output, if it exits first or is not ready
+ * within 30 s. The worker writes its readiness file at the fixed path of the image
+ * (WORKER_READINESS_FILE); a test that kills it removes the file afterwards.
+ */
+export async function startWorkerProcess(
+  databaseUrl: string,
+  env: Record<string, string | undefined> = {},
+): Promise<WorkerProcess> {
+  const child = spawnChild('dist/worker.js', databaseUrl, WORKER_PROCESS_APPLICATION_NAME, env);
+  await untilReady(child, 'worker', () =>
+    Promise.resolve(child.output().includes('"event":"job.runner_started"')),
+  );
+  return handle(child);
 }
