@@ -206,18 +206,40 @@ async function stop(service: Service): Promise<void> {
 export default async function startStack(): Promise<() => Promise<void>> {
   const cleanups: (() => Promise<void>)[] = [];
   // Newest first; every step runs, whatever the ones before it did.
-  const stopStack = async (): Promise<void> => {
+  const cleanUp = async (): Promise<void> => {
     const errors: unknown[] = [];
     for (const cleanup of cleanups.splice(0).reverse()) {
       await cleanup().catch((error: unknown) => errors.push(error));
     }
     if (errors.length > 0) throw new AggregateError(errors, 'The browser test stack did not stop');
   };
+  let stopping: Promise<void> | undefined;
+  const stopStack = (): Promise<void> => (stopping ??= cleanUp());
+  // Ctrl+C on the root script: pnpm sends SIGTERM after it, on which Playwright would end at once,
+  // in the middle of its own cleanup.
+  process.once('SIGTERM', () => {
+    void stopStack()
+      .catch((error: unknown) => {
+        console.error(error);
+      })
+      .finally(() => process.exit(143));
+  });
 
   try {
     const [apiPort, webPort] = [await freePort(), await freePort()];
     cleanups.push(await startRecorder(() => apiPort));
 
+    const webEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      NODE_ENV: 'production',
+      NEXT_TELEMETRY_DISABLED: '1',
+      API_PROXY_TARGET: RECORDER_URL,
+    };
+    await build('pnpm', ['--filter', '@workaholyx/api', 'build'], WEB_DIR);
+    await build(process.execPath, [NEXT_BIN, 'build'], WEB_DIR, webEnv);
+
+    // After the builds: Playwright does not run the cleanups when it is interrupted before this
+    // function has returned, and this way only a few seconds of that are left.
     // Reads the root .env into process.env, where variables that are already set win.
     await createTemplate();
     cleanups.push(dropDatabases);
@@ -227,17 +249,6 @@ export default async function startStack(): Promise<() => Promise<void>> {
         `CREATE DATABASE ${quoteName(database)} TEMPLATE ${quoteName(templateName(runPrefix()))}`,
       ),
     );
-
-    // The root .env is written for the API in development: its NODE_ENV and PORT are not Next.js's.
-    const webEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      NODE_ENV: 'production',
-      PORT: undefined,
-      NEXT_TELEMETRY_DISABLED: '1',
-      API_PROXY_TARGET: RECORDER_URL,
-    };
-    await build('pnpm', ['--filter', '@workaholyx/api', 'build'], WEB_DIR);
-    await build(process.execPath, [NEXT_BIN, 'build'], WEB_DIR, webEnv);
 
     const origin = `http://localhost:${String(webPort)}`;
     const apiEnv: NodeJS.ProcessEnv = {

@@ -49,6 +49,29 @@ async function recordOf(response: Response): Promise<RecordedRequest> {
   return record;
 }
 
+/** Opens a page of another origin in this browser and calls `work` with that origin. */
+async function onAnotherOrigin(
+  page: Page,
+  host: string,
+  work: (origin: string) => Promise<void>,
+): Promise<void> {
+  // A page of our own would be stopped by its policy (connect-src) before the API is asked.
+  const other = createServer((_req, res) => {
+    res.setHeader('Content-Type', 'text/html');
+    res.end('<!doctype html><title>Another site</title>');
+  });
+  other.listen(0, host);
+  await once(other, 'listening');
+  try {
+    const origin = `http://${host}:${String((other.address() as AddressInfo).port)}`;
+    await page.goto(origin);
+    await work(origin);
+  } finally {
+    other.closeAllConnections();
+    other.close();
+  }
+}
+
 async function hasSessionCookie(page: Page): Promise<boolean> {
   return (await page.context().cookies()).some((cookie) => cookie.name === SESSION_COOKIE);
 }
@@ -75,16 +98,7 @@ test('signs in and out through /api', async ({ page }) => {
 
 test('refuses a sign-in sent from another origin', async ({ page }) => {
   const { email, password } = await registeredAccount();
-  // A page of our own would be stopped by its policy (connect-src) before the API is asked.
-  const other = createServer((_req, res) => {
-    res.setHeader('Content-Type', 'text/html');
-    res.end('<!doctype html><title>Another site</title>');
-  });
-  other.listen(0, '127.0.0.1');
-  await once(other, 'listening');
-  try {
-    const otherOrigin = `http://127.0.0.1:${String((other.address() as AddressInfo).port)}`;
-    await page.goto(otherOrigin);
+  await onAnotherOrigin(page, '127.0.0.1', async (otherOrigin) => {
     const before = (await recorded()).length;
     await page.evaluate(
       async ({ url, body }) => {
@@ -104,10 +118,54 @@ test('refuses a sign-in sent from another origin', async ({ page }) => {
     });
     expect(JSON.parse(requests[0]?.body ?? '')).toMatchObject({ code: 'FORBIDDEN' });
     expect(await hasSessionCookie(page)).toBe(false);
-  } finally {
-    other.closeAllConnections();
-    other.close();
-  }
+  });
+});
+
+test('refuses a sign-out sent from another port of localhost', async ({ page }) => {
+  const { email, password } = await registeredAccount();
+  await page.goto(webOrigin());
+  expect((await send(page, 'POST', '/api/auth/login', { email, password })).status()).toBe(200);
+
+  await onAnotherOrigin(page, 'localhost', async (otherOrigin) => {
+    const before = (await recorded()).length;
+    await page.evaluate(async (url) => {
+      await fetch(url, { method: 'POST', mode: 'no-cors', credentials: 'include' });
+    }, `${webOrigin()}/api/auth/logout`);
+
+    const requests = (await recorded()).slice(before);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({
+      path: '/auth/logout',
+      received: { origin: otherOrigin, 'sec-fetch-site': 'same-site' },
+      status: 403,
+    });
+    // Ports share a site, so SameSite did not hold the cookie back: only the API's check refused.
+    expect(requests[0]?.received.cookie).toBeDefined();
+  });
+
+  await page.goto(webOrigin());
+  expect((await send(page, 'GET', '/api/me')).status()).toBe(200);
+});
+
+test('stops a JSON request of another origin at the preflight', async ({ page }) => {
+  await onAnotherOrigin(page, '127.0.0.1', async () => {
+    const before = (await recorded()).length;
+    const outcome = await page.evaluate(
+      (url) =>
+        fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        }).then(
+          () => 'answered',
+          () => 'blocked',
+        ),
+      `${webOrigin()}/api/auth/login`,
+    );
+    expect(outcome).toBe('blocked');
+    const methods = (await recorded()).slice(before).map(({ method }) => method);
+    expect(methods).toEqual(['OPTIONS']);
+  });
 });
 
 test('passes the answer through unchanged', async ({ page }) => {
@@ -137,6 +195,11 @@ test('passes the answer through unchanged', async ({ page }) => {
     /^__Host-workaholyx-session=<token>; .*Path=\/; .*HttpOnly; Secure; SameSite=Lax$/,
   );
 
+  // The API's 404, not the web app's page.
+  const missing = await send(page, 'GET', '/api/no-such-route');
+  expect(await missing.text()).toBe((await expectUnchanged(missing)).body);
+  expect(await missing.json()).toMatchObject({ code: 'NOT_FOUND', status: 404 });
+
   // The API's own limit of 10 sign-ins per email address in 10 minutes.
   let refused = signIn;
   for (let attempt = 0; attempt < 10 && refused.status() !== 429; attempt += 1) {
@@ -150,13 +213,30 @@ test('passes the answer through unchanged', async ({ page }) => {
   expect(await refused.text()).toBe(record.body);
 });
 
+// Written out here, not taken from the code: the production policy has nothing of development's.
+const POLICY = [
+  "default-src 'self'",
+  "script-src 'self' 'nonce-<nonce>' 'strict-dynamic'",
+  "style-src 'self' 'nonce-<nonce>'",
+  "style-src-attr 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ');
+
 // The last one only starts like the image route, so it is a page.
 for (const path of ['/', '/no-such-page', '/_next/imagefoo']) {
   test(`sends the policy with a fresh nonce: ${path}`, async ({ request }) => {
-    const nonces: (string | undefined)[] = [];
+    const nonces: string[] = [];
     for (let visit = 0; visit < 2; visit += 1) {
       const headers = (await request.get(`${webOrigin()}${path}`)).headers();
-      nonces.push(/'nonce-([^']+)'/.exec(headers['content-security-policy'] ?? '')?.[1]);
+      const policy = headers['content-security-policy'] ?? '';
+      const nonce = /'nonce-([^']+)'/.exec(policy)?.[1] ?? '';
+      expect(policy.replaceAll(`'nonce-${nonce}'`, "'nonce-<nonce>'")).toBe(POLICY);
+      nonces.push(nonce);
       expect(headers).toMatchObject({
         'referrer-policy': 'no-referrer',
         'x-content-type-options': 'nosniff',

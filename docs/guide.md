@@ -176,7 +176,7 @@ Run everything from the repository root. The scripts in `package.json` are the t
 | `pnpm test` | Every package's `test` script: `contracts`, `web` and all three `apps/api` Jest projects | Yes |
 | `pnpm test:browser` | The browser tests of `apps/web` in Chromium and Firefox; builds the API and the web app first (section 6). Playwright arguments go without `--`, for example `--project=chromium` | Yes |
 | `pnpm --filter @workaholyx/web exec playwright install chromium firefox` | Downloads the test browsers, once per Playwright version | No |
-| `pnpm --filter @workaholyx/web build`, then `start` | Builds the web app (and `packages/contracts`) and serves it on `http://localhost:3001` | `start` needs the API for `/api` |
+| `pnpm --filter @workaholyx/web build`, then `start` | Builds the web app (and `packages/contracts`) and serves it on `http://localhost:3001`. Build again after `pnpm test:browser`, which leaves its own build behind | `start` needs the API for `/api` |
 | `pnpm --filter @workaholyx/api test --selectProjects unit` | Unit tests only | No |
 | `pnpm --filter @workaholyx/api test --selectProjects integration` | Integration tests only (also `e2e`) | Yes |
 | `pnpm --filter @workaholyx/api test --selectProjects integration --testPathPatterns job-runner` | The specs whose path matches the pattern | Yes |
@@ -1314,9 +1314,10 @@ Two more rules apply to all changes:
 | `pnpm install` times out on the registry | A slow link to the npm registry. Retry; the cache makes later runs fast. |
 | Port already in use on `docker compose up` | Something else holds 55432, 9000, 9001, 1025, 8025 or 56379. Stop it, or override the port in `.env`. |
 | Every sign-in from the web app answers 403 `FORBIDDEN` | `PUBLIC_ORIGIN` in `.env` is not the web app's origin: set it to `http://localhost:3001` and restart the API. |
+| Every `/api` request of a web app run with `start` fails with 500 | The build is the one of `pnpm test:browser`, whose `/api` goes to port 3100: run `pnpm --filter @workaholyx/web build` again. |
 | `browserType.launch: Executable doesn't exist` | The test browsers are not installed: `pnpm --filter @workaholyx/web exec playwright install chromium firefox`. |
 | Jest `ExperimentalWarning` about VM Modules | Expected (see [section 3](#3-commands)). |
-| Test databases left behind after an interrupted run | Ctrl-C skips the global teardown. With no test run active, list them with `SELECT datname FROM pg_database WHERE datname LIKE 'workaholyx\_test\_%';` and drop each one with `DROP DATABASE "<name>" WITH (FORCE);`. |
+| Test databases left behind after an interrupted run | Ctrl-C skips the global teardown of Jest, and that of a browser run in the few seconds in which its stack starts; such a browser run can also leave `node` processes of the API, the worker or `next start`, which you end first. With no test run active, list them with `SELECT datname FROM pg_database WHERE datname LIKE 'workaholyx\_test\_%';` and drop each one with `DROP DATABASE "<name>" WITH (FORCE);`. |
 | `Exceeded timeout of 30000 ms` in an integration or e2e test | More than 30 s is not a slow setup (clone up to 3.4 s, `TRUNCATE` up to 4.9 s as measured): look for a hang, such as a lock never released or a promise never settled. Do not raise the limit to get green. |
 | `operations-cross-process` fails in `beforeAll` with `The API build failed:` or `The API process exited with ...` | The spec builds and starts the API itself, and the error carries the output of `tsc` or of the process: fix what it names (a type error, a missing `.env` variable). `Exceeded timeout` there on a busy machine: the hook has 180 s and the build alone took 77 s under a load average of 19; wait for the load to drop, do not raise the limit. |
 | Two stacks, one host | Compose names the project `workaholyx`, so a second checkout reuses the first one's containers and volumes. Stop the first with `docker compose down`, or set `COMPOSE_PROJECT_NAME` and different ports. |
