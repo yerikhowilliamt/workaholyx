@@ -162,6 +162,7 @@ Run everything from the repository root. The scripts in `package.json` are the t
 | Command | What it does | Needs the services? |
 | --- | --- | --- |
 | `pnpm install` | Installs dependencies, the git hook and the Prisma client | No |
+| `pnpm run dev` | Starts the local services, builds once, then runs the API and the worker together and restarts them when the code of `apps/api` or `packages/contracts` changes. Ctrl+C stops the API and the worker; the services keep running. | Starts them (Docker must be running) |
 | `pnpm lint` | ESLint over the repository with type-aware rules; fails on any warning | No |
 | `pnpm format` | Prettier, write | No |
 | `pnpm format:check` | Prettier, check only. Markdown and `docs/` are not formatted. | No |
@@ -180,6 +181,7 @@ Run everything from the repository root. The scripts in `package.json` are the t
 
 Notes:
 
+- `pnpm run dev` runs every package script whose name starts with `dev:` at the same time, so a new application joins by adding one. It does not apply migrations: run `migrate` when there is a pending one.
 - `start` and `start:worker` need a prior `build`, and read the root `.env` if it exists. A SIGTERM closes either process with exit code 0.
 - Pass Jest arguments **without** `--`: `pnpm --filter @workaholyx/api test --selectProjects unit` works, while `... test -- --selectProjects unit` hands Jest a literal `--`.
 - The API `test` script starts Jest with `--experimental-vm-modules`, because NestJS 12 is ESM-only and Jest needs the flag to `require()` it. The `ExperimentalWarning` it prints is expected. It also starts Node with `--no-compilation-cache`, because V8's compilation cache otherwise keeps every test file's modules in memory and the single-worker CI run runs out of heap, and `jest.config.ts` caps Jest at half the CPUs.
