@@ -6,6 +6,7 @@ import type { ReactNode } from 'react';
 import { Toaster } from '../components/ui/sonner';
 import { headScript } from '../lib/theme';
 import './globals.css';
+import { Providers } from './providers';
 
 const figtree = Figtree({
   subsets: ['latin'],
@@ -34,8 +35,11 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
         />
       </head>
       <body>
-        {children}
-        <Toaster />
+        <Providers>
+          {children}
+          {/* Inside, so that a toast about one account does not outlive it. */}
+          <Toaster />
+        </Providers>
       </body>
     </html>
   );

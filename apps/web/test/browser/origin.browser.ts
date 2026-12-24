@@ -267,8 +267,8 @@ for (const path of ['/', '/no-such-page']) {
         page.evaluate(() => Object.keys(document).some((key) => key.startsWith('__react'))),
       )
       .toBe(true);
-    // The browser reports the 404 of the document itself.
-    expect(problems.filter((text) => !text.includes('404'))).toEqual([]);
+    // The browser reports the 404 of the document itself, and the 401 that says nobody is signed in.
+    expect(problems.filter((text) => !/status of 40[14]/.test(text))).toEqual([]);
   });
 }
 

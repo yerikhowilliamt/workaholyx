@@ -1,0 +1,65 @@
+import type { ErrorCode, ErrorItem } from '@workaholyx/contracts';
+
+/** A request that failed: refused by the API, answered in a form we do not know, or unanswered. */
+export class ApiError extends Error {
+  override readonly name = 'ApiError';
+  /** The HTTP status; null when no answer arrived. */
+  readonly status: number | null;
+  /** Null when the answer named no code this version knows; the status then decides. */
+  readonly code: ErrorCode | null;
+  readonly errors: readonly ErrorItem[];
+  /** Seconds to wait before another attempt. */
+  readonly retryAfter: number | null;
+
+  constructor(
+    status: number | null,
+    refusal: { code?: ErrorCode; errors?: readonly ErrorItem[]; retryAfter?: number | null } = {},
+  ) {
+    super(`The API request failed: ${String(status)} ${refusal.code ?? ''}`.trimEnd());
+    this.status = status;
+    this.code = refusal.code ?? null;
+    this.errors = refusal.errors ?? [];
+    this.retryAfter = refusal.retryAfter ?? null;
+  }
+}
+
+const GENERIC = 'Something went wrong. Please try again.';
+
+// The codes of the account routes. A code without a text gets the text of its status.
+const BY_CODE: Partial<Record<ErrorCode, string>> = {
+  UNAUTHENTICATED: 'You are signed out. Please sign in again.',
+  INVALID_CREDENTIALS: 'The email address or the password is not correct.',
+  EMAIL_NOT_VERIFIED: 'Verify your email address first.',
+  PASSWORD_RESET_REQUIRED: 'You need to set a new password before you can sign in.',
+  TOKEN_INVALID: 'This link is no longer valid. Request a new one.',
+  EMAIL_ALREADY_REGISTERED: 'An account with this email address already exists.',
+  EMAIL_ALREADY_VERIFIED: 'Your email address is already verified.',
+  PASSWORD_ALREADY_SET: 'Your account already has a password.',
+  PASSWORD_NOT_SET: 'Your account has no password yet.',
+  GOOGLE_ALREADY_LINKED: 'Your account is already linked to a Google account.',
+  GOOGLE_ACCOUNT_IN_USE: 'This Google account is linked to another account.',
+  CLIENT_OUTDATED: 'A new version is available. Reload the page to continue.',
+};
+
+const BY_STATUS: Record<number, string> = {
+  400: 'Some of the information is not valid. Check it and try again.',
+  401: 'Please sign in again.',
+  403: 'You are not allowed to do this.',
+  404: 'This could not be found.',
+  409: 'This changed in the meantime. Check the current state and try again.',
+  413: 'The file is too large.',
+  415: 'This type of file is not supported.',
+  429: 'Too many attempts. Please try again later.',
+  503: 'This is not available right now. Please try again later.',
+};
+
+/** What a person reads about a failed request. The API's own `message` is never shown. */
+export function errorText(error: unknown): string {
+  if (!(error instanceof ApiError)) return GENERIC;
+  if (error.status === null) return 'The server could not be reached. Check your connection.';
+  if (error.code === 'RATE_LIMITED' && error.retryAfter !== null) {
+    const minutes = Math.max(1, Math.ceil(error.retryAfter / 60));
+    return `Too many attempts. Try again in ${minutes === 1 ? '1 minute' : `${String(minutes)} minutes`}.`;
+  }
+  return (error.code && BY_CODE[error.code]) ?? BY_STATUS[error.status] ?? GENERIC;
+}

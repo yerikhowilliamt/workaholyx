@@ -44,6 +44,25 @@ export default defineConfig(
     settings: { next: { rootDir: 'apps/web' } },
   },
   {
+    // The API client sends the version, reads the answer's code and drops late answers.
+    files: ['apps/web/src/**/*.{ts,tsx}'],
+    ignores: ['apps/web/src/lib/api/client.ts'],
+    rules: {
+      'no-restricted-globals': [
+        'error',
+        { name: 'fetch', message: 'Use request() of src/lib/api/client.ts.' },
+      ],
+      'no-restricted-properties': [
+        'error',
+        ...['window', 'globalThis', 'self'].map((object) => ({
+          object,
+          property: 'fetch',
+          message: 'Use request() of src/lib/api/client.ts.',
+        })),
+      ],
+    },
+  },
+  {
     // Config files are not part of any tsconfig, so type-aware rules cannot run on them.
     files: ['**/*.{js,mjs,cjs}'],
     extends: [tseslint.configs.disableTypeChecked],

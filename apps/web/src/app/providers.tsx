@@ -1,0 +1,40 @@
+'use client';
+
+import { QueryClientProvider } from '@tanstack/react-query';
+import { type ReactNode, useEffect, useState } from 'react';
+import { ClientOutdatedBanner } from '../components/client-outdated-banner';
+import { createQueryClient } from '../lib/query/keys';
+import { useGeneration, watchSession } from '../lib/session/session';
+
+/**
+ * Keeps the session and gives each generation its own cache and its own component state: with a
+ * new key React drops everything the old account's page held.
+ */
+export function Providers({ children }: { children: ReactNode }) {
+  useEffect(watchSession, []);
+  const { id, signal } = useGeneration();
+  return (
+    <>
+      <ClientOutdatedBanner />
+      <GenerationCache key={id} signal={signal}>
+        {children}
+      </GenerationCache>
+    </>
+  );
+}
+
+function GenerationCache({ signal, children }: { signal: AbortSignal; children: ReactNode }) {
+  const [client] = useState(createQueryClient);
+  useEffect(() => {
+    // Its timers would hold the old account's data for minutes. Not on unmount: React's
+    // development mode unmounts every component once for a test.
+    const clear = () => {
+      client.clear();
+    };
+    signal.addEventListener('abort', clear);
+    return () => {
+      signal.removeEventListener('abort', clear);
+    };
+  }, [client, signal]);
+  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+}

@@ -2,7 +2,7 @@
 
 How to set up, run, test and extend Workaholyx. Each section ends with a **Source** line naming the files that are the truth for it. When a section and its source disagree, the source wins and this guide is the bug.
 
-Workaholyx is a real-time Kanban app. The backend is a NestJS API and worker on PostgreSQL, built first. The Next.js frontend (`apps/web`) is built on the frozen API; so far it has the design system and one plain page.
+Workaholyx is a real-time Kanban app. The backend is a NestJS API and worker on PostgreSQL, built first. The Next.js frontend (`apps/web`) is built on the frozen API; so far it has the design system, the API client with the session and the cache, and one plain page.
 
 ## Contents
 
@@ -90,7 +90,11 @@ apps/web/                 Next.js 16: the web app (App Router)
   src/app/                pages; the root layout renders every page per request; `globals.css` holds the design tokens
   src/components/         `ui/`: the base components; beside it the shared pieces such as `icon.tsx`
   src/proxy.ts            gives every page answer its security headers and nonce
+  src/instrumentation-client.ts  runs in the browser before the app: the setting Zod needs under the policy
   src/lib/                code without a page: `security-headers.ts`, `theme.ts`, `cn.ts`
+    api/                  the API client, the check of an answer, the error texts
+    session/              who is signed in, the generation, the message between tabs
+    query/                the cache: its keys and defaults
   test/browser/           browser tests and the stack they run on
   next.config.ts          the `/api` path to the API
 packages/contracts/       Zod schemas and inferred types shared with the web app
@@ -244,6 +248,18 @@ Colours, sizes, radii, shadows and text styles are the tokens of `docs/design.md
 
 The content security policy allows the style sheet of the toast library by two hashes (`src/lib/security-headers.ts`). After a new version of `sonner` the unit test of the policy fails until the hashes are computed again.
 
+### API client, session and cache
+
+System Design §4.6 asks that nothing of one account ever shows under another. Three rules of the web app keep that:
+
+1. **Every request goes through `request()`** of `src/lib/api/client.ts`; a lint rule refuses `fetch` elsewhere in `src`. It adds `/api` and `X-Client-Version`, checks the answer against the schema of `packages/contracts`, and throws an `ApiError` with `status`, `code`, `errors` and `retryAfter` when the request fails. A field the schema does not know is ignored, so an old tab survives an additive deployment; any other difference is an error. It never repeats a request. Show `errorText(error)`, never the API's `message`; a code without its own text gets the text of its status.
+2. **A generation** (`src/lib/session/generation.ts`) is the time one person is signed in on a tab. It ends with a sign-in, a sign-out, a 401 `UNAUTHENTICATED`, another user ID from `/me`, or a message from another tab. Its end cancels the running requests, drops every answer that still arrives (`request()` then throws an `AbortError`), empties the cache and builds the page's components again, so what a person typed is gone too. A page that signs in calls `startSession(user)`, one that signs out calls `signOut()`; both tell the other tabs.
+3. **Cache keys come from `cacheKey(session, scope, ...)`** (`src/lib/query/keys.ts`) and start with the user ID. Without a signed-in user there is no key.
+
+`useSession()` gives the state: `loading`, `signed-out`, `unverified`, `verified`, or `unreachable` when `/me` failed, which is not the same as signed out. `/me` is read when the page loads, when the tab gets the focus back and after a message from another tab. When a later read fails, the page stays as it is, because the API still decides every request.
+
+Reads that got no answer or a 5xx are repeated at most twice, a 4xx never. Changes are never repeated, also not when the browser is online again. After 409 `CLIENT_OUTDATED` a banner asks for a reload and no further change is sent.
+
 ### Configured values (per release)
 
 The values in System Design §6.2 (text limits, attachment limits, session and token lifetimes, operation ID windows, retention, and so on) are constants in `apps/api/src/common/config/configured-values.ts`, except the text limits: they are defined once, as `TEXT_LIMITS` in `packages/contracts/src/text.ts`, so the request schemas and the frontend share them, and `configured-values.ts` takes that same frozen object as `textLimits`. The values are versioned with the code and are **never** environment variables. Code reads them through the injectable `AppConfig` (`config.values`). A test that needs other values replaces the `AppConfig` provider; it never sets an environment variable for them. The request schemas read `TEXT_LIMITS` directly, so that replacement does not change the text limits validation enforces: a test of a text limit uses the §6.2 value. Changing one is a design revision (see [section 13](#13-changes-that-need-the-project-owners-approval)).
@@ -297,7 +313,7 @@ The runtime image carries no Prisma schema engine and cannot run `migrate`. A de
 | `e2e` | `apps/api/test/e2e/**/*.e2e-spec.ts` | PostgreSQL, MinIO, and Redis for `realtime-cross-process` | The real `AppModule` over HTTP: envelope, request ID, HTTP setup, origin check and rate limits, the account and Google routes, the organization, invitation and membership routes, the workspace and board routes, operation receipts and reconciliation, the card routes, the comments and files, the disputes and cases, the board archive, the notifications, the path table and the realtime sockets. `operations-cross-process.e2e-spec.ts` and `realtime-cross-process.e2e-spec.ts` also build the API and start it as other processes (below) |
 | `contracts` | `packages/contracts/src/**/*.spec.ts` | No | Zod schemas and rules |
 | `web` | `apps/web/src/**/*.spec.ts` | No | Pure logic of the web app |
-| browser (Playwright) | `apps/web/test/browser/**/*.browser.ts` | PostgreSQL, MinIO, Mailpit | What a person or a browser sees, in Chromium and Firefox: the `/api` path, the session cookie, the security headers, the design system and the error page |
+| browser (Playwright) | `apps/web/test/browser/**/*.browser.ts` | PostgreSQL, MinIO, Mailpit | What a person or a browser sees, in Chromium and Firefox: the `/api` path, the session cookie, the security headers, the design system, the error page, and the session and cache when the account changes |
 
 The integration and e2e projects read the root `.env` (the database, S3, `PUBLIC_ORIGIN`, `EMAILED_TOKEN_KEYS` and `SMTP_URL`), so `cp .env.example .env` and `docker compose up -d` (wait until the services are healthy, Redis included) come first. The tests never read `REDIS_URL` from `.env`: the harness clears it, and a spec that needs Redis sets its own from `REDIS_PORT`.
 

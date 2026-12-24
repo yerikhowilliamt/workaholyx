@@ -1,0 +1,32 @@
+import { ApiError, errorText } from './errors';
+
+describe('errorText', () => {
+  it('chooses the text by code, then by status, then the generic one', () => {
+    const byCode = errorText(new ApiError(409, { code: 'EMAIL_ALREADY_REGISTERED' }));
+    const byStatus = errorText(new ApiError(409, { code: 'LAST_OWNER' }));
+    const generic = errorText(new ApiError(418));
+    expect(new Set([byCode, byStatus, generic]).size).toBe(3);
+    // A code this version does not know.
+    expect(errorText(new ApiError(409))).toBe(byStatus);
+    expect(errorText(new ApiError(500, { code: 'INTERNAL_ERROR' }))).toBe(generic);
+    // A success with a wrong body.
+    expect(errorText(new ApiError(200))).toBe(generic);
+    expect(errorText(new TypeError('secret detail'))).toBe(generic);
+  });
+
+  it('never shows the message of the API', () => {
+    const errors = [{ code: 'FORBIDDEN' as const, field: null, message: 'server words' }];
+    expect(errorText(new ApiError(403, { code: 'FORBIDDEN', errors }))).not.toContain('server');
+  });
+
+  it.each([
+    [0, '1 minute'],
+    [1, '1 minute'],
+    [60, '1 minute'],
+    [61, '2 minutes'],
+  ])('says how long to wait: %i seconds', (retryAfter, wait) => {
+    expect(errorText(new ApiError(429, { code: 'RATE_LIMITED', retryAfter }))).toBe(
+      `Too many attempts. Try again in ${wait}.`,
+    );
+  });
+});

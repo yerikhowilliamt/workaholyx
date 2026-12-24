@@ -37,9 +37,9 @@ async function post(path: string, body: object, expectedStatus: number): Promise
 }
 
 /** Registers an account; its email address is not verified. */
-export async function registeredAccount(): Promise<Account> {
+export async function registeredAccount(name = 'Test User'): Promise<Account> {
   const account = {
-    name: 'Test User',
+    name,
     email: `web-${randomBytes(8).toString('hex')}@workaholyx.invalid`,
     password: `fake-password-${randomBytes(8).toString('hex')}`,
   };
@@ -68,8 +68,8 @@ export async function emailedToken(email: string, path: string): Promise<string>
 }
 
 /** Registers an account and verifies its address with the link the worker emailed. */
-export async function verifiedAccount(): Promise<Account> {
-  const account = await registeredAccount();
+export async function verifiedAccount(name?: string): Promise<Account> {
+  const account = await registeredAccount(name);
   const token = await emailedToken(account.email, '/verify-email');
   await post('/auth/email-verification/confirm', { token }, 204);
   return account;

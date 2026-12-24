@@ -1,0 +1,234 @@
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { currentUserSchema } from '@workaholyx/contracts';
+
+const account = (last: number, changes = {}) => ({
+  id: `0190c1de-0000-7000-8000-00000000000${String(last)}`,
+  name: `Test User ${String(last)}`,
+  email: `test-${String(last)}@workaholyx.invalid`,
+  emailVerified: true,
+  hasPassword: true,
+  googleLinked: false,
+  ...changes,
+});
+const A = account(1);
+const B = account(2);
+
+const signedIn = (data: object) => Response.json({ data, errors: null, code: 'OK', status: 200 });
+const refused = (status: number, code: string) =>
+  Response.json(
+    { data: null, errors: [{ code, field: null, message: 'x' }], code, status },
+    { status },
+  );
+
+interface Tab {
+  readonly session: typeof import('./session');
+  readonly client: typeof import('../api/client');
+  readonly generation: typeof import('./generation');
+  readonly window: EventTarget;
+}
+
+let me: () => Response | Promise<Response>;
+let requests: string[];
+let fetched: jest.SpiedFunction<typeof fetch>;
+const stops: (() => void)[] = [];
+
+/** A tab: its own copy of the modules. All tabs share the API and the message channel. */
+async function openTab(): Promise<Tab> {
+  jest.resetModules();
+  const window = new EventTarget();
+  Object.assign(globalThis, { window });
+  const tab = {
+    session: await import('./session'),
+    client: await import('../api/client'),
+    generation: await import('./generation'),
+    window,
+  };
+  stops.push(tab.session.watchSession());
+  await settled();
+  return tab;
+}
+
+/** Lets every answer and message that is on its way arrive. */
+async function settled(): Promise<void> {
+  for (let turn = 0; turn < 20; turn += 1) await nextTurn();
+}
+
+const shown = ({ session }: Tab) => session.currentSession();
+
+beforeEach(() => {
+  requests = [];
+  me = () => signedIn(A);
+  fetched = jest.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    requests.push(`${init?.method ?? ''} ${url as string}`);
+    if (url === '/api/me') return me();
+    if (url === '/api/auth/logout') return new Response(null, { status: 204 });
+    return refused(401, 'INVALID_CREDENTIALS');
+  });
+});
+afterEach(() => {
+  for (const stop of stops.splice(0)) stop();
+  jest.restoreAllMocks();
+  Reflect.deleteProperty(globalThis, 'window');
+});
+
+describe('reading /me', () => {
+  it.each([
+    ['verified', () => signedIn(A), { status: 'verified', user: A }],
+    [
+      'unverified',
+      () => signedIn(account(1, { emailVerified: false })),
+      { status: 'unverified', user: account(1, { emailVerified: false }) },
+    ],
+    ['signed out', () => refused(401, 'UNAUTHENTICATED'), { status: 'signed-out' }],
+    [
+      'unreachable, by a 500',
+      () => new Response('Error', { status: 500 }),
+      { status: 'unreachable' },
+    ],
+    ['unreachable, by no answer', () => Promise.reject(new TypeError()), { status: 'unreachable' }],
+  ])('shows %s', async (_name, answer, expected) => {
+    me = answer;
+    expect(shown(await openTab())).toMatchObject(expected);
+  });
+
+  it('keeps the page when a later read gets no answer', async () => {
+    const tab = await openTab();
+    me = () => new Response('Error', { status: 500 });
+    tab.window.dispatchEvent(new Event('focus'));
+    await settled();
+    expect(requests).toEqual(['GET /api/me', 'GET /api/me']);
+    expect(shown(tab)).toMatchObject({ status: 'verified', user: A });
+  });
+
+  it('takes the newest of two reads, whatever the order of the answers', async () => {
+    const tab = await openTab();
+    const older = Promise.withResolvers<Response>();
+    me = () => older.promise;
+    const first = tab.session.refreshSession();
+    me = () => signedIn(account(1, { name: 'New Name' }));
+    await tab.session.refreshSession();
+    older.resolve(signedIn(A));
+    await first;
+    expect(shown(tab)).toMatchObject({ user: { name: 'New Name' } });
+  });
+});
+
+describe('the generation', () => {
+  const triggers: [string, string, (tab: Tab) => unknown][] = [
+    [
+      'a sign-in',
+      'verified',
+      ({ session }) => {
+        session.startSession(B);
+      },
+    ],
+    ['a sign-out', 'signed-out', ({ session }) => session.signOut()],
+    [
+      'a 401 on a session route',
+      'signed-out',
+      ({ session }) => {
+        me = () => refused(401, 'UNAUTHENTICATED');
+        return session.refreshSession();
+      },
+    ],
+    [
+      'another user from /me',
+      'verified',
+      ({ window }) => {
+        me = () => signedIn(B);
+        window.dispatchEvent(new Event('focus'));
+      },
+    ],
+    [
+      'a page back from the cache of the browser',
+      'verified',
+      ({ window }) => {
+        me = () => signedIn(B);
+        window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+      },
+    ],
+  ];
+
+  it.each(triggers)('ends with %s, before anything new shows', async (_name, status, trigger) => {
+    const tab = await openTab();
+    const old = tab.generation.currentGeneration();
+    // What the page shows at the moment the old generation ends.
+    let shownAtTheEnd: unknown;
+    old.signal.addEventListener('abort', () => {
+      shownAtTheEnd = shown(tab);
+    });
+    await trigger(tab);
+    await settled();
+
+    expect(shownAtTheEnd).toMatchObject({ user: A });
+    expect(tab.generation.currentGeneration().id).not.toBe(old.id);
+    expect(shown(tab)).toMatchObject(status === 'verified' ? { status, user: B } : { status });
+  });
+
+  it('goes on when the same person is read again or a password is wrong', async () => {
+    const tab = await openTab();
+    const { id } = tab.generation.currentGeneration();
+    tab.window.dispatchEvent(new Event('focus'));
+    await settled();
+    await expect(
+      tab.client.request('PUT', '/me/password', { body: {}, schema: currentUserSchema }),
+    ).rejects.toMatchObject({ status: 401, code: 'INVALID_CREDENTIALS' });
+    expect(tab.generation.currentGeneration().id).toBe(id);
+    expect(shown(tab)).toMatchObject({ status: 'verified', user: A });
+  });
+
+  it('stays signed in when the sign-out fails', async () => {
+    const tab = await openTab();
+    fetched.mockRejectedValueOnce(new TypeError());
+    await expect(tab.session.signOut()).rejects.toMatchObject({ status: null });
+    expect(shown(tab)).toMatchObject({ status: 'verified', user: A });
+  });
+});
+
+describe('two tabs', () => {
+  it.each([
+    [
+      'sign-in',
+      (tab: Tab) => {
+        me = () => signedIn(B);
+        tab.session.startSession(B);
+      },
+      { status: 'verified', user: B },
+    ],
+    [
+      'sign-out',
+      async (tab: Tab) => {
+        me = () => refused(401, 'UNAUTHENTICATED');
+        await tab.session.signOut();
+      },
+      { status: 'signed-out' },
+    ],
+  ])('a %s in one makes the other leave the old account', async (_name, change, expected) => {
+    const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
+    const one = await openTab();
+    const other = await openTab();
+    const old = other.generation.currentGeneration();
+    requests = [];
+
+    await change(one);
+    await settled();
+
+    expect(old.signal.aborted).toBe(true);
+    expect(shown(other)).toMatchObject(expected);
+    expect(shown(one)).toMatchObject(expected);
+    // One message, without who, and one read by the tab that heard it: no answer to an answer.
+    expect(messages.mock.calls).toEqual([['session changed']]);
+    expect(requests.filter((request) => request === 'GET /api/me')).toHaveLength(1);
+  });
+
+  it('a session that ended by itself is not told, so tabs never set each other off', async () => {
+    const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
+    const one = await openTab();
+    await openTab();
+    me = () => refused(401, 'UNAUTHENTICATED');
+    await one.session.refreshSession();
+    await settled();
+    expect(shown(one)).toEqual({ status: 'signed-out' });
+    expect(messages).not.toHaveBeenCalled();
+  });
+});

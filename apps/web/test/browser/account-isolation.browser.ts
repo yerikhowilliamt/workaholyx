@@ -1,0 +1,224 @@
+// The session and the cache in the browser: nothing of one account shows under another (V-11.2).
+// There is no sign-in page yet, so a test signs in with the page's own fetch, which the web app
+// does not notice, and then loads the page or gives it the focus back.
+import AxeBuilder from '@axe-core/playwright';
+import { expect, type JSHandle, type Page, type Route, test } from '@playwright/test';
+import { type Account, clientAddress, registeredAccount, verifiedAccount } from './accounts';
+import { webOrigin } from './stack';
+
+test.beforeEach(async ({ context }) => {
+  await context.setExtraHTTPHeaders({ 'X-Forwarded-For': clientAddress() });
+});
+
+const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+const ME = '**/api/me';
+
+/** Replaces the session cookie of the whole browser, unnoticed by the web app. */
+async function signIn(page: Page, { email, password }: Account): Promise<void> {
+  const status = await page.evaluate(async (body) => {
+    const headers = { 'Content-Type': 'application/json' };
+    return (await fetch('/api/auth/login', { method: 'POST', headers, body })).status;
+  }, JSON.stringify({ email, password }));
+  expect(status).toBe(200);
+}
+
+/** Opens the home page signed in. */
+async function openAs(page: Page, account: Account): Promise<void> {
+  await page.goto(webOrigin());
+  await signIn(page, account);
+  await page.reload();
+  await expect(page.getByText(account.name)).toBeVisible();
+}
+
+/** The person comes back to this tab; resolves when it has read /me again. */
+async function focus(page: Page): Promise<void> {
+  const answered = page.waitForResponse(ME);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await (await answered).finished();
+}
+
+interface Cache {
+  getQueryCache(): { getAll(): unknown[] };
+  setQueryData(key: readonly string[], data: unknown): void;
+}
+
+/** The cache React holds now, found in its tree: the web app gives no access to it. */
+async function cacheOf(page: Page): Promise<JSHandle<Cache>> {
+  return page.evaluateHandle(() => {
+    interface Fiber {
+      memoizedProps: { client?: Cache } | null;
+      child: Fiber | null;
+      sibling: Fiber | null;
+      stateNode: { current: Fiber };
+    }
+    const find = (fiber: Fiber | null): Cache | undefined => {
+      for (let next = fiber; next !== null; next = next.sibling) {
+        const client = next.memoizedProps?.client;
+        if (client !== undefined && 'getQueryCache' in client) return client;
+        const below = find(next.child);
+        if (below !== undefined) return below;
+      }
+      return undefined;
+    };
+    const key = Object.keys(document).find((name) => name.startsWith('__reactContainer')) ?? '';
+    const root = (document as unknown as Record<string, Fiber>)[key];
+    const cache = find(root?.stateNode.current ?? null);
+    if (cache === undefined) throw new Error('The page holds no cache.');
+    return cache;
+  });
+}
+
+const entries = (cache: JSHandle<Cache>) =>
+  cache.evaluate((client) => client.getQueryCache().getAll().length);
+
+test("drops account A's late answer after B signed in, from the page and the cache", async ({
+  page,
+  context,
+}) => {
+  const [a, b] = [await verifiedAccount('Person A'), await verifiedAccount('Person B')];
+  await openAs(page, a);
+  const cacheOfA = await cacheOf(page);
+  await cacheOfA.evaluate((cache) => {
+    cache.setQueryData(['user-a', 'account'], 'data of A');
+  });
+  expect(await entries(cacheOfA)).toBe(1);
+
+  // The API has answered for A, but the answer is held on its way to the page.
+  const [arrived, released] = [
+    Promise.withResolvers<undefined>(),
+    Promise.withResolvers<undefined>(),
+  ];
+  const delivered = Promise.withResolvers<undefined>();
+  const hold = async (route: Route) => {
+    const response = await route.fetch();
+    expect(await response.text()).toContain(a.name);
+    arrived.resolve(undefined);
+    await released.promise;
+    // The page has cancelled the request by then, which the browser may report here.
+    await route.fulfill({ response }).catch(() => undefined);
+    delivered.resolve(undefined);
+  };
+  await page.route(ME, hold, { times: 1 });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await arrived.promise;
+
+  // A signs out in another tab and B signs in there.
+  const other = await context.newPage();
+  await other.goto(webOrigin());
+  await button(other, 'Sign out').click();
+  await expect(other.getByText('You are signed out.')).toBeVisible();
+  // Nobody touched the first tab.
+  await expect(page.getByText('You are signed out.')).toBeVisible();
+  await expect(page.getByText(a.name)).toBeHidden();
+  await signIn(other, b);
+  await focus(page);
+  await expect(page.getByText(b.name)).toBeVisible();
+
+  await page.evaluate((name) => {
+    const seen = () => document.body.textContent.includes(name);
+    Object.assign(window, { sawA: seen() });
+    new MutationObserver(() => {
+      if (seen()) Object.assign(window, { sawA: true });
+    }).observe(document.body, { subtree: true, childList: true, characterData: true });
+  }, a.name);
+  released.resolve(undefined);
+  await delivered.promise;
+  // One more full round, so that the late answer had its time.
+  await focus(page);
+
+  await expect(page.getByText(b.name)).toBeVisible();
+  expect(await page.evaluate(() => (window as unknown as { sawA: boolean }).sawA)).toBe(false);
+  const cacheOfB = await cacheOf(page);
+  expect(await entries(cacheOfB)).toBe(0);
+  // Another cache, because the page was built again for B; the one A leaves behind is emptied too.
+  expect(await cacheOfA.evaluate((cache, other) => cache === other, cacheOfB)).toBe(false);
+  expect(await entries(cacheOfA)).toBe(0);
+});
+
+test('shows the other account when the tab gets the focus back', async ({ page }) => {
+  const [a, b] = [await verifiedAccount('Person A'), await registeredAccount('Person B')];
+  await openAs(page, a);
+  await signIn(page, b);
+  await focus(page);
+  await expect(page.getByText(b.name)).toBeVisible();
+  await expect(page.getByText('Your email address is not verified yet.')).toBeVisible();
+  await expect(page.getByText(a.name)).toBeHidden();
+});
+
+for (const [name, fail] of [
+  ['no answer', (route: Route) => route.abort()],
+  // What the web app's proxy answers when the API is down.
+  ['a 500 in plain text', (route: Route) => route.fulfill({ status: 500, body: 'Error' })],
+] as const) {
+  test(`says that the server is not reached, not that nobody is signed in: ${name}`, async ({
+    page,
+  }) => {
+    const account = await verifiedAccount();
+    await openAs(page, account);
+    await page.route(ME, fail);
+    await page.reload();
+    await expect(page.getByRole('main').getByRole('alert')).toBeVisible();
+    await expect(page.getByText('You are signed out.')).toBeHidden();
+
+    await page.unroute(ME);
+    await button(page, 'Try again').click();
+    await expect(page.getByText(account.name)).toBeVisible();
+  });
+}
+
+test('an outdated version shows the banner, stops changes and keeps the page', async ({ page }) => {
+  await openAs(page, await verifiedAccount());
+  // The API refuses no version yet, so its answer is written here.
+  let changes = 0;
+  await page.route('**/api/auth/logout', (route) => {
+    changes += 1;
+    const code = 'CLIENT_OUTDATED';
+    const errors = [{ code, field: null, message: 'Outdated' }];
+    return route.fulfill({ status: 409, json: { data: null, errors, code, status: 409 } });
+  });
+  // Stands for a form with typed text: it is lost when React builds the page again.
+  await page.getByRole('main').evaluate((main) => {
+    main.append(Object.assign(document.createElement('input'), { value: 'typed text' }));
+  });
+
+  const banner = page.getByText(
+    'A new version is available. Save or copy your draft, then reload.',
+  );
+  await button(page, 'Sign out').click();
+  await expect(banner).toBeVisible();
+  await button(page, 'Sign out').click();
+  await expect(page.getByRole('main').getByRole('alert')).toHaveText(/Reload the page/);
+  expect(changes).toBe(1);
+  await expect(page.getByRole('main').getByRole('textbox')).toHaveValue('typed text');
+
+  await button(page, 'Reload').click();
+  await expect(banner).toBeHidden();
+  await expect(button(page, 'Sign out')).toBeVisible();
+});
+
+for (const scheme of ['dark', 'light'] as const) {
+  test(`is accessible in every state, on a phone too: ${scheme}`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: scheme });
+    const check = async () => {
+      expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+    };
+    await openAs(page, await registeredAccount());
+    await page.route('**/api/auth/logout', (route) => route.fulfill({ status: 503, body: '' }));
+    await button(page, 'Sign out').click();
+    await expect(page.getByRole('main').getByRole('alert')).toBeVisible();
+    await check();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await check();
+    expect((await button(page, 'Sign out').boundingBox())?.height).toBeGreaterThanOrEqual(44);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+
+    await page.route(ME, (route) => route.abort());
+    await page.reload();
+    await button(page, 'Try again').focus();
+    await page.unroute(ME);
+    await check();
+    await page.keyboard.press('Enter');
+    await expect(button(page, 'Sign out')).toBeVisible();
+  });
+}

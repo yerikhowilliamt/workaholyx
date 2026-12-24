@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@tailwindcss/postcss": "4.3.5",
+    "@tanstack/react-query": "5.108.9",
     "@workaholyx/contracts": "workspace:*",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",

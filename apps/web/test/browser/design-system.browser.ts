@@ -158,8 +158,10 @@ test('logs no violation while the menu, dialog, tooltip and toasts open', async 
   expect(await style(page.locator('body'), 'overflow')).toContain('hidden');
 
   expect(violations).toEqual([]);
-  // Firefox's note about how fast a page can scroll is not a problem of the page.
-  expect(problems.filter((text) => !text.includes('scroll-linked positioning'))).toEqual([]);
+  // Not problems of the page: Firefox's note about how fast it can scroll, and the 401 that says
+  // nobody is signed in.
+  const expected = /scroll-linked positioning|status of 401/;
+  expect(problems.filter((text) => !expected.test(text))).toEqual([]);
 });
 
 for (const scheme of ['dark', 'light'] as const) {

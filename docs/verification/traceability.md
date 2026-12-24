@@ -187,11 +187,11 @@ Maps every requirement of PRD v1.2 (FR-01 to FR-41, NFR-01 to NFR-06, AC-01 to A
 | V-10.5 | Reconcile missed state | Proven | `apps/api/test/e2e/realtime-cross-process.e2e-spec.ts` “misses a signal, and the revision probe answers the newer revision once the link returns”<br>`apps/api/test/e2e/realtime-signals.e2e-spec.ts` “answers the revision the summary shows, inside the envelope” | The revision probe returns the committed board revision after a missed signal. |
 | V-10.6 | No unauthorized payload delivery | Proven | `apps/api/test/e2e/realtime-revocation.e2e-spec.ts` “sends the person nothing of the scope after their own removal, not even its signal”<br>`apps/api/test/e2e/realtime-cross-process.e2e-spec.ts` “takes the socket of the other process out of the room, and sends it nothing after”<br>`apps/api/test/e2e/realtime-signals.e2e-spec.ts` “does not tell a person who can no longer read the card, and keeps their notification” | A removed or refused person receives no signal in the scope, on the same or another process. |
 | V-11.1 | Late snapshot cannot replace newer | Deferred | none | DEFERRED: frontend does not exist yet. |
-| V-11.2 | Account A late response not in B | Deferred | none | DEFERRED: frontend does not exist yet. |
+| V-11.2 | Account A late response not in B | Partly proven | `apps/web/test/browser/account-isolation.browser.ts` “drops account A's late answer after B signed in, from the page and the cache”<br>`apps/web/src/lib/api/client.spec.ts` “drops a late answer of account A: it reaches neither B's page nor a cache”<br>`apps/web/src/lib/session/session.spec.ts` “ends with %s, before anything new shows” | Title is a template: one case per event that ends the old account. The late `/me` answer is held and released in the browser; no screen fills the cache yet, so in the browser the emptied cache holds a test entry and the late answer to a cached read is proven in the unit test only. |
 | V-11.3 | Reconnect keeps drafts unrebased | Deferred | none | DEFERRED: frontend does not exist yet. |
 | V-11.4 | Invalidation outdates draft, blocks submit | Deferred | none | DEFERRED: frontend does not exist yet. |
 | V-11.5 | Context older than 15 minutes rejected | Partly proven | `apps/api/test/e2e/context-ref.e2e-spec.ts` “a card token of 14 minutes applies the command and one of 16 minutes answers 409 CONTEXT_EXPIRED”<br>`apps/api/test/e2e/context-ref.e2e-spec.ts` “the same body again answers the same 409, and one REJECTED receipt holds the code and the field” | The API rejects a 16-minute context and stores the refusal; no assertion that no dispute case row exists, and the draft screen waits for a frontend that does not exist yet. |
-| V-11.6 | Old tabs survive compatible deployment | Partly proven | `apps/api/test/e2e/client-version.e2e-spec.ts` “is refused on every mutating route, before the session, the validation and any lookup”<br>`apps/api/test/e2e/client-version.e2e-spec.ts` “is served on every read route, whatever the header holds” | The API version guard is tested; an old browser tab surviving a deployment needs the frontend that does not exist yet. |
+| V-11.6 | Old tabs survive compatible deployment | Partly proven | `apps/api/test/e2e/client-version.e2e-spec.ts` “is refused on every mutating route, before the session, the validation and any lookup”<br>`apps/api/test/e2e/client-version.e2e-spec.ts` “is served on every read route, whatever the header holds”<br>`apps/web/test/browser/account-isolation.browser.ts` “an outdated version shows the banner, stops changes and keeps the page” | The API version guard is tested. The web app ignores a field it does not know (`apps/web/src/lib/api/parse.spec.ts` “ignores fields the schema does not know, at every depth”) and stops changes with a banner when it is refused; the refusal is written by the test. A real older build against a newer API is not tested (as V-15.2). |
 | V-12.1 | Shared order unchanged by personal sort | Proven | `apps/api/test/e2e/board-summary.e2e-spec.ts` “keeps the shared order: positions and revision unchanged, the summary in shared order (V-12, AC-34)”<br>`apps/api/test/e2e/card-reorder.e2e-spec.ts` “leaves the personal sort of another user as it was (AC-34)” | Choosing a personal sort mode changes no stored position or board revision. |
 | V-12.2 | Filtered moves keep hidden-card order | Proven | `apps/api/test/e2e/card-reorder.e2e-spec.ts` “V-12: a filtered move keeps the relative order of every other card” | A move between two visible neighbors leaves the relative order of every other card unchanged. |
 | V-12.3 | Timezone change keeps instants | Proven | `apps/api/test/e2e/board-summary.e2e-spec.ts` “shows a timezone change in the next summary with every due instant unchanged (V-12)”<br>`apps/api/test/e2e/workspace-settings.e2e-spec.ts` “keeps the due instant of every card when the timezone changes” | Due instants are identical before and after a workspace timezone change. |
@@ -241,7 +241,6 @@ Parts that need a browser, a phone or the deployed host cannot pass before the f
 **Verification clauses deferred**
 
 - V-11.1 Late snapshot cannot replace newer: DEFERRED: frontend does not exist yet.
-- V-11.2 Account A late response not in B: DEFERRED: frontend does not exist yet.
 - V-11.3 Reconnect keeps drafts unrebased: DEFERRED: frontend does not exist yet.
 - V-11.4 Invalidation outdates draft, blocks submit: DEFERRED: frontend does not exist yet.
 - V-12.4 Desktop and phone flows without drag: DEFERRED: desktop and phone flows need real browsers.
@@ -254,8 +253,9 @@ Parts that need a browser, a phone or the deployed host cannot pass before the f
 
 **Verification clauses with a deferred part (rated Proven or Partly proven)**
 
+- V-11.2 Account A late response not in B: a late answer to a cached read needs, in the browser, a screen that fills the cache.
 - V-11.5 Context older than 15 minutes rejected: the draft screen needs a frontend that does not exist yet.
-- V-11.6 Old tabs survive compatible deployment: an old browser tab surviving a deployment needs the frontend.
+- V-11.6 Old tabs survive compatible deployment: a real older build in the browser against a newer API.
 - V-13.11 Measure from persistence: the figure is a lower bound; the browser-visible part is V-13.13.
 - V-14.3 Restore and reconcile: the restore on the real host is deferred with V-14.4 and V-14.5.
 - V-15.2 Live old clients: a real older frontend build against the new API is deferred until after the frontend phase.

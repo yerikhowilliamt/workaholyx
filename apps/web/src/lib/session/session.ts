@@ -1,0 +1,135 @@
+/**
+ * Who is signed in on this tab, as `GET /me` says. Lives in the browser only: the server renders
+ * every page as `loading`.
+ *
+ * Whatever changes the account ends the generation first, so nothing of the old account is left
+ * when the new state shows. Only a sign-in or sign-out made here is told to the other tabs: a tab
+ * that answered a message or a 401 with a message would set the tabs off against each other.
+ */
+import { type CurrentUser, currentUserSchema } from '@workaholyx/contracts';
+import { useSyncExternalStore } from 'react';
+import { clientEvents, request } from '../api/client';
+import { ApiError } from '../api/errors';
+import { currentGeneration, type Generation, nextGeneration } from './generation';
+import { listenToOtherTabs, tellOtherTabs } from './tabs';
+
+export interface SignedIn {
+  readonly status: 'unverified' | 'verified';
+  readonly user: CurrentUser;
+}
+
+export type Session =
+  | SignedIn
+  | { readonly status: 'loading' }
+  | { readonly status: 'signed-out' }
+  // Not signed out: we do not know.
+  | { readonly status: 'unreachable'; readonly error: unknown };
+
+const LOADING: Session = { status: 'loading' };
+
+let session: Session = LOADING;
+let reading = new AbortController();
+const listeners = new Set<() => void>();
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function show(next: Session): void {
+  session = next;
+  for (const listener of listeners) listener();
+}
+
+function showUser(user: CurrentUser): void {
+  show({ status: user.emailVerified ? 'verified' : 'unverified', user });
+}
+
+export function currentSession(): Session {
+  return session;
+}
+
+export function useSession(): Session {
+  return useSyncExternalStore(subscribe, currentSession, () => LOADING);
+}
+
+// What the server renders with; the browser starts in it too, so both build the same page.
+const FIRST_GENERATION = currentGeneration();
+
+/** Changes together with the session, so a component keyed by its ID holds one account's state. */
+export function useGeneration(): Generation {
+  return useSyncExternalStore(subscribe, currentGeneration, () => FIRST_GENERATION);
+}
+
+/** Reads `/me` again; a newer read replaces an older one. Never rejects. */
+export async function refreshSession(): Promise<void> {
+  reading.abort();
+  reading = new AbortController();
+  const { signal } = reading;
+  const generation = currentGeneration().signal;
+  try {
+    const user = await request('GET', '/me', { schema: currentUserSchema, signal });
+    if ('user' in session && session.user.id !== user.id) nextGeneration();
+    showUser(user);
+  } catch (error) {
+    if (signal.aborted || generation.aborted) return;
+    // endSession() has dealt with it.
+    if (error instanceof ApiError && error.code === 'UNAUTHENTICATED') return;
+    // A page that is already shown stays: the API still decides every request it makes.
+    if (session.status === 'loading' || session.status === 'unreachable') {
+      show({ status: 'unreachable', error });
+    }
+  }
+}
+
+/** Starts the session of the account a sign-in or registration returned. */
+export function startSession(user: CurrentUser): void {
+  nextGeneration();
+  showUser(user);
+  tellOtherTabs();
+}
+
+/** Signs out; rejects with the failure when the person is still signed in. */
+export async function signOut(): Promise<void> {
+  try {
+    await request('POST', '/auth/logout');
+  } catch (error) {
+    // The session had ended before.
+    if (error instanceof ApiError && error.code === 'UNAUTHENTICATED') return;
+    throw error;
+  }
+  endSession();
+  tellOtherTabs();
+}
+
+function endSession(): void {
+  if ('user' in session) nextGeneration();
+  show({ status: 'signed-out' });
+}
+
+/** The account may be another one: leaves the old one before asking which. */
+function startOver(): void {
+  nextGeneration();
+  show(LOADING);
+  void refreshSession();
+}
+
+/** Reads the session and keeps it current, until the returned function is called. */
+export function watchSession(): () => void {
+  const onFocus = () => void refreshSession();
+  const onPageShow = (event: PageTransitionEvent) => {
+    // Back from the browser's page cache, where the page heard no message.
+    if (event.persisted) startOver();
+  };
+  const stopListening = listenToOtherTabs(startOver);
+  clientEvents.addEventListener('unauthenticated', endSession);
+  window.addEventListener('focus', onFocus);
+  window.addEventListener('pageshow', onPageShow);
+  void refreshSession();
+  return () => {
+    stopListening();
+    clientEvents.removeEventListener('unauthenticated', endSession);
+    window.removeEventListener('focus', onFocus);
+    window.removeEventListener('pageshow', onPageShow);
+  };
+}
