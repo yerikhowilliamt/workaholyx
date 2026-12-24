@@ -78,7 +78,7 @@ Contrast: `on-accent` on `accent` is 9.40 (dark) and 10.91 (light). As text, `ac
 
 ### 2.4 State colors
 
-Workaholyx has five state hues. Each has a foreground token (text, icon, border) and a tint (the foreground mixed at 14% over `surface-card`) for banner and chip backgrounds.
+Workaholyx has five state hues. Each has a foreground token (text, icon, border) and a tint (the foreground mixed at 14% over `surface-card`) for banner and chip backgrounds and for the Destructive button (§6.1).
 
 | Token | Dark fg / tint | Light fg / tint | Meaning | Contrast (fg on tint, worst) |
 |---|---|---|---|---|
