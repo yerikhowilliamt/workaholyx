@@ -2,7 +2,7 @@
 
 How to set up, run, test and extend Workaholyx. Each section ends with a **Source** line naming the files that are the truth for it. When a section and its source disagree, the source wins and this guide is the bug.
 
-Workaholyx is a real-time Kanban app. The backend is a NestJS API and worker on PostgreSQL, built first. The Next.js frontend (`apps/web`) is built on the frozen API; so far it is a skeleton with one plain page.
+Workaholyx is a real-time Kanban app. The backend is a NestJS API and worker on PostgreSQL, built first. The Next.js frontend (`apps/web`) is built on the frozen API; so far it has the design system and one plain page.
 
 ## Contents
 
@@ -87,9 +87,10 @@ apps/api/                 NestJS 12: one codebase, two entrypoints
   test/                   integration and e2e tests, and test support code
   Dockerfile              API and worker image
 apps/web/                 Next.js 16: the web app (App Router)
-  src/app/                pages; the root layout renders every page per request
+  src/app/                pages; the root layout renders every page per request; `globals.css` holds the design tokens
+  src/components/         `ui/`: the base components; beside it the shared pieces such as `icon.tsx`
   src/proxy.ts            gives every page answer its security headers and nonce
-  src/lib/                code without a page: `security-headers.ts`
+  src/lib/                code without a page: `security-headers.ts`, `theme.ts`, `cn.ts`
   test/browser/           browser tests and the stack they run on
   next.config.ts          the `/api` path to the API
 packages/contracts/       Zod schemas and inferred types shared with the web app
@@ -233,6 +234,14 @@ The validator is `apps/api/src/common/config/config.module.ts`. Adding a variabl
 
 The web app reads one variable, `API_PROXY_TARGET`: where `/api` goes, by default `http://127.0.0.1:3000`. Next.js reads it in `next dev` and `next build` and writes it into the build, so `next start` ignores it. Next.js holds the body of an `/api` request in memory and passes on at most 10 MiB (10,485,760 bytes); a JSON body above that ends in a plain-text 500 after 30 seconds. A file of the allowed size (at most 10,000,000 bytes) passes. The API refuses a larger one by its declared length, before it has read the body: Chromium nearly always shows that 413, Firefox often only a network error, so a page must check the size before it sends the file. The web app does not read the root `.env`. `PUBLIC_ORIGIN` must be the web app's origin, `http://localhost:3001` locally: with an older value every sign-in from the browser is refused with 403 `FORBIDDEN`.
 
+`WEB_DESIGN_PAGE=1`, set in the environment of `next dev` or `next start`, switches on `/design-system`: every component and state of the design system, in both themes. Without it the page answers 404, so a release does not set it. It is read when a request arrives, not at build time. Locally: `WEB_DESIGN_PAGE=1 pnpm run dev`.
+
+### Components and tokens
+
+Colours, sizes, radii, shadows and text styles are the tokens of `docs/design.md`, defined once in `apps/web/src/app/globals.css`. Components use their Tailwind names only; Tailwind's own colours, radii, shadows and text sizes are switched off, and a unit test fails on a raw colour, an arbitrary value or a spacing step outside the scale. The base components live in `src/components/ui/`, copied from shadcn and cut to what is used. A new text size, radius or shadow token is also named in `src/lib/cn.ts`, or `cn()` drops classes beside it.
+
+The content security policy allows the style sheet of the toast library by two hashes (`src/lib/security-headers.ts`). After a new version of `sonner` the unit test of the policy fails until the hashes are computed again.
+
 ### Configured values (per release)
 
 The values in System Design §6.2 (text limits, attachment limits, session and token lifetimes, operation ID windows, retention, and so on) are constants in `apps/api/src/common/config/configured-values.ts`, except the text limits: they are defined once, as `TEXT_LIMITS` in `packages/contracts/src/text.ts`, so the request schemas and the frontend share them, and `configured-values.ts` takes that same frozen object as `textLimits`. The values are versioned with the code and are **never** environment variables. Code reads them through the injectable `AppConfig` (`config.values`). A test that needs other values replaces the `AppConfig` provider; it never sets an environment variable for them. The request schemas read `TEXT_LIMITS` directly, so that replacement does not change the text limits validation enforces: a test of a text limit uses the §6.2 value. Changing one is a design revision (see [section 13](#13-changes-that-need-the-project-owners-approval)).
@@ -286,17 +295,17 @@ The runtime image carries no Prisma schema engine and cannot run `migrate`. A de
 | `e2e` | `apps/api/test/e2e/**/*.e2e-spec.ts` | PostgreSQL, MinIO, and Redis for `realtime-cross-process` | The real `AppModule` over HTTP: envelope, request ID, HTTP setup, origin check and rate limits, the account and Google routes, the organization, invitation and membership routes, the workspace and board routes, operation receipts and reconciliation, the card routes, the comments and files, the disputes and cases, the board archive, the notifications, the path table and the realtime sockets. `operations-cross-process.e2e-spec.ts` and `realtime-cross-process.e2e-spec.ts` also build the API and start it as other processes (below) |
 | `contracts` | `packages/contracts/src/**/*.spec.ts` | No | Zod schemas and rules |
 | `web` | `apps/web/src/**/*.spec.ts` | No | Pure logic of the web app |
-| browser (Playwright) | `apps/web/test/browser/**/*.browser.ts` | PostgreSQL, MinIO, Mailpit | What a person or a browser sees, in Chromium and Firefox: the `/api` path, the session cookie, the security headers |
+| browser (Playwright) | `apps/web/test/browser/**/*.browser.ts` | PostgreSQL, MinIO, Mailpit | What a person or a browser sees, in Chromium and Firefox: the `/api` path, the session cookie, the security headers, the design system and the error page |
 
 The integration and e2e projects read the root `.env` (the database, S3, `PUBLIC_ORIGIN`, `EMAILED_TOKEN_KEYS` and `SMTP_URL`), so `cp .env.example .env` and `docker compose up -d` (wait until the services are healthy, Redis included) come first. The tests never read `REDIS_URL` from `.env`: the harness clears it, and a spec that needs Redis sets its own from `REDIS_PORT`.
 
 ### Browser tests
 
-`test/browser/stack.ts` starts everything once per run and stops it at the end, also after a failing test: its own database `workaholyx_test_<8 hex>_web`, the built API, the built worker and the built web app on free ports. The development database is never used. A process or a database that is left behind fails the run.
+`test/browser/stack.ts` starts everything once per run and stops it at the end, also after a failing test: its own database `workaholyx_test_<8 hex>_web`, the built API, the built worker and the built web app (twice: with `/design-system` and, as a release starts it, without) on free ports. The development database is never used. A process or a database that is left behind fails the run.
 
 - **The recorder.** Requests go from the web app to the API through a small forwarder on port 3100, which keeps what the API received and sent: `recorded()`. A test uses it to compare the API's side with the browser's. The port is fixed because Next.js writes the API's address into the build, and it is also the lock: a second run on the machine stops at once with `another browser test run is active on this machine`.
 - **Accounts.** `test/browser/accounts.ts`: `registeredAccount()` and `verifiedAccount()` create a new account through the API; `emailedToken(email, path)` reads the newest link from Mailpit. `clientAddress()` gives a test its own address, sent as `X-Forwarded-For`, so tests do not share the API's rate limits.
-- **When a test fails,** `apps/web/test-results/stack/` holds the output of that run's API, worker and web app (`API.log`, `worker.log`, `web-app.log`). CI prints the first two; the next run overwrites them.
+- **When a test fails,** `apps/web/test-results/stack/` holds the output of that run's API, worker and web apps (`API.log`, `worker.log`, `web-app.log`, `web-app-plain.log`). CI prints the first two; the next run overwrites them.
 - **Rules.** No retry and no fixed waiting time: a test waits for something it can see. Sign-ins and other steps under test go through the page; only the preparation calls the API directly. Traces, screenshots and videos stay off, because they hold session cookies.
 
 ### Test helpers for identity, jobs and email

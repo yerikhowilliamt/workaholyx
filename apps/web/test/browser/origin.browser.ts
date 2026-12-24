@@ -217,7 +217,10 @@ test('passes the answer through unchanged', async ({ page }) => {
 const POLICY = [
   "default-src 'self'",
   "script-src 'self' 'nonce-<nonce>' 'strict-dynamic'",
-  "style-src 'self' 'nonce-<nonce>'",
+  "style-src 'self' 'nonce-<nonce>' " +
+    // The toast library's style sheet: empty when it is added, then filled.
+    "'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' " +
+    "'sha256-StEaX+se6YS7pqjzrzMIA0KaX9zF/8zAhvQXZAe5epY='",
   "style-src-attr 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "connect-src 'self'",

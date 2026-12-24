@@ -3,6 +3,9 @@
 //
 //   browser -> web app (next start) -> recorder (port 3100) -> API -> workaholyx_test_<8 hex>_web
 //
+// The web app runs twice from the same build: once with the design system page switched on, which
+// every test uses, and once as a release starts it, without that variable.
+//
 // The recorder forwards every request unchanged and keeps what the API received and answered, so
 // a test can compare it with what the browser sent and got: see recorded().
 //
@@ -53,6 +56,11 @@ export interface RecordedRequest {
 /** The origin of the web app under test. Set by the global setup, before the tests start. */
 export function webOrigin(): string {
   return fromSetup('WORKAHOLYX_TEST_WEB_ORIGIN');
+}
+
+/** The same build started without WEB_DESIGN_PAGE, as a release starts it. */
+export function plainWebOrigin(): string {
+  return fromSetup('WORKAHOLYX_TEST_PLAIN_WEB_ORIGIN');
 }
 
 /** The API itself, without the web app or the recorder in front of it. */
@@ -232,7 +240,7 @@ export default async function startStack(): Promise<() => Promise<void>> {
   });
 
   try {
-    const [apiPort, webPort] = [await freePort(), await freePort()];
+    const [apiPort, webPort, plainPort] = [await freePort(), await freePort(), await freePort()];
     cleanups.push(await startRecorder(() => apiPort));
 
     const webEnv: NodeJS.ProcessEnv = {
@@ -274,13 +282,19 @@ export default async function startStack(): Promise<() => Promise<void>> {
     cleanups.push(() => stop(api));
     const worker = start('worker', ['dist/worker.js'], API_DIR, apiEnv);
     cleanups.push(() => stop(worker));
-    const web = start(
-      'web-app',
-      [NEXT_BIN, 'start', '--hostname', 'localhost', '--port', String(webPort)],
-      WEB_DIR,
-      webEnv,
-    );
-    cleanups.push(() => stop(web));
+    const startWeb = (name: string, port: number, designPage: string): Service => {
+      const service = start(
+        name,
+        [NEXT_BIN, 'start', '--hostname', 'localhost', '--port', String(port)],
+        WEB_DIR,
+        { ...webEnv, WEB_DESIGN_PAGE: designPage },
+      );
+      cleanups.push(() => stop(service));
+      return service;
+    };
+    const web = startWeb('web-app', webPort, '1');
+    const plainOrigin = `http://localhost:${String(plainPort)}`;
+    const plainWeb = startWeb('web-app-plain', plainPort, '');
 
     const url = `http://${LOOPBACK}:${String(apiPort)}`;
     await Promise.all([
@@ -289,11 +303,13 @@ export default async function startStack(): Promise<() => Promise<void>> {
         Promise.resolve(worker.output().includes('"event":"job.runner_started"')),
       ),
       until(web, answers(origin)),
+      until(plainWeb, answers(plainOrigin)),
     ]);
 
     // Playwright's workers start later and inherit these.
     process.env.WORKAHOLYX_TEST_WEB_ORIGIN = origin;
     process.env.WORKAHOLYX_TEST_API_URL = url;
+    process.env.WORKAHOLYX_TEST_PLAIN_WEB_ORIGIN = plainOrigin;
     return stopStack;
   } catch (error: unknown) {
     await stopStack().catch((cleanupError: unknown) => {

@@ -1,0 +1,305 @@
+/*
+ * The design tokens of docs/design.md and their Tailwind names (section 8.1). Components use
+ * these names only. Tailwind's own colors, radii, shadows and text sizes are switched off, so a
+ * class such as bg-red-500 produces nothing.
+ */
+@import 'tailwindcss' source('../');
+@import 'tw-animate-css';
+
+/* Dark is the default theme; the light values replace it on the same element. */
+:root {
+  color-scheme: dark;
+
+  --surface-canvas: #0f1217;
+  --surface-column: #14171d;
+  --surface-card: #191c22;
+  --surface-raised: #1f2228;
+  --surface-hover: #24262c;
+  --border-subtle: #2d3037;
+  --border-strong: #3f4249;
+  --border-input: #7d8088;
+  --overlay-scrim: rgba(6, 8, 12, 0.72);
+
+  --text-primary: #e9ebf0;
+  --text-secondary: #abaeb4;
+  --text-tertiary: #9a9da3;
+  --text-disabled: #5a5e65;
+
+  /* The platinum accent and the text on it: shadcn's names, because its --accent means hover. */
+  --primary: #b4b8bc;
+  --primary-foreground: #0f1217;
+  --accent-hover: #c7cbd0;
+  --accent-subtle: #2f3238;
+
+  --state-success: #7cc49a;
+  --state-success-tint: #273433;
+  --state-warning: #e8955a;
+  --state-warning-tint: #362d2a;
+  --state-danger: #ec7a78;
+  --state-danger-tint: #37292e;
+  --state-info: #93aecf;
+  --state-info-tint: #2a303a;
+  --state-case: #b99ad6;
+  --state-case-tint: #2f2e3b;
+
+  --edge: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+  --hairline: 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --shadow-card: 0 2px 4px rgba(0, 0, 0, 0.02);
+  --shadow-soft: 0 5px 16px rgba(0, 0, 0, 0.04);
+  --shadow-sheet: 0 16px 48px rgba(0, 0, 0, 0.08);
+  --shadow-lift: 0 2px 4px rgba(0, 0, 0, 0.3), 0 18px 36px -16px rgba(0, 0, 0, 0.85);
+  --shadow-float: 0 2px 6px rgba(0, 0, 0, 0.35), 0 32px 80px -24px rgba(0, 0, 0, 0.8);
+
+  --motion-fast: 140ms;
+  --motion-base: 220ms;
+  --motion-slow: 320ms;
+  --ease-fast: cubic-bezier(0.2, 0, 0, 1);
+  --ease-settle: cubic-bezier(0.16, 1, 0.3, 1);
+
+  --gutter: 16px;
+
+  /* shadcn's names, for the copied components. */
+  --background: var(--surface-canvas);
+  --foreground: var(--text-primary);
+  --card: var(--surface-card);
+  --card-foreground: var(--text-primary);
+  --popover: var(--surface-raised);
+  --popover-foreground: var(--text-primary);
+  --secondary: var(--surface-column);
+  --secondary-foreground: var(--text-primary);
+  --muted: var(--surface-column);
+  --muted-foreground: var(--text-secondary);
+  --accent: var(--surface-hover);
+  --accent-foreground: var(--text-primary);
+  --destructive: var(--state-danger);
+  --border: var(--border-subtle);
+  --input: var(--border-input);
+  --ring: var(--primary);
+  --radius: 1rem;
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+
+  --surface-canvas: #f3f5f9;
+  --surface-column: #e9ebef;
+  --surface-card: #ffffff;
+  --surface-raised: #ffffff;
+  --surface-hover: #eef0f4;
+  --border-subtle: #dcdee2;
+  --border-strong: #c5c7cb;
+  --border-input: #7e8084;
+  --overlay-scrim: rgba(25, 27, 30, 0.32);
+
+  --text-primary: #191b1e;
+  --text-secondary: #535559;
+  --text-tertiary: #67696d;
+  --text-disabled: #a3a5a8;
+
+  --primary: #393d44;
+  --primary-foreground: #ffffff;
+  --accent-hover: #2a2e34;
+  --accent-subtle: #e9eaea;
+
+  --state-success: #2b7148;
+  --state-success-tint: #e1ebe5;
+  --state-warning: #9a440f;
+  --state-warning-tint: #f1e5dd;
+  --state-danger: #b3261e;
+  --state-danger-tint: #f4e1e0;
+  --state-info: #35598a;
+  --state-info-tint: #e3e8ef;
+  --state-case: #6d4691;
+  --state-case-tint: #ebe5f0;
+
+  --edge: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --hairline: 0 0 0 1px rgba(20, 24, 32, 0.08);
+  --shadow-lift: 0 2px 4px rgba(20, 24, 32, 0.06), 0 18px 36px -16px rgba(20, 24, 32, 0.26);
+  --shadow-float: 0 2px 6px rgba(20, 24, 32, 0.08), 0 32px 80px -24px rgba(20, 24, 32, 0.32);
+}
+
+@media (min-width: 48rem) {
+  :root {
+    --gutter: clamp(24px, 3vw, 56px);
+  }
+}
+
+@theme inline {
+  --color-*: initial;
+  --color-transparent: transparent;
+  --color-current: currentcolor;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-subtle: var(--accent-subtle);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-surface-column: var(--surface-column);
+  --color-tertiary: var(--text-tertiary);
+  --color-disabled: var(--text-disabled);
+  --color-overlay-scrim: var(--overlay-scrim);
+  --color-state-success: var(--state-success);
+  --color-state-success-tint: var(--state-success-tint);
+  --color-state-warning: var(--state-warning);
+  --color-state-warning-tint: var(--state-warning-tint);
+  --color-state-danger: var(--state-danger);
+  --color-state-danger-tint: var(--state-danger-tint);
+  --color-state-info: var(--state-info);
+  --color-state-info-tint: var(--state-info-tint);
+  --color-state-case: var(--state-case);
+  --color-state-case-tint: var(--state-case-tint);
+
+  --shadow-*: initial;
+  --shadow-elevation-0: var(--hairline);
+  --shadow-elevation-1: var(--hairline), var(--shadow-card);
+  --shadow-elevation-2: var(--hairline), var(--shadow-soft);
+  --shadow-elevation-sheet: var(--hairline), var(--shadow-sheet);
+  --shadow-elevation-3: var(--edge), var(--hairline), var(--shadow-float);
+  --shadow-raised: var(--edge), var(--hairline);
+
+  --spacing-gutter: var(--gutter);
+  --font-sans: var(--font-figtree), ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+@theme {
+  --radius-*: initial;
+  --radius-none: 0;
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-card: 14px;
+  --radius-md: 16px;
+  --radius-lg: 18px;
+  --radius-sheet: 20px;
+
+  --spacing-sheet: 88dvh;
+  --blur-scrim: 3px;
+
+  --font-weight-*: initial;
+  --font-weight-normal: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+
+  --text-*: initial;
+  --text-display-xl: 64px;
+  --text-display-xl--line-height: 68px;
+  --text-display-xl--font-weight: 500;
+  --text-display-xl--letter-spacing: -0.03em;
+  --text-display-lg: 40px;
+  --text-display-lg--line-height: 46px;
+  --text-display-lg--font-weight: 500;
+  --text-display-lg--letter-spacing: -0.03em;
+  --text-display-md: 36px;
+  --text-display-md--line-height: 40px;
+  --text-display-md--font-weight: 500;
+  --text-display-md--letter-spacing: -0.03em;
+  --text-title-lg: 20px;
+  --text-title-lg--line-height: 28px;
+  --text-title-lg--font-weight: 600;
+  --text-title-lg--letter-spacing: -0.01em;
+  --text-title-md: 16px;
+  --text-title-md--line-height: 24px;
+  --text-title-md--font-weight: 600;
+  --text-title-md--letter-spacing: -0.01em;
+  --text-title-card: 15px;
+  --text-title-card--line-height: 21px;
+  --text-title-card--font-weight: 600;
+  --text-title-card--letter-spacing: -0.015em;
+  --text-title-sm: 14px;
+  --text-title-sm--line-height: 20px;
+  --text-title-sm--font-weight: 600;
+  --text-title-sm--letter-spacing: 0;
+  --text-body-lg: 16px;
+  --text-body-lg--line-height: 24px;
+  --text-body-lg--font-weight: 400;
+  --text-body-lg--letter-spacing: 0;
+  --text-body: 14px;
+  --text-body--line-height: 20px;
+  --text-body--font-weight: 400;
+  --text-body--letter-spacing: 0;
+  --text-label: 13px;
+  --text-label--line-height: 18px;
+  --text-label--font-weight: 500;
+  --text-label--letter-spacing: 0;
+  --text-caption: 12px;
+  --text-caption--line-height: 16px;
+  --text-caption--font-weight: 400;
+  --text-caption--letter-spacing: 0.01em;
+  --text-overline: 11px;
+  --text-overline--line-height: 16px;
+  --text-overline--font-weight: 600;
+  --text-overline--letter-spacing: 0.08em;
+  --text-wordmark: 17px;
+  --text-wordmark--line-height: 24px;
+  --text-wordmark--font-weight: 600;
+  --text-wordmark--letter-spacing: -0.02em;
+}
+
+/* The durations also drive the enter and leave animations of tw-animate-css. */
+@utility motion-fast {
+  --tw-duration: var(--motion-fast);
+  --tw-ease: var(--ease-fast);
+  transition-duration: var(--motion-fast);
+  transition-timing-function: var(--ease-fast);
+}
+
+@utility motion-base {
+  --tw-duration: var(--motion-base);
+  --tw-ease: var(--ease-settle);
+  transition-duration: var(--motion-base);
+  transition-timing-function: var(--ease-settle);
+}
+
+@utility motion-slow {
+  --tw-duration: var(--motion-slow);
+  --tw-ease: var(--ease-settle);
+  transition-duration: var(--motion-slow);
+  transition-timing-function: var(--ease-settle);
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  body {
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: var(--text-body);
+    line-height: var(--text-body--line-height);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* One focus ring everywhere (section 6). */
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+}
+
+/* Outside every layer, so no utility and no component library can bring the movement back. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation: none !important;
+    transition-property: opacity !important;
+    transition-duration: 120ms !important;
+    scale: none !important;
+  }
+}
