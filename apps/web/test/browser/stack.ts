@@ -156,16 +156,18 @@ async function build(command: string, args: string[], cwd: string, env = process
 interface Service {
   readonly name: string;
   readonly process: ChildProcess;
+  /** Named in an error, never printed: CI's output is public, and Next.js writes full URLs. */
+  readonly logFile: string;
   readonly output: () => string;
 }
 
 function start(name: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Service {
   mkdirSync(LOG_DIR, { recursive: true });
-  const file = path.join(LOG_DIR, `${name}.log`);
-  const log = openSync(file, 'w');
+  const logFile = path.join(LOG_DIR, `${name}.log`);
+  const log = openSync(logFile, 'w');
   const child = spawn(process.execPath, args, { cwd, env, stdio: ['ignore', log, log] });
   closeSync(log);
-  return { name, process: child, output: () => readFileSync(file, 'utf8') };
+  return { name, process: child, logFile, output: () => readFileSync(logFile, 'utf8') };
 }
 
 function hasEnded({ process: child }: Service): boolean {
@@ -176,7 +178,7 @@ async function until(service: Service, isReady: () => Promise<boolean>): Promise
   const deadline = Date.now() + READY_TIMEOUT_MS;
   while (!(await isReady())) {
     if (hasEnded(service) || Date.now() > deadline) {
-      throw new Error(`The ${service.name} did not become ready:\n${service.output()}`);
+      throw new Error(`The ${service.name} did not become ready: see ${service.logFile}`);
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
@@ -199,7 +201,7 @@ async function stop(service: Service): Promise<void> {
   await exited;
   clearTimeout(timer);
   if (service.process.signalCode === 'SIGKILL') {
-    throw new Error(`The ${service.name} ignored SIGTERM:\n${service.output()}`);
+    throw new Error(`The ${service.name} ignored SIGTERM: see ${service.logFile}`);
   }
 }
 
