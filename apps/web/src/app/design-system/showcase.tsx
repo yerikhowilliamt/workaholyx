@@ -57,7 +57,7 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 }
 
 export function Showcase({ fail }: { fail: boolean }) {
-  const [saving, setSaving] = useState(false);
+  const [sent, setSent] = useState(0);
   if (fail) throw new Error('The design page was asked to fail.');
   return (
     <main className="mx-auto flex max-w-3xl flex-col gap-8 px-gutter py-8">
@@ -113,16 +113,19 @@ export function Showcase({ fail }: { fail: boolean }) {
           </div>
         ))}
         <div className="flex items-center gap-2">
-          {/* Turns to loading on click, to see that its width does not change. */}
-          <Button
-            variant="secondary"
-            loading={saving}
-            onClick={() => {
-              setSaving(true);
+          {/* Turns to loading once sent, keeps its width and sends nothing twice. */}
+          <form
+            className="flex items-center gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              setSent((count) => count + 1);
             }}
           >
-            Save without icon
-          </Button>
+            <Button type="submit" variant="secondary" loading={sent > 0}>
+              Save without icon
+            </Button>
+            <span className="text-caption text-muted-foreground">Sent: {sent}</span>
+          </form>
           <Tooltip label="Delete">
             <Button variant="ghost" size="icon" aria-label="Delete">
               <Icon icon={Trash2} />

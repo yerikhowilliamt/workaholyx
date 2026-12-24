@@ -1,9 +1,11 @@
 # Design System: Workaholyx
 
-**Version:** 1.2
-**Date:** 2026-12-23
+**Version:** 1.3
+**Date:** 2026-12-24
 **Status:** Agreed baseline for frontend implementation.
 **Inputs:** PRD v1.2 (FR-11, FR-16, FR-25–FR-28, FR-38–FR-40, NFR-05), System Design (D-10, D-23, §4.6).
+
+Version 1.3 changes one component, decided by the project owner on 2026-12-24 after looking at the built design system: the Destructive button read as too thin in the dark theme. In both themes it now rests on the `state-danger` tint, and on hover and press its border reads as 2px (§6.1). Tokens, colors and contrast ratios are unchanged; `state-danger` on its tint stays as computed in §2.4.
 
 Version 1.2 adopts the premium refinement of the Pill Dock layout, decided by the project owner on 2026-12-23. Primary buttons are a flat platinum fill (§6.1). Shadows on cards, the navigation capsule and the detail sheet are much lighter, and cards lose their edge highlight (§4.3). Cards get their own radius and title size (§3.3, §4.2, §6.2), the board name shrinks to 40px (§3.2), columns get a monochrome status icon and a plain count (§5.3), chips lose their ring and may wrap (§6.4), and column spacing tightens (§4.1). Controls scale slightly when pressed, a confirmed move travels faster while its neighbours settle, and the connection dot no longer pulses (§5.2, §6.9). Two details of the study were rejected: a green "Live" dot (§2.4 rule 2) and a board name below 32px on phones (§3.2). Switzer is replaced by Figtree in the display role, because its license does not allow the font file in a public repository (§3.1). DQ-01 is closed: the text wordmark is final. Colors, the state vocabulary and all contrast ratios are unchanged; statements in the version 1.1 note below that differ from this one are superseded.
 
@@ -287,7 +289,7 @@ All values reference the tokens above. The focus ring is identical everywhere: *
 | **Primary** | `accent` fill, `on-accent` text | `accent-hover` fill | `accent-hover` fill | `text-primary` 4% fill, `hairline`, `text-disabled` text |
 | **Secondary** | `text-primary` 5% fill, `edge` + `hairline`, `text-primary` text | `text-primary` 9% fill | `text-primary` 9% fill | `text-primary` 4% fill, `hairline`, `text-disabled` |
 | **Ghost** | transparent, `text-secondary` | `surface-hover` fill, `text-primary` | same as hover | `text-disabled` |
-| **Destructive** | transparent, 1px `state-danger` border, `state-danger` text | `state-danger` tint fill | same as hover | `border-subtle`, `text-disabled` |
+| **Destructive** | `state-danger` tint fill, 1px `state-danger` border, `state-danger` text | the border thickens to 2px, inward, so the size stays | same as hover | no fill, `border-subtle`, `text-disabled` |
 
 - Sizes: `sm` 32px tall (padding x 12px), `md` 36px (padding x 16px), `lg` 44px (padding x 20px). **On phones every button renders at least 44px tall.**
 - Shape `radius-full`. No button has a gradient, an inset highlight or a drop shadow, except the `edge` + `hairline` of Secondary. Every enabled button scales to 0.98 while pressed (§6.9).

@@ -17,7 +17,7 @@ export function DropdownMenuContent({
       <Primitive.Content
         sideOffset={sideOffset}
         className={cn(
-          'z-50 min-w-40 rounded-md bg-popover p-1.5 text-popover-foreground shadow-elevation-3 motion-base data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 data-[state=closed]:animate-out data-[state=closed]:fade-out-0',
+          'z-50 max-h-menu-room min-w-menu overflow-y-auto rounded-md bg-popover p-1.5 text-popover-foreground shadow-elevation-3 motion-base data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 data-[state=closed]:animate-out data-[state=closed]:fade-out-0',
           className,
         )}
         {...props}
@@ -34,8 +34,7 @@ export function DropdownMenuItem({
   return (
     <Primitive.Item
       className={cn(
-        // The ring is drawn inside, so the menu's padding does not cut it.
-        'flex min-h-8 cursor-pointer items-center gap-2 rounded-sm px-2 text-body select-none focus-visible:-outline-offset-2 data-highlighted:bg-foreground/5 data-disabled:cursor-default data-disabled:text-disabled max-md:min-h-11',
+        'flex min-h-8 cursor-pointer items-center gap-2 rounded-sm px-2 text-body select-none data-highlighted:bg-foreground/5 data-disabled:cursor-default data-disabled:text-disabled max-md:min-h-11',
         destructive && 'text-state-danger',
         className,
       )}

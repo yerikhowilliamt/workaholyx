@@ -26,6 +26,7 @@ function declarations(opening: string): Map<string, string> {
 const dark = declarations(':root');
 const light = new Map([...dark, ...declarations("[data-theme='light']")]);
 const theme = declarations('@theme');
+const inline = declarations('@theme inline');
 
 /** The cells of every table row between two headings whose first cell is a `token`. */
 function rows(from: string, to: string): string[][] {
@@ -89,6 +90,53 @@ describe('the tokens', () => {
     }
   });
 
+  it('match the elevation levels', () => {
+    const table = rows('| Level |', '### 4.4');
+    expect(table).toHaveLength(5);
+    for (const [name = '', composition = ''] of table) {
+      const [token = ''] = quoted(name);
+      const parts = quoted(composition).map((part) => `var(--${part})`);
+      expect([token, inline.get(`--shadow-${token}`)]).toEqual([token, parts.join(',')]);
+    }
+  });
+
+  it('match the page gutter', () => {
+    const [, step = '', fluid = ''] =
+      /page gutter `(\d+)` on phone and `([^`]+)` from 768px/.exec(DESIGN) ?? [];
+    expect(dark.get('--gutter')).toBe(`${String(Number(step) * 4)}px`);
+    expect(declarations('@media (min-width: 48rem)').get('--gutter')).toBe(plain(fluid));
+  });
+
+  it('step the two largest sizes down on a phone', () => {
+    const phone = declarations('@media (width < 48rem)');
+    for (const [from, to] of [
+      ['display-xl', 'display-lg'],
+      ['display-lg', 'display-md'],
+    ] as const) {
+      for (const part of ['', '--line-height']) {
+        const key = `--text-${from}${part}`;
+        expect([key, phone.get(key)]).toEqual([key, theme.get(`--text-${to}${part}`)]);
+      }
+    }
+  });
+
+  it("give shadcn's names the tokens of section 8.1", () => {
+    const table = rows('### 8.1', '### 8.2');
+    expect(table).toHaveLength(12);
+    for (const [names = '', tokens = ''] of table) {
+      for (const [index, name] of quoted(names).entries()) {
+        const token = quoted(tokens)[index] ?? '';
+        // The accent is stored under these two names; the colour tables compare its values.
+        if (`--${RENAMED[token] ?? ''}` === name) continue;
+        const wanted =
+          name === '--radius'
+            ? `${String(parseFloat(theme.get(`--${token}`) ?? '') / 16)}rem`
+            : `var(${variable(token)})`;
+        expect([name, dark.get(name)]).toEqual([name, wanted]);
+      }
+    }
+  });
+
   it('match the radii', () => {
     const table = rows('### 4.2', '### 4.3');
     expect(table).toHaveLength(7);
@@ -146,15 +194,27 @@ const SPACING = '0 0.5 1 1.5 2 2.5 3 3.5 4 4.5 5 6 7 8 9 10 11 12 16'.split(' ')
 
 function findings(source: string): string[] {
   const colours = source.match(/#[0-9a-fA-F]{3,8}\b|\b(rgba?|hsla?|oklch)\(/g) ?? [];
-  // A bracket after a utility's dash, unless a colon makes it a variant.
-  const arbitrary = source.match(/(?<![\w-])[a-z][a-z0-9/-]*-\[[^\]\s]*\](?![:\w/-])/g) ?? [];
+  const named =
+    source.match(
+      /\b(?:color|background|backgroundColor|borderColor|fill|stroke)\s*[:=]\s*\{?\s*['"](?!(?:none|currentColor|transparent|inherit)['"])[a-zA-Z]+['"]/g,
+    ) ?? [];
+  // A bracket or a CSS variable after a utility's dash, also negative or with a modifier. A colon
+  // after it makes it a variant.
+  const arbitrary =
+    source.match(
+      /(?<![\w-])-?[a-z][a-z0-9/-]*-(?:\[[^\]\s]*\]|\(--[\w-]+\))(?:\/[\w.[\]-]+)?(?![:\w/\]-])/g,
+    ) ?? [];
+  const properties = source.match(/(?<=[\s'"`])\[[\w-]+:[^\]\s]+\](?!:)/g) ?? [];
   const offScale = [
     ...source.matchAll(/(?<![\w-])-?(?:p|m)[xytrbl]?-(\d+(?:\.\d+)?)(?![\w./-])/g),
     ...source.matchAll(/(?<![\w-])(?:gap|space)(?:-[xy])?-(\d+(?:\.\d+)?)(?![\w./-])/g),
+    ...source.matchAll(
+      /(?<![\w-])-?(?:(?:min|max)-)?(?:w|h|size|top|right|bottom|left|inset(?:-[xy])?|translate-[xy])-(\d+(?:\.\d+)?)(?![\w./-])/g,
+    ),
   ]
     .filter(([, step = '']) => !SPACING.includes(step))
     .map(([whole]) => whole);
-  return [...colours, ...arbitrary, ...offScale];
+  return [...colours, ...named, ...arbitrary, ...properties, ...offScale];
 }
 
 describe('the code', () => {
@@ -172,8 +232,55 @@ describe('the code', () => {
     expect(findings(bad)).toEqual(['#fff', 'p-[13px]', 'bg-[#fff]', 'w-[88dvh]', 'gap-13']);
   });
 
+  it('would notice every other way to write one', () => {
+    for (const raw of [
+      '-mt-[13px]',
+      'text-[13px]/[18px]',
+      'p-(--gutter)',
+      '[mask-type:luminance]',
+      'h-13',
+      'size-13',
+      '-top-13',
+      'max-w-120',
+      'style={{ color: "red" }}',
+      'fill="red"',
+    ]) {
+      expect([raw, findings(`"${raw}"`).length > 0]).toEqual([raw, true]);
+    }
+    for (const fine of [
+      'group-data-[side=top]/menu:pb-1',
+      'max-w-3xl',
+      'top-1/2',
+      'fill="none"',
+      'w-dialog',
+    ]) {
+      expect([fine, findings(`"${fine}"`)]).toEqual([fine, []]);
+    }
+  });
+
   it('keeps a text size beside a text colour', () => {
-    expect(cn('text-label', 'text-primary-foreground')).toBe('text-label text-primary-foreground');
-    expect(cn('text-body', 'text-label')).toBe('text-label');
+    const sizes = [...theme.keys()].flatMap(
+      (key) => /^--text-([a-z]+(?:-[a-z]+)*)$/.exec(key)?.[1] ?? [],
+    );
+    expect(sizes).toHaveLength(13);
+    for (const size of sizes) {
+      expect(cn(`text-${size}`, 'text-foreground')).toBe(`text-${size} text-foreground`);
+      expect(cn('text-body', `text-${size}`)).toBe(`text-${size}`);
+    }
+  });
+
+  it('merges the radii, shadows and named sizes of the theme', () => {
+    const names = (tokens: Map<string, string>, prefix: string) =>
+      [...tokens.keys()].filter((key) => key.startsWith(prefix)).map((k) => k.slice(prefix.length));
+    for (const radius of names(theme, '--radius-')) {
+      expect(cn('rounded-full', `rounded-${radius}`)).toBe(`rounded-${radius}`);
+    }
+    for (const shadow of names(inline, '--shadow-')) {
+      expect(cn('shadow-raised', `shadow-${shadow}`)).toBe(`shadow-${shadow}`);
+      expect(cn(`shadow-${shadow}`, 'shadow-raised')).toBe('shadow-raised');
+    }
+    for (const size of [...names(theme, '--spacing-'), ...names(inline, '--spacing-')]) {
+      expect(cn('h-full', `h-${size}`)).toBe(`h-${size}`);
+    }
   });
 });

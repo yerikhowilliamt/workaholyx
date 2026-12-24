@@ -26,6 +26,10 @@ async function watch(page: Page): Promise<{ violations: string[]; problems: stri
 /** Opens the page and waits until React has taken it over, so that clicks are heard. */
 async function open(page: Page, url = designPage()): Promise<void> {
   await page.goto(url, { waitUntil: 'networkidle' });
+  await takenOver(page);
+}
+
+async function takenOver(page: Page): Promise<void> {
   await expect
     .poll(() => page.evaluate(() => Object.keys(document).some((key) => key.startsWith('__react'))))
     .toBe(true);
@@ -51,9 +55,10 @@ async function settled(page: Page): Promise<void> {
     .toBe(0);
 }
 
-async function expectNoAxeViolation(page: Page): Promise<void> {
+async function expectNoAxeViolation(page: Page, only?: string): Promise<void> {
   await settled(page);
-  const { violations } = await new AxeBuilder({ page }).analyze();
+  const axe = new AxeBuilder({ page });
+  const { violations } = await (only === undefined ? axe : axe.include(only)).analyze();
   expect(violations.map(({ id, nodes }) => `${id}: ${nodes[0]?.html ?? ''}`)).toEqual([]);
 }
 
@@ -71,6 +76,7 @@ test('shows every state', async ({ page }) => {
     await expect(button(page, `${variant} disabled`)).toBeDisabled();
     await expect(button(page, `${variant} loading`)).toBeDisabled();
     await expect(button(page, `${variant} loading`)).toHaveAttribute('aria-busy', 'true');
+    await expect(button(page, `${variant} loading`)).toHaveAttribute('aria-disabled', 'true');
   }
   // A flat fill: no gradient and no shadow.
   const primary = button(page, 'primary md');
@@ -85,9 +91,15 @@ test('shows every state', async ({ page }) => {
   const save = button(page, 'Save without icon');
   const width = async () => Math.round((await save.boundingBox())?.width ?? 0);
   const before = await width();
-  await save.click();
+  await save.focus();
+  await page.keyboard.press('Enter');
   await expect(save).toHaveAttribute('aria-busy', 'true');
   expect(await width()).toBe(before);
+  // The loading button keeps the focus and sends nothing twice.
+  await expect(save).toBeFocused();
+  await page.keyboard.press('Enter');
+  await save.click({ force: true });
+  await expect(page.getByText('Sent: 1')).toBeVisible();
 
   const email = page.getByLabel('Email');
   await expect(email).toHaveAttribute('aria-invalid', 'true');
@@ -117,6 +129,10 @@ test('shows every state', async ({ page }) => {
     await expect(page.getByText(text)).toBeVisible();
   }
   expect(await style(page.getByText('Invitation accepted'), 'font-family')).toContain('Figtree');
+  // motion-slow, and not the library's own timing.
+  const toast = page.locator('[data-sonner-toast]', { hasText: 'Invitation accepted' });
+  expect(await style(toast, 'transition-duration')).toBe('0.32s');
+  expect(await style(toast, 'transition-timing-function')).toBe('cubic-bezier(0.16, 1, 0.3, 1)');
 });
 
 test('logs no violation while the menu, dialog, tooltip and toasts open', async ({ page }) => {
@@ -177,6 +193,43 @@ for (const scheme of ['dark', 'light'] as const) {
     await button(page, 'Open dialog').click();
     await expect(page.getByRole('dialog')).toBeVisible();
     await expectNoAxeViolation(page);
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog')).toBeHidden();
+
+    // Only the menu: while it is open Radix hides the rest of the page from screen readers, which
+    // the rules about a whole page report.
+    await button(page, 'Open menu').click();
+    await expect(page.getByRole('menu')).toBeVisible();
+    await expectNoAxeViolation(page, '[role="menu"]');
+  });
+}
+
+// state-danger-tint of each theme (design.md 2.4).
+for (const [scheme, tint] of [
+  ['dark', 'rgb(55, 41, 46)'],
+  ['light', 'rgb(244, 225, 224)'],
+] as const) {
+  test(`fills the destructive button: ${scheme}`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: scheme });
+    await open(page);
+    const destructive = button(page, 'destructive md');
+    // Without the position: hovering may scroll the page.
+    const size = async () => {
+      const box = await destructive.boundingBox();
+      return [box?.width, box?.height];
+    };
+    const resting = await size();
+    expect(await style(destructive, 'background-color')).toBe(tint);
+    expect(await style(destructive, 'border-top-width')).toBe('1px');
+    expect(await style(destructive, 'box-shadow')).not.toContain('inset');
+    expect(await style(button(page, 'destructive disabled'), 'background-color')).toBe(
+      'rgba(0, 0, 0, 0)',
+    );
+
+    // A second pixel inside the border, and nothing moves.
+    await destructive.hover();
+    await expect.poll(() => style(destructive, 'box-shadow')).toMatch(/0px 0px 0px 1px inset/);
+    expect(await size()).toEqual(resting);
   });
 }
 
@@ -200,10 +253,10 @@ test('works by keyboard alone', async ({ page }) => {
     page.evaluate(() => {
       const element = document.activeElement;
       if (element === null || element === document.body) return null;
-      const { outlineStyle, outlineWidth } = getComputedStyle(element);
+      const { outlineStyle, outlineWidth, outlineOffset } = getComputedStyle(element);
       return {
         name: element.getAttribute('aria-label') ?? element.textContent,
-        ring: `${outlineStyle} ${outlineWidth}`,
+        ring: `${outlineStyle} ${outlineWidth} ${outlineOffset}`,
       };
     });
 
@@ -211,7 +264,7 @@ test('works by keyboard alone', async ({ page }) => {
   for (let step = 0; step < controls; step += 1) {
     await page.keyboard.press('Tab');
     // The ring fades in.
-    await expect.poll(focused).toMatchObject({ ring: 'solid 2px' });
+    await expect.poll(focused).toMatchObject({ ring: 'solid 2px 2px' });
   }
 
   for (const [trigger, role] of [
@@ -226,7 +279,7 @@ test('works by keyboard alone', async ({ page }) => {
     for (let step = 0; step < 6; step += 1) {
       await page.keyboard.press(role === 'menu' ? 'ArrowDown' : 'Tab');
       expect(await surface.evaluate((node) => node.contains(document.activeElement))).toBe(true);
-      await expect.poll(focused).toMatchObject({ ring: 'solid 2px' });
+      await expect.poll(focused).toMatchObject({ ring: 'solid 2px 2px' });
     }
     await page.keyboard.press('Escape');
     await expect(surface).toBeHidden();
@@ -269,6 +322,9 @@ test.describe('on a phone', () => {
       }
     };
     await atLeast44(page.locator('button:visible, input:visible'));
+    // The two largest sizes are one level smaller.
+    expect(await style(page.getByText('Display extra large'), 'font-size')).toBe('40px');
+    expect(await style(page.getByText('Display large', { exact: true }), 'font-size')).toBe('36px');
     expect(await style(page.getByLabel('Email'), 'font-size')).toBe('16px');
 
     await button(page, 'Success toast').click();
@@ -296,6 +352,8 @@ test.describe('on a phone', () => {
       await page.mouse.move(x, y);
       await page.mouse.down();
       await page.mouse.move(x, y + distance, { steps: 5 });
+      // Under the finger at once: no transition to lag behind it.
+      expect(Math.round((await sheet.boundingBox())?.y ?? 0)).toBe(101 + distance);
       await page.mouse.up();
     };
     await drag(60);
@@ -314,6 +372,7 @@ for (const scheme of ['dark', 'light'] as const) {
 
     const heading = page.getByRole('heading', { name: 'Something went wrong' });
     await expect(heading).toBeVisible();
+    await expect(heading).toBeFocused();
     await expect(button(page, 'Try again')).toBeVisible();
     expect(await style(heading, 'font-size')).toBe('36px');
     await expect.poll(() => theme(page)).toBe(scheme);
@@ -322,3 +381,73 @@ for (const scheme of ['dark', 'light'] as const) {
     await expectNoAxeViolation(page);
   });
 }
+
+for (const scheme of ['dark', 'light'] as const) {
+  test(`has the theme and the policy right after trying again: ${scheme}`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: scheme });
+    const { violations } = await watch(page);
+    const failing = `${designPage()}?fail=1`;
+    await page.goto(failing, { waitUntil: 'networkidle' });
+    await expect(button(page, 'Try again')).toBeVisible();
+
+    // The failure has passed: the next load of the same address gets a healthy document.
+    await page.route(failing, async (route) => {
+      if (route.request().resourceType() !== 'document') return route.fallback();
+      await route.fulfill({ response: await route.fetch({ url: designPage() }) });
+    });
+    await button(page, 'Try again').click();
+    await expect(button(page, 'Open dialog')).toBeVisible();
+    await takenOver(page);
+    expect(await theme(page)).toBe(scheme);
+
+    await button(page, 'Open dialog').click();
+    await expect(page.getByRole('dialog')).toBeVisible();
+    expect(await style(page.locator('body'), 'overflow')).toContain('hidden');
+    expect(violations).toEqual([]);
+  });
+
+  test(`shows its own 404 page: ${scheme}`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: scheme });
+    const { violations } = await watch(page);
+    await page.goto(`${webOrigin()}/no-such-page`, { waitUntil: 'networkidle' });
+
+    const heading = page.getByRole('heading', { name: 'Page not found' });
+    expect(await style(heading, 'font-size')).toBe('36px');
+    await expect(page.getByRole('link', { name: 'Go to the start page' })).toHaveAttribute(
+      'href',
+      '/',
+    );
+    expect(violations).toEqual([]);
+    await expectNoAxeViolation(page);
+  });
+}
+
+test.describe('in a low window', () => {
+  test.use({ viewport: { width: 1000, height: 150 } });
+
+  test('keeps a tall dialog and menu inside it', async ({ page }) => {
+    await open(page);
+    const inside = async (surface: Locator) => {
+      await settled(page);
+      const box = await surface.boundingBox();
+      expect(box?.y).toBeGreaterThanOrEqual(0);
+      expect((box?.y ?? 0) + (box?.height ?? 0)).toBeLessThanOrEqual(150);
+    };
+    const reachable = async (target: Locator) => {
+      await target.scrollIntoViewIfNeeded();
+      await expect(target).toBeInViewport();
+    };
+
+    await button(page, 'Open menu').click();
+    await inside(page.getByRole('menu'));
+    await reachable(page.getByRole('menuitem', { name: 'Delete' }));
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('menu')).toBeHidden();
+
+    await button(page, 'Open dialog').click();
+    const dialog = page.getByRole('dialog');
+    await inside(dialog);
+    await reachable(dialog.getByRole('button', { name: 'Save' }));
+    await expect(button(page, 'Close')).toBeInViewport();
+  });
+});

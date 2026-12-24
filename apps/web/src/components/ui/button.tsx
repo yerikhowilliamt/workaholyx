@@ -5,17 +5,19 @@ import { Spinner } from './spinner';
 
 // The disabled look is kept off a loading button: its label stays as readable as before.
 const buttonVariants = cva(
-  'inline-flex shrink-0 items-center justify-center gap-2 rounded-full whitespace-nowrap select-none motion-fast transition motion-safe:enabled:active:scale-98 enabled:cursor-pointer disabled:not-aria-busy:text-disabled',
+  'inline-flex shrink-0 items-center justify-center gap-2 rounded-full whitespace-nowrap select-none motion-fast transition motion-safe:enabled:not-aria-busy:active:scale-98 enabled:not-aria-busy:cursor-pointer disabled:not-aria-busy:text-disabled',
   {
     variants: {
       variant: {
         primary:
-          'bg-primary text-primary-foreground enabled:hover:bg-accent-hover enabled:active:bg-accent-hover disabled:not-aria-busy:bg-foreground/4 disabled:not-aria-busy:shadow-elevation-0',
+          'bg-primary text-primary-foreground enabled:not-aria-busy:hover:bg-accent-hover enabled:not-aria-busy:active:bg-accent-hover disabled:not-aria-busy:bg-foreground/4 disabled:not-aria-busy:shadow-elevation-0',
         secondary:
-          'bg-foreground/5 text-foreground shadow-raised enabled:hover:bg-foreground/9 enabled:active:bg-foreground/9 disabled:not-aria-busy:bg-foreground/4 disabled:not-aria-busy:shadow-elevation-0',
-        ghost: 'text-muted-foreground enabled:hover:bg-accent enabled:hover:text-foreground',
+          'bg-foreground/5 text-foreground shadow-raised enabled:not-aria-busy:hover:bg-foreground/9 enabled:not-aria-busy:active:bg-foreground/9 disabled:not-aria-busy:bg-foreground/4 disabled:not-aria-busy:shadow-elevation-0',
+        ghost:
+          'text-muted-foreground enabled:not-aria-busy:hover:bg-accent enabled:not-aria-busy:hover:text-foreground',
+        // The hover ring lies inside the border: it reads as 2px and moves nothing.
         destructive:
-          'border border-state-danger text-state-danger enabled:hover:bg-state-danger-tint disabled:not-aria-busy:border-border',
+          'border border-state-danger bg-state-danger-tint text-state-danger enabled:not-aria-busy:hover:ring-1 enabled:not-aria-busy:hover:ring-state-danger enabled:not-aria-busy:hover:ring-inset enabled:not-aria-busy:active:ring-1 enabled:not-aria-busy:active:ring-state-danger enabled:not-aria-busy:active:ring-inset disabled:not-aria-busy:border-border disabled:not-aria-busy:bg-transparent',
       },
       size: {
         sm: 'h-8 px-3 text-label max-md:min-h-11',
@@ -40,6 +42,7 @@ type ButtonProps = ComponentProps<'button'> &
   VariantProps<typeof buttonVariants> & {
     /** A leading icon; the spinner takes its place while `loading`. */
     icon?: ReactNode;
+    /** Keeps the focus, ignores clicks and stops the form it would submit. */
     loading?: boolean;
   };
 
@@ -49,7 +52,7 @@ export function Button({
   size,
   icon,
   loading = false,
-  disabled,
+  onClick,
   type = 'button',
   children,
   ...props
@@ -57,8 +60,17 @@ export function Button({
   return (
     <button
       type={type}
-      disabled={disabled === true || loading}
       aria-busy={loading || undefined}
+      // Not `disabled`, which drops the keyboard focus. Preventing the click also stops a submit,
+      // by Enter in a field too.
+      aria-disabled={loading || undefined}
+      onClick={
+        loading
+          ? (event) => {
+              event.preventDefault();
+            }
+          : onClick
+      }
       className={cn(
         buttonVariants({ variant, size }),
         loading && icon === undefined && LOADING_WITHOUT_ICON[size ?? 'md'],

@@ -26,6 +26,8 @@ function DragHandle({ close }: { close: () => void }) {
     const sheet = event.currentTarget.parentElement;
     if (start.current === null || sheet === null) return;
     const distance = Math.max(0, event.clientY - start.current);
+    // No transition while the finger moves the sheet, or it lags behind it.
+    sheet.style.transitionProperty = end ? '' : 'none';
     sheet.style.translate = end ? '' : `0 ${String(distance)}px`;
     if (!end) return;
     start.current = null;
@@ -35,7 +37,7 @@ function DragHandle({ close }: { close: () => void }) {
     <div
       data-drag-handle=""
       aria-hidden="true"
-      className="-mx-6 -mt-6 flex h-11 shrink-0 cursor-grab touch-none items-center justify-center md:hidden"
+      className="flex h-11 shrink-0 cursor-grab touch-none items-center justify-center md:hidden"
       onPointerDown={(event) => {
         start.current = event.clientY;
         event.currentTarget.setPointerCapture(event.pointerId);
@@ -75,23 +77,26 @@ export function DialogContent({
       <Primitive.Overlay className="fixed inset-0 z-50 bg-overlay-scrim backdrop-blur-scrim motion-slow data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0" />
       <Primitive.Content
         className={cn(
-          'fixed z-50 flex flex-col gap-4 overflow-y-auto bg-popover p-6 text-popover-foreground shadow-elevation-3 motion-slow data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0',
+          'fixed z-50 flex flex-col bg-popover text-popover-foreground shadow-elevation-3 motion-slow data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0',
           'max-md:inset-x-0 max-md:bottom-0 max-md:h-sheet max-md:rounded-t-sheet max-md:data-[state=open]:slide-in-from-bottom max-md:data-[state=closed]:slide-out-to-bottom',
-          'md:top-1/2 md:left-1/2 md:w-120 md:-translate-x-1/2 md:-translate-y-1/2 md:rounded-lg md:data-[state=open]:zoom-in-95',
+          'md:top-1/2 md:left-1/2 md:max-h-sheet md:w-dialog md:-translate-x-1/2 md:-translate-y-1/2 md:rounded-lg md:data-[state=open]:zoom-in-95',
           className,
         )}
         {...(description === undefined ? { 'aria-describedby': undefined } : {})}
         {...props}
       >
         <DragHandle close={() => closeButton.current?.click()} />
-        {/* Beside the close button, which sits in the corner. */}
-        <Primitive.Title className="pr-12 text-title-lg">{title}</Primitive.Title>
-        {description === undefined ? null : (
-          <Primitive.Description className="text-body text-muted-foreground">
-            {description}
-          </Primitive.Description>
-        )}
-        {children}
+        {/* Only this scrolls, so the handle and the close button stay in view. */}
+        <div className="flex flex-col gap-4 overflow-y-auto p-6 max-md:pt-4">
+          {/* Beside the close button, which sits in the corner. */}
+          <Primitive.Title className="pr-12 text-title-lg">{title}</Primitive.Title>
+          {description === undefined ? null : (
+            <Primitive.Description className="text-body text-muted-foreground">
+              {description}
+            </Primitive.Description>
+          )}
+          {children}
+        </div>
         {/* Last, so that opening the dialog focuses its first control and not this one. */}
         <Tooltip label="Close">
           <Primitive.Close asChild>

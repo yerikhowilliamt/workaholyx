@@ -124,6 +124,16 @@
   }
 }
 
+/* Phones step the two largest sizes down one level (section 3.2). */
+@media (width < 48rem) {
+  :root {
+    --text-display-xl: 40px;
+    --text-display-xl--line-height: 46px;
+    --text-display-lg: 36px;
+    --text-display-lg--line-height: 40px;
+  }
+}
+
 @theme inline {
   --color-*: initial;
   --color-transparent: transparent;
@@ -173,6 +183,8 @@
   --shadow-raised: var(--edge), var(--hairline);
 
   --spacing-gutter: var(--gutter);
+  /* The room Radix measured between the trigger and the edge of the window. */
+  --spacing-menu-room: var(--radix-dropdown-menu-content-available-height);
   --font-sans: var(--font-figtree), ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
 }
 
@@ -187,6 +199,8 @@
   --radius-sheet: 20px;
 
   --spacing-sheet: 88dvh;
+  --spacing-dialog: 480px;
+  --spacing-menu: 160px;
   --blur-scrim: 3px;
 
   --font-weight-*: initial;
@@ -290,6 +304,16 @@
     outline: 2px solid var(--ring);
     outline-offset: 2px;
   }
+}
+
+/*
+ * The toast library's style sheet is in no layer and names its own durations: only a stronger
+ * unlayered rule brings the toast to motion-slow (section 6.9).
+ */
+html [data-sonner-toast],
+html [data-sonner-toast] > * {
+  transition-duration: var(--motion-slow);
+  transition-timing-function: var(--ease-settle);
 }
 
 /* Outside every layer, so no utility and no component library can bring the movement back. */

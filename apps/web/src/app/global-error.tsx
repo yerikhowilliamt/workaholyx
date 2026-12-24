@@ -16,7 +16,12 @@ const figtree = Figtree({
   variable: '--font-figtree',
 });
 
-export default function GlobalError({ retry }: { retry: () => void }) {
+/** A ref that never changes, so the focus moves once: when the page appears. */
+const focusOnMount = (node: HTMLElement | null) => {
+  node?.focus();
+};
+
+export default function GlobalError() {
   // The script of the root layout's head does not run for this document.
   useLayoutEffect(applyStoredTheme);
   return (
@@ -24,9 +29,19 @@ export default function GlobalError({ retry }: { retry: () => void }) {
       <body>
         <title>Something went wrong · Workaholyx</title>
         <main className="flex min-h-dvh flex-col items-center justify-center gap-4 px-gutter text-center">
-          <h1 className="text-display-md">Something went wrong</h1>
+          <h1 ref={focusOnMount} tabIndex={-1} className="text-display-md">
+            Something went wrong
+          </h1>
           <p className="text-body-lg text-muted-foreground">This page could not be shown.</p>
-          <Button onClick={retry}>Try again</Button>
+          {/* A full load, not Next's retry(): only a document from the server runs the script that
+              sets the theme and hands over the nonce. */}
+          <Button
+            onClick={() => {
+              window.location.reload();
+            }}
+          >
+            Try again
+          </Button>
         </main>
       </body>
     </html>
