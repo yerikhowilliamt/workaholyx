@@ -12,6 +12,7 @@
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import { closeSync, mkdirSync, openSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingHttpHeaders, request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -29,6 +30,8 @@ import { mailpitSmtpUrl } from '../../../api/test/support/mailpit';
 const WEB_DIR = path.resolve(__dirname, '../..');
 const API_DIR = path.resolve(WEB_DIR, '../api');
 const NEXT_BIN = path.join(WEB_DIR, 'node_modules/next/dist/bin/next');
+/** What the API, the worker and the web app printed; kept after the run to explain a failure. */
+const LOG_DIR = path.join(WEB_DIR, 'test-results/stack');
 const LOOPBACK = '127.0.0.1';
 const RECORDER_PORT = 3100;
 const RECORDER_URL = `http://${LOOPBACK}:${String(RECORDER_PORT)}`;
@@ -157,11 +160,12 @@ interface Service {
 }
 
 function start(name: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Service {
-  const child = spawn(process.execPath, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
-  const output: string[] = [];
-  child.stdout.on('data', (chunk: Buffer) => output.push(chunk.toString()));
-  child.stderr.on('data', (chunk: Buffer) => output.push(chunk.toString()));
-  return { name, process: child, output: () => output.join('') };
+  mkdirSync(LOG_DIR, { recursive: true });
+  const file = path.join(LOG_DIR, `${name}.log`);
+  const log = openSync(file, 'w');
+  const child = spawn(process.execPath, args, { cwd, env, stdio: ['ignore', log, log] });
+  closeSync(log);
+  return { name, process: child, output: () => readFileSync(file, 'utf8') };
 }
 
 function hasEnded({ process: child }: Service): boolean {
@@ -269,7 +273,7 @@ export default async function startStack(): Promise<() => Promise<void>> {
     const worker = start('worker', ['dist/worker.js'], API_DIR, apiEnv);
     cleanups.push(() => stop(worker));
     const web = start(
-      'web app',
+      'web-app',
       [NEXT_BIN, 'start', '--hostname', 'localhost', '--port', String(webPort)],
       WEB_DIR,
       webEnv,

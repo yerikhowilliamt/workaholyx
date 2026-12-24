@@ -19,6 +19,6 @@ export function proxy(request: NextRequest): NextResponse {
 }
 
 export const config = {
-  // Not /api: Next.js would hold every request body in memory (next.config.ts).
+  // Not /api: the API's answers keep their own headers, a file download its stricter policy.
   matcher: '/((?!api/|_next/static/|_next/image$).*)',
 };

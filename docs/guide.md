@@ -231,7 +231,7 @@ The API and worker connect to PostgreSQL at startup. If it is unreachable they e
 
 The validator is `apps/api/src/common/config/config.module.ts`. Adding a variable means adding it there, to `.env.example`, to the CI workflow's `integration` job if tests need it, and to this table.
 
-The web app reads one variable, `API_PROXY_TARGET`: where `/api` goes, by default `http://127.0.0.1:3000`. Next.js reads it in `next dev` and `next build` and writes it into the build, so `next start` ignores it. The web app does not read the root `.env`. `PUBLIC_ORIGIN` must be the web app's origin, `http://localhost:3001` locally: with an older value every sign-in from the browser is refused with 403 `FORBIDDEN`.
+The web app reads one variable, `API_PROXY_TARGET`: where `/api` goes, by default `http://127.0.0.1:3000`. Next.js reads it in `next dev` and `next build` and writes it into the build, so `next start` ignores it. Next.js holds the body of an `/api` request in memory and passes on at most 10 MiB (10,485,760 bytes): a larger one reaches the API cut off, and the browser gets a plain-text 500 instead of the API's 413. A file of the allowed size (at most 10,000,000 bytes) passes. The web app does not read the root `.env`. `PUBLIC_ORIGIN` must be the web app's origin, `http://localhost:3001` locally: with an older value every sign-in from the browser is refused with 403 `FORBIDDEN`.
 
 ### Configured values (per release)
 
@@ -296,6 +296,7 @@ The integration and e2e projects read the root `.env` (the database, S3, `PUBLIC
 
 - **The recorder.** Requests go from the web app to the API through a small forwarder on port 3100, which keeps what the API received and sent: `recorded()`. A test uses it to compare the API's side with the browser's. The port is fixed because Next.js writes the API's address into the build, and it is also the lock: a second run on the machine stops at once with `another browser test run is active on this machine`.
 - **Accounts.** `test/browser/accounts.ts`: `registeredAccount()` and `verifiedAccount()` create a new account through the API; `emailedToken(email, path)` reads the newest link from Mailpit. `clientAddress()` gives a test its own address, sent as `X-Forwarded-For`, so tests do not share the API's rate limits.
+- **When a test fails,** `apps/web/test-results/stack/` holds the output of that run's API, worker and web app (`API.log`, `worker.log`, `web-app.log`). CI prints the first two; the next run overwrites them.
 - **Rules.** No retry and no fixed waiting time: a test waits for something it can see. Sign-ins and other steps under test go through the page; only the preparation calls the API directly. Traces, screenshots and videos stay off, because they hold session cookies.
 
 ### Test helpers for identity, jobs and email
