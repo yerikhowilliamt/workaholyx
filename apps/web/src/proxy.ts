@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { type NextRequest, NextResponse } from 'next/server';
-import { securityHeaders } from './lib/security-headers';
+import { googleClientId, isGooglePage, securityHeaders } from './lib/security-headers';
 
 /**
  * Gives every page answer its security headers with a fresh nonce. Next.js reads the nonce from
@@ -9,7 +9,10 @@ import { securityHeaders } from './lib/security-headers';
  */
 export function proxy(request: NextRequest): NextResponse {
   const nonce = randomBytes(16).toString('base64');
-  const headers = securityHeaders(nonce, process.env.NODE_ENV === 'development');
+  const headers = securityHeaders(nonce, {
+    development: process.env.NODE_ENV === 'development',
+    google: googleClientId() !== undefined && isGooglePage(request.nextUrl.pathname),
+  });
 
   const requestHeaders = new Headers(request.headers);
   requestHeaders.set('Content-Security-Policy', headers['Content-Security-Policy'] ?? '');

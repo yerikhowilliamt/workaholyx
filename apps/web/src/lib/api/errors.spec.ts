@@ -1,4 +1,4 @@
-import { ApiError, errorText } from './errors';
+import { ApiError, errorText, explain } from './errors';
 
 describe('errorText', () => {
   it('chooses the text by code, then by status, then the generic one', () => {
@@ -36,5 +36,30 @@ describe('errorText', () => {
     expect(errorText(new ApiError(429, { code: 'RATE_LIMITED', retryAfter }))).toBe(
       `Too many attempts. Try again in ${wait}.`,
     );
+  });
+});
+
+describe('explain', () => {
+  it('gives a code the text of its route and leaves every other failure as it is', async () => {
+    const texts = { INVALID_CREDENTIALS: 'the text of the route' };
+    const textOf = (error: unknown) =>
+      Promise.reject(error as Error)
+        .catch(explain(texts))
+        .catch((thrown: unknown) => {
+          expect(thrown).toBe(error);
+          return errorText(thrown);
+        });
+    expect(await textOf(new ApiError(401, { code: 'INVALID_CREDENTIALS' }))).toBe(
+      'the text of the route',
+    );
+    for (const error of [
+      new ApiError(429, { code: 'RATE_LIMITED', retryAfter: 60 }),
+      new ApiError(null),
+      new ApiError(500, { code: 'INTERNAL_ERROR' }),
+      new TypeError('x'),
+    ]) {
+      const before = errorText(error);
+      expect(await textOf(error)).toBe(before);
+    }
   });
 });

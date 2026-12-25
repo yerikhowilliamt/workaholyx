@@ -3,10 +3,11 @@
 //
 //   browser -> web app (next start) -> recorder (port 3100) -> API -> workaholyx_test_<8 hex>_web
 //
-// The web app runs twice from the same build: once with the design system page switched on, which
-// every test uses, and once as a release starts it, without that variable.
+// The web app runs three times from the same build: with the design system page switched on, which
+// every test uses; as a release starts it, without that variable; and with a Google client ID.
 //
-// The recorder forwards every request unchanged and keeps what the API received and answered, so
+// The recorder forwards every request unchanged, except for one header of the web app with a Google
+// client ID (see googleWebOrigin()), and keeps what the API received and answered, so
 // a test can compare it with what the browser sent and got: see recorded().
 //
 // The recorder's port is fixed, because Next.js writes the API's address into the build. It is
@@ -39,6 +40,8 @@ const LOOPBACK = '127.0.0.1';
 const RECORDER_PORT = 3100;
 const RECORDER_URL = `http://${LOOPBACK}:${String(RECORDER_PORT)}`;
 const RECORDS_PATH = '/__recorded';
+/** Fake, in the form of a real one. */
+export const GOOGLE_CLIENT_ID = '000000000000-fake.apps.googleusercontent.com';
 const READY_TIMEOUT_MS = 60_000;
 const STOP_TIMEOUT_MS = 15_000;
 
@@ -61,6 +64,14 @@ export function webOrigin(): string {
 /** The same build started without WEB_DESIGN_PAGE, as a release starts it. */
 export function plainWebOrigin(): string {
   return fromSetup('WORKAHOLYX_TEST_PLAIN_WEB_ORIGIN');
+}
+
+/**
+ * The same build started with a Google client ID. The API accepts changes from `webOrigin()` only,
+ * so the recorder names that one in the `Origin` of this app's requests. Cookies ignore the port.
+ */
+export function googleWebOrigin(): string {
+  return fromSetup('WORKAHOLYX_TEST_GOOGLE_WEB_ORIGIN');
 }
 
 /** The API itself, without the web app or the recorder in front of it. */
@@ -99,14 +110,19 @@ function withoutSecrets(headers: IncomingHttpHeaders): Record<string, string> {
   );
 }
 
-async function startRecorder(apiPort: () => number): Promise<() => Promise<void>> {
+async function startRecorder(
+  apiPort: () => number,
+  sameOrigin: Record<string, string>,
+): Promise<() => Promise<void>> {
   const records: RecordedRequest[] = [];
   const server = createServer((req, res) => {
     if (req.url === RECORDS_PATH) {
       res.end(JSON.stringify(records));
       return;
     }
-    const { method = '', url = '', headers } = req;
+    const { method = '', url = '' } = req;
+    const { origin = '' } = req.headers;
+    const headers = { ...req.headers, ...(origin in sameOrigin && { origin: sameOrigin[origin] }) };
     const upstream = httpRequest(
       { host: LOOPBACK, port: apiPort(), method, path: url, headers },
       (answer) => {
@@ -247,11 +263,20 @@ export default async function startStack(): Promise<() => Promise<void>> {
   });
 
   try {
-    const [apiPort, webPort, plainPort] = [await freePort(), await freePort(), await freePort()];
-    cleanups.push(await startRecorder(() => apiPort));
+    const [apiPort, webPort, plainPort, googlePort] = [
+      await freePort(),
+      await freePort(),
+      await freePort(),
+      await freePort(),
+    ];
+    const origin = `http://localhost:${String(webPort)}`;
+    const googleOrigin = `http://localhost:${String(googlePort)}`;
+    cleanups.push(await startRecorder(() => apiPort, { [googleOrigin]: origin }));
 
     const webEnv: NodeJS.ProcessEnv = {
       ...process.env,
+      // Not at build time: the web app reads it when it runs.
+      GOOGLE_CLIENT_ID: '',
       NODE_ENV: 'production',
       NEXT_TELEMETRY_DISABLED: '1',
       API_PROXY_TARGET: RECORDER_URL,
@@ -271,7 +296,6 @@ export default async function startStack(): Promise<() => Promise<void>> {
       ),
     );
 
-    const origin = `http://localhost:${String(webPort)}`;
     const apiEnv: NodeJS.ProcessEnv = {
       ...process.env,
       NODE_ENV: 'production',
@@ -289,19 +313,23 @@ export default async function startStack(): Promise<() => Promise<void>> {
     cleanups.push(() => stop(api));
     const worker = start('worker', ['dist/worker.js'], API_DIR, apiEnv);
     cleanups.push(() => stop(worker));
-    const startWeb = (name: string, port: number, designPage: string): Service => {
+    const startWeb = (name: string, port: number, env: Record<string, string>): Service => {
       const service = start(
         name,
         [NEXT_BIN, 'start', '--hostname', 'localhost', '--port', String(port)],
         WEB_DIR,
-        { ...webEnv, WEB_DESIGN_PAGE: designPage },
+        { ...webEnv, WEB_DESIGN_PAGE: '', ...env },
       );
       cleanups.push(() => stop(service));
       return service;
     };
-    const web = startWeb('web-app', webPort, '1');
+    const web = startWeb('web-app', webPort, { WEB_DESIGN_PAGE: '1' });
     const plainOrigin = `http://localhost:${String(plainPort)}`;
-    const plainWeb = startWeb('web-app-plain', plainPort, '');
+    // Of spaces only, which counts as absent.
+    const plainWeb = startWeb('web-app-plain', plainPort, { GOOGLE_CLIENT_ID: '  ' });
+    const googleWeb = startWeb('web-app-google', googlePort, {
+      GOOGLE_CLIENT_ID: ` ${GOOGLE_CLIENT_ID} `,
+    });
 
     const url = `http://${LOOPBACK}:${String(apiPort)}`;
     await Promise.all([
@@ -311,12 +339,14 @@ export default async function startStack(): Promise<() => Promise<void>> {
       ),
       until(web, answers(origin)),
       until(plainWeb, answers(plainOrigin)),
+      until(googleWeb, answers(googleOrigin)),
     ]);
 
     // Playwright's workers start later and inherit these.
     process.env.WORKAHOLYX_TEST_WEB_ORIGIN = origin;
     process.env.WORKAHOLYX_TEST_API_URL = url;
     process.env.WORKAHOLYX_TEST_PLAIN_WEB_ORIGIN = plainOrigin;
+    process.env.WORKAHOLYX_TEST_GOOGLE_WEB_ORIGIN = googleOrigin;
     return stopStack;
   } catch (error: unknown) {
     await stopStack().catch((cleanupError: unknown) => {

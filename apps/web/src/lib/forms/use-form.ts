@@ -4,15 +4,20 @@ import type { Schema } from '../api/parse';
 
 /**
  * An action started by a person, with what its button and its error need. Give `pending` to the
- * button's `loading`: that is what stops a second click.
+ * button's `loading`. While one runs, another start is ignored, so an answer of Google that comes
+ * twice, or beside a form, sends nothing.
  */
 export function useAction<Args extends unknown[]>(action: (...args: Args) => Promise<void>) {
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<unknown>();
+  const running = useRef(false);
   const run = async (...args: Args): Promise<void> => {
+    if (running.current) return;
+    running.current = true;
     setPending(true);
     setFailure(undefined);
     await action(...args).catch(setFailure);
+    running.current = false;
     setPending(false);
   };
   return { pending, failure, run };
@@ -60,9 +65,7 @@ export function useForm<T extends Schema>(
   send: (values: T['_output']) => Promise<void>,
 ) {
   const ref = useRef<HTMLFormElement>(null);
-  const { pending, failure, run } = useAction(async (values: unknown) => {
-    await send(checked(schema, values));
-  });
+  const { pending, failure, run } = useAction((action: () => Promise<void>) => action());
   useEffect(() => {
     if (failure === undefined) return;
     ref.current?.querySelector<HTMLElement>('[data-form-error], [aria-invalid]')?.focus();
@@ -72,6 +75,8 @@ export function useForm<T extends Schema>(
   const atFields = Object.keys(errors).length > 0;
   return {
     pending,
+    /** Another way to the same end: it shares `pending` and shows its failure as the form's. */
+    run,
     errors,
     error: failure === undefined || atFields ? undefined : errorText(failure),
     /** For a refusal that needs more than its text. */
@@ -84,7 +89,10 @@ export function useForm<T extends Schema>(
       noValidate: true,
       onSubmit: (event: SubmitEvent<HTMLFormElement>) => {
         event.preventDefault();
-        void run(Object.fromEntries(new FormData(event.currentTarget)));
+        const values = Object.fromEntries(new FormData(event.currentTarget));
+        void run(async () => {
+          await send(checked(schema, values));
+        });
       },
     },
   };

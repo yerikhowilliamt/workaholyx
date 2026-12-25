@@ -12,6 +12,8 @@ export class ApiError extends Error {
   readonly retryAfter: number | null;
   /** The `X-Request-Id` of the answer: finds the request in the API's log. */
   readonly requestId: string | null;
+  /** Set by `explain`. */
+  text: string | undefined;
 
   /** `cause`: why there was no answer, or what in the answer did not match the contract. */
   constructor(
@@ -65,9 +67,22 @@ const BY_STATUS: Record<number, string> = {
   503: 'This is not available right now. Please try again later.',
 };
 
+/**
+ * Gives a failure the text of its route, where the code means something else than on others:
+ *
+ *   await request(…).catch(explain({ INVALID_CREDENTIALS: 'Google could not …' }));
+ */
+export function explain(texts: Partial<Record<ErrorCode, string>>): (error: unknown) => never {
+  return (error) => {
+    if (error instanceof ApiError && error.code !== null) error.text = texts[error.code];
+    throw error;
+  };
+}
+
 /** What a person reads about a failed request. The API's own `message` is never shown. */
 export function errorText(error: unknown): string {
   if (!(error instanceof ApiError)) return GENERIC;
+  if (error.text !== undefined) return error.text;
   if (error.status === null) return 'The server could not be reached. Check your connection.';
   if (error.code === 'RATE_LIMITED' && error.retryAfter !== null) {
     const minutes = Math.max(1, Math.ceil(error.retryAfter / 60));

@@ -2,6 +2,7 @@
 
 import { currentUserSchema, loginRequestSchema } from '@workaholyx/contracts';
 import { FormError } from '../../../components/form-error';
+import { GoogleSignIn } from '../../../components/google-button';
 import { PasswordField } from '../../../components/password-field';
 import { TextLink } from '../../../components/text-link';
 import { Button } from '../../../components/ui/button';
@@ -15,7 +16,7 @@ import { startSession } from '../../../lib/session/session';
 
 const MESSAGES = { email: 'Enter a valid email address.', password: 'Enter your password.' };
 
-export function SignInForm() {
+export function SignInForm({ googleClientId }: { googleClientId: string | undefined }) {
   const form = useForm(loginRequestSchema, MESSAGES, async (body) => {
     startSession(await request('POST', '/auth/login', { body, schema: currentUserSchema }));
   });
@@ -46,6 +47,7 @@ export function SignInForm() {
             Sign in
           </Button>
         </form>
+        <GoogleSignIn clientId={googleClientId} label="signin_with" run={form.run} />
       </Card>
       <p>
         <TextLink href="/forgot-password">Forgot your password?</TextLink>

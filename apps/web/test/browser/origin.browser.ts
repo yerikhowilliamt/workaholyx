@@ -5,7 +5,14 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect, type Page, type Response, test } from '@playwright/test';
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
 import { clientAddress, registeredAccount, verifiedAccount } from './accounts';
-import { digest, recorded, type RecordedRequest, webOrigin } from './stack';
+import {
+  digest,
+  googleWebOrigin,
+  plainWebOrigin,
+  recorded,
+  type RecordedRequest,
+  webOrigin,
+} from './stack';
 
 const SESSION_COOKIE = '__Host-workaholyx-session';
 
@@ -232,27 +239,60 @@ const POLICY = [
   "frame-ancestors 'none'",
 ].join('; ');
 
-// The last one only starts like the image route, so it is a page.
-for (const path of ['/', '/no-such-page', '/_next/imagefoo']) {
-  test(`sends the policy with a fresh nonce: ${path}`, async ({ request }) => {
-    const nonces: string[] = [];
-    for (let visit = 0; visit < 2; visit += 1) {
-      const headers = (await request.get(`${webOrigin()}${path}`)).headers();
-      const policy = headers['content-security-policy'] ?? '';
-      const nonce = /'nonce-([^']+)'/.exec(policy)?.[1] ?? '';
-      expect(policy.replaceAll(`'nonce-${nonce}'`, "'nonce-<nonce>'")).toBe(POLICY);
-      nonces.push(nonce);
-      expect(headers).toMatchObject({
-        'referrer-policy': 'no-referrer',
-        'x-content-type-options': 'nosniff',
-        'permissions-policy': 'camera=(), microphone=(), geolocation=()',
-      });
-      expect(headers['x-powered-by']).toBeUndefined();
-    }
-    expect(nonces[0]).toMatch(/^[A-Za-z0-9+/]{22}==$/);
-    expect(nonces[1]).toMatch(/^[A-Za-z0-9+/]{22}==$/);
-    expect(nonces[1]).not.toBe(nonces[0]);
-  });
+// What a page with Google's button adds: these three sources, and a popup that keeps its opener.
+const GOOGLE_POLICY = POLICY.replace(
+  '; style-src-attr',
+  ' https://accounts.google.com/gsi/style; style-src-attr',
+)
+  .replace("connect-src 'self'", "connect-src 'self' https://accounts.google.com/gsi/")
+  .replace('; object-src', '; frame-src https://accounts.google.com/gsi/; object-src');
+
+const PATHS = [
+  '/',
+  '/settings',
+  '/check-email',
+  '/forgot-password',
+  '/verify-email',
+  '/reset-password',
+  '/design-system',
+  '/sign-in/more',
+  '/no-such-page',
+  // Only starts like the image route, so it is a page.
+  '/_next/imagefoo',
+];
+const GOOGLE_PATHS = ['/sign-in', '/register'];
+
+// All from one build: only what the server is started with differs.
+for (const [server, origin, google] of [
+  ['without a Google client ID', webOrigin, false],
+  ['with one of spaces only', plainWebOrigin, false],
+  ['with a Google client ID', googleWebOrigin, true],
+] as const) {
+  for (const path of [...PATHS, ...GOOGLE_PATHS]) {
+    test(`sends the policy with a fresh nonce ${server}: ${path}`, async ({ request }) => {
+      const withButton = google && GOOGLE_PATHS.includes(path);
+      const nonces: string[] = [];
+      for (let visit = 0; visit < 2; visit += 1) {
+        const headers = (await request.get(`${origin()}${path}`)).headers();
+        const policy = headers['content-security-policy'] ?? '';
+        const nonce = /'nonce-([^']+)'/.exec(policy)?.[1] ?? '';
+        expect(policy.replaceAll(`'nonce-${nonce}'`, "'nonce-<nonce>'")).toBe(
+          withButton ? GOOGLE_POLICY : POLICY,
+        );
+        nonces.push(nonce);
+        expect(headers).toMatchObject({
+          'cross-origin-opener-policy': withButton ? 'same-origin-allow-popups' : 'same-origin',
+          'referrer-policy': 'no-referrer',
+          'x-content-type-options': 'nosniff',
+          'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+        });
+        expect(headers['x-powered-by']).toBeUndefined();
+      }
+      expect(nonces[0]).toMatch(/^[A-Za-z0-9+/]{22}==$/);
+      expect(nonces[1]).toMatch(/^[A-Za-z0-9+/]{22}==$/);
+      expect(nonces[1]).not.toBe(nonces[0]);
+    });
+  }
 }
 
 for (const path of ['/', '/no-such-page']) {

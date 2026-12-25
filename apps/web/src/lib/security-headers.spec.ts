@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { securityHeaders } from './security-headers';
+import { googleClientId, isGooglePage, securityHeaders } from './security-headers';
 
 const NONCE = 'ZmFrZS1ub25jZQ==';
 
@@ -18,7 +18,7 @@ const TOAST_STYLES = `${sha256('')} ${sha256(toastSheet())}`;
 
 describe('securityHeaders', () => {
   it('names every source a page may use, and nothing else', () => {
-    expect(securityHeaders(NONCE, false)).toEqual({
+    expect(securityHeaders(NONCE, { development: false, google: false })).toEqual({
       'Content-Security-Policy':
         "default-src 'self'; " +
         `script-src 'self' 'nonce-${NONCE}' 'strict-dynamic'; ` +
@@ -30,6 +30,7 @@ describe('securityHeaders', () => {
         "base-uri 'none'; " +
         "form-action 'self'; " +
         "frame-ancestors 'none'",
+      'Cross-Origin-Opener-Policy': 'same-origin',
       'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',
       'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
@@ -37,8 +38,8 @@ describe('securityHeaders', () => {
   });
 
   it('loosens only eval and inline styles in development', () => {
-    const production = securityHeaders(NONCE, false);
-    const development = securityHeaders(NONCE, true);
+    const production = securityHeaders(NONCE, { development: false, google: false });
+    const development = securityHeaders(NONCE, { development: true, google: false });
     expect(development).toEqual({
       ...production,
       'Content-Security-Policy': production['Content-Security-Policy']
@@ -48,5 +49,51 @@ describe('securityHeaders', () => {
           "style-src 'self' 'unsafe-inline'",
         ),
     });
+  });
+
+  it('adds the sign-in origin of Google and nothing else', () => {
+    const strict = securityHeaders(NONCE, { development: false, google: false });
+    expect(securityHeaders(NONCE, { development: false, google: true })).toEqual({
+      ...strict,
+      'Content-Security-Policy': strict['Content-Security-Policy']
+        ?.replace(TOAST_STYLES, `${TOAST_STYLES} https://accounts.google.com/gsi/style`)
+        .replace(
+          "connect-src 'self'",
+          "connect-src 'self' https://accounts.google.com/gsi/; frame-src https://accounts.google.com/gsi/",
+        ),
+      'Cross-Origin-Opener-Policy': 'same-origin-allow-popups',
+    });
+  });
+
+  it('knows the pages of Google by their whole path', () => {
+    const paths = [
+      '/sign-in',
+      '/register',
+      '/',
+      '/settings',
+      '/sign-in/',
+      '/sign-in/more',
+      '/x/register',
+    ];
+    expect(paths.filter(isGooglePage)).toEqual(['/sign-in', '/register']);
+  });
+});
+
+describe('googleClientId', () => {
+  const before = process.env.GOOGLE_CLIENT_ID;
+  afterEach(() => {
+    if (before === undefined) delete process.env.GOOGLE_CLIENT_ID;
+    else process.env.GOOGLE_CLIENT_ID = before;
+  });
+
+  it.each([
+    [undefined, undefined],
+    ['', undefined],
+    ['  ', undefined],
+    [' fake-id ', 'fake-id'],
+  ])('reads %j as %j', (value, id) => {
+    if (value === undefined) delete process.env.GOOGLE_CLIENT_ID;
+    else process.env.GOOGLE_CLIENT_ID = value;
+    expect(googleClientId()).toBe(id);
   });
 });
