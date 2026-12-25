@@ -45,7 +45,11 @@ afterEach(() => {
 test('takes the token out of the address and keeps it for its page only', async () => {
   const link = await open(`/reset-password?from=mail#token=${TOKEN}`);
   expect(shownAddress()).toBe('/reset-password?from=mail');
-  expect(link.linkOf('/reset-password')).toEqual({ status: 'ready', token: TOKEN });
+  expect(link.linkOf('/reset-password')).toEqual({
+    status: 'ready',
+    token: TOKEN,
+    unsure: false,
+  });
   expect(link.linkOf('/verify-email')).toEqual({ status: 'invalid' });
 });
 
@@ -109,21 +113,58 @@ describe('spendLink', () => {
     expect(link.linkOf('/verify-email')).toEqual({ status: 'invalid' });
   });
 
-  test.each<[string, Parameters<typeof failing>[0]]>([
-    ['no answer', ({ ApiError }) => new ApiError(null)],
-    ['a 5xx', ({ ApiError }) => new ApiError(503)],
-    ['a limit', ({ ApiError }) => new ApiError(429, { code: 'RATE_LIMITED' })],
-    ['a refused password', ({ ApiError }) => new ApiError(400, { code: 'VALIDATION_ERROR' })],
-    ['the end of the generation', () => new DOMException('Aborted', 'AbortError')],
-  ])('keeps the token after %s', async (_, failure) => {
+  // What the end of a generation rejects a request with.
+  const cutOff = () => new DOMException('Aborted', 'AbortError');
+
+  test.each<[string, boolean, Parameters<typeof failing>[0]]>([
+    ['no answer', false, ({ ApiError }) => new ApiError(null)],
+    ['a 5xx', false, ({ ApiError }) => new ApiError(503)],
+    ['a limit', false, ({ ApiError }) => new ApiError(429, { code: 'RATE_LIMITED' })],
+    [
+      'a refused password',
+      false,
+      ({ ApiError }) => new ApiError(400, { code: 'VALIDATION_ERROR' }),
+    ],
+    ['the end of the generation', true, cutOff],
+  ])('keeps the token after %s; unsure: %p', async (_, unsure, failure) => {
     const { link, error, spent } = await failing(failure);
     await expect(spent).rejects.toBe(error);
-    expect(link.linkOf('/verify-email')).toEqual({ status: 'ready', token: TOKEN });
+    expect(link.linkOf('/verify-email')).toEqual({ status: 'ready', token: TOKEN, unsure });
+  });
+
+  test('stays unsure after another failure, until the API answers', async () => {
+    const { link, spent } = await failing(cutOff);
+    await expect(spent).rejects.toThrow();
+    const { ApiError } = await import('./api/errors');
+    await expect(link.spendLink(() => Promise.reject(new ApiError(null)))).rejects.toThrow();
+    expect(link.linkOf('/verify-email')).toMatchObject({ status: 'ready', unsure: true });
+    await link.spendLink(() => Promise.resolve());
+    expect(link.linkOf('/verify-email')).toEqual({ status: 'used' });
+  });
+
+  test('brings nothing back when the person has left the page in the meantime', async () => {
+    for (const end of ['success', 'cut off'] as const) {
+      const link = await open(`/verify-email#token=${TOKEN}`);
+      const answer = Promise.withResolvers<undefined>();
+      const spent = link.spendLink(() => answer.promise);
+      link.forgetLink();
+      if (end === 'success') answer.resolve(undefined);
+      else answer.reject(cutOff());
+      await Promise.allSettled([spent]);
+      expect(link.linkOf('/verify-email')).toEqual({ status: 'invalid' });
+    }
   });
 });
 
 test('forgets the token', async () => {
   const link = await open(`/verify-email#token=${TOKEN}`);
   link.forgetLink();
+  expect(link.linkOf('/verify-email')).toEqual({ status: 'invalid' });
+});
+
+// The browser can keep the whole page, this module included, for its back button.
+test('forgets the token when the browser leaves the page', async () => {
+  const link = await open(`/verify-email#token=${TOKEN}`);
+  window.dispatchEvent(new Event('pagehide'));
   expect(link.linkOf('/verify-email')).toEqual({ status: 'invalid' });
 });

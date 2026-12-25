@@ -30,12 +30,15 @@ export function VerifyEmail() {
       invalid={
         <>
           <p>
-            It may have expired or been used already. If your email address is not verified yet,
-            continue to get a new email.
+            Open the link in the email again first. If this page comes back, the link may have
+            expired or been used already. If your email address is not verified yet, continue with
+            your own account to get a new email. Anyone else signed in on this browser has to sign
+            out first.
           </p>
           {NEXT}
         </>
       }
+      unsure="The answer to your request did not arrive, so the address may be verified already. Verify it again to be sure."
     >
       {(token) => <Verify token={token} />}
     </EmailedLink>

@@ -4,6 +4,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect, type Page, type Route, test } from '@playwright/test';
 import { messagesTo } from '../../../api/test/support/mailpit';
 import { type Account, clientAddress, emailedLink, tokenOf, verifiedAccount } from './accounts';
+import { expectFingerSize } from './finger-size';
 import { printed, webOrigin } from './stack';
 
 test.beforeEach(async ({ context }) => {
@@ -123,6 +124,42 @@ test('leads a person without a session to the sign-in page', async ({ page }) =>
   expect(cookies).toEqual([]);
   await page.getByRole('link', { name: 'Sign in' }).click();
   await expect(heading(page, 'Sign in')).toBeFocused();
+});
+
+test('leads on when the password is saved and the answer is lost', async ({ page }) => {
+  const account = await verifiedAccount('Person A');
+  const link = await linkFor(page, account);
+  await page.goto(`${webOrigin()}/sign-in`);
+  await signIn(page, account.email, account.password);
+  await expect(page.getByText(account.name)).toBeVisible();
+  const me = page.waitForResponse('**/api/me');
+  await page.goto(link);
+  await me;
+  const saved = Promise.withResolvers<undefined>();
+  await page.route(CONFIRM, async (route) => {
+    // Never answered: the end of the session cuts it off.
+    await route.fetch();
+    saved.resolve(undefined);
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await save(page, NEW_PASSWORD);
+  await saved.promise;
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  const unsure = page.getByRole('main').getByRole('status');
+  await expect(unsure).toContainText('your new password may be saved already');
+  for (const colorScheme of ['dark', 'light'] as const) {
+    await page.emulateMedia({ colorScheme });
+    expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  }
+  await expectFingerSize(unsure.getByRole('link', { name: 'Sign in' }));
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+
+  await expect(heading(page, 'Choose a new password')).toBeFocused();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await expect(heading(page, 'Sign in')).toBeFocused();
+  await signIn(page, account.email, NEW_PASSWORD);
+  await expect(page.getByText(account.name)).toBeVisible();
 });
 
 test('says the same for an address with an account and one without', async ({ page }) => {
@@ -251,9 +288,7 @@ for (const scheme of ['dark', 'light'] as const) {
       );
     };
     const tall = async (...targets: ReturnType<typeof field>[]) => {
-      for (const target of targets) {
-        expect((await target.boundingBox())?.height).toBeGreaterThanOrEqual(44);
-      }
+      for (const target of targets) await expectFingerSize(target);
     };
     await page.goto(`${webOrigin()}/sign-in`);
     await page.setViewportSize({ width: 390, height: 844 });

@@ -5,6 +5,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect, type Page, type Route, test } from '@playwright/test';
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
 import { type Account, clientAddress, registeredAccount, verifiedAccount } from './accounts';
+import { expectFingerSize } from './finger-size';
 import { webOrigin } from './stack';
 
 test.beforeEach(async ({ context }) => {
@@ -396,7 +397,7 @@ for (const scheme of ['dark', 'light'] as const) {
       page.getByRole('link', { name: 'Forgot your password?' }),
       page.getByRole('link', { name: 'Create an account' }),
     ]) {
-      expect((await target.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+      await expectFingerSize(target);
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
 

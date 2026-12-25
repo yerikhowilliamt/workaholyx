@@ -6,6 +6,7 @@ import { expect, type Page, type Route, test } from '@playwright/test';
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
 import { messagesTo } from '../../../api/test/support/mailpit';
 import { type Account, clientAddress, emailedToken, registeredAccount } from './accounts';
+import { expectFingerSize } from './finger-size';
 import { webOrigin } from './stack';
 
 test.beforeEach(async ({ context }) => {
@@ -308,7 +309,7 @@ for (const scheme of ['dark', 'light'] as const) {
       button(page, 'Create account'),
       page.getByRole('link', { name: 'Sign in' }),
     ]) {
-      expect((await target.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+      await expectFingerSize(target);
     }
 
     await page.keyboard.press('Tab');
@@ -330,7 +331,7 @@ for (const scheme of ['dark', 'light'] as const) {
     await expect(page.getByText(SENT)).toBeVisible();
     await check();
     for (const name of ['Send a new email', 'Sign out']) {
-      expect((await button(page, name).boundingBox())?.height).toBeGreaterThanOrEqual(44);
+      await expectFingerSize(button(page, name));
     }
     await page.setViewportSize({ width: 1280, height: 720 });
     await check();

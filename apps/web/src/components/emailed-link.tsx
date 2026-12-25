@@ -4,13 +4,15 @@ import { emailedTokenSchema } from '@workaholyx/contracts';
 import { type ReactNode, useEffect, useSyncExternalStore } from 'react';
 import { type EmailedLinkPath, forgetLink, linkOf, subscribeToLink } from '../lib/emailed-token';
 import { PageHeading } from './page-heading';
+import { Alert } from './ui/alert';
 import { Card } from './ui/card';
 import { Spinner } from './ui/spinner';
 
 /**
  * The page an emailed link opens, for anyone, signed in or not:
  *
- *   <EmailedLink path="/verify-email" title="…" used={{ title: '…', content: … }} invalid={…}>
+ *   <EmailedLink path="/verify-email" title="…" used={{ title: '…', content: … }} invalid={…}
+ *     unsure={…}>
  *     {(token) => <Verify token={token} />}
  *   </EmailedLink>
  *
@@ -23,6 +25,7 @@ export function EmailedLink({
   title,
   used,
   invalid,
+  unsure,
   children,
 }: {
   path: EmailedLinkPath;
@@ -30,6 +33,8 @@ export function EmailedLink({
   used: { title: string; content: ReactNode };
   /** One text for a used, an expired, a malformed and a missing token, and the way to a new one. */
   invalid: ReactNode;
+  /** Shown above the children when an earlier request was cut off and may have used the link. */
+  unsure: ReactNode;
   children: (token: string) => ReactNode;
 }) {
   const link = useSyncExternalStore(
@@ -49,7 +54,15 @@ export function EmailedLink({
   if (link === null) shown = { title, content: <Spinner aria-label="Loading" /> };
   else if (link.status === 'used') shown = used;
   else if (link.status === 'ready' && emailedTokenSchema.safeParse(link.token).success) {
-    shown = { title, content: children(link.token) };
+    shown = {
+      title,
+      content: (
+        <>
+          {link.unsure && <Alert tone="warning">{unsure}</Alert>}
+          {children(link.token)}
+        </>
+      ),
+    };
   }
   return (
     <>

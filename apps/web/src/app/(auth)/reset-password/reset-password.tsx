@@ -30,13 +30,24 @@ export function ResetPassword() {
       invalid={
         <>
           <p>
-            It may have expired or been used already. If you have set a new password with it, sign
-            in. If not, request a new link; anyone signed in on this browser has to sign out first.
+            Open the link in the email again first. If this page comes back, the link may have
+            expired or been used already. If you have set a new password with it, sign in. If not,
+            request a new link. Anyone signed in on this browser has to sign out first.
           </p>
           <div className="flex flex-wrap gap-x-4">
             <TextLink href="/forgot-password">Request a new link</TextLink>
             {SIGN_IN}
           </div>
+        </>
+      }
+      unsure={
+        <>
+          <p>
+            The answer to your request did not arrive, so your new password may be saved already.
+            Try to sign in with it first. If that does not work, open the link in the email again
+            and save it once more. Anyone signed in on this browser has to sign out first.
+          </p>
+          {SIGN_IN}
         </>
       }
     >

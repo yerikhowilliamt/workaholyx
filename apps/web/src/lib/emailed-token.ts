@@ -11,16 +11,16 @@ const PATHS = ['/verify-email', '/reset-password'] as const;
 export type EmailedLinkPath = (typeof PATHS)[number];
 
 export type EmailedLink =
-  // The token as the address held it: its form is not checked.
-  | { readonly status: 'ready'; readonly token: string }
+  // The token as the address held it: its form is not checked. `unsure`: a request with it was
+  // cut off, so it may have been used.
+  | { readonly status: 'ready'; readonly token: string; readonly unsure: boolean }
   | { readonly status: 'used' }
   // Refused by the API, or no link was opened.
   | { readonly status: 'invalid' };
 
 const INVALID: EmailedLink = { status: 'invalid' };
 
-let owner: EmailedLinkPath | undefined;
-let link: EmailedLink = INVALID;
+let opened: { readonly path: EmailedLinkPath; readonly link: EmailedLink } | undefined;
 const listeners = new Set<() => void>();
 
 export function subscribeToLink(listener: () => void): () => void {
@@ -28,34 +28,45 @@ export function subscribeToLink(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
-function show(next: EmailedLink): void {
-  link = next;
+function show(next: typeof opened): void {
+  opened = next;
   for (const listener of listeners) listener();
 }
 
 /** The link this page was opened with; `invalid` when it was another page's. */
 export function linkOf(path: EmailedLinkPath): EmailedLink {
-  return path === owner ? link : INVALID;
+  return path === opened?.path ? opened.link : INVALID;
 }
 
 /** Forgets the token, so that nobody can come back to it with the back button. */
 export function forgetLink(): void {
-  show(INVALID);
+  show(undefined);
 }
 
 /**
  * Sends the request that uses the link up. Only a success and `TOKEN_INVALID` end the link; any
- * other failure is thrown and leaves the token for another attempt.
+ * other failure is thrown and leaves the token for another attempt. The end of the generation
+ * cuts the request off, whatever the API has done with it: the link is then `unsure`.
  */
 export async function spendLink(send: () => Promise<void>): Promise<void> {
+  const sent = opened;
+  const settle = (link: EmailedLink) => {
+    // The person may have left the page, which has forgotten the link.
+    if (sent !== undefined && sent === opened) show({ path: sent.path, link });
+  };
   try {
     await send();
   } catch (error) {
-    if (!(error instanceof ApiError) || error.code !== 'TOKEN_INVALID') throw error;
-    show(INVALID);
-    return;
+    if (error instanceof ApiError && error.code === 'TOKEN_INVALID') {
+      settle(INVALID);
+      return;
+    }
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      if (sent?.link.status === 'ready') settle({ ...sent.link, unsure: true });
+    }
+    throw error;
   }
-  show({ status: 'used' });
+  settle({ status: 'used' });
 }
 
 function tokenInAddress(): string | null {
@@ -68,10 +79,12 @@ export function takeEmailedToken(): void {
   window.addEventListener('hashchange', () => {
     if (tokenInAddress() !== null) window.location.reload();
   });
+  // Leaving the app takes no component away, and the browser can keep the page for its back button.
+  window.addEventListener('pagehide', forgetLink);
   const token = tokenInAddress();
   if (token === null) return;
   const { pathname, search } = window.location;
   window.history.replaceState(window.history.state, '', pathname + search);
-  owner = PATHS.find((path) => path === pathname);
-  link = { status: 'ready', token };
+  const path = PATHS.find((known) => known === pathname);
+  if (path !== undefined) opened = { path, link: { status: 'ready', token, unsure: false } };
 }

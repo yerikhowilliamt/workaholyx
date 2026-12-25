@@ -12,6 +12,7 @@ import {
   tokenOf,
   verifiedAccount,
 } from './accounts';
+import { expectFingerSize } from './finger-size';
 import { printed, webOrigin } from './stack';
 
 test.beforeEach(async ({ context }) => {
@@ -33,6 +34,26 @@ const PAGES = [
   ['/verify-email', 'Verify your email', 'Verify email'],
   ['/reset-password', 'Choose a new password', 'Save password'],
 ] as const;
+
+/** What each page says about a link that does not work, and the ways on it offers. */
+const INVALID = {
+  '/verify-email': [
+    'Open the link in the email again first. If this page comes back, the link may have expired or been used already. If your email address is not verified yet, continue with your own account to get a new email. Anyone else signed in on this browser has to sign out first.',
+    ['Continue'],
+  ],
+  '/reset-password': [
+    'Open the link in the email again first. If this page comes back, the link may have expired or been used already. If you have set a new password with it, sign in. If not, request a new link. Anyone signed in on this browser has to sign out first.',
+    ['Request a new link', 'Sign in'],
+  ],
+} as const;
+
+/** What each page says when it does not know what became of a request. */
+const UNSURE = {
+  '/verify-email':
+    'The answer to your request did not arrive, so the address may be verified already. Verify it again to be sure.',
+  '/reset-password':
+    'The answer to your request did not arrive, so your new password may be saved already. Try to sign in with it first. If that does not work, open the link in the email again and save it once more. Anyone signed in on this browser has to sign out first.Sign in',
+} as const;
 
 async function post(page: Page, path: string, data: object): Promise<void> {
   const answer = await page.request.post(`${webOrigin()}/api${path}`, {
@@ -164,7 +185,10 @@ for (const [path, title, action] of PAGES) {
     const confirmed = count(page, /\/confirm$/);
     await page.goto(`${webOrigin()}${path}`);
     await expect(heading(page, NO_LINK)).toBeFocused();
-    const text = await page.getByRole('main').innerText();
+    const main = page.getByRole('main');
+    await expect(main.getByRole('paragraph')).toHaveText(INVALID[path][0]);
+    await expect(main.getByRole('link')).toHaveText([...INVALID[path][1]]);
+    const text = await main.innerText();
     for (const token of ['', 'short', `${UNKNOWN}A`, '%E0%A4%A']) {
       await page.goto('about:blank');
       await page.goto(`${webOrigin()}${path}#token=${token}`);
@@ -205,6 +229,124 @@ for (const [path, title, action] of PAGES) {
     await expect(heading(page, 'Sign in')).toBeVisible();
     await page.goBack();
     await expect(heading(page, NO_LINK)).toBeVisible();
+  });
+
+  test(`forgets the token when the browser leaves the page: ${path}`, async ({ page }) => {
+    await page.goto(`${webOrigin()}${path}#token=${UNKNOWN}`);
+    await expect(button(page, action)).toBeVisible();
+    // Playwright's browsers keep no page for the back button, so only the event is real here.
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide')));
+    await expect(heading(page, NO_LINK)).toBeVisible();
+  });
+
+  for (const cause of ['a 401', 'another tab', 'the page cache'] as const) {
+    test(`says that it does not know the result after ${cause}: ${path}`, async ({
+      page,
+      context,
+    }) => {
+      const account = await registeredAccount();
+      if (path === '/reset-password') {
+        await post(page, '/auth/password-reset', { email: account.email });
+      }
+      const link = await emailedLink(account.email, path);
+      await signIn(page, account);
+      const me = page.waitForResponse('**/api/me');
+      await page.goto(link);
+      expect((await me).status()).toBe(200);
+      const use = async () => {
+        if (path === '/reset-password') {
+          await page.getByLabel('New password', { exact: true }).fill('fake-password-new');
+        }
+        await button(page, action).click();
+      };
+      // The real API has used the link; its answer is held back.
+      const used = Promise.withResolvers<number>();
+      const released = Promise.withResolvers<undefined>();
+      await page.route(
+        '**/confirm',
+        async (route) => {
+          const response = await route.fetch();
+          used.resolve(response.status());
+          await released.promise;
+          await route.fulfill({ response }).catch(() => undefined);
+        },
+        { times: 1 },
+      );
+      await use();
+      expect(await used.promise).toBe(204);
+
+      const meAgain = page.waitForResponse('**/api/me');
+      if (cause === 'a 401') {
+        // The reset has ended the session itself.
+        if (path === '/verify-email') await post(page, '/auth/logout', {});
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        expect((await meAgain).status()).toBe(401);
+      } else if (cause === 'the page cache') {
+        await page.evaluate(() =>
+          window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })),
+        );
+      } else {
+        const other = await verifiedAccount();
+        const tab = await context.newPage();
+        await context.clearCookies();
+        await tab.goto(`${webOrigin()}/sign-in`);
+        await tab.getByLabel('Email', { exact: true }).fill(other.email);
+        await tab.getByLabel('Password', { exact: true }).fill(other.password);
+        await button(tab, 'Sign in').click();
+        await expect(button(tab, 'Sign out')).toBeVisible();
+      }
+      await meAgain;
+      const unsure = page.getByRole('main').getByRole('status');
+      await expect(unsure).toHaveText(UNSURE[path]);
+      await expect(heading(page, title)).toBeFocused();
+      await expect(alert(page)).toHaveCount(0);
+      expect(await page.getByRole('main').innerText()).not.toContain('@');
+      // The late answer changes nothing.
+      released.resolve(undefined);
+      await expect(unsure).toHaveText(UNSURE[path]);
+
+      await use();
+      await expect(heading(page, NO_LINK)).toBeFocused();
+    });
+  }
+
+  test(`can use the link after a request that was cut off: ${path}`, async ({ page }) => {
+    const link = await newLink(page, path);
+    await signIn(page, await registeredAccount());
+    const me = page.waitForResponse('**/api/me');
+    await page.goto(link);
+    await me;
+    const use = async () => {
+      if (path === '/reset-password') {
+        await page.getByLabel('New password', { exact: true }).fill('fake-password-new');
+      }
+      await button(page, action).click();
+    };
+    // Held, so the API never gets it.
+    const held = Promise.withResolvers<undefined>();
+    await page.route(
+      '**/confirm',
+      () => {
+        held.resolve(undefined);
+      },
+      { times: 1 },
+    );
+    await use();
+    await held.promise;
+    await page.evaluate(() =>
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })),
+    );
+    const unsure = page.getByRole('main').getByRole('status');
+    await expect(unsure).toHaveText(UNSURE[path]);
+
+    // Still true beside the failure of the next attempt.
+    await page.route('**/confirm', (route) => route.abort(), { times: 1 });
+    await use();
+    await expect(alert(page)).toHaveText('The server could not be reached. Check your connection.');
+    await expect(unsure).toHaveText(UNSURE[path]);
+    await use();
+    await expect(heading(page, title)).toBeHidden();
+    await expect(heading(page, NO_LINK)).toHaveCount(0);
   });
 
   test(`sends no form in the HTML of the server: ${path}`, async ({ page }) => {
@@ -381,7 +523,7 @@ for (const scheme of ['dark', 'light'] as const) {
     await check();
     await page.setViewportSize({ width: 390, height: 844 });
     await check();
-    expect((await verify(page).boundingBox())?.height).toBeGreaterThanOrEqual(44);
+    await expectFingerSize(verify(page));
     await page.route(CONFIRM, (route) => route.abort(), { times: 1 });
     await page.keyboard.press('Tab');
     await page.keyboard.press('Enter');
@@ -391,7 +533,7 @@ for (const scheme of ['dark', 'light'] as const) {
     await page.keyboard.press('Enter');
     await expect(heading(page, 'Email verified')).toBeFocused();
     await check();
-    expect((await proceed(page).boundingBox())?.height).toBeGreaterThanOrEqual(44);
+    await expectFingerSize(proceed(page));
 
     await page.goto(link);
     await verify(page).press('Enter');
