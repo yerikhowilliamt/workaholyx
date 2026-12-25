@@ -1,6 +1,8 @@
 'use client';
 
 import Link from 'next/link';
+import { usePathname } from 'next/navigation';
+import { useState } from 'react';
 import { errorText } from '../lib/api/errors';
 import { useAction } from '../lib/forms/use-form';
 import { signOut, useSession } from '../lib/session/session';
@@ -27,11 +29,20 @@ export function TopNavigation() {
           <AccountMenu name={session.user.name} signingOut={pending} onSignOut={run} />
         )}
       </div>
-      {failure !== undefined && (
-        <div className="mx-auto mt-2 max-w-dock">
-          <Alert tone="danger">{errorText(failure)}</Alert>
-        </div>
-      )}
+      {failure !== undefined && <SignOutError error={failure} />}
     </header>
+  );
+}
+
+/** Ends when the person opens another page, and stays away when they come back. */
+function SignOutError({ error }: { error: unknown }) {
+  const pathname = usePathname();
+  const [page, setPage] = useState<string | null>(pathname);
+  if (page !== null && page !== pathname) setPage(null);
+  if (page !== pathname) return null;
+  return (
+    <div className="mx-auto mt-2 max-w-dock">
+      <Alert tone="danger">{errorText(error)}</Alert>
+    </div>
   );
 }

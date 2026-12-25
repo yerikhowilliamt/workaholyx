@@ -320,6 +320,101 @@ describe('two tabs', () => {
     expect(messages.mock.calls).toEqual([['session changed']]);
   });
 
+  it.each([
+    ['a lost answer, then CLIENT_OUTDATED', [null, refused(409, 'CLIENT_OUTDATED')]],
+    ['a lost answer, then INTERNAL_ERROR', [null, refused(500, 'INTERNAL_ERROR')]],
+    ['one INTERNAL_ERROR', [refused(500, 'INTERNAL_ERROR')]],
+  ])('a sign-out that had worked is told once after %s', async (_name, answers) => {
+    const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
+    const one = await openTab();
+    const other = await openTab();
+    for (const answer of answers) {
+      if (answer === null) fetched.mockRejectedValueOnce(new TypeError());
+      else fetched.mockResolvedValueOnce(answer);
+      await expect(one.session.signOut()).rejects.toMatchObject({ name: 'ApiError' });
+      expect(shown(one)).toMatchObject({ status: 'verified', user: A });
+    }
+    me = () => refused(401, 'UNAUTHENTICATED');
+    one.window.dispatchEvent(new Event('focus'));
+    await settled();
+    one.window.dispatchEvent(new Event('focus'));
+    await settled();
+    expect([shown(one), shown(other)]).toEqual([
+      { status: 'signed-out' },
+      { status: 'signed-out' },
+    ]);
+    expect(messages.mock.calls).toEqual([['session changed']]);
+  });
+
+  it('a read of /me sent before the sign-out does not make it forgotten', async () => {
+    const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
+    const one = await openTab();
+    const early = Promise.withResolvers<Response>();
+    me = () => early.promise;
+    one.window.dispatchEvent(new Event('focus'));
+    const logout = Promise.withResolvers<Response>();
+    fetched.mockImplementationOnce(() => logout.promise);
+    const signingOut = one.session.signOut();
+    early.resolve(signedIn(A));
+    await settled();
+    logout.reject(new TypeError());
+    await expect(signingOut).rejects.toMatchObject({ status: null });
+    me = () => refused(401, 'UNAUTHENTICATED');
+    one.window.dispatchEvent(new Event('focus'));
+    await settled();
+    expect(messages.mock.calls).toEqual([['session changed']]);
+  });
+
+  it('an overtaken sign-out is told once, also when a focus replaces its read of /me', async () => {
+    const one = await openTab();
+    const untilAborted = (_url: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(init.signal?.reason as Error);
+        });
+      });
+    fetched.mockImplementation(untilAborted);
+    const signingOut = one.session.signOut();
+    const other = new BroadcastChannel('workaholyx-session');
+    other.postMessage('session changed');
+    other.close();
+    await settled();
+    expect(shown(one)).toEqual({ status: 'loading' });
+    const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
+    fetched.mockImplementation(() => Promise.resolve(refused(401, 'UNAUTHENTICATED')));
+    one.window.dispatchEvent(new Event('focus'));
+    await expect(signingOut).resolves.toBeUndefined();
+    await settled();
+    expect(shown(one)).toEqual({ status: 'signed-out' });
+    one.window.dispatchEvent(new Event('focus'));
+    await settled();
+    expect(messages.mock.calls).toEqual([['session changed']]);
+  });
+
+  it('an overtaken sign-out does not make a later 401 of the next account one', async () => {
+    const one = await openTab();
+    fetched.mockImplementationOnce(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(init.signal?.reason as Error);
+          });
+        }),
+    );
+    const signingOut = one.session.signOut();
+    me = () => signedIn(B);
+    const other = new BroadcastChannel('workaholyx-session');
+    other.postMessage('session changed');
+    other.close();
+    await signingOut;
+    expect(shown(one)).toMatchObject({ status: 'verified', user: B });
+    const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
+    me = () => refused(401, 'UNAUTHENTICATED');
+    await one.session.refreshSession();
+    expect(shown(one)).toEqual({ status: 'signed-out' });
+    expect(messages).not.toHaveBeenCalled();
+  });
+
   it('a refused sign-out does not make a later 401 one', async () => {
     const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
     const one = await openTab();

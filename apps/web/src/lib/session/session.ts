@@ -29,8 +29,8 @@ const LOADING: Session = { status: 'loading' };
 
 let session: Session = LOADING;
 let reading = new AbortController();
-// The generation this tab has asked to end. The answer can be lost, and a later 401 then says that
-// the sign-out had worked.
+// The generation this tab has asked to end. The API can have ended it although no answer, or a 500,
+// arrived; a later 401 then says that the sign-out had worked.
 let leaving: Generation | undefined;
 const listeners = new Set<() => void>();
 
@@ -98,6 +98,7 @@ export function startSession(user: CurrentUser): void {
  */
 export async function signOut(): Promise<void> {
   const generation = currentGeneration();
+  const before = leaving;
   leaving = generation;
   try {
     await request('POST', '/auth/logout');
@@ -107,18 +108,23 @@ export async function signOut(): Promise<void> {
     // was lost, or that of a request that ran beside it.
     if (currentSession().status === 'signed-out') return;
     if (!generation.signal.aborted) {
-      // Refused, so a later 401 has another cause.
-      if (error instanceof ApiError && error.code !== null) leaving = undefined;
+      // Refused, so this attempt ended nothing. An earlier one still can have.
+      if (error instanceof ApiError && error.code !== null && error.code !== 'INTERNAL_ERROR') {
+        leaving = before;
+      }
       throw error;
     }
+    // The other tabs may have read `/me` before this sign-out reached the API, so they are told if
+    // the person turns out to be signed out, by this read or by one that replaces it.
+    leaving = currentGeneration();
     await refreshSession();
-    // The other tabs may have read `/me` before this sign-out reached the API.
-    if (currentSession().status === 'signed-out') tellOtherTabs();
+    if ('user' in currentSession()) leaving = undefined;
   }
 }
 
 function endSession(): void {
   const askedHere = leaving === currentGeneration();
+  leaving = undefined;
   if ('user' in session) nextGeneration();
   show({ status: 'signed-out' });
   if (askedHere) tellOtherTabs();

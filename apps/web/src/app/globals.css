@@ -295,6 +295,11 @@
     scroll-padding-top: 5rem;
   }
 
+  /* The error of a sign-out hangs below the capsule: two lines of it on the narrowest screen. */
+  html:has(header [role='alert']) {
+    scroll-padding-top: 8.5rem;
+  }
+
   * {
     border-color: var(--border);
   }

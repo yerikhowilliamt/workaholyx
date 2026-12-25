@@ -286,7 +286,7 @@ Each page starts with `<PageHeading>`, which takes the focus, and sets its own t
 
 **Pages behind the sign-in** live in `src/app/(app)/`, whose layout adds the navigation capsule (`src/components/top-navigation.tsx`) and the page's one `<main>`. The capsule shows before `/me` has answered, so a page still needs its own `<RequireSession>`; the account menu shows to a verified person only. The menu is not modal: a modal one hides the rest of the page from screen readers until it has faded, so they would miss an error or a new heading.
 
-**A change whose answer is lost** may have been made. A page that sends one says so instead of showing an empty form: see `noteAnswer()` in `src/app/(app)/settings/password-form.tsx`, which remembers only whose change it was and never shows it to another account.
+**A change whose answer is lost** may have been made. The same holds for a 500, and for an answer that arrives when the person has left the page. A page that sends a change says so instead of showing an empty form: see `unseen` in `src/app/(app)/settings/password-form.tsx`, which remembers only whose change it was and never shows it to another account.
 
 **The theme** (`src/lib/theme.ts`) is the person's choice, kept in `localStorage` on this device, or the preference of the device when there is none. `chooseTheme()` applies it, and `watchTheme()` follows the device and the other tabs. `headScript()` copies the source text of `resolveTheme()` into the page's head, so that function must not use anything outside itself.
 

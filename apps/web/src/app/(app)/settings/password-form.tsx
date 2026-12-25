@@ -25,17 +25,20 @@ const SAVED = {
   added: 'Your password is saved. You can now sign in with your email address and this password.',
 };
 
-/**
- * The ID of the person whose last save got no answer, so that nobody knows whether it was kept.
- * Outside the component, because what cuts a save off (a sign-out, another tab) also builds the
- * page again. Compared with the person on the page: it is never shown to another account.
- */
-let unanswered: string | null = null;
-
-function noteAnswer(userId: string, answered: boolean): void {
-  if (!answered) unanswered = userId;
-  else if (unanswered === userId) unanswered = null;
+/** A save by this person; `pending` until its request has ended, with or without an answer. */
+interface Save {
+  readonly userId: string;
+  pending: boolean;
 }
+
+/**
+ * The saves whose result the person has not seen. Outside the component, because the page can be
+ * gone when the answer arrives, and what cuts a save off (a sign-out, another tab) also builds it
+ * again. Compared with the person on the page: never shown to another account.
+ */
+let unseen: readonly Save[] = [];
+
+const hasUnseen = (userId: string) => unseen.some((save) => save.userId === userId);
 
 /**
  * Changes the password, or adds one to an account that has none. One form for both, so that what
@@ -43,24 +46,35 @@ function noteAnswer(userId: string, answered: boolean): void {
  */
 export function PasswordForm({ user: { id, hasPassword } }: { user: CurrentUser }) {
   const [saved, setSaved] = useState<keyof typeof SAVED>();
-  const [unsure, setUnsure] = useState(() => unanswered === id);
+  const [unsure, setUnsure] = useState(() => hasUnseen(id));
 
   const submit = useRef<HTMLButtonElement>(null);
 
   const save = async (body: object): Promise<void> => {
     setSaved(undefined);
+    const own: Save = { userId: id, pending: true };
+    unseen = [...unseen, own];
+    /** The person sees this answer, which also settles the earlier saves that have ended. */
+    const seen = () => {
+      if (submit.current === null) return;
+      unseen = unseen.filter(({ userId, pending }) => userId !== id || pending);
+    };
     try {
       await request(hasPassword ? 'PUT' : 'POST', '/me/password', { body });
     } catch (error) {
+      own.pending = false;
       const code = error instanceof ApiError ? error.code : null;
-      // An outdated page sends nothing, so that refusal answers nothing.
-      if (code !== 'CLIENT_OUTDATED') noteAnswer(id, code !== null);
-      if (code === null) setUnsure(true);
+      // A 500 can come after the password was saved.
+      if (code === null || code === 'INTERNAL_ERROR') setUnsure(true);
+      // Refused before anything is looked at, so it says nothing about an earlier save.
+      else if (code === 'CLIENT_OUTDATED') unseen = unseen.filter((save) => save !== own);
+      else seen();
       if (code === 'PASSWORD_ALREADY_SET' || code === 'PASSWORD_NOT_SET') await refreshSession();
       throw error;
     }
-    noteAnswer(id, true);
-    setUnsure(false);
+    own.pending = false;
+    seen();
+    setUnsure(hasUnseen(id));
     submit.current?.form?.reset();
     setSaved(hasPassword ? 'changed' : 'added');
     if (!hasPassword) await refreshSession();
@@ -80,8 +94,8 @@ export function PasswordForm({ user: { id, hasPassword } }: { user: CurrentUser 
       {unsure && (
         <Alert tone="warning">
           {hasPassword
-            ? 'The answer to an earlier request did not arrive, so your new password may be saved already. Enter it as your current password first. If it is refused, enter the one you had before.'
-            : 'The answer to an earlier request did not arrive, so your password may not be saved. Save it again.'}
+            ? 'The result of an earlier request was not shown, so your new password may be saved already. Enter it as your current password first. If it is refused, it was not saved. If you do not know your password, sign out and reset it by email.'
+            : 'The result of an earlier request was not shown, so your password may be saved already. Save it again to make sure.'}
         </Alert>
       )}
       {!hasPassword && <p>Add a password to sign in with your email address too.</p>}

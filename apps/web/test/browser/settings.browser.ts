@@ -3,9 +3,16 @@
 import { type BrowserContext, expect, type Page, type Route, test } from '@playwright/test';
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
 import { accountMenu, expectSignOutError, openAccountMenu, signOut } from './account-menu';
-import { type Account, clientAddress, removePassword, verifiedAccount } from './accounts';
+import {
+  type Account,
+  clientAddress,
+  registeredAccount,
+  removePassword,
+  verifiedAccount,
+} from './accounts';
 import { expectFingerSize } from './finger-size';
 import { expectAccessible, settled } from './accessible';
+import { initials } from '../../src/components/avatar';
 import { webOrigin } from './stack';
 
 test.use({ hasTouch: true });
@@ -19,7 +26,9 @@ const ME = '**/api/me';
 const NEW = 'fake-new-password';
 const CHANGED = 'Your password is changed. Your other devices are signed out.';
 const UNSURE =
-  /^The answer to an earlier request did not arrive, so your new password may be saved/;
+  'The result of an earlier request was not shown, so your new password may be saved already. Enter it as your current password first. If it is refused, it was not saved. If you do not know your password, sign out and reset it by email.';
+const UNSURE_ADDED =
+  'The result of an earlier request was not shown, so your password may be saved already. Save it again to make sure.';
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
 const heading = (page: Page, name: string) => page.getByRole('heading', { name, level: 1 });
 const current = (page: Page) => page.getByLabel('Current password', { exact: true });
@@ -58,6 +67,47 @@ async function focusTab(page: Page): Promise<number> {
   return answer.status();
 }
 
+async function goHome(page: Page): Promise<void> {
+  await page.getByRole('link', { name: 'Workaholyx' }).click();
+  await expect(heading(page, 'Welcome')).toBeVisible();
+}
+
+async function goToSettings(page: Page): Promise<void> {
+  await (await openAccountMenu(page)).getByRole('menuitem', { name: 'Settings' }).click();
+  await expect(chosen(page)).toBeVisible();
+}
+
+/** The API never refuses a version and fails on no demand, so these answers are written here. */
+function refuse(route: Route, status: number, code: string): Promise<void> {
+  const errors = [{ code, field: null, message: 'x' }];
+  return route.fulfill({ status, json: { data: null, errors, code, status } });
+}
+
+/** The API answers the next save, and the page gets that answer, or none, on `release`. */
+async function delayAnswer(page: Page, lost = false) {
+  const answered = Promise.withResolvers<number>();
+  const release = Promise.withResolvers<undefined>();
+  const done = Promise.withResolvers<undefined>();
+  await page.route(
+    PASSWORD,
+    async (route) => {
+      const response = await route.fetch();
+      answered.resolve(response.status());
+      await release.promise;
+      await (lost ? route.abort() : route.fulfill({ response }));
+      done.resolve(undefined);
+    },
+    { times: 1 },
+  );
+  return {
+    status: answered.promise,
+    release: async () => {
+      release.resolve(undefined);
+      await done.promise;
+    },
+  };
+}
+
 /** The API gets the next save and answers it, but the answer never reaches the page. */
 async function holdAnswer(page: Page): Promise<{ status: Promise<number> }> {
   const { promise, resolve } = Promise.withResolvers<number>();
@@ -72,6 +122,8 @@ async function holdAnswer(page: Page): Promise<{ status: Promise<number> }> {
 }
 
 test('shows the capsule at desktop and phone width', async ({ page }) => {
+  // Dark, because the surfaces have the same white in the light theme.
+  await page.emulateMedia({ colorScheme: 'dark' });
   await openAs(page, await verifiedAccount(), '/');
   const capsule = page.getByRole('banner').locator('> div');
   for (const [width, box] of [
@@ -89,6 +141,32 @@ test('shows the capsule at desktop and phone width', async ({ page }) => {
   await expectFingerSize(capsule.getByRole('link'));
   await expectFingerSize(accountMenu(page));
 
+  const look = (target: Element, [color, radius, shadow]: readonly string[]) => {
+    const wanted = document.body.appendChild(document.createElement('i'));
+    wanted.style.backgroundColor = `var(${color ?? ''})`;
+    wanted.style.borderRadius = radius ?? '';
+    wanted.style.boxShadow = shadow ?? '';
+    const read = (element: Element) => {
+      const { backgroundColor, borderRadius, boxShadow } = getComputedStyle(element);
+      return [
+        backgroundColor,
+        Number.parseFloat(borderRadius) > 999 || borderRadius,
+        // Tailwind puts empty shadows before the real one.
+        boxShadow.replaceAll('rgba(0, 0, 0, 0) 0px 0px 0px 0px, ', ''),
+      ];
+    };
+    const both = [read(target), read(wanted)];
+    wanted.remove();
+    return both;
+  };
+  for (const [target, wanted] of [
+    [capsule, ['--surface-raised', '9999px', 'var(--hairline), var(--shadow-soft)']],
+    [capsule.locator('a > span').first(), ['--primary', '6px', 'none']],
+  ] as const) {
+    const [is, should] = await target.evaluate(look, wanted);
+    expect(is).toEqual(should);
+  }
+
   // It stays at the top while the page scrolls.
   await page.getByRole('main').evaluate((main) => {
     main.append(Object.assign(document.createElement('div'), { style: 'height: 3000px' }));
@@ -97,22 +175,34 @@ test('shows the capsule at desktop and phone width', async ({ page }) => {
   await expect.poll(async () => (await capsule.boundingBox())?.y).toBe(12);
 });
 
-test('never hides what has the focus under the capsule', async ({ page }) => {
-  await openAs(page, await verifiedAccount());
-  await page.setViewportSize({ width: 390, height: 320 });
-  await button(page, 'Change password').focus();
-  await page.evaluate(() => {
-    window.scrollTo(0, document.documentElement.scrollHeight);
+for (const error of [false, true]) {
+  test(`never hides what has the focus under the capsule${error ? ' and its error' : ''}`, async ({
+    page,
+  }) => {
+    await openAs(page, await verifiedAccount());
+    // A desktop window at 400% zoom.
+    await page.setViewportSize({ width: 320, height: 256 });
+    if (error) {
+      await page.route(LOGOUT, (route) => route.abort());
+      await signOut(page);
+      await expectSignOutError(page, 'The server could not be reached. Check your connection.');
+    }
+    await button(page, 'Change password').focus();
+    await page.evaluate(() => {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+    });
+    for (const field of [chosen(page), current(page)]) {
+      await page.keyboard.press('Shift+Tab');
+      await expect(field).toBeFocused();
+      await expect
+        .poll(async () => {
+          const header = await page.getByRole('banner').boundingBox();
+          return ((await field.boundingBox())?.y ?? 0) - (header?.y ?? 0) - (header?.height ?? 0);
+        })
+        .toBeGreaterThanOrEqual(0);
+    }
   });
-  const capsule = await page.getByRole('banner').boundingBox();
-  for (const field of [chosen(page), current(page)]) {
-    await page.keyboard.press('Shift+Tab');
-    await expect(field).toBeFocused();
-    await expect
-      .poll(async () => (await field.boundingBox())?.y)
-      .toBeGreaterThanOrEqual((capsule?.y ?? 0) + (capsule?.height ?? 0));
-  }
-});
+}
 
 test('shows the name and email without a control to change them', async ({ page }) => {
   const account = await verifiedAccount('Person A');
@@ -234,7 +324,13 @@ test('explains that the account has no password any more, and adds one', async (
   await expect(status(page)).toContainText('Your password is saved.');
 });
 
-for (const cause of ['a 401', 'another tab', 'the page cache', 'a lost connection'] as const) {
+for (const cause of [
+  'a 401',
+  'another tab',
+  'the page cache',
+  'a lost connection',
+  'an internal error',
+] as const) {
   test(`says that the password may be saved after ${cause}`, async ({ page, context }) => {
     const account = await verifiedAccount();
     await openAs(page, account);
@@ -249,6 +345,17 @@ for (const cause of ['a 401', 'another tab', 'the page cache', 'a lost connectio
       );
       await change(page, account.password, NEW);
       await expect(alert(page)).toHaveText(/could not be reached/);
+    } else if (cause === 'an internal error') {
+      await page.route(
+        PASSWORD,
+        async (route) => {
+          expect((await route.fetch()).status()).toBe(204);
+          await refuse(route, 500, 'INTERNAL_ERROR');
+        },
+        { times: 1 },
+      );
+      await change(page, account.password, NEW);
+      await expect(alert(page)).toHaveText('Something went wrong. Please try again.');
     } else {
       const answered = await holdAnswer(page);
       await change(page, account.password, NEW);
@@ -286,6 +393,109 @@ for (const cause of ['a 401', 'another tab', 'the page cache', 'a lost connectio
     await expect(status(page)).toHaveCount(0);
   });
 }
+
+for (const [result, lost] of [
+  ['saved', false],
+  ['refused', false],
+  ['lost', true],
+] as const) {
+  for (const back of ['before', 'after'] as const) {
+    test(`says that a result was not shown: ${result}, back ${back} it arrives`, async ({
+      page,
+    }) => {
+      const account = await verifiedAccount();
+      await openAs(page, account);
+      const answer = await delayAnswer(page, lost);
+      const refused = result === 'refused';
+      await change(page, refused ? 'fake-wrong-password' : account.password, NEW);
+      expect(await answer.status).toBe(refused ? 401 : 204);
+      // Not while the person waits for it on the page that sent it.
+      await expect(button(page, 'Change password')).toHaveAttribute('aria-busy', 'true');
+      await expect(status(page)).toHaveCount(0);
+      await goHome(page);
+      if (back === 'after') await answer.release();
+      await goToSettings(page);
+      await expect(status(page)).toHaveText(UNSURE);
+      if (back === 'before') await answer.release();
+      // What the text says to do.
+      await change(page, NEW, 'fake-newest-password');
+      if (refused) {
+        await expect(current(page)).toHaveAccessibleDescription(
+          'This is not your current password.',
+        );
+        await change(page, account.password, 'fake-newest-password');
+      }
+      await expect(status(page)).toHaveText(CHANGED);
+      await goHome(page);
+      await goToSettings(page);
+      await expect(status(page)).toHaveCount(0);
+    });
+  }
+}
+
+test('an answer settles no other save that is still under way', async ({ page }) => {
+  const account = await verifiedAccount();
+  await openAs(page, account);
+  const first = await delayAnswer(page);
+  await change(page, account.password, NEW);
+  expect(await first.status).toBe(204);
+  await goHome(page);
+  await goToSettings(page);
+  // The second save is answered while the first still is not.
+  await change(page, 'fake-wrong-password', NEW);
+  await expect(current(page)).toHaveAccessibleDescription('This is not your current password.');
+  await goHome(page);
+  await goToSettings(page);
+  await expect(status(page)).toHaveText(UNSURE);
+  await first.release();
+  await change(page, NEW, 'fake-newest-password');
+  await expect(status(page)).toHaveText(CHANGED);
+  await goHome(page);
+  await goToSettings(page);
+  await expect(status(page)).toHaveCount(0);
+});
+
+for (const earlier of [false, true]) {
+  test(`an outdated page ${earlier ? 'keeps' : 'adds no'} warning about a save`, async ({
+    page,
+  }) => {
+    const account = await verifiedAccount();
+    await openAs(page, account);
+    if (earlier) {
+      await page.route(PASSWORD, (route) => route.abort(), { times: 1 });
+      await change(page, account.password, NEW);
+      await expect(alert(page)).toHaveText(/could not be reached/);
+    }
+    await page.route(PASSWORD, (route) => refuse(route, 409, 'CLIENT_OUTDATED'), { times: 1 });
+    // Refused by the API, and then by the page itself.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await change(page, account.password, NEW);
+      await expect(alert(page)).toHaveText(/A new version is available/);
+      await goHome(page);
+      await goToSettings(page);
+      await expect(status(page)).toHaveCount(earlier ? 1 : 0);
+    }
+    if (earlier) await expect(status(page)).toHaveText(UNSURE);
+  });
+}
+
+test('says what to try when an added password may be saved', async ({ page }) => {
+  const account = await verifiedAccount();
+  expect(await login(page.context(), account)).toBe(200);
+  await removePassword(account);
+  await page.goto(`${webOrigin()}/settings`);
+  const answer = await delayAnswer(page, true);
+  await chosen(page).fill(NEW);
+  await button(page, 'Add password').click();
+  expect(await answer.status).toBe(204);
+  await answer.release();
+  await expect(status(page)).toHaveText(UNSURE_ADDED);
+  await button(page, 'Add password').click();
+  await expect(alert(page)).toHaveText('Your account already has a password.');
+  await expect(status(page)).toHaveText(UNSURE);
+  await change(page, NEW, 'fake-newest-password');
+  await expect(status(page)).toHaveText(CHANGED);
+});
 
 test('tells no other account about a save without an answer', async ({ page, context }) => {
   const [a, b] = [await verifiedAccount('Person A'), await verifiedAccount('Person B')];
@@ -554,6 +764,59 @@ test('shows a sign-out at work, sends it once and says when it fails', async ({ 
   await expect(heading(page, 'Sign in')).toBeFocused();
   await expect(alert(page)).toHaveCount(0);
   await expect(page.getByRole('banner')).toHaveCount(0);
+});
+
+test('ends the error of a sign-out when another page opens', async ({ page }) => {
+  await openAs(page, await verifiedAccount(), '/');
+  await page.route(LOGOUT, (route) => route.abort());
+  const error = page.getByRole('banner').getByRole('alert');
+  await signOut(page);
+  await expectSignOutError(page, /could not be reached/);
+  await goToSettings(page);
+  await expect(error).toHaveCount(0);
+  await page.goBack();
+  await expect(heading(page, 'Welcome')).toBeVisible();
+  await expect(error).toHaveCount(0);
+  await signOut(page);
+  await expectSignOutError(page, /could not be reached/);
+});
+
+test('shows the error of a sign-out that an outdated page refuses at once', async ({ page }) => {
+  await openAs(page, await verifiedAccount(), '/');
+  await page.route(LOGOUT, (route) => refuse(route, 409, 'CLIENT_OUTDATED'));
+  await signOut(page);
+  await expectSignOutError(page, /A new version is available/);
+  await goToSettings(page);
+  await expect(page.getByRole('banner').getByRole('alert')).toHaveCount(0);
+  await signOut(page);
+  await expectSignOutError(page, /A new version is available/);
+});
+
+test('never shows the account menu to a person who is not verified', async ({ page }) => {
+  expect(await login(page.context(), await registeredAccount())).toBe(200);
+  await page.addInitScript(() => {
+    new MutationObserver(() => {
+      if (document.querySelector('header')) sessionStorage.setItem('capsule', 'seen');
+      if (document.querySelector('header button')) sessionStorage.setItem('menu', 'seen');
+    }).observe(document, { childList: true, subtree: true });
+  });
+  await page.goto(`${webOrigin()}/settings`);
+  await expect(page).toHaveURL(`${webOrigin()}/check-email`);
+  const seen = await page.evaluate(() =>
+    ['capsule', 'menu'].map((key) => sessionStorage.getItem(key)),
+  );
+  expect(seen).toEqual(['seen', null]);
+});
+
+test('takes the initials of the first and the last word', () => {
+  for (const [name, letters] of [
+    ['Ada Lovelace', 'AL'],
+    ['ada', 'A'],
+    ['  ada  king lovelace ', 'AL'],
+    ['\u{1D400}da \u{1D401}yron', '\u{1D400}\u{1D401}'],
+  ] as const) {
+    expect(initials(name)).toBe(letters);
+  }
 });
 
 test('has one main area on every page, and the capsule behind the sign-in only', async ({
