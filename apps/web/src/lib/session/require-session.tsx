@@ -1,0 +1,56 @@
+'use client';
+
+import type { CurrentUser } from '@workaholyx/contracts';
+import { useRouter } from 'next/navigation';
+import { type ReactNode, useEffect } from 'react';
+import { Alert } from '../../components/ui/alert';
+import { Button } from '../../components/ui/button';
+import { Spinner } from '../../components/ui/spinner';
+import { errorText } from '../api/errors';
+import { useAction } from '../forms/use-form';
+import { type Audience, destination } from './return-path';
+import { refreshSession, useSession } from './session';
+
+/**
+ * Shows its children to the people a page is for and sends everyone else to their own page:
+ *
+ *   <RequireSession audience="verified">{(user) => <Home user={user} />}</RequireSession>
+ *
+ * Until `/me` has answered it shows that it is loading, and when `/me` cannot be read an error
+ * with a retry, because that does not mean signed out. The server renders the loading state only.
+ * This is what the interface shows; the API decides every request itself.
+ */
+export function RequireSession({
+  audience,
+  children,
+}: {
+  audience: Audience;
+  children: ReactNode | ((user: CurrentUser) => ReactNode);
+}) {
+  const session = useSession();
+  const router = useRouter();
+  const { status } = session;
+  useEffect(() => {
+    if (status === 'loading' || status === 'unreachable') return;
+    const path = destination(status, audience, window.location);
+    // Replaced, so that the back button does not lead to a page that only redirects.
+    if (path !== null) router.replace(path);
+  }, [status, audience, router]);
+
+  if (session.status === 'unreachable') return <Unreachable error={session.error} />;
+  if (status !== audience) return <Spinner aria-label="Loading" />;
+  if (typeof children !== 'function') return children;
+  return 'user' in session ? children(session.user) : null;
+}
+
+function Unreachable({ error }: { error: unknown }) {
+  const retry = useAction(refreshSession);
+  return (
+    <>
+      <Alert tone="danger">{errorText(error)}</Alert>
+      <Button loading={retry.pending} onClick={() => void retry.run()}>
+        Try again
+      </Button>
+    </>
+  );
+}

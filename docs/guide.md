@@ -2,7 +2,7 @@
 
 How to set up, run, test and extend Workaholyx. Each section ends with a **Source** line naming the files that are the truth for it. When a section and its source disagree, the source wins and this guide is the bug.
 
-Workaholyx is a real-time Kanban app. The backend is a NestJS API and worker on PostgreSQL, built first. The Next.js frontend (`apps/web`) is built on the frozen API; so far it has the design system, the API client with the session and the cache, and one plain page.
+Workaholyx is a real-time Kanban app. The backend is a NestJS API and worker on PostgreSQL, built first. The Next.js frontend (`apps/web`) is built on the frozen API; so far it has the design system, the API client with the session and the cache, registration and sign-in with a password, and one plain home page.
 
 ## Contents
 
@@ -260,6 +260,22 @@ System Design §4.6 asks that nothing of one account ever shows under another. T
 
 Reads that got no answer or a 5xx are repeated at most twice, a 4xx never. So a read made while the browser is offline shows its error after about three seconds, not at once. A cached read that a page shows is read again when the tab becomes visible again (the focus of the window alone does not do it) or the browser is online again. Changes are never repeated, also not when the browser is online again. After 409 `CLIENT_OUTDATED` a banner asks for a reload and no further change is sent.
 
+### Pages and forms
+
+**Whom a page is for.** A page puts its content in `<RequireSession audience="signed-out | unverified | verified">` (`src/lib/session/require-session.tsx`). Everyone else is sent to their own page: signed out to `/sign-in`, with an unverified email to `/check-email`, verified to `/`. Nothing of the page shows before `/me` has answered. This decides only what the interface shows; the API decides every request.
+
+| Page | Signed out | Email not verified | Verified |
+| --- | --- | --- | --- |
+| `/sign-in`, `/register` | the page | `/check-email` | `next`, or `/` |
+| `/check-email` | `/sign-in` | the page | `/` |
+| `/` | `/sign-in?next=…` | `/check-email` | the page |
+
+`next` is the path and the query of the page that asked for the sign-in. `returnPath()` (`src/lib/session/return-path.ts`) follows it only when it is a path of this site and leaves a fragment out; never redirect to a value from the address without it. A registration does not keep `next`.
+
+**Forms** use `useForm(schema, messages, send)` (`src/lib/forms/use-form.ts`) with the request's schema of `packages/contracts`. It sends nothing while a field is not valid, shows a refused field at that field with our own text, whether the page or the API refused it, shows any other failure above the fields, and moves the focus there. Give its `pending` to the button's `loading`, which stops a second request. A button without a form uses `useAction()`. A form stays inside `RequireSession`: in the server's HTML the browser itself could send it before React runs, with the password in the address.
+
+Each page starts with `<PageHeading>`, which takes the focus, and sets its own title.
+
 ### Configured values (per release)
 
 The values in System Design §6.2 (text limits, attachment limits, session and token lifetimes, operation ID windows, retention, and so on) are constants in `apps/api/src/common/config/configured-values.ts`, except the text limits: they are defined once, as `TEXT_LIMITS` in `packages/contracts/src/text.ts`, so the request schemas and the frontend share them, and `configured-values.ts` takes that same frozen object as `textLimits`. The values are versioned with the code and are **never** environment variables. Code reads them through the injectable `AppConfig` (`config.values`). A test that needs other values replaces the `AppConfig` provider; it never sets an environment variable for them. The request schemas read `TEXT_LIMITS` directly, so that replacement does not change the text limits validation enforces: a test of a text limit uses the §6.2 value. Changing one is a design revision (see [section 13](#13-changes-that-need-the-project-owners-approval)).
@@ -313,7 +329,7 @@ The runtime image carries no Prisma schema engine and cannot run `migrate`. A de
 | `e2e` | `apps/api/test/e2e/**/*.e2e-spec.ts` | PostgreSQL, MinIO, and Redis for `realtime-cross-process` | The real `AppModule` over HTTP: envelope, request ID, HTTP setup, origin check and rate limits, the account and Google routes, the organization, invitation and membership routes, the workspace and board routes, operation receipts and reconciliation, the card routes, the comments and files, the disputes and cases, the board archive, the notifications, the path table and the realtime sockets. `operations-cross-process.e2e-spec.ts` and `realtime-cross-process.e2e-spec.ts` also build the API and start it as other processes (below) |
 | `contracts` | `packages/contracts/src/**/*.spec.ts` | No | Zod schemas and rules |
 | `web` | `apps/web/src/**/*.spec.ts` | No | Pure logic of the web app |
-| browser (Playwright) | `apps/web/test/browser/**/*.browser.ts` | PostgreSQL, MinIO, Mailpit | What a person or a browser sees, in Chromium and Firefox: the `/api` path, the session cookie, the security headers, the design system, the error page, and the session and cache when the account changes |
+| browser (Playwright) | `apps/web/test/browser/**/*.browser.ts` | PostgreSQL, MinIO, Mailpit | What a person or a browser sees, in Chromium and Firefox: the `/api` path, the session cookie, the security headers, the design system, the error page, the session and cache when the account changes, and registration and sign-in |
 
 The integration and e2e projects read the root `.env` (the database, S3, `PUBLIC_ORIGIN`, `EMAILED_TOKEN_KEYS` and `SMTP_URL`), so `cp .env.example .env` and `docker compose up -d` (wait until the services are healthy, Redis included) come first. The tests never read `REDIS_URL` from `.env`: the harness clears it, and a spec that needs Redis sets its own from `REDIS_PORT`.
 

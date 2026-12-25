@@ -1,6 +1,6 @@
 // The session and the cache in the browser: nothing of one account shows under another (V-11.2).
-// There is no sign-in page yet, so a test signs in with the page's own fetch, which the web app
-// does not notice, and then loads the page or gives it the focus back.
+// A test signs in with the page's own fetch, which the web app does not notice, and then loads the
+// page or gives it the focus back: the sign-in page would tell every tab at once.
 import AxeBuilder from '@axe-core/playwright';
 import { expect, type JSHandle, type Page, type Route, test } from '@playwright/test';
 import { type Account, clientAddress, registeredAccount, verifiedAccount } from './accounts';
@@ -11,6 +11,7 @@ test.beforeEach(async ({ context }) => {
 });
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+const signInHeading = (page: Page) => page.getByRole('heading', { name: 'Sign in' });
 const ME = '**/api/me';
 
 /** Replaces the session cookie of the whole browser, unnoticed by the web app. */
@@ -113,9 +114,9 @@ test("drops account A's late answer after B signed in, from the page and the cac
   const other = await context.newPage();
   await other.goto(webOrigin());
   await button(other, 'Sign out').click();
-  await expect(other.getByText('You are signed out.')).toBeVisible();
+  await expect(signInHeading(other)).toBeVisible();
   // Nobody touched the first tab.
-  await expect(page.getByText('You are signed out.')).toBeVisible();
+  await expect(signInHeading(page)).toBeVisible();
   await expect(page.getByText(a.name)).toBeHidden();
   await signIn(other, b);
   await focus(page);
@@ -147,8 +148,9 @@ test('shows the other account when the tab gets the focus back', async ({ page }
   await openAs(page, a);
   await signIn(page, b);
   await focus(page);
-  await expect(page.getByText(b.name)).toBeVisible();
-  await expect(page.getByText('Your email address is not verified yet.')).toBeVisible();
+  // B has not verified the address yet, which has its own page.
+  await expect(page.getByText(b.email)).toBeVisible();
+  await expect(page).toHaveURL(`${webOrigin()}/check-email`);
   await expect(page.getByText(a.name)).toBeHidden();
 });
 
@@ -188,7 +190,8 @@ for (const [name, fail] of [
     await page.route(ME, fail);
     await page.reload();
     await expect(page.getByRole('main').getByRole('alert')).toBeVisible();
-    await expect(page.getByText('You are signed out.')).toBeHidden();
+    await expect(page).toHaveURL(`${webOrigin()}/`);
+    await expect(signInHeading(page)).toBeHidden();
 
     await page.unroute(ME);
     await button(page, 'Try again').click();
@@ -229,7 +232,7 @@ for (const scheme of ['dark', 'light'] as const) {
     const check = async () => {
       expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
     };
-    await openAs(page, await registeredAccount());
+    await openAs(page, await verifiedAccount());
     await page.route('**/api/auth/logout', (route) => route.fulfill({ status: 503, body: '' }));
     await button(page, 'Sign out').click();
     await expect(page.getByRole('main').getByRole('alert')).toBeVisible();
