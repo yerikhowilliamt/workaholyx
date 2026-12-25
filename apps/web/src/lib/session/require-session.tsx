@@ -49,8 +49,9 @@ function Unreachable({ error }: { error: unknown }) {
   const retry = useAction(refreshSession);
   useEffect(
     () => () => {
-      // The button that had the focus is gone, and the page shows below its heading.
-      document.querySelector('h1')?.focus();
+      // The button is gone, and the page shows below its heading. Not when the focus was
+      // elsewhere, for example in the navigation.
+      if (document.activeElement === document.body) document.querySelector('h1')?.focus();
     },
     [],
   );

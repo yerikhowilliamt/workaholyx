@@ -69,6 +69,7 @@
   --secondary-foreground: var(--text-primary);
   --muted: var(--surface-column);
   --muted-foreground: var(--text-secondary);
+  --avatar: color-mix(in srgb, var(--text-primary) 7%, var(--surface-card));
   --accent: var(--surface-hover);
   --accent-foreground: var(--text-primary);
   --destructive: var(--state-danger);
@@ -150,6 +151,7 @@
   --color-secondary-foreground: var(--secondary-foreground);
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
+  --color-avatar: var(--avatar);
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-accent-hover: var(--accent-hover);
@@ -201,6 +203,8 @@
   --spacing-sheet: 88dvh;
   --spacing-dialog: 480px;
   --spacing-menu: 160px;
+  --spacing-dock: 760px;
+  --spacing-mark: 22px;
   --blur-scrim: 3px;
 
   --font-weight-*: initial;
@@ -286,6 +290,11 @@
 }
 
 @layer base {
+  /* The navigation capsule stays at the top: what takes the focus must not scroll under it. */
+  html {
+    scroll-padding-top: 5rem;
+  }
+
   * {
     border-color: var(--border);
   }

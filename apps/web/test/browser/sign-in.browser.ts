@@ -4,6 +4,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, type Page, type Route, test } from '@playwright/test';
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
+import { accountMenu, signOut } from './account-menu';
 import { type Account, clientAddress, registeredAccount, verifiedAccount } from './accounts';
 import { expectFingerSize } from './finger-size';
 import { webOrigin } from './stack';
@@ -63,12 +64,12 @@ test('signs in and out, and shows nothing of the account after it, with the back
   const account = await verifiedAccount('Person A');
   await signIn(page, account, '/');
   await expect(page.getByText(account.name)).toBeVisible();
-  await expect(heading(page, 'Workaholyx')).toBeFocused();
+  await expect(heading(page, 'Welcome')).toBeFocused();
 
   // Two entries of the account's page in the history, with another page between them.
   await open(page, '/no-such-page');
   await open(page, '/');
-  await button(page, 'Sign out').click();
+  await signOut(page);
   await expect(heading(page, 'Sign in')).toBeFocused();
   await expect(page.getByText(account.name)).toBeHidden();
   await expect(page).toHaveTitle('Sign in · Workaholyx');
@@ -87,7 +88,8 @@ const PAGES = {
   '/register': 'Create an account',
   '/forgot-password': 'Reset your password',
   '/check-email': 'Check your email',
-  '/': 'Workaholyx',
+  '/': 'Welcome',
+  '/settings': 'Settings',
 } as const;
 const CELLS = [
   ['signed out', '/sign-in', '/sign-in', '/sign-in'],
@@ -95,16 +97,19 @@ const CELLS = [
   ['signed out', '/forgot-password', '/forgot-password', '/forgot-password'],
   ['signed out', '/check-email', '/sign-in', '/sign-in'],
   ['signed out', '/', '/sign-in', '/sign-in?next=%2F'],
+  ['signed out', '/settings', '/sign-in', '/sign-in?next=%2Fsettings'],
   ['unverified', '/sign-in', '/check-email', '/check-email'],
   ['unverified', '/register', '/check-email', '/check-email'],
   ['unverified', '/forgot-password', '/check-email', '/check-email'],
   ['unverified', '/check-email', '/check-email', '/check-email'],
   ['unverified', '/', '/check-email', '/check-email'],
+  ['unverified', '/settings', '/check-email', '/check-email'],
   ['verified', '/sign-in', '/', '/'],
   ['verified', '/register', '/', '/'],
   ['verified', '/forgot-password', '/', '/'],
   ['verified', '/check-email', '/', '/'],
   ['verified', '/', '/', '/'],
+  ['verified', '/settings', '/settings', '/settings'],
 ] as const;
 for (const [who, path, shown, url] of CELLS) {
   test(`opens ${path} as a person who is ${who}: ${shown}`, async ({ page }) => {
@@ -118,8 +123,11 @@ for (const [who, path, shown, url] of CELLS) {
       '/sign-in': 'Sign in',
       '/register': 'Create account',
       '/forgot-password': 'Send link',
+      '/check-email': 'Sign out',
+      '/settings': 'Change password',
     };
-    await expect(button(page, own[shown] ?? 'Sign out')).toBeVisible();
+    const control = own[shown];
+    await expect(control === undefined ? accountMenu(page) : button(page, control)).toBeVisible();
   });
 }
 
@@ -131,12 +139,13 @@ for (const [what, path, landsOn, text] of [
   test(`never shows ${what}`, async ({ page }) => {
     const account =
       landsOn === '/' ? await verifiedAccount('Person A') : await registeredAccount('Person A');
+    const own = landsOn === '/' ? accountMenu(page) : button(page, 'Sign out');
     await signIn(page, account, landsOn);
-    await expect(button(page, 'Sign out')).toBeVisible();
+    await expect(own).toBeVisible();
     const seen = await watchFor(page, text);
     await open(page, path);
     await expect(page).toHaveURL(`${webOrigin()}${landsOn}`);
-    await expect(button(page, 'Sign out')).toBeVisible();
+    await expect(own).toBeVisible();
     expect(seen()).toBe(false);
   });
 }
@@ -311,7 +320,7 @@ test('never leaves a person who has signed in on the sign-in page', async ({ pag
     await open(page, path);
     await expect(page.getByText(account.name), next).toBeVisible();
     expect(page.url(), next).toBe(`${webOrigin()}/`);
-    await button(page, 'Sign out').click();
+    await signOut(page);
     await expect(button(page, 'Sign in')).toBeVisible();
   }
 });
@@ -418,9 +427,15 @@ for (const scheme of ['dark', 'light'] as const) {
     await page.keyboard.press('Tab');
     await page.keyboard.press('Space');
     await expect(page).toHaveURL(`${webOrigin()}/`);
-    await expect(button(page, 'Sign out')).toBeVisible();
+    await expect(accountMenu(page)).toBeVisible();
     await check();
-    await page.keyboard.press('Tab');
+    await expect(heading(page, 'Welcome')).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(accountMenu(page)).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(page.getByRole('menuitem', { name: 'Settings' })).toBeFocused();
+    await page.keyboard.press('End');
+    await expect(page.getByRole('menuitem', { name: 'Sign out' })).toBeFocused();
     await page.keyboard.press('Enter');
     await expect(heading(page, 'Sign in')).toBeFocused();
   });

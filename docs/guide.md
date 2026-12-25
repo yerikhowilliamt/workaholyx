@@ -257,6 +257,8 @@ System Design §4.6 asks that nothing of one account ever shows under another. T
 2. **A generation** (`src/lib/session/generation.ts`) is the time one person is signed in on a tab. It ends with a sign-in, a sign-out, a 401 `UNAUTHENTICATED`, another user ID from `/me`, or a message from another tab. Its end cancels the running requests, drops every answer that still arrives (`request()` then throws an `AbortError`), empties the cache, closes the toasts and builds the page's components again, so what a person typed is gone too. A library that keeps its own state outside React must be emptied there as well (`src/app/providers.tsx`). A page that signs in calls `startSession(user)`, one that signs out calls `signOut()`; both tell the other tabs.
 3. **Cache keys come from `cacheKey(session, scope, ...)`** (`src/lib/query/keys.ts`) and start with the user ID. Without a signed-in user there is no key.
 
+`signOut()` ends without an error when another tab changes the account meanwhile, and a sign-out whose answer was lost is still told to the other tabs when a later 401 shows that it had worked.
+
 `useSession()` gives the state: `loading`, `signed-out`, `unverified`, `verified`, or `unreachable` when `/me` failed, which is not the same as signed out. `/me` is read when the page loads, when the tab gets the focus back and after a message from another tab. When a later read fails, the page stays as it is, because the API still decides every request.
 
 Reads that got no answer or a 5xx are repeated at most twice, a 4xx never. So a read made while the browser is offline shows its error after about three seconds, not at once. A cached read that a page shows is read again when the tab becomes visible again (the focus of the window alone does not do it) or the browser is online again. Changes are never repeated, also not when the browser is online again. After 409 `CLIENT_OUTDATED` a banner asks for a reload and no further change is sent.
@@ -269,7 +271,7 @@ Reads that got no answer or a 5xx are repeated at most twice, a 4xx never. So a 
 | --- | --- | --- | --- |
 | `/sign-in`, `/register`, `/forgot-password` | the page | `/check-email` | `next`, or `/` |
 | `/check-email` | `/sign-in` | the page | `/` |
-| `/` | `/sign-in?next=…` | `/check-email` | the page |
+| `/`, `/settings` | `/sign-in?next=…` | `/check-email` | the page |
 | `/verify-email`, `/reset-password` | the page | the page | the page |
 
 `next` is the path and the query of the page that asked for the sign-in. `returnPath()` (`src/lib/session/return-path.ts`) follows it only when it is a path of this site and leaves a fragment out; never redirect to a value from the address without it. A registration does not keep `next`.
@@ -281,6 +283,12 @@ Reads that got no answer or a 5xx are repeated at most twice, a 4xx never. So a 
 A page for such a link is an `<EmailedLink>` (`src/components/emailed-link.tsx`), with its path added to `PATHS` in `emailed-token.ts`. It sends the token through `spendLink()`, on a click or submit and never in an effect: mail scanners open links, and React's development mode runs effects twice. Only a success and `TOKEN_INVALID` end the link; after any other failure the person can try again. A sign-in or sign-out cuts the request off, and then nobody knows whether the API used the link: the page shows its `unsure` text above the form.
 
 Each page starts with `<PageHeading>`, which takes the focus, and sets its own title.
+
+**Pages behind the sign-in** live in `src/app/(app)/`, whose layout adds the navigation capsule (`src/components/top-navigation.tsx`) and the page's one `<main>`. The capsule shows before `/me` has answered, so a page still needs its own `<RequireSession>`; the account menu shows to a verified person only. The menu is not modal: a modal one hides the rest of the page from screen readers until it has faded, so they would miss an error or a new heading.
+
+**A change whose answer is lost** may have been made. A page that sends one says so instead of showing an empty form: see `noteAnswer()` in `src/app/(app)/settings/password-form.tsx`, which remembers only whose change it was and never shows it to another account.
+
+**The theme** (`src/lib/theme.ts`) is the person's choice, kept in `localStorage` on this device, or the preference of the device when there is none. `chooseTheme()` applies it, and `watchTheme()` follows the device and the other tabs. `headScript()` copies the source text of `resolveTheme()` into the page's head, so that function must not use anything outside itself.
 
 ### Configured values (per release)
 
@@ -344,7 +352,7 @@ The integration and e2e projects read the root `.env` (the database, S3, `PUBLIC
 `test/browser/stack.ts` starts everything once per run and stops it at the end, also after a failing test: its own database `workaholyx_test_<8 hex>_web`, the built API, the built worker and the built web app (twice: with `/design-system` and, as a release starts it, without) on free ports. The development database is never used. A process or a database that is left behind fails the run.
 
 - **The recorder.** Requests go from the web app to the API through a small forwarder on port 3100, which keeps what the API received and sent: `recorded()`. A test uses it to compare the API's side with the browser's. The port is fixed because Next.js writes the API's address into the build, and it is also the lock: a second run on the machine stops at once with `another browser test run is active on this machine`.
-- **Accounts.** `test/browser/accounts.ts`: `registeredAccount()` and `verifiedAccount()` create a new account through the API; `emailedToken(email, path)` reads the newest link from Mailpit. `clientAddress()` gives a test its own address, sent as `X-Forwarded-For`, so tests do not share the API's rate limits.
+- **Accounts.** `test/browser/accounts.ts`: `registeredAccount()` and `verifiedAccount()` create a new account through the API; `removePassword()` takes the password away in the test database, for an account as Google sign-up leaves it; `emailedToken(email, path)` reads the newest link from Mailpit. `clientAddress()` gives a test its own address, sent as `X-Forwarded-For`, so tests do not share the API's rate limits.
 - **When a test fails,** `apps/web/test-results/stack/` holds the output of that run's API, worker and web apps (`API.log`, `worker.log`, `web-app.log`, `web-app-plain.log`). CI prints the first two; the next run overwrites them.
 - **Rules.** No retry and no fixed waiting time: a test waits for something it can see. Sign-ins and other steps under test go through the page; only the preparation calls the API directly. Traces, screenshots and videos stay off, because they hold session cookies.
 

@@ -19,6 +19,8 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '../../components/ui/dropdown-menu';
@@ -185,6 +187,11 @@ export function Showcase({ fail }: { fail: boolean }) {
               <DropdownMenuLabel>Card</DropdownMenuLabel>
               <DropdownMenuItem>Rename</DropdownMenuItem>
               <DropdownMenuItem disabled>Move</DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuRadioGroup value="high" aria-label="Priority">
+                <DropdownMenuRadioItem value="high">High</DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="low">Low</DropdownMenuRadioItem>
+              </DropdownMenuRadioGroup>
               <DropdownMenuSeparator />
               <DropdownMenuItem destructive>Delete</DropdownMenuItem>
             </DropdownMenuContent>

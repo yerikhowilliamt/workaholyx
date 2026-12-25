@@ -3,7 +3,9 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import { expect } from '@playwright/test';
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
+import { databaseUrl, runPrefix } from '../../../api/test/integration/global-setup';
 import { messagesTo } from '../../../api/test/support/mailpit';
+import { openSchemaSession } from '../../../api/test/support/schema';
 import { apiUrl } from './stack';
 
 export interface Account {
@@ -81,4 +83,19 @@ export async function verifiedAccount(name?: string): Promise<Account> {
   const token = await emailedToken(account.email, '/verify-email');
   await post('/auth/email-verification/confirm', { token }, 204);
   return account;
+}
+
+/** Takes the password of an account away in the database: no route of the API does that. */
+export async function removePassword({ email }: Account): Promise<void> {
+  const database = await openSchemaSession({ url: databaseUrl(`${runPrefix()}_web`) });
+  try {
+    const removed = await database.client.query(
+      `DELETE FROM password_credentials
+        WHERE user_id = (SELECT id FROM users WHERE email = $1)`,
+      [email],
+    );
+    expect(removed.rowCount).toBe(1);
+  } finally {
+    await database.close();
+  }
 }

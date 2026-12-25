@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, type Locator, type Page, test } from '@playwright/test';
 import { plainWebOrigin, webOrigin } from './stack';
+import { settled } from './accessible';
 
 const designPage = () => `${webOrigin()}/design-system`;
 
@@ -39,21 +40,6 @@ const button = (page: Page, name: string) => page.getByRole('button', { name, ex
 const theme = (page: Page) => page.evaluate(() => document.documentElement.dataset.theme);
 const style = (target: Locator, property: string) =>
   target.evaluate((element, name) => getComputedStyle(element).getPropertyValue(name), property);
-
-/** Waits for the fades and zooms to end: a size or a contrast read halfway is not the page's. */
-async function settled(page: Page): Promise<void> {
-  await expect
-    .poll(() =>
-      page.evaluate(
-        () =>
-          document
-            .getAnimations()
-            .filter((a) => a.playState === 'running' && a.effect?.getTiming().iterations === 1)
-            .length,
-      ),
-    )
-    .toBe(0);
-}
 
 async function expectNoAxeViolation(page: Page, only?: string): Promise<void> {
   await settled(page);

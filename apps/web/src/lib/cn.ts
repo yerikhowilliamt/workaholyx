@@ -29,7 +29,7 @@ const merge = extendTailwindMerge({
         'elevation-sheet',
         'raised',
       ],
-      spacing: ['gutter', 'sheet', 'dialog', 'menu', 'menu-room'],
+      spacing: ['gutter', 'sheet', 'dialog', 'menu', 'menu-room', 'dock', 'mark'],
     },
   },
 });

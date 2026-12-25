@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { ClientOutdatedBanner } from '../components/client-outdated-banner';
 import { createQueryClient } from '../lib/query/keys';
 import { useGeneration, watchSession } from '../lib/session/session';
+import { watchTheme } from '../lib/theme';
 
 /**
  * Keeps the session and gives each generation its own cache and its own component state: with a
@@ -13,6 +14,7 @@ import { useGeneration, watchSession } from '../lib/session/session';
  */
 export function Providers({ children }: { children: ReactNode }) {
   useEffect(watchSession, []);
+  useEffect(watchTheme, []);
   const { id, signal } = useGeneration();
   return (
     <>

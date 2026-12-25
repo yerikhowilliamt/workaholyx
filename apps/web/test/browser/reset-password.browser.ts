@@ -5,6 +5,7 @@ import { expect, type Page, type Route, test } from '@playwright/test';
 import { messagesTo } from '../../../api/test/support/mailpit';
 import { type Account, clientAddress, emailedLink, tokenOf, verifiedAccount } from './accounts';
 import { expectFingerSize } from './finger-size';
+import { settled } from './accessible';
 import { printed, webOrigin } from './stack';
 
 test.beforeEach(async ({ context }) => {
@@ -149,6 +150,9 @@ test('leads on when the password is saved and the answer is lost', async ({ page
   await expect(unsure).toContainText('your new password may be saved already');
   for (const colorScheme of ['dark', 'light'] as const) {
     await page.emulateMedia({ colorScheme });
+    // The open page follows the device, and its colors fade.
+    await expect(page.locator('html')).toHaveAttribute('data-theme', colorScheme);
+    await settled(page);
     expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
   }
   await expectFingerSize(unsure.getByRole('link', { name: 'Sign in' }));

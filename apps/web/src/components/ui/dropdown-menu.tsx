@@ -1,11 +1,17 @@
 'use client';
 
+import { Check } from 'lucide-react';
 import { DropdownMenu as Primitive } from 'radix-ui';
 import type { ComponentProps } from 'react';
 import { cn } from '../../lib/cn';
+import { Icon } from '../icon';
 
 export const DropdownMenu = Primitive.Root;
 export const DropdownMenuTrigger = Primitive.Trigger;
+export const DropdownMenuRadioGroup = Primitive.RadioGroup;
+
+const ITEM =
+  'flex min-h-8 cursor-pointer items-center gap-2 rounded-sm px-2 text-body select-none data-highlighted:bg-foreground/5 data-disabled:cursor-default data-disabled:text-disabled max-md:min-h-11';
 
 export function DropdownMenuContent({
   className,
@@ -33,13 +39,25 @@ export function DropdownMenuItem({
 }: ComponentProps<typeof Primitive.Item> & { destructive?: boolean }) {
   return (
     <Primitive.Item
-      className={cn(
-        'flex min-h-8 cursor-pointer items-center gap-2 rounded-sm px-2 text-body select-none data-highlighted:bg-foreground/5 data-disabled:cursor-default data-disabled:text-disabled max-md:min-h-11',
-        destructive && 'text-state-danger',
-        className,
-      )}
+      className={cn(ITEM, destructive && 'text-state-danger', className)}
       {...props}
     />
+  );
+}
+
+/** One of the choices of a `DropdownMenuRadioGroup`; the chosen one has a check mark. */
+export function DropdownMenuRadioItem({
+  className,
+  children,
+  ...props
+}: ComponentProps<typeof Primitive.RadioItem>) {
+  return (
+    <Primitive.RadioItem className={cn(ITEM, className)} {...props}>
+      {children}
+      <Primitive.ItemIndicator className="ml-auto">
+        <Icon icon={Check} />
+      </Primitive.ItemIndicator>
+    </Primitive.RadioItem>
   );
 }
 

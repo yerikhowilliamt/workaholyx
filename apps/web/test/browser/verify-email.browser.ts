@@ -12,6 +12,7 @@ import {
   tokenOf,
   verifiedAccount,
 } from './accounts';
+import { accountMenu, signOut } from './account-menu';
 import { expectFingerSize } from './finger-size';
 import { printed, webOrigin } from './stack';
 
@@ -293,7 +294,7 @@ for (const [path, title, action] of PAGES) {
         await tab.getByLabel('Email', { exact: true }).fill(other.email);
         await tab.getByLabel('Password', { exact: true }).fill(other.password);
         await button(tab, 'Sign in').click();
-        await expect(button(tab, 'Sign out')).toBeVisible();
+        await expect(accountMenu(tab)).toBeVisible();
       }
       await meAgain;
       const unsure = page.getByRole('main').getByRole('status');
@@ -393,9 +394,9 @@ for (const [path, title, action] of PAGES) {
       await other.getByLabel('Email', { exact: true }).fill(account.email);
       await other.getByLabel('Password', { exact: true }).fill(account.password);
       await button(other, 'Sign in').click();
-      await expect(button(other, 'Sign out')).toBeVisible();
+      await expect(accountMenu(other)).toBeVisible();
     });
-    await rebuilt(() => button(other, 'Sign out').click());
+    await rebuilt(() => signOut(other));
 
     if (path === '/reset-password') {
       await page.getByLabel('New password', { exact: true }).fill('fake-password-new');

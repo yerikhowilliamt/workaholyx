@@ -1,10 +1,12 @@
 // The session and the cache in the browser: nothing of one account shows under another (V-11.2).
 // A test signs in with the page's own fetch, which the web app does not notice, and then loads the
 // page or gives it the focus back: the sign-in page would tell every tab at once.
-import AxeBuilder from '@axe-core/playwright';
 import { expect, type JSHandle, type Page, type Route, test } from '@playwright/test';
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
+import { accountMenu, expectSignOutError, signOut } from './account-menu';
 import { type Account, clientAddress, registeredAccount, verifiedAccount } from './accounts';
+import { expectFingerSize } from './finger-size';
+import { expectAccessible } from './accessible';
 import { webOrigin } from './stack';
 
 test.beforeEach(async ({ context }) => {
@@ -120,7 +122,7 @@ test("drops account A's late answer after B signed in, from the page and the cac
   // A signs out in another tab and B signs in there.
   const other = await context.newPage();
   await other.goto(webOrigin());
-  await button(other, 'Sign out').click();
+  await signOut(other);
   await expect(signInHeading(other)).toBeVisible();
   // Nobody touched the first tab.
   await expect(signInHeading(page)).toBeVisible();
@@ -176,7 +178,7 @@ test('takes the toasts of an account away with it', async ({ page, context }) =>
   await text.first().hover();
   const shown = await text.first().elementHandle();
 
-  await button(other, 'Sign out').click();
+  await signOut(other);
   await expect.poll(() => shown.evaluate((toast) => toast.isConnected)).toBe(false);
   // Raised after the page was built again, so an old toast would be back before it.
   await button(page, 'Success toast').click();
@@ -201,7 +203,7 @@ for (const [name, fail] of [
     await expect(signInHeading(page)).toBeHidden();
 
     // The button that had the focus goes away, so the heading of the page takes it.
-    const heading = page.getByRole('heading', { name: 'Workaholyx' });
+    const heading = page.getByRole('heading', { name: 'Welcome' });
     await button(page, 'Try again').press('Enter');
     await expect(button(page, 'Try again')).not.toHaveAttribute('aria-busy');
     await expect(button(page, 'Try again')).toBeFocused();
@@ -235,52 +237,50 @@ test('an outdated version shows the banner, stops changes and keeps the page', a
   const banner = page.getByText(
     'A new version is available. Save or copy your draft, then reload.',
   );
-  await button(page, 'Sign out').click();
+  await signOut(page);
   await expect(banner).toBeVisible();
-  await button(page, 'Sign out').click();
-  await expect(page.getByRole('main').getByRole('alert')).toHaveText(/Reload the page/);
+  await signOut(page);
+  await expectSignOutError(page, /Reload the page/);
   expect(changes).toBe(1);
   await expect(page.getByRole('main').getByRole('textbox')).toHaveValue('typed text');
 
   await button(page, 'Reload').click();
   await expect(banner).toBeHidden();
-  await expect(button(page, 'Sign out')).toBeVisible();
+  await expect(accountMenu(page)).toBeVisible();
 });
 
 for (const scheme of ['dark', 'light'] as const) {
   test(`is accessible in every state, on a phone too: ${scheme}`, async ({ page }) => {
     await page.emulateMedia({ colorScheme: scheme });
-    const check = async () => {
-      expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
-    };
     await openAs(page, await verifiedAccount());
     await page.route('**/api/auth/logout', (route) => route.fulfill({ status: 503, body: '' }));
-    await button(page, 'Sign out').click();
-    await expect(page.getByRole('main').getByRole('alert')).toBeVisible();
-    await check();
+    await signOut(page);
+    await expectSignOutError(page, /not available right now/);
+    await expectAccessible(page);
 
     await page.setViewportSize({ width: 390, height: 844 });
-    await check();
-    expect((await button(page, 'Sign out').boundingBox())?.height).toBeGreaterThanOrEqual(44);
+    await expectAccessible(page);
+    await expectFingerSize(accountMenu(page));
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
 
     await page.unroute('**/api/auth/logout');
     await page.route('**/api/auth/logout', refuseAsOutdated);
-    await button(page, 'Sign out').click();
+    await signOut(page);
     await expect(button(page, 'Reload')).toBeVisible();
-    await check();
+    await expectSignOutError(page, /Reload the page/);
+    await expectAccessible(page);
     expect((await button(page, 'Reload').boundingBox())?.height).toBeGreaterThanOrEqual(44);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
     await page.setViewportSize({ width: 1280, height: 720 });
-    await check();
+    await expectAccessible(page);
     await page.setViewportSize({ width: 390, height: 844 });
 
     await page.route(ME, (route) => route.abort());
     await page.reload();
     await button(page, 'Try again').focus();
     await page.unroute(ME);
-    await check();
+    await expectAccessible(page);
     await page.keyboard.press('Enter');
-    await expect(button(page, 'Sign out')).toBeVisible();
+    await expect(accountMenu(page)).toBeVisible();
   });
 }

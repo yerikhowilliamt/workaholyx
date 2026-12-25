@@ -29,6 +29,9 @@ const LOADING: Session = { status: 'loading' };
 
 let session: Session = LOADING;
 let reading = new AbortController();
+// The generation this tab has asked to end. The answer can be lost, and a later 401 then says that
+// the sign-out had worked.
+let leaving: Generation | undefined;
 const listeners = new Set<() => void>();
 
 function subscribe(listener: () => void): () => void {
@@ -89,22 +92,36 @@ export function startSession(user: CurrentUser): void {
   tellOtherTabs();
 }
 
-/** Signs out; rejects with the failure when the person is still signed in. */
+/**
+ * Signs out; rejects with the failure when the person is still signed in. When another tab changes
+ * the account meanwhile it ends without an error: the page already shows what came of it.
+ */
 export async function signOut(): Promise<void> {
+  const generation = currentGeneration();
+  leaving = generation;
   try {
     await request('POST', '/auth/logout');
     endSession();
   } catch (error) {
     // Signed out by a 401: this request's own, when an earlier attempt had worked but its answer
     // was lost, or that of a request that ran beside it.
-    if (session.status !== 'signed-out') throw error;
+    if (currentSession().status === 'signed-out') return;
+    if (!generation.signal.aborted) {
+      // Refused, so a later 401 has another cause.
+      if (error instanceof ApiError && error.code !== null) leaving = undefined;
+      throw error;
+    }
+    await refreshSession();
+    // The other tabs may have read `/me` before this sign-out reached the API.
+    if (currentSession().status === 'signed-out') tellOtherTabs();
   }
-  tellOtherTabs();
 }
 
 function endSession(): void {
+  const askedHere = leaving === currentGeneration();
   if ('user' in session) nextGeneration();
   show({ status: 'signed-out' });
+  if (askedHere) tellOtherTabs();
 }
 
 /** The account may be another one: leaves the old one before asking which. */

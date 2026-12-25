@@ -8,26 +8,55 @@ export function resolveTheme(stored: string | null, prefersLight: boolean): Them
   return prefersLight ? 'light' : 'dark';
 }
 
-/** Puts the theme on the page. Call it in the browser only. */
-export function applyStoredTheme(): void {
-  let stored: string | null = null;
+/** What the person chose; `system` follows the preference of the device. */
+export type ThemeSetting = Theme | 'system';
+
+// The choice of this page when the browser refuses to store it: it lasts until the next load.
+let unstored: ThemeSetting | undefined;
+
+function stored(): string | null {
+  if (unstored !== undefined) return unstored;
   try {
-    stored = localStorage.getItem(THEME_KEY);
+    return localStorage.getItem(THEME_KEY);
   } catch {
     // Storage is blocked: the system preference decides.
+    return null;
   }
-  const prefersLight = matchMedia('(prefers-color-scheme: light)').matches;
-  document.documentElement.dataset.theme = resolveTheme(stored, prefersLight);
+}
+
+export function themeSetting(): ThemeSetting {
+  const setting = stored();
+  return setting === 'dark' || setting === 'light' ? setting : 'system';
+}
+
+const LIGHT = '(prefers-color-scheme: light)';
+
+/** Puts the theme on the page. Call it in the browser only. */
+export function applyStoredTheme(): void {
+  document.documentElement.dataset.theme = resolveTheme(stored(), matchMedia(LIGHT).matches);
 }
 
 /** Keeps the person's choice and applies it at once. */
-export function chooseTheme(theme: Theme): void {
+export function chooseTheme(setting: ThemeSetting): void {
   try {
-    localStorage.setItem(THEME_KEY, theme);
+    if (setting === 'system') localStorage.removeItem(THEME_KEY);
+    else localStorage.setItem(THEME_KEY, setting);
+    unstored = undefined;
   } catch {
-    // Storage is blocked: the choice lasts until the next load.
+    unstored = setting;
   }
-  document.documentElement.dataset.theme = theme;
+  applyStoredTheme();
+}
+
+/** Follows the device and the choice made in another tab, until the returned function is called. */
+export function watchTheme(): () => void {
+  const device = matchMedia(LIGHT);
+  device.addEventListener('change', applyStoredTheme);
+  window.addEventListener('storage', applyStoredTheme);
+  return () => {
+    device.removeEventListener('change', applyStoredTheme);
+    window.removeEventListener('storage', applyStoredTheme);
+  };
 }
 
 /**
