@@ -1,7 +1,7 @@
 'use client';
 
 import type { CurrentUser } from '@workaholyx/contracts';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { type ReactNode, useEffect } from 'react';
 import { Alert } from '../../components/ui/alert';
 import { Button } from '../../components/ui/button';
@@ -29,13 +29,15 @@ export function RequireSession({
 }) {
   const session = useSession();
   const router = useRouter();
+  const query = useSearchParams();
   const { status } = session;
   useEffect(() => {
     if (status === 'loading' || status === 'unreachable') return;
     const path = destination(status, audience, window.location);
     // Replaced, so that the back button does not lead to a page that only redirects.
     if (path !== null) router.replace(path);
-  }, [status, audience, router]);
+    // The query too: a `next` that names this same page changes nothing else.
+  }, [status, audience, router, query]);
 
   if (session.status === 'unreachable') return <Unreachable error={session.error} />;
   if (status !== audience) return <Spinner aria-label="Loading" />;
@@ -45,6 +47,13 @@ export function RequireSession({
 
 function Unreachable({ error }: { error: unknown }) {
   const retry = useAction(refreshSession);
+  useEffect(
+    () => () => {
+      // The button that had the focus is gone, and the page shows below its heading.
+      document.querySelector('h1')?.focus();
+    },
+    [],
+  );
   return (
     <>
       <Alert tone="danger">{errorText(error)}</Alert>

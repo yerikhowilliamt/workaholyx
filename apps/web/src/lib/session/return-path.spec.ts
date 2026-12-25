@@ -84,6 +84,22 @@ describe('destination', () => {
     );
   });
 
+  // Each names the sign-in page itself, which the person must not stay on.
+  it.each([
+    ['/sign-in'],
+    ['/sign-in/'],
+    ['/./sign-in'],
+    ['/sign-in?next=%2Fsign-in'],
+    ['/register?next=%2Fsign-in'],
+  ])('ends on the home page after a sign-in that asks for %j', (next) => {
+    let path = `/sign-in?next=${encodeURIComponent(next)}`;
+    for (let step = 0; step < 4 && path !== '/'; step += 1) {
+      const { pathname, search } = new URL(path, ORIGIN);
+      path = destination('verified', 'signed-out', from(pathname, search)) ?? 'stays';
+    }
+    expect(path).toBe('/');
+  });
+
   it('checks the path it comes back to', () => {
     const search = `?next=${encodeURIComponent('//evil.example')}`;
     expect(destination('verified', 'signed-out', from('/sign-in', search))).toBe('/');

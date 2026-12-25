@@ -76,6 +76,8 @@ export function useForm<T extends Schema>(
     error: failure === undefined || atFields ? undefined : errorText(failure),
     props: {
       ref,
+      // A form the browser sends by itself would otherwise put the password in the address.
+      method: 'post',
       // The browser's own messages would come before ours and look different in every browser.
       noValidate: true,
       onSubmit: (event: SubmitEvent<HTMLFormElement>) => {

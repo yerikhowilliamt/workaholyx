@@ -95,6 +95,7 @@ apps/web/                 Next.js 16: the web app (App Router)
     api/                  the API client, the check of an answer, the error texts
     session/              who is signed in, the generation, the message between tabs
     query/                the cache: its keys and defaults
+    forms/                a form and an action: what is pending, what failed
   test/browser/           browser tests and the stack they run on
   next.config.ts          the `/api` path to the API
 packages/contracts/       Zod schemas and inferred types shared with the web app
@@ -272,7 +273,7 @@ Reads that got no answer or a 5xx are repeated at most twice, a 4xx never. So a 
 
 `next` is the path and the query of the page that asked for the sign-in. `returnPath()` (`src/lib/session/return-path.ts`) follows it only when it is a path of this site and leaves a fragment out; never redirect to a value from the address without it. A registration does not keep `next`.
 
-**Forms** use `useForm(schema, messages, send)` (`src/lib/forms/use-form.ts`) with the request's schema of `packages/contracts`. It sends nothing while a field is not valid, shows a refused field at that field with our own text, whether the page or the API refused it, shows any other failure above the fields, and moves the focus there. Give its `pending` to the button's `loading`, which stops a second request. A button without a form uses `useAction()`. A form stays inside `RequireSession`: in the server's HTML the browser itself could send it before React runs, with the password in the address.
+**Forms** use `useForm(schema, messages, send)` (`src/lib/forms/use-form.ts`) with the request's schema of `packages/contracts`. It sends nothing while a field is not valid, shows a refused field at that field with our own text, whether the page or the API refused it, shows any other failure above the fields, and moves the focus there. Give its `pending` to the button's `loading`, which stops a second request. A button without a form uses `useAction()`. A form stays inside `RequireSession`: in the server's HTML the browser itself could send it before React runs. `useForm` sets `method="post"`, so even then nothing typed reaches the address.
 
 Each page starts with `<PageHeading>`, which takes the focus, and sets its own title.
 

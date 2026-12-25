@@ -2,7 +2,7 @@
 // mail server.
 import { randomBytes } from 'node:crypto';
 import AxeBuilder from '@axe-core/playwright';
-import { expect, type Page, test } from '@playwright/test';
+import { expect, type Page, type Route, test } from '@playwright/test';
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
 import { messagesTo } from '../../../api/test/support/mailpit';
 import { type Account, clientAddress, emailedToken, registeredAccount } from './accounts';
@@ -147,6 +147,126 @@ test('says how long to wait after too many emails', async ({ page }) => {
   await expect(page.getByText(SENT)).toBeHidden();
 });
 
+test('sends one request for a double click on each button', async ({ page }) => {
+  /** Holds the answer to `url`, clicks twice and tells how many requests that sent. */
+  const doubleClick = async (name: string, url: string): Promise<() => number> => {
+    const released = Promise.withResolvers<undefined>();
+    let requests = 0;
+    await page.route(url, async (route) => {
+      requests += 1;
+      await released.promise;
+      await route.continue();
+    });
+    await button(page, name).dblclick();
+    await expect(button(page, name)).toHaveAttribute('aria-busy', 'true');
+    await button(page, name).press('Enter');
+    released.resolve(undefined);
+    return () => requests;
+  };
+  const account = newAccount();
+  await page.goto(`${webOrigin()}/register`);
+  await field(page, 'Name').fill(account.name);
+  await field(page, 'Email').fill(account.email);
+  await field(page, 'Password').fill(account.password);
+  const registered = await doubleClick('Create account', '**/api/auth/register');
+  await expect(heading(page, 'Check your email')).toBeVisible();
+  expect(registered()).toBe(1);
+
+  const resent = await doubleClick('Send a new email', '**/api/me/email-verification');
+  await expect(page.getByText(SENT)).toBeVisible();
+  expect(resent()).toBe(1);
+
+  const left = await doubleClick('Sign out', '**/api/auth/logout');
+  await expect(heading(page, 'Sign in')).toBeVisible();
+  expect(left()).toBe(1);
+});
+
+test('shows the result of the last action only', async ({ page }) => {
+  await register(page, newAccount());
+  const [resend, leave] = [button(page, 'Send a new email'), button(page, 'Sign out')];
+  const RESEND = '**/api/me/email-verification';
+  const [tooMany, unreachable] = [/^Too many attempts/, /^The server could not be reached/];
+  // The real API refuses only the sixth email and always answers a sign-out.
+  const refuse = (route: Route) => {
+    const code = 'RATE_LIMITED';
+    const errors = [{ code, field: null, message: 'x' }];
+    return route.fulfill({
+      status: 429,
+      headers: { 'Retry-After': '3600' },
+      json: { data: null, errors, code, status: 429 },
+    });
+  };
+  await page.route('**/api/auth/logout', (route) => route.abort());
+  await page.route(RESEND, refuse);
+  await resend.click();
+  await expect(alert(page)).toHaveText(tooMany);
+  await leave.click();
+  await expect(alert(page)).toHaveText(unreachable);
+
+  await page.unroute(RESEND);
+  await resend.click();
+  await expect(page.getByText(SENT)).toBeVisible();
+  await expect(alert(page)).toHaveCount(0);
+  await leave.click();
+  await expect(alert(page)).toHaveText(unreachable);
+  await expect(page.getByText(SENT)).toBeHidden();
+
+  // The older action ends last.
+  const released = Promise.withResolvers<undefined>();
+  await page.route(RESEND, async (route) => {
+    await released.promise;
+    await refuse(route);
+  });
+  await resend.click();
+  await expect(resend).toHaveAttribute('aria-busy', 'true');
+  await leave.click();
+  await expect(alert(page)).toHaveText(unreachable);
+  released.resolve(undefined);
+  await expect(resend).not.toHaveAttribute('aria-busy');
+  await expect(alert(page)).toHaveText(unreachable);
+});
+
+test('says that the address is verified when the session cannot be read again', async ({
+  page,
+}) => {
+  const account = newAccount();
+  await register(page, account);
+  await expect(button(page, 'Send a new email')).toBeVisible();
+  await verifyElsewhere(page, account);
+  await page.route('**/api/me', (route) => route.abort());
+  await button(page, 'Send a new email').click();
+  await expect(alert(page)).toHaveText('Your email address is already verified.');
+
+  await page.unroute('**/api/me');
+  await button(page, 'Send a new email').click();
+  await expect(page).toHaveURL(`${webOrigin()}/`);
+  await expect(page.getByText(account.name)).toBeVisible();
+});
+
+test('leaves without an error when another tab signs out during a resend', async ({
+  page,
+  context,
+}) => {
+  const account = newAccount();
+  await register(page, account);
+  const arrived = Promise.withResolvers<undefined>();
+  const released = Promise.withResolvers<undefined>();
+  await page.route('**/api/me/email-verification', async (route) => {
+    arrived.resolve(undefined);
+    await released.promise;
+    await route.abort().catch(() => undefined);
+  });
+  await button(page, 'Send a new email').click();
+  await arrived.promise;
+  const other = await context.newPage();
+  await other.goto(`${webOrigin()}/check-email`);
+  await button(other, 'Sign out').click();
+  await expect(button(page, 'Sign in')).toBeVisible();
+  released.resolve(undefined);
+  await expect(alert(page)).toHaveCount(0);
+  await expect(page.getByText(account.email)).toHaveCount(0);
+});
+
 test('works with a password manager', async ({ page }) => {
   await page.goto(`${webOrigin()}/register`);
   await expect(field(page, 'Name')).toHaveAttribute('autocomplete', 'name');
@@ -169,6 +289,8 @@ for (const scheme of ['dark', 'light'] as const) {
     const account = { ...newAccount(), email: `${randomBytes(4).toString('hex')}${long.slice(8)}` };
     await page.emulateMedia({ colorScheme: scheme });
     const check = async () => {
+      // A change of page leaves the title empty for a moment, which axe would report.
+      await expect(page).toHaveTitle(/ · Workaholyx$/);
       expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
         page.viewportSize()?.width,

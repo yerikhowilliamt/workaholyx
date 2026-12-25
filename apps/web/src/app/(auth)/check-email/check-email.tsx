@@ -8,7 +8,7 @@ import { request } from '../../../lib/api/client';
 import { ApiError, errorText } from '../../../lib/api/errors';
 import { useAction } from '../../../lib/forms/use-form';
 import { RequireSession } from '../../../lib/session/require-session';
-import { refreshSession, signOut } from '../../../lib/session/session';
+import { currentSession, refreshSession, signOut } from '../../../lib/session/session';
 
 export function CheckEmail() {
   return (
@@ -20,6 +20,8 @@ export function CheckEmail() {
 
 function Unverified({ email }: { email: string }) {
   const [sent, setSent] = useState(false);
+  // Only the result of the last action shows: an older one would explain the wrong button.
+  const [last, setLast] = useState<'resend' | 'leave'>('resend');
   const resend = useAction(async () => {
     setSent(false);
     try {
@@ -29,10 +31,11 @@ function Unverified({ email }: { email: string }) {
       // Verified on another device: the session says so once it is read again, and the page moves on.
       if (!(error instanceof ApiError) || error.code !== 'EMAIL_ALREADY_VERIFIED') throw error;
       await refreshSession();
+      if (currentSession().status === 'unverified') throw error;
     }
   });
   const leave = useAction(signOut);
-  const failure = resend.failure ?? leave.failure;
+  const { failure } = last === 'resend' ? resend : leave;
   return (
     <Card>
       <p className="text-body-lg wrap-anywhere">
@@ -42,13 +45,26 @@ function Unverified({ email }: { email: string }) {
       <p className="text-muted-foreground">
         No email? Look in your spam folder, or ask for a new one.
       </p>
-      {sent && <Alert tone="success">A new email is on its way.</Alert>}
+      {sent && last === 'resend' && <Alert tone="success">A new email is on its way.</Alert>}
       {failure !== undefined && <Alert tone="danger">{errorText(failure)}</Alert>}
       <div className="flex flex-wrap gap-2">
-        <Button loading={resend.pending} onClick={() => void resend.run()}>
+        <Button
+          loading={resend.pending}
+          onClick={() => {
+            setLast('resend');
+            void resend.run();
+          }}
+        >
           Send a new email
         </Button>
-        <Button variant="secondary" loading={leave.pending} onClick={() => void leave.run()}>
+        <Button
+          variant="secondary"
+          loading={leave.pending}
+          onClick={() => {
+            setLast('leave');
+            void leave.run();
+          }}
+        >
           Sign out
         </Button>
       </div>

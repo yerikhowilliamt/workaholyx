@@ -124,6 +124,8 @@ test('refuses a sign-in sent from another origin', async ({ page }) => {
 test('refuses a sign-out sent from another port of localhost', async ({ page }) => {
   const { email, password } = await registeredAccount();
   await page.goto(webOrigin());
+  // The redirect of a person who is signed out: Firefox gives up a load that starts during it.
+  await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible();
   expect((await send(page, 'POST', '/api/auth/login', { email, password })).status()).toBe(200);
 
   await onAnotherOrigin(page, 'localhost', async (otherOrigin) => {
@@ -309,5 +311,7 @@ test('blocks an inline script without the nonce', async ({ page }) => {
 
 test('has no accessibility violation', async ({ page }) => {
   await page.goto(webOrigin());
+  // A change of page leaves the title empty for a moment, which axe would report.
+  await expect(page).toHaveTitle('Sign in · Workaholyx');
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
 });

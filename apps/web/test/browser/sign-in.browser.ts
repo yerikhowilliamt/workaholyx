@@ -116,6 +116,24 @@ for (const [who, path, shown, url] of CELLS) {
   });
 }
 
+// Not even for the moment until the other page has come.
+for (const [what, path, landsOn, text] of [
+  ['the home page to a person who is unverified', '/', '/check-email', 'Person A'],
+  ['the sign-in form to a person who is signed in', '/sign-in', '/', 'New here?'],
+] as const) {
+  test(`never shows ${what}`, async ({ page }) => {
+    const account =
+      landsOn === '/' ? await verifiedAccount('Person A') : await registeredAccount('Person A');
+    await signIn(page, account, landsOn);
+    await expect(button(page, 'Sign out')).toBeVisible();
+    const seen = await watchFor(page, text);
+    await open(page, path);
+    await expect(page).toHaveURL(`${webOrigin()}${landsOn}`);
+    await expect(button(page, 'Sign out')).toBeVisible();
+    expect(seen()).toBe(false);
+  });
+}
+
 test('sends no form and no account in the HTML of the server', async ({ page }) => {
   const account = await verifiedAccount('Person A');
   await signIn(page, account, '/');
@@ -266,6 +284,40 @@ test('returns to a page of this site only', async ({ page }) => {
     await expect(page).toHaveTitle('Workaholyx');
   }
 });
+
+test('never leaves a person who has signed in on the sign-in page', async ({ page }) => {
+  const account = await verifiedAccount();
+  for (const next of ['/sign-in', '/sign-in/', '/./sign-in', '/sign-in?next=%2Fsign-in']) {
+    const path = `/sign-in?next=${encodeURIComponent(next)}`;
+    await open(page, path);
+    await submit(page, account);
+    await expect(page.getByText(account.name), next).toBeVisible();
+    expect(page.url(), next).toBe(`${webOrigin()}/`);
+    // The same link, opened while signed in.
+    await open(page, path);
+    await expect(page.getByText(account.name), next).toBeVisible();
+    expect(page.url(), next).toBe(`${webOrigin()}/`);
+    await button(page, 'Sign out').click();
+    await expect(button(page, 'Sign in')).toBeVisible();
+  }
+});
+
+for (const path of ['/sign-in', '/register']) {
+  test(`puts nothing typed in the address when the browser sends the form: ${path}`, async ({
+    page,
+  }) => {
+    await open(page, path);
+    await email(page).fill('someone@workaholyx.invalid');
+    await password(page).fill('fake-password');
+    const sent = page.waitForRequest((request) => request.isNavigationRequest());
+    // As a browser does before React hears the submit.
+    await page.locator('form').evaluate((form: HTMLFormElement) => {
+      form.submit();
+    });
+    expect((await sent).method()).toBe('POST');
+    expect((await sent).url()).toBe(`${webOrigin()}${path}`);
+  });
+}
 
 test('a sign-in overtaken by one in another tab ends without an error', async ({
   page,

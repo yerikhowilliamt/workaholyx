@@ -3,6 +3,7 @@
 // page or gives it the focus back: the sign-in page would tell every tab at once.
 import AxeBuilder from '@axe-core/playwright';
 import { expect, type JSHandle, type Page, type Route, test } from '@playwright/test';
+import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
 import { type Account, clientAddress, registeredAccount, verifiedAccount } from './accounts';
 import { webOrigin } from './stack';
 
@@ -23,12 +24,18 @@ async function signIn(page: Page, { email, password }: Account): Promise<void> {
   expect(status).toBe(200);
 }
 
-/** Opens the home page signed in. */
-async function openAs(page: Page, account: Account): Promise<void> {
+/**
+ * Opens the home page signed in. The cookie comes first: without it the home page redirects, and
+ * Firefox gives up a load that starts while a redirect is under way.
+ */
+async function openAs(page: Page, { name, email, password }: Account): Promise<void> {
+  const answer = await page.request.post(`${webOrigin()}/api/auth/login`, {
+    headers: { [CLIENT_VERSION_HEADER]: String(CLIENT_VERSION), Origin: webOrigin() },
+    data: { email, password },
+  });
+  expect(answer.status()).toBe(200);
   await page.goto(webOrigin());
-  await signIn(page, account);
-  await page.reload();
-  await expect(page.getByText(account.name)).toBeVisible();
+  await expect(page.getByText(name)).toBeVisible();
 }
 
 /** The API refuses no version yet, so its answer is written here. */
@@ -193,9 +200,23 @@ for (const [name, fail] of [
     await expect(page).toHaveURL(`${webOrigin()}/`);
     await expect(signInHeading(page)).toBeHidden();
 
+    // The button that had the focus goes away, so the heading of the page takes it.
+    const heading = page.getByRole('heading', { name: 'Workaholyx' });
+    await button(page, 'Try again').press('Enter');
+    await expect(button(page, 'Try again')).not.toHaveAttribute('aria-busy');
+    await expect(button(page, 'Try again')).toBeFocused();
     await page.unroute(ME);
-    await button(page, 'Try again').click();
+    await button(page, 'Try again').press('Enter');
     await expect(page.getByText(account.name)).toBeVisible();
+    await expect(heading).toBeFocused();
+
+    await page.route(ME, fail);
+    await page.reload();
+    await button(page, 'Try again').focus();
+    await page.unroute(ME);
+    await focus(page);
+    await expect(page.getByText(account.name)).toBeVisible();
+    await expect(heading).toBeFocused();
   });
 }
 
