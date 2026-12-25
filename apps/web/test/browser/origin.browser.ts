@@ -260,7 +260,8 @@ const PATHS = [
   // Only starts like the image route, so it is a page.
   '/_next/imagefoo',
 ];
-const GOOGLE_PATHS = ['/sign-in', '/register'];
+// Without a client ID the last one is a 404, with the policy of every other page.
+const GOOGLE_PATHS = ['/sign-in', '/register', '/settings/google'];
 
 // All from one build: only what the server is started with differs.
 for (const [server, origin, google] of [

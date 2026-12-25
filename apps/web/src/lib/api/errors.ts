@@ -70,11 +70,20 @@ const BY_STATUS: Record<number, string> = {
 /**
  * Gives a failure the text of its route, where the code means something else than on others:
  *
- *   await request(…).catch(explain({ INVALID_CREDENTIALS: 'Google could not …' }));
+ *   await request(…).catch(explain({ TOKEN_INVALID: 'This took too long.' }));
+ *
+ * `unknown` is for a change that can have been made although it failed: without an answer we can
+ * read, or with a 500.
  */
-export function explain(texts: Partial<Record<ErrorCode, string>>): (error: unknown) => never {
+export function explain(
+  texts: Partial<Record<ErrorCode, string>>,
+  unknown?: string,
+): (error: unknown) => never {
   return (error) => {
-    if (error instanceof ApiError && error.code !== null) error.text = texts[error.code];
+    if (error instanceof ApiError) {
+      const { code } = error;
+      error.text = code === null || code === 'INTERNAL_ERROR' ? unknown : texts[code];
+    }
     throw error;
   };
 }

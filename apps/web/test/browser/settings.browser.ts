@@ -291,6 +291,49 @@ test('adds a password that signs in', async ({ page, browser }) => {
   await fresh.close();
 });
 
+test('never adds a password to the account of another tab', async ({ page, context }) => {
+  const [a, b] = [await verifiedAccount('Person A'), await verifiedAccount('Person B')];
+  expect(await login(context, a)).toBe(200);
+  await removePassword(a);
+  await page.goto(`${webOrigin()}/settings`);
+  await chosen(page).fill(NEW);
+  // Person B has no password either, so the API would take this one. This tab has not heard of B.
+  expect(await login(context, b)).toBe(200);
+  await removePassword(b);
+  const sent: string[] = [];
+  page.on('request', (request) => {
+    if (request.url().endsWith('/api/me/password')) sent.push(request.method());
+  });
+  await button(page, 'Add password').click();
+  await expect(page.getByRole('main')).toContainText(b.email);
+  await expect(chosen(page)).toHaveValue('');
+  await expect(status(page)).toHaveCount(0);
+  await expect(page.getByText(UNSURE_ADDED)).toHaveCount(0);
+  expect(sent).toEqual([]);
+});
+
+test('sends no password while it is not known whose session it is', async ({ page, context }) => {
+  const account = await verifiedAccount();
+  expect(await login(context, account)).toBe(200);
+  await removePassword(account);
+  await page.goto(`${webOrigin()}/settings`);
+  await chosen(page).fill(NEW);
+  const sent: string[] = [];
+  page.on('request', (request) => {
+    if (request.url().endsWith('/api/me/password')) sent.push(request.method());
+  });
+  await page.route(ME, (route) => route.abort());
+  await button(page, 'Add password').click();
+  await expect(alert(page)).toHaveText(/could not be reached/);
+  await expect(page.getByText(UNSURE_ADDED)).toHaveCount(0);
+  expect(sent).toEqual([]);
+  await page.unroute(ME);
+  await expect(chosen(page)).toHaveValue(NEW);
+  await button(page, 'Add password').click();
+  await expect(status(page)).toContainText('Your password is saved.');
+  expect(sent).toEqual(['POST']);
+});
+
 test('explains that another tab has added a password, and asks for it', async ({ page }) => {
   const account = await verifiedAccount();
   expect(await login(page.context(), account)).toBe(200);

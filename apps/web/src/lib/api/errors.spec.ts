@@ -62,4 +62,16 @@ describe('explain', () => {
       expect(await textOf(error)).toBe(before);
     }
   });
+
+  it('says when a change can have been made although it failed', async () => {
+    const explained = (error: ApiError) =>
+      Promise.reject(error)
+        .catch(explain({ TOKEN_INVALID: 'too late' }, 'not known'))
+        .catch(errorText);
+    expect(await explained(new ApiError(null))).toBe('not known');
+    expect(await explained(new ApiError(502))).toBe('not known');
+    expect(await explained(new ApiError(500, { code: 'INTERNAL_ERROR' }))).toBe('not known');
+    expect(await explained(new ApiError(400, { code: 'TOKEN_INVALID' }))).toBe('too late');
+    expect(await explained(new ApiError(403, { code: 'FORBIDDEN' }))).not.toBe('not known');
+  });
 });

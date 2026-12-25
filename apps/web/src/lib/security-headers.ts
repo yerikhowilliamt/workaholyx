@@ -7,7 +7,7 @@ const TOAST_STYLES = [
 ].join(' ');
 
 /** The pages that hold Google's button: only they allow Google's sign-in origin. */
-const GOOGLE_PAGES = ['/sign-in', '/register'];
+const GOOGLE_PAGES = ['/sign-in', '/register', '/settings/google'];
 
 export function isGooglePage(pathname: string): boolean {
   return GOOGLE_PAGES.includes(pathname);

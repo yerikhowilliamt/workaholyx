@@ -18,7 +18,7 @@ import { Button } from './ui/button';
 import { Spinner } from './ui/spinner';
 
 /** Loads this page as a document of its own, which gets the policy Google's button needs. */
-function useLoadPage(): () => void {
+export function useLoadPage(): () => void {
   const pathname = usePathname();
   const query = useSearchParams().toString();
   return () => {
@@ -47,13 +47,18 @@ export function GooglePage({
 }
 
 /** Google's own button. `onToken` gets an ID token: send it at once and keep it nowhere. */
-function GoogleButton({
+export function GoogleButton({
   clientId,
+  nonce,
   label,
+  whenFailed,
   onToken,
 }: {
   clientId: string;
+  nonce?: string;
   label: GoogleLabel;
+  /** What to do when Google's script does not load. */
+  whenFailed: string;
   onToken: (idToken: string) => void;
 }) {
   const place = useRef<HTMLDivElement>(null);
@@ -65,7 +70,7 @@ function GoogleButton({
     loadGoogle().then(
       (google) => {
         if (gone || place.current === null) return;
-        remove = showGoogleButton(google, place.current, { clientId, label }, (idToken) => {
+        remove = showGoogleButton(google, place.current, { clientId, nonce, label }, (idToken) => {
           receive(idToken);
         });
         setState('shown');
@@ -78,16 +83,11 @@ function GoogleButton({
       gone = true;
       remove?.();
     };
-  }, [clientId, label]);
+  }, [clientId, nonce, label]);
   return (
     <>
       {state === 'loading' && <Spinner aria-label="Loading Google" />}
-      {state === 'failed' && (
-        <Alert tone="warning">
-          Google could not be loaded. Use your email address and password, or reload the page to try
-          again.
-        </Alert>
-      )}
+      {state === 'failed' && <Alert tone="warning">{whenFailed}</Alert>}
       {/* Google's frame is light; in a dark page the browser would paint a white box behind it. */}
       <div ref={place} className="scheme-light" />
     </>
@@ -97,7 +97,7 @@ function GoogleButton({
 const TEXTS = {
   INVALID_CREDENTIALS: 'Google could not confirm who you are. Please try again.',
   EMAIL_ALREADY_REGISTERED:
-    'An account with this email address already exists. Sign in with your password instead.',
+    'An account with this email address already exists. Sign in with your password first, then link Google in the settings.',
   NOT_FOUND: 'Google sign-in is not available right now. Use your email address and password.',
 };
 
@@ -120,6 +120,7 @@ export function GoogleSignIn({
         <GoogleButton
           clientId={clientId}
           label={label}
+          whenFailed="Google could not be loaded. Use your email address and password, or reload the page to try again."
           onToken={(idToken) => {
             void run(async () => {
               startSession(

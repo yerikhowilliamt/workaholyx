@@ -85,17 +85,29 @@ export async function verifiedAccount(name?: string): Promise<Account> {
   return account;
 }
 
-/** Takes the password of an account away in the database: no route of the API does that. */
-export async function removePassword({ email }: Account): Promise<void> {
+/** One change to an account that no route of the API can make here. */
+async function changeInDatabase(statement: string, values: string[]): Promise<void> {
   const database = await openSchemaSession({ url: databaseUrl(`${runPrefix()}_web`) });
   try {
-    const removed = await database.client.query(
-      `DELETE FROM password_credentials
-        WHERE user_id = (SELECT id FROM users WHERE email = $1)`,
-      [email],
-    );
-    expect(removed.rowCount).toBe(1);
+    expect((await database.client.query(statement, values)).rowCount).toBe(1);
   } finally {
     await database.close();
   }
+}
+
+export async function removePassword({ email }: Account): Promise<void> {
+  await changeInDatabase(
+    `DELETE FROM password_credentials
+      WHERE user_id = (SELECT id FROM users WHERE email = $1)`,
+    [email],
+  );
+}
+
+/** Links a made-up Google account: a real link needs a token signed by Google. */
+export async function linkGoogle({ email }: Account): Promise<void> {
+  await changeInDatabase(
+    `INSERT INTO google_identities (id, user_id, provider_subject)
+      SELECT gen_random_uuid(), id, $2 FROM users WHERE email = $1`,
+    [email, `fake-google-subject-${email}`],
+  );
 }

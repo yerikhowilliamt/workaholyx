@@ -74,8 +74,9 @@ describe('securityHeaders', () => {
       '/sign-in/',
       '/sign-in/more',
       '/x/register',
+      '/settings/google',
     ];
-    expect(paths.filter(isGooglePage)).toEqual(['/sign-in', '/register']);
+    expect(paths.filter(isGooglePage)).toEqual(['/sign-in', '/register', '/settings/google']);
   });
 });
 

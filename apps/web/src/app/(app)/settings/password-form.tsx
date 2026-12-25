@@ -13,7 +13,7 @@ import { Button } from '../../../components/ui/button';
 import { request } from '../../../lib/api/client';
 import { ApiError } from '../../../lib/api/errors';
 import { useForm } from '../../../lib/forms/use-form';
-import { refreshSession } from '../../../lib/session/session';
+import { isSamePerson, refreshSession } from '../../../lib/session/session';
 
 const MESSAGES = {
   currentPassword: 'Enter your current password.',
@@ -52,6 +52,8 @@ export function PasswordForm({ user: { id, hasPassword } }: { user: CurrentUser 
 
   const save = async (body: object): Promise<void> => {
     setSaved(undefined);
+    // Adding asks for no password, so nothing else stops it on the account of another tab.
+    if (!hasPassword && !(await isSamePerson(id))) return;
     const own: Save = { userId: id, pending: true };
     unseen = [...unseen, own];
     /** The person sees this answer, which also settles the earlier saves that have ended. */

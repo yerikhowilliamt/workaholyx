@@ -121,6 +121,18 @@ export async function chooseAccount(page: Page): Promise<void> {
   await (await popup).getByRole('button', { name: 'Person' }).click();
 }
 
+/** What the page gave Google's script. */
+export function googleOptions(page: Page): Promise<{ client_id: string; nonce?: string }> {
+  return page.evaluate(() => {
+    const { client_id, nonce } = (
+      window as unknown as {
+        fakeGoogle: { options(): { client_id: string; nonce?: string } };
+      }
+    ).fakeGoogle.options();
+    return { client_id, ...(nonce !== undefined && { nonce }) };
+  });
+}
+
 /** Google's answer without its popup; twice at once when asked. */
 export async function answer(page: Page, times = 1): Promise<void> {
   await page.evaluate(

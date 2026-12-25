@@ -450,3 +450,122 @@ describe('two tabs', () => {
     expect(messages).not.toHaveBeenCalled();
   });
 });
+
+describe('whose session it is', () => {
+  it('knows the person on the page', async () => {
+    const tab = await openTab();
+    const { id } = tab.generation.currentGeneration();
+    expect(await tab.session.isSamePerson(A.id)).toBe(true);
+    expect(tab.generation.currentGeneration().id).toBe(id);
+  });
+
+  it('changes to somebody else who signed in in another tab', async () => {
+    const tab = await openTab();
+    const old = tab.generation.currentGeneration();
+    me = () => signedIn(B);
+    expect(await tab.session.isSamePerson(A.id)).toBe(false);
+    expect(old.signal.aborted).toBe(true);
+    expect(shown(tab)).toMatchObject({ status: 'verified', user: B });
+  });
+
+  it('does not say yes when /me cannot be read', async () => {
+    const tab = await openTab();
+    me = () => new Response('Error', { status: 500 });
+    await expect(tab.session.isSamePerson(A.id)).rejects.toMatchObject({ status: 500 });
+    expect(shown(tab)).toMatchObject({ status: 'verified', user: A });
+  });
+});
+
+describe('replacing the session', () => {
+  const linked = account(1, { googleLinked: true });
+  const focus = ({ window }: Tab) => window.dispatchEvent(new Event('focus'));
+
+  /** A tab that is waiting for the answer to its change. */
+  async function replacingTab() {
+    const tab = await openTab();
+    const answer = Promise.withResolvers<typeof linked>();
+    const done = tab.session.replaceSession(() => answer.promise).catch((error: unknown) => error);
+    requests = [];
+    return { tab, answer, done };
+  }
+
+  it('reads /me beside it on no focus, and again after it', async () => {
+    const { tab, answer, done } = await replacingTab();
+    const { id } = tab.generation.currentGeneration();
+    focus(tab);
+    await settled();
+    expect(requests).toEqual([]);
+    answer.resolve(linked);
+    expect(await done).toBeUndefined();
+    expect(shown(tab)).toMatchObject({ status: 'verified', user: linked });
+    expect(tab.generation.currentGeneration().id).toBe(id);
+    focus(tab);
+    await settled();
+    expect(requests).toEqual(['GET /api/me']);
+  });
+
+  it('is not ended by a 401 to a read that started before it', async () => {
+    const tab = await openTab();
+    const late = Promise.withResolvers<Response>();
+    me = () => late.promise;
+    focus(tab);
+    const answer = Promise.withResolvers<typeof linked>();
+    const done = tab.session.replaceSession(() => answer.promise);
+    late.resolve(refused(401, 'UNAUTHENTICATED'));
+    await settled();
+    expect(shown(tab)).toMatchObject({ status: 'verified', user: A });
+    answer.resolve(linked);
+    await done;
+    expect(shown(tab)).toMatchObject({ user: linked });
+  });
+
+  it.each([
+    ['linked', () => signedIn(linked), { status: 'verified', user: linked }],
+    ['not linked', () => signedIn(A), { status: 'verified', user: A }],
+    ['signed out', () => refused(401, 'UNAUTHENTICATED'), { status: 'signed-out' }],
+    ['not known', () => Promise.reject(new TypeError()), { status: 'verified', user: A }],
+  ])('reads what came of a failure before it rejects: %s', async (_name, then, expected) => {
+    const { tab, answer, done } = await replacingTab();
+    me = then;
+    const failure = new Error('no answer');
+    answer.reject(failure);
+    expect(await done).toBe(failure);
+    expect(requests).toEqual(['GET /api/me']);
+    expect(shown(tab)).toMatchObject(expected);
+    focus(tab);
+    await settled();
+    expect(requests).toHaveLength(2);
+  });
+
+  it('holds back nothing of the next account', async () => {
+    const { tab, answer, done } = await replacingTab();
+    const other = await openTab();
+    me = () => signedIn(B);
+    other.session.startSession(B);
+    await settled();
+    // The change of A is still under way, and the page has left A.
+    expect(shown(tab)).toMatchObject({ status: 'verified', user: B });
+    requests = [];
+    focus(tab);
+    await settled();
+    expect(requests).toEqual(['GET /api/me']);
+    answer.reject(new Error('cancelled'));
+    await done;
+    expect(requests).toEqual(['GET /api/me']);
+    expect(shown(tab)).toMatchObject({ user: B });
+  });
+
+  it('brings back a tab that a read with the old session had signed out', async () => {
+    const { answer, done } = await replacingTab();
+    const other = await openTab();
+    me = () => refused(401, 'UNAUTHENTICATED');
+    focus(other);
+    await settled();
+    expect(shown(other)).toEqual({ status: 'signed-out' });
+    me = () => signedIn(linked);
+    answer.resolve(linked);
+    await done;
+    await settled();
+    expect(shown(other)).toMatchObject({ status: 'verified', user: linked });
+  });
+});

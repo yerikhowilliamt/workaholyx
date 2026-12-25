@@ -11,6 +11,7 @@ import { currentGeneration } from './session/generation';
 interface GoogleId {
   initialize(options: {
     client_id: string;
+    nonce?: string;
     callback: (answer: { credential?: string }) => void;
   }): void;
   renderButton(parent: HTMLElement, options: Record<string, string | number>): void;
@@ -72,7 +73,7 @@ export function loadGoogle(): Promise<GoogleId> {
 }
 
 /** The label of the button, as Google names it. */
-export type GoogleLabel = 'signin_with' | 'signup_with';
+export type GoogleLabel = 'signin_with' | 'signup_with' | 'continue_with';
 
 /** The widest button Google draws. */
 const MAX_WIDTH = 400;
@@ -84,12 +85,13 @@ const MAX_WIDTH = 400;
 export function showGoogleButton(
   google: GoogleId,
   parent: HTMLElement,
-  { clientId, label }: { clientId: string; label: GoogleLabel },
+  { clientId, nonce, label }: { clientId: string; nonce: string | undefined; label: GoogleLabel },
   onToken: (idToken: string) => void,
 ): () => void {
   let wanted = true;
   google.initialize({
     client_id: clientId,
+    ...(nonce === undefined ? {} : { nonce }),
     callback: ({ credential }) => {
       if (wanted && credential !== undefined) onToken(credential);
     },

@@ -32,6 +32,8 @@ let reading = new AbortController();
 // The generation this tab has asked to end. The API can have ended it although no answer, or a 500,
 // arrived; a later 401 then says that the sign-out had worked.
 let leaving: Generation | undefined;
+// The generation whose session cookie is being replaced; a new generation is never held by it.
+let replacing: Generation | undefined;
 const listeners = new Set<() => void>();
 
 function subscribe(listener: () => void): () => void {
@@ -82,6 +84,46 @@ export async function refreshSession(): Promise<void> {
     if (session.status === 'loading' || session.status === 'unreachable') {
       show({ status: 'unreachable', error });
     }
+  }
+}
+
+/**
+ * Whether the session cookie still belongs to the person on the page: another tab can have signed
+ * in somebody else. If it does not, the page changes to that person. Rejects when `/me` cannot be
+ * read, because then we do not know.
+ */
+export async function isSamePerson(userId: string): Promise<boolean> {
+  const user = await request('GET', '/me', { schema: currentUserSchema });
+  if (user.id === userId) return true;
+  nextGeneration();
+  showUser(user);
+  return false;
+}
+
+/**
+ * Sends a change after which the API answers with a new session cookie for the same person. A read
+ * of `/me` with the old cookie beside it would come back as signed out, so none runs meanwhile. The
+ * other tabs are told, because a read of theirs can have met that too.
+ *
+ * After a failure `/me` is read before this rejects: the change can have been made without its
+ * answer arriving.
+ */
+export async function replaceSession(send: () => Promise<CurrentUser>): Promise<void> {
+  const generation = currentGeneration();
+  reading.abort();
+  replacing = generation;
+  try {
+    const user = await send();
+    replacing = undefined;
+    showUser(user);
+    tellOtherTabs();
+  } catch (error) {
+    // The end of the generation has let go already, and another change can hold it by now.
+    if (!generation.signal.aborted) {
+      replacing = undefined;
+      await refreshSession();
+    }
+    throw error;
   }
 }
 
@@ -139,7 +181,9 @@ function startOver(): void {
 
 /** Reads the session and keeps it current, until the returned function is called. */
 export function watchSession(): () => void {
-  const onFocus = () => void refreshSession();
+  const onFocus = () => {
+    if (replacing !== currentGeneration()) void refreshSession();
+  };
   const onPageShow = (event: PageTransitionEvent) => {
     // Back from the browser's page cache, where the page heard no message.
     if (event.persisted) startOver();

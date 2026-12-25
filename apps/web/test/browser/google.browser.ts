@@ -9,6 +9,7 @@ import {
   answer,
   chooseAccount,
   googleButton,
+  googleOptions,
   ID_TOKEN,
   refuse,
   sessionOf,
@@ -106,14 +107,7 @@ test('signs in with Google, sends the token once and tells the other tabs', asyn
   await expect(googleButton(page)).toHaveCSS('height', '40px');
   await expect(googleButton(page)).toHaveCSS('cursor', 'pointer');
   await expect(page.frameLocator('iframe').getByRole('heading', { name: 'G' })).toBeVisible();
-  const { client_id, nonce } = await page.evaluate(() =>
-    (
-      window as unknown as {
-        fakeGoogle: { options(): { client_id: string; nonce?: string } };
-      }
-    ).fakeGoogle.options(),
-  );
-  expect({ client_id, nonce }).toEqual({ client_id: GOOGLE_CLIENT_ID, nonce: undefined });
+  expect(await googleOptions(page)).toEqual({ client_id: GOOGLE_CLIENT_ID });
   await chooseAccount(page);
 
   await expect(page).toHaveURL(`${googleWebOrigin()}/`);
@@ -227,7 +221,7 @@ for (const [code, status, text] of [
   [
     'EMAIL_ALREADY_REGISTERED',
     409,
-    'An account with this email address already exists. Sign in with your password instead.',
+    'An account with this email address already exists. Sign in with your password first, then link Google in the settings.',
   ],
   ['INVALID_CREDENTIALS', 401, 'Google could not confirm who you are. Please try again.'],
   [
