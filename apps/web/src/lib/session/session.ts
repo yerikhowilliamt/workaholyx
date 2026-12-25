@@ -93,12 +93,12 @@ export function startSession(user: CurrentUser): void {
 export async function signOut(): Promise<void> {
   try {
     await request('POST', '/auth/logout');
+    endSession();
   } catch (error) {
-    // The session had ended before.
-    if (error instanceof ApiError && error.code === 'UNAUTHENTICATED') return;
-    throw error;
+    // Signed out by a 401: this request's own, when an earlier attempt had worked but its answer
+    // was lost, or that of a request that ran beside it.
+    if (session.status !== 'signed-out') throw error;
   }
-  endSession();
   tellOtherTabs();
 }
 

@@ -91,9 +91,12 @@ describe('reading /me', () => {
     expect(shown(await openTab())).toMatchObject(expected);
   });
 
-  it('keeps the page when a later read gets no answer', async () => {
+  it.each([
+    ['gets no answer', () => Promise.reject(new TypeError())],
+    ['fails with a 500', () => new Response('Error', { status: 500 })],
+  ])('keeps the page when a later read %s', async (_name, answer) => {
     const tab = await openTab();
-    me = () => new Response('Error', { status: 500 });
+    me = answer;
     tab.window.dispatchEvent(new Event('focus'));
     await settled();
     expect(requests).toEqual(['GET /api/me', 'GET /api/me']);
@@ -177,6 +180,17 @@ describe('the generation', () => {
     expect(shown(tab)).toMatchObject({ status: 'verified', user: A });
   });
 
+  it('goes on when nobody was signed in: what is typed in the sign-in form stays', async () => {
+    me = () => refused(401, 'UNAUTHENTICATED');
+    const tab = await openTab();
+    const { id } = tab.generation.currentGeneration();
+    tab.window.dispatchEvent(new Event('focus'));
+    await settled();
+    expect(requests).toEqual(['GET /api/me', 'GET /api/me']);
+    expect(tab.generation.currentGeneration().id).toBe(id);
+    expect(shown(tab)).toEqual({ status: 'signed-out' });
+  });
+
   it('stays signed in when the sign-out fails', async () => {
     const tab = await openTab();
     fetched.mockRejectedValueOnce(new TypeError());
@@ -219,6 +233,59 @@ describe('two tabs', () => {
     // One message, without who, and one read by the tab that heard it: no answer to an answer.
     expect(messages.mock.calls).toEqual([['session changed']]);
     expect(requests.filter((request) => request === 'GET /api/me')).toHaveLength(1);
+  });
+
+  it.each([
+    [
+      'the answer of the first attempt was lost',
+      async (tab: Tab) => {
+        fetched.mockRejectedValueOnce(new TypeError());
+        await expect(tab.session.signOut()).rejects.toMatchObject({ status: null });
+        me = () => refused(401, 'UNAUTHENTICATED');
+        fetched.mockResolvedValueOnce(refused(401, 'UNAUTHENTICATED'));
+        await tab.session.signOut();
+      },
+    ],
+    [
+      'another request gets the 401 first',
+      async (tab: Tab) => {
+        // Never answers; ends with the generation, as a real request does.
+        fetched.mockImplementationOnce(
+          (_url, init) =>
+            new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => {
+                reject(init.signal?.reason as Error);
+              });
+            }),
+        );
+        const signingOut = tab.session.signOut();
+        me = () => refused(401, 'UNAUTHENTICATED');
+        tab.window.dispatchEvent(new Event('focus'));
+        await signingOut;
+      },
+    ],
+  ])('a sign-out is told once when %s', async (_name, signOut) => {
+    const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
+    const one = await openTab();
+    const other = await openTab();
+    await signOut(one);
+    await settled();
+    expect(shown(one)).toEqual({ status: 'signed-out' });
+    expect(shown(other)).toEqual({ status: 'signed-out' });
+    expect(messages).toHaveBeenCalledTimes(1);
+  });
+
+  it('a tab that hears the message leaves the old account before /me answers', async () => {
+    const one = await openTab();
+    const other = await openTab();
+    const held = Promise.withResolvers<Response>();
+    me = () => held.promise;
+    await one.session.signOut();
+    await settled();
+    expect(shown(other)).toEqual({ status: 'loading' });
+    held.reject(new TypeError());
+    await settled();
+    expect(shown(other)).toMatchObject({ status: 'unreachable' });
   });
 
   it('a session that ended by itself is not told, so tabs never set each other off', async () => {

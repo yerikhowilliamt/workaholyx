@@ -23,6 +23,8 @@ export function createQueryClient(): QueryClient {
       // instead of showing its error.
       queries: {
         networkMode: 'always',
+        // `always` would switch it off.
+        refetchOnReconnect: true,
         retry: (failures, error) => failures < 2 && isPassing(error),
       },
       mutations: { networkMode: 'always', retry: false },

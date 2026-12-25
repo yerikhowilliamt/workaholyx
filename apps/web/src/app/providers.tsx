@@ -2,6 +2,7 @@
 
 import { QueryClientProvider } from '@tanstack/react-query';
 import { type ReactNode, useEffect, useState } from 'react';
+import { toast } from 'sonner';
 import { ClientOutdatedBanner } from '../components/client-outdated-banner';
 import { createQueryClient } from '../lib/query/keys';
 import { useGeneration, watchSession } from '../lib/session/session';
@@ -26,10 +27,12 @@ export function Providers({ children }: { children: ReactNode }) {
 function GenerationCache({ signal, children }: { signal: AbortSignal; children: ReactNode }) {
   const [client] = useState(createQueryClient);
   useEffect(() => {
-    // Its timers would hold the old account's data for minutes. Not on unmount: React's
-    // development mode unmounts every component once for a test.
+    // The cache's timers would hold the old account's data for minutes, and the toast library
+    // keeps its toasts outside React and shows them again in the next account's page. Not on
+    // unmount: React's development mode unmounts every component once for a test.
     const clear = () => {
       client.clear();
+      toast.dismiss();
     };
     signal.addEventListener('abort', clear);
     return () => {

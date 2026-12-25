@@ -104,11 +104,45 @@ describe('request', () => {
     expect(await failure(client.request('GET', '/me'))).toMatchObject({ status, code: null });
   });
 
+  it('reads the code of a refusal that carries fields it does not know', async () => {
+    const heard = jest.fn();
+    client.clientEvents.addEventListener('unauthenticated', heard);
+    const withNewFields = (status: number, code: string) => {
+      const errors = [{ code, field: null, message: 'x', hint: 'new' }];
+      return answer(status, { data: null, errors, code, trace: 'new' });
+    };
+    fetched.mockResolvedValueOnce(withNewFields(401, 'UNAUTHENTICATED'));
+    expect(await failure(client.request('GET', '/me'))).toMatchObject({ code: 'UNAUTHENTICATED' });
+    expect(heard).toHaveBeenCalledTimes(1);
+    fetched.mockResolvedValueOnce(withNewFields(409, 'CLIENT_OUTDATED'));
+    expect(await failure(client.request('GET', '/me'))).toMatchObject({ code: 'CLIENT_OUTDATED' });
+    expect(client.isClientOutdated()).toBe(true);
+  });
+
+  it('keeps the request ID and the reason of a failure', async () => {
+    const id = { 'X-Request-Id': 'request-1' };
+    const me = () => failure(client.request('GET', '/me', { schema: currentUserSchema }));
+    fetched.mockResolvedValueOnce(refusal(409, 'ORDER_STALE', id));
+    expect(await me()).toMatchObject({ code: 'ORDER_STALE', requestId: 'request-1' });
+    fetched.mockResolvedValueOnce(answer(500, 'Internal Server Error', id));
+    expect(await me()).toMatchObject({ requestId: 'request-1', cause: { name: 'ZodError' } });
+    fetched.mockResolvedValueOnce(
+      answer(200, { data: { ...user, name: 1 }, errors: null, code: 'OK' }, id),
+    );
+    expect(await me()).toMatchObject({
+      requestId: 'request-1',
+      cause: { issues: [{ path: ['data', 'name'] }] },
+    });
+  });
+
   it('reports a request that got no answer, and never repeats one', async () => {
-    fetched.mockRejectedValue(new TypeError('Failed to fetch'));
+    const cause = new TypeError('Failed to fetch');
+    fetched.mockRejectedValue(cause);
     expect(await failure(client.request('POST', '/auth/logout'))).toMatchObject({
       name: 'ApiError',
       status: null,
+      requestId: null,
+      cause,
     });
     expect(fetched).toHaveBeenCalledTimes(1);
   });

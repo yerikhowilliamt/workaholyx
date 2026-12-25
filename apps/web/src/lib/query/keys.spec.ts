@@ -1,4 +1,5 @@
-import { onlineManager, type QueryClient } from '@tanstack/react-query';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { onlineManager, type QueryClient, QueryObserver } from '@tanstack/react-query';
 import { ApiError } from '../api/errors';
 import type { Session, SignedIn } from '../session/session';
 import { cacheKey, createQueryClient } from './keys';
@@ -44,6 +45,22 @@ describe('createQueryClient', () => {
     const queryFn = jest.fn().mockRejectedValue(error);
     await expect(client.query({ queryKey: ['x'], queryFn, retryDelay: 0 })).rejects.toBe(error);
     expect(queryFn).toHaveBeenCalledTimes(times);
+  });
+
+  it('shows the error of a read made offline, and reads again when online', async () => {
+    const error = new ApiError(409, { code: 'ORDER_STALE' });
+    const queryFn = jest.fn().mockRejectedValueOnce(error).mockResolvedValue('new');
+    onlineManager.setOnline(false);
+    const observer = new QueryObserver(client, { queryKey: ['x'], queryFn });
+    const stop = observer.subscribe(() => undefined);
+    await nextTurn();
+    expect(observer.getCurrentResult()).toMatchObject({ status: 'error', error });
+
+    onlineManager.setOnline(true);
+    await nextTurn();
+    expect(observer.getCurrentResult()).toMatchObject({ status: 'success', data: 'new' });
+    expect(queryFn).toHaveBeenCalledTimes(2);
+    stop();
   });
 
   it.each([true, false])('sends a change once, online: %s', async (online) => {

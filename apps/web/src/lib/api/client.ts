@@ -60,7 +60,9 @@ export async function request(
   path: string,
   { body, signal: ownSignal, schema }: RequestOptions & { schema?: Schema } = {},
 ): Promise<unknown> {
-  // The API refuses every change of an outdated client, so nothing is sent.
+  // The API refuses the changes of an outdated client, so they are not sent.
+  // shortcut: also stops the reconcile route, which the API still answers; let it through when
+  // the web app sends operation IDs.
   if (outdated && method !== 'GET') throw new ApiError(409, { code: 'CLIENT_OUTDATED' });
 
   const generation = currentGeneration().signal;
@@ -78,23 +80,24 @@ export async function request(
       signal,
     });
     text = await response.text();
-  } catch {
+  } catch (cause) {
     signal.throwIfAborted();
-    throw new ApiError(null);
+    throw new ApiError(null, { cause });
   }
   // The answer can have arrived in full just before the abort.
   signal.throwIfAborted();
 
   const { status } = response;
+  const requestId = response.headers.get('X-Request-Id');
   if (response.ok) {
     if (status === 204 && schema === undefined) return undefined;
     const answer = parseAnswer(successEnvelopeSchema(schema ?? noData), json(text));
-    if (!answer.success) throw new ApiError(status);
+    if (!answer.success) throw new ApiError(status, { requestId, cause: answer.error });
     return schema === undefined ? undefined : answer.data.data;
   }
 
   // Not always the API's envelope: a proxy that cannot reach the API answers in plain text.
-  const refusal = parseAnswer(errorEnvelopeSchema, json(text)).data;
+  const { data: refusal, error: cause } = parseAnswer(errorEnvelopeSchema, json(text));
   if (refusal?.code === 'CLIENT_OUTDATED') {
     outdated = true;
     clientEvents.dispatchEvent(new Event('outdated'));
@@ -105,6 +108,8 @@ export async function request(
   throw new ApiError(status, {
     ...refusal,
     retryAfter: Number.isNaN(retryAfter) ? null : retryAfter,
+    requestId,
+    cause,
   });
 }
 

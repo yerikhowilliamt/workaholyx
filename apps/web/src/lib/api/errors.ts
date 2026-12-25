@@ -10,16 +10,28 @@ export class ApiError extends Error {
   readonly errors: readonly ErrorItem[];
   /** Seconds to wait before another attempt. */
   readonly retryAfter: number | null;
+  /** The `X-Request-Id` of the answer: finds the request in the API's log. */
+  readonly requestId: string | null;
 
+  /** `cause`: why there was no answer, or what in the answer did not match the contract. */
   constructor(
     status: number | null,
-    refusal: { code?: ErrorCode; errors?: readonly ErrorItem[]; retryAfter?: number | null } = {},
+    details: {
+      code?: ErrorCode;
+      errors?: readonly ErrorItem[];
+      retryAfter?: number | null;
+      requestId?: string | null;
+      cause?: unknown;
+    } = {},
   ) {
-    super(`The API request failed: ${String(status)} ${refusal.code ?? ''}`.trimEnd());
+    super(`The API request failed: ${String(status)} ${details.code ?? ''}`.trimEnd(), {
+      cause: details.cause,
+    });
     this.status = status;
-    this.code = refusal.code ?? null;
-    this.errors = refusal.errors ?? [];
-    this.retryAfter = refusal.retryAfter ?? null;
+    this.code = details.code ?? null;
+    this.errors = details.errors ?? [];
+    this.retryAfter = details.retryAfter ?? null;
+    this.requestId = details.requestId ?? null;
   }
 }
 

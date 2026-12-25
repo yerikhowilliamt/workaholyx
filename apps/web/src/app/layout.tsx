@@ -37,7 +37,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
       <body>
         <Providers>
           {children}
-          {/* Inside, so that a toast about one account does not outlive it. */}
+          {/* Inside, so that a toast about one account is gone at once when the account changes. */}
           <Toaster />
         </Providers>
       </body>

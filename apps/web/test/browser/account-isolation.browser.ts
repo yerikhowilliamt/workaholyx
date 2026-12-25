@@ -30,6 +30,13 @@ async function openAs(page: Page, account: Account): Promise<void> {
   await expect(page.getByText(account.name)).toBeVisible();
 }
 
+/** The API refuses no version yet, so its answer is written here. */
+function refuseAsOutdated(route: Route): Promise<void> {
+  const code = 'CLIENT_OUTDATED';
+  const errors = [{ code, field: null, message: 'Outdated' }];
+  return route.fulfill({ status: 409, json: { data: null, errors, code, status: 409 } });
+}
+
 /** The person comes back to this tab; resolves when it has read /me again. */
 async function focus(page: Page): Promise<void> {
   const answered = page.waitForResponse(ME);
@@ -145,6 +152,29 @@ test('shows the other account when the tab gets the focus back', async ({ page }
   await expect(page.getByText(a.name)).toBeHidden();
 });
 
+test('takes the toasts of an account away with it', async ({ page, context }) => {
+  await openAs(page, await verifiedAccount());
+  const other = await context.newPage();
+  await other.goto(webOrigin());
+  await page.goto(`${webOrigin()}/design-system`);
+  const text = page.getByText('The change was not saved');
+  // Until the page has been taken over by React, a click does nothing.
+  await expect(async () => {
+    await button(page, 'Error toast').click();
+    await expect(text.first()).toBeVisible({ timeout: 500 });
+  }).toPass();
+  // Under the pointer it does not time out by itself.
+  await text.first().hover();
+  const shown = await text.first().elementHandle();
+
+  await button(other, 'Sign out').click();
+  await expect.poll(() => shown.evaluate((toast) => toast.isConnected)).toBe(false);
+  // Raised after the page was built again, so an old toast would be back before it.
+  await button(page, 'Success toast').click();
+  await expect(page.getByText('Invitation accepted')).toBeVisible();
+  await expect(text).toHaveCount(0, { timeout: 1 });
+});
+
 for (const [name, fail] of [
   ['no answer', (route: Route) => route.abort()],
   // What the web app's proxy answers when the API is down.
@@ -168,13 +198,10 @@ for (const [name, fail] of [
 
 test('an outdated version shows the banner, stops changes and keeps the page', async ({ page }) => {
   await openAs(page, await verifiedAccount());
-  // The API refuses no version yet, so its answer is written here.
   let changes = 0;
   await page.route('**/api/auth/logout', (route) => {
     changes += 1;
-    const code = 'CLIENT_OUTDATED';
-    const errors = [{ code, field: null, message: 'Outdated' }];
-    return route.fulfill({ status: 409, json: { data: null, errors, code, status: 409 } });
+    return refuseAsOutdated(route);
   });
   // Stands for a form with typed text: it is lost when React builds the page again.
   await page.getByRole('main').evaluate((main) => {
@@ -212,6 +239,17 @@ for (const scheme of ['dark', 'light'] as const) {
     await check();
     expect((await button(page, 'Sign out').boundingBox())?.height).toBeGreaterThanOrEqual(44);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+
+    await page.unroute('**/api/auth/logout');
+    await page.route('**/api/auth/logout', refuseAsOutdated);
+    await button(page, 'Sign out').click();
+    await expect(button(page, 'Reload')).toBeVisible();
+    await check();
+    expect((await button(page, 'Reload').boundingBox())?.height).toBeGreaterThanOrEqual(44);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await check();
+    await page.setViewportSize({ width: 390, height: 844 });
 
     await page.route(ME, (route) => route.abort());
     await page.reload();
