@@ -1,4 +1,3 @@
-import { setImmediate as nextTurn } from 'node:timers/promises';
 import { onlineManager, type QueryClient, QueryObserver } from '@tanstack/react-query';
 import { ApiError } from '../api/errors';
 import type { Session, SignedIn } from '../session/session';
@@ -29,6 +28,7 @@ describe('createQueryClient', () => {
     client.mount();
   });
   afterEach(() => {
+    jest.useRealTimers();
     onlineManager.setOnline(true);
     client.unmount();
     client.clear();
@@ -47,19 +47,23 @@ describe('createQueryClient', () => {
     expect(queryFn).toHaveBeenCalledTimes(times);
   });
 
-  it('shows the error of a read made offline, and reads again when online', async () => {
-    const error = new ApiError(409, { code: 'ORDER_STALE' });
-    const queryFn = jest.fn().mockRejectedValueOnce(error).mockResolvedValue('new');
+  it('shows the error of a read made offline after two repeats, and reads again when online', async () => {
+    jest.useFakeTimers();
+    const error = new ApiError(null);
+    const queryFn = jest.fn().mockRejectedValue(error);
     onlineManager.setOnline(false);
     const observer = new QueryObserver(client, { queryKey: ['x'], queryFn });
     const stop = observer.subscribe(() => undefined);
-    await nextTurn();
+    // The library waits one second before the first repeat and two before the second.
+    await jest.advanceTimersByTimeAsync(3000);
     expect(observer.getCurrentResult()).toMatchObject({ status: 'error', error });
+    expect(queryFn).toHaveBeenCalledTimes(3);
 
+    queryFn.mockResolvedValue('new');
     onlineManager.setOnline(true);
-    await nextTurn();
+    await jest.advanceTimersByTimeAsync(0);
     expect(observer.getCurrentResult()).toMatchObject({ status: 'success', data: 'new' });
-    expect(queryFn).toHaveBeenCalledTimes(2);
+    expect(queryFn).toHaveBeenCalledTimes(4);
     stop();
   });
 

@@ -19,6 +19,14 @@ describe('errorText', () => {
     expect(errorText(new ApiError(403, { code: 'FORBIDDEN', errors }))).not.toContain('server');
   });
 
+  it('shows neither the request ID nor the cause', () => {
+    const details = { requestId: 'request-1', cause: new Error('secret detail') };
+    for (const status of [null, 200, 409, 500]) {
+      const error = new ApiError(status, details);
+      expect(`${errorText(error)} ${error.message}`).not.toMatch(/request-1|secret detail/);
+    }
+  });
+
   it.each([
     [0, '1 minute'],
     [1, '1 minute'],

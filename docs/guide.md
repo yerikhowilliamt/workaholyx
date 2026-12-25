@@ -258,7 +258,7 @@ System Design §4.6 asks that nothing of one account ever shows under another. T
 
 `useSession()` gives the state: `loading`, `signed-out`, `unverified`, `verified`, or `unreachable` when `/me` failed, which is not the same as signed out. `/me` is read when the page loads, when the tab gets the focus back and after a message from another tab. When a later read fails, the page stays as it is, because the API still decides every request.
 
-Reads that got no answer or a 5xx are repeated at most twice, a 4xx never. A cached read that a page shows is read again when the tab gets the focus or the browser is online again. Changes are never repeated, also not when the browser is online again. After 409 `CLIENT_OUTDATED` a banner asks for a reload and no further change is sent.
+Reads that got no answer or a 5xx are repeated at most twice, a 4xx never. So a read made while the browser is offline shows its error after about three seconds, not at once. A cached read that a page shows is read again when the tab becomes visible again (the focus of the window alone does not do it) or the browser is online again. Changes are never repeated, also not when the browser is online again. After 409 `CLIENT_OUTDATED` a banner asks for a reload and no further change is sent.
 
 ### Configured values (per release)
 

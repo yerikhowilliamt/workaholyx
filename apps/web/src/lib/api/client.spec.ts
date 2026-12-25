@@ -135,6 +135,25 @@ describe('request', () => {
     });
   });
 
+  it('writes nothing of a failure to the console', async () => {
+    const levels = ['debug', 'info', 'log', 'warn', 'error'] as const;
+    const written = levels.map((level) => jest.spyOn(console, level).mockImplementation());
+    const id = { 'X-Request-Id': 'request-1' };
+    fetched
+      .mockResolvedValueOnce(refusal(409, 'ORDER_STALE', id))
+      .mockResolvedValueOnce(answer(500, 'Internal Server Error', id))
+      .mockResolvedValueOnce(answer(200, '<html>', id))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    for (let times = 0; times < 4; times += 1) {
+      expect(await failure(client.request('GET', '/me'))).toMatchObject({ name: 'ApiError' });
+    }
+    const calls = written.flatMap((spy) => spy.mock.calls);
+    written.forEach((spy) => {
+      spy.mockRestore();
+    });
+    expect(calls).toEqual([]);
+  });
+
   it('reports a request that got no answer, and never repeats one', async () => {
     const cause = new TypeError('Failed to fetch');
     fetched.mockRejectedValue(cause);
