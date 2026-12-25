@@ -1,9 +1,9 @@
 'use client';
 
 import { currentUserSchema, loginRequestSchema } from '@workaholyx/contracts';
-import Link from 'next/link';
+import { FormError } from '../../../components/form-error';
 import { PasswordField } from '../../../components/password-field';
-import { Alert } from '../../../components/ui/alert';
+import { TextLink } from '../../../components/text-link';
 import { Button } from '../../../components/ui/button';
 import { Card } from '../../../components/ui/card';
 import { Field } from '../../../components/ui/field';
@@ -23,11 +23,14 @@ export function SignInForm() {
     <RequireSession audience="signed-out">
       <Card>
         <form {...form.props} className="flex flex-col gap-4">
-          {form.error !== undefined && (
-            <div data-form-error tabIndex={-1} className="outline-none">
-              <Alert tone="danger">{form.error}</Alert>
-            </div>
-          )}
+          <FormError
+            error={form.error}
+            action={
+              form.code === 'PASSWORD_RESET_REQUIRED' && (
+                <TextLink href="/forgot-password">Set a new password</TextLink>
+              )
+            }
+          />
           <Field label="Email" error={form.errors.email}>
             {(control) => (
               <Input type="email" name="email" autoComplete="username" required {...control} />
@@ -44,14 +47,12 @@ export function SignInForm() {
           </Button>
         </form>
       </Card>
+      <p>
+        <TextLink href="/forgot-password">Forgot your password?</TextLink>
+      </p>
       <p className="flex flex-wrap items-center gap-x-1 text-muted-foreground">
         New here?
-        <Link
-          href="/register"
-          className="inline-flex min-h-11 items-center text-foreground underline"
-        >
-          Create an account
-        </Link>
+        <TextLink href="/register">Create an account</TextLink>
       </p>
     </RequireSession>
   );

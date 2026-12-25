@@ -15,7 +15,7 @@
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { closeSync, mkdirSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readdirSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingHttpHeaders, request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -77,6 +77,13 @@ function fromSetup(name: string): string {
 /** Everything that reached the API through the web app so far, oldest first. */
 export async function recorded(): Promise<RecordedRequest[]> {
   return (await (await fetch(`${RECORDER_URL}${RECORDS_PATH}`)).json()) as RecordedRequest[];
+}
+
+/** Everything the API, the worker and the web app have printed so far. */
+export function printed(): string {
+  return readdirSync(LOG_DIR)
+    .map((name) => readFileSync(path.join(LOG_DIR, name), 'utf8'))
+    .join('\n');
 }
 
 export function digest(text: string): string {

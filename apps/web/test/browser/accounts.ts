@@ -47,9 +47,9 @@ export async function registeredAccount(name = 'Test User'): Promise<Account> {
   return account;
 }
 
-/** The token of the newest emailed link to `path`, for example `/verify-email`. */
-export async function emailedToken(email: string, path: string): Promise<string> {
-  let token: string | undefined;
+/** The newest emailed link to `path`, for example `/verify-email`, as the email holds it. */
+export async function emailedLink(email: string, path: string): Promise<string> {
+  let link: URL | undefined;
   await expect
     .poll(
       async () => {
@@ -57,14 +57,22 @@ export async function emailedToken(email: string, path: string): Promise<string>
         const links = texts
           .flatMap((text) => text.split(/\s+/))
           .filter((word) => URL.canParse(word));
-        const link = links.map((word) => new URL(word)).findLast((url) => url.pathname === path);
-        token = link?.hash.match(/[A-Za-z0-9_-]{43}$/)?.[0];
-        return token !== undefined;
+        link = links.map((word) => new URL(word)).findLast((url) => url.pathname === path);
+        return link !== undefined;
       },
       { message: `the email with the link to ${path}`, timeout: 15_000 },
     )
     .toBe(true);
-  return token ?? '';
+  return link?.href ?? '';
+}
+
+/** The token of a link: what must never leave the page except in the request that uses it. */
+export function tokenOf(link: string): string {
+  return /[A-Za-z0-9_-]{43}$/.exec(link)?.[0] ?? '';
+}
+
+export async function emailedToken(email: string, path: string): Promise<string> {
+  return tokenOf(await emailedLink(email, path));
 }
 
 /** Registers an account and verifies its address with the link the worker emailed. */

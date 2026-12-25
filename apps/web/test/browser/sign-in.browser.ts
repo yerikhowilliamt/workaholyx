@@ -84,20 +84,24 @@ test('signs in and out, and shows nothing of the account after it, with the back
 const PAGES = {
   '/sign-in': 'Sign in',
   '/register': 'Create an account',
+  '/forgot-password': 'Reset your password',
   '/check-email': 'Check your email',
   '/': 'Workaholyx',
 } as const;
 const CELLS = [
   ['signed out', '/sign-in', '/sign-in', '/sign-in'],
   ['signed out', '/register', '/register', '/register'],
+  ['signed out', '/forgot-password', '/forgot-password', '/forgot-password'],
   ['signed out', '/check-email', '/sign-in', '/sign-in'],
   ['signed out', '/', '/sign-in', '/sign-in?next=%2F'],
   ['unverified', '/sign-in', '/check-email', '/check-email'],
   ['unverified', '/register', '/check-email', '/check-email'],
+  ['unverified', '/forgot-password', '/check-email', '/check-email'],
   ['unverified', '/check-email', '/check-email', '/check-email'],
   ['unverified', '/', '/check-email', '/check-email'],
   ['verified', '/sign-in', '/', '/'],
   ['verified', '/register', '/', '/'],
+  ['verified', '/forgot-password', '/', '/'],
   ['verified', '/check-email', '/', '/'],
   ['verified', '/', '/', '/'],
 ] as const;
@@ -109,10 +113,12 @@ for (const [who, path, shown, url] of CELLS) {
     await expect(page).toHaveURL(`${webOrigin()}${url}`);
     await expect(heading(page, PAGES[shown])).toBeVisible();
     // What only that page holds, once it knows who is there.
-    const own = { '/sign-in': 'Sign in', '/register': 'Create account' } as const;
-    await expect(
-      button(page, shown === '/sign-in' || shown === '/register' ? own[shown] : 'Sign out'),
-    ).toBeVisible();
+    const own: Partial<Record<string, string>> = {
+      '/sign-in': 'Sign in',
+      '/register': 'Create account',
+      '/forgot-password': 'Send link',
+    };
+    await expect(button(page, own[shown] ?? 'Sign out')).toBeVisible();
   });
 }
 
@@ -141,8 +147,8 @@ test('sends no form and no account in the HTML of the server', async ({ page }) 
   for (const path of Object.keys(PAGES)) {
     const html = await (await page.request.get(`${webOrigin()}${path}`)).text();
     expect(html).toContain('</html>');
-    // A form that shows before React runs would be sent by the browser itself, with the password
-    // in the address.
+    // A form that shows before React runs would be sent by the browser itself: the page loads
+    // again without an answer, and what was typed is gone.
     expect(html).not.toContain('<form');
     expect(html).not.toContain(account.name);
     expect(html).not.toContain(account.email);
@@ -200,7 +206,14 @@ test('says that a new password is needed', async ({ page }) => {
   await page.route(LOGIN, (route) => refuse(route, 403, 'PASSWORD_RESET_REQUIRED'));
   await open(page, '/sign-in');
   await submit(page, { email: 'someone@workaholyx.invalid', password: 'fake-password' });
-  await expect(alert(page)).toHaveText('You need to set a new password before you can sign in.');
+  await expect(alert(page)).toContainText('You need to set a new password before you can sign in.');
+  await alert(page).getByRole('link', { name: 'Set a new password' }).click();
+  await expect(page).toHaveURL(`${webOrigin()}/forgot-password`);
+  await expect(heading(page, 'Reset your password')).toBeFocused();
+  await page.getByRole('link', { name: 'Back to sign in' }).click();
+  // Without an error too.
+  await page.getByRole('link', { name: 'Forgot your password?' }).click();
+  await expect(heading(page, 'Reset your password')).toBeFocused();
 });
 
 test('sends nothing while a field is not valid, and points at every such field', async ({
@@ -380,6 +393,7 @@ for (const scheme of ['dark', 'light'] as const) {
       email(page),
       password(page),
       button(page, 'Sign in'),
+      page.getByRole('link', { name: 'Forgot your password?' }),
       page.getByRole('link', { name: 'Create an account' }),
     ]) {
       expect((await target.boundingBox())?.height).toBeGreaterThanOrEqual(44);

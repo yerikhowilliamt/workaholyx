@@ -1,9 +1,9 @@
 'use client';
 
 import { currentUserSchema, registerRequestSchema, TEXT_LIMITS } from '@workaholyx/contracts';
-import Link from 'next/link';
+import { FormError } from '../../../components/form-error';
 import { NEW_PASSWORD_ERROR, PasswordField } from '../../../components/password-field';
-import { Alert } from '../../../components/ui/alert';
+import { TextLink } from '../../../components/text-link';
 import { Button } from '../../../components/ui/button';
 import { Card } from '../../../components/ui/card';
 import { Field } from '../../../components/ui/field';
@@ -27,11 +27,7 @@ export function RegisterForm() {
     <RequireSession audience="signed-out">
       <Card>
         <form {...form.props} className="flex flex-col gap-4">
-          {form.error !== undefined && (
-            <div data-form-error tabIndex={-1} className="outline-none">
-              <Alert tone="danger">{form.error}</Alert>
-            </div>
-          )}
+          <FormError error={form.error} />
           <Field label="Name" error={form.errors.name}>
             {(control) => <Input name="name" autoComplete="name" required {...control} />}
           </Field>
@@ -53,12 +49,7 @@ export function RegisterForm() {
       </Card>
       <p className="flex flex-wrap items-center gap-x-1 text-muted-foreground">
         Already have an account?
-        <Link
-          href="/sign-in"
-          className="inline-flex min-h-11 items-center text-foreground underline"
-        >
-          Sign in
-        </Link>
+        <TextLink href="/sign-in">Sign in</TextLink>
       </p>
     </RequireSession>
   );

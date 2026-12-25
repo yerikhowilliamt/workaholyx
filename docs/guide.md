@@ -2,7 +2,7 @@
 
 How to set up, run, test and extend Workaholyx. Each section ends with a **Source** line naming the files that are the truth for it. When a section and its source disagree, the source wins and this guide is the bug.
 
-Workaholyx is a real-time Kanban app. The backend is a NestJS API and worker on PostgreSQL, built first. The Next.js frontend (`apps/web`) is built on the frozen API; so far it has the design system, the API client with the session and the cache, registration and sign-in with a password, and one plain home page.
+Workaholyx is a real-time Kanban app. The backend is a NestJS API and worker on PostgreSQL, built first. The Next.js frontend (`apps/web`) is built on the frozen API; so far it has the design system, the API client with the session and the cache, registration and sign-in with a password, the pages of emailed links, and one plain home page.
 
 ## Contents
 
@@ -267,13 +267,18 @@ Reads that got no answer or a 5xx are repeated at most twice, a 4xx never. So a 
 
 | Page | Signed out | Email not verified | Verified |
 | --- | --- | --- | --- |
-| `/sign-in`, `/register` | the page | `/check-email` | `next`, or `/` |
+| `/sign-in`, `/register`, `/forgot-password` | the page | `/check-email` | `next`, or `/` |
 | `/check-email` | `/sign-in` | the page | `/` |
 | `/` | `/sign-in?next=…` | `/check-email` | the page |
+| `/verify-email`, `/reset-password` | the page | the page | the page |
 
 `next` is the path and the query of the page that asked for the sign-in. `returnPath()` (`src/lib/session/return-path.ts`) follows it only when it is a path of this site and leaves a fragment out; never redirect to a value from the address without it. A registration does not keep `next`.
 
-**Forms** use `useForm(schema, messages, send)` (`src/lib/forms/use-form.ts`) with the request's schema of `packages/contracts`. It sends nothing while a field is not valid, shows a refused field at that field with our own text, whether the page or the API refused it, shows any other failure above the fields, and moves the focus there. Give its `pending` to the button's `loading`, which stops a second request. A button without a form uses `useAction()`. A form stays inside `RequireSession`: in the server's HTML the browser itself could send it before React runs. `useForm` sets `method="post"`, so even then nothing typed reaches the address.
+**Forms** use `useForm(schema, messages, send)` (`src/lib/forms/use-form.ts`) with the request's schema of `packages/contracts`. It sends nothing while a field is not valid, shows a refused field at that field with our own text, whether the page or the API refused it, shows any other failure above the fields, and moves the focus there. Give its `pending` to the button's `loading`, which stops a second request. A button without a form uses `useAction()`. A form stays inside `RequireSession` or `<EmailedLink>`: in the server's HTML the browser itself could send it before React runs. `useForm` sets `method="post"`, so even then nothing typed reaches the address.
+
+**Emailed links** hold their single-use token in the fragment, `/reset-password#token=…`, which no request carries. `src/lib/emailed-token.ts` takes it out of the address before the router starts (called in `src/instrumentation-client.ts`), because the router keeps a copy of the address it starts with. The token is then in the memory of the page only, for the page its link opened, until it is used, refused or the person leaves the page. It is not in component state, which a sign-in or sign-out in another tab clears. The browser's own list of visited addresses can still hold the link.
+
+A page for such a link is an `<EmailedLink>` (`src/components/emailed-link.tsx`), with its path added to `PATHS` in `emailed-token.ts`. It sends the token through `spendLink()`, on a click or submit and never in an effect: mail scanners open links, and React's development mode runs effects twice. Only a success and `TOKEN_INVALID` end the link; after any other failure the person can try again.
 
 Each page starts with `<PageHeading>`, which takes the focus, and sets its own title.
 

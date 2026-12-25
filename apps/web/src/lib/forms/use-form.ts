@@ -74,6 +74,8 @@ export function useForm<T extends Schema>(
     pending,
     errors,
     error: failure === undefined || atFields ? undefined : errorText(failure),
+    /** For a refusal that needs more than its text. */
+    code: failure instanceof ApiError ? failure.code : null,
     props: {
       ref,
       // A form the browser sends by itself would otherwise put the password in the address.
