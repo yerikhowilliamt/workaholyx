@@ -198,18 +198,19 @@ function findings(source: string): string[] {
     source.match(
       /\b(?:color|background|backgroundColor|borderColor|fill|stroke)\s*[:=]\s*\{?\s*['"](?!(?:none|currentColor|transparent|inherit)['"])[a-zA-Z]+['"]/g,
     ) ?? [];
-  // A bracket or a CSS variable after a utility's dash, also negative or with a modifier. A colon
+  // A bracket or a CSS variable after a utility's dash or in its modifier, also negative. A colon
   // after it makes it a variant.
   const arbitrary =
     source.match(
-      /(?<![\w-])-?[a-z][a-z0-9/-]*-(?:\[[^\]\s]*\]|\(--[\w-]+\))(?:\/[\w.[\]-]+)?(?![:\w/\]-])/g,
+      /(?<![\w-])-?[a-z][a-z0-9/-]*[-/](?:\[[^\]\s]*\]|\((?:[\w-]+:)?--[\w-]+\))(?:\/[\w.[\]-]+)?(?![:\w/\]-])/g,
     ) ?? [];
-  const properties = source.match(/(?<=[\s'"`])\[[\w-]+:[^\]\s]+\](?!:)/g) ?? [];
+  // After a colon: behind a variant.
+  const properties = source.match(/(?<=[\s'"`:!])\[[\w-]+:[^\]\s]+\](?!:)/g) ?? [];
   const offScale = [
-    ...source.matchAll(/(?<![\w-])-?(?:p|m)[xytrbl]?-(\d+(?:\.\d+)?)(?![\w./-])/g),
+    ...source.matchAll(/(?<![\w-])-?(?:p|m)[xytrblse]?-(\d+(?:\.\d+)?)(?![\w./-])/g),
     ...source.matchAll(/(?<![\w-])(?:gap|space)(?:-[xy])?-(\d+(?:\.\d+)?)(?![\w./-])/g),
     ...source.matchAll(
-      /(?<![\w-])-?(?:(?:min|max)-)?(?:w|h|size|top|right|bottom|left|inset(?:-[xy])?|translate-[xy])-(\d+(?:\.\d+)?)(?![\w./-])/g,
+      /(?<![\w-])-?(?:(?:min|max)-)?(?:w|h|size|basis|top|right|bottom|left|start|end|inset(?:-[xy])?|translate-[xy])-(\d+(?:\.\d+)?)(?![\w./-])/g,
     ),
   ]
     .filter(([, step = '']) => !SPACING.includes(step))
@@ -238,9 +239,23 @@ describe('the code', () => {
       'text-[13px]/[18px]',
       'p-(--gutter)',
       '[mask-type:luminance]',
+      'bg-foreground/[0.07]',
+      'text-body/[18px]',
+      'bg-foreground/(--alpha)',
+      'text-(length:--x)',
+      'md:[mask-type:luminance]',
+      'hover:[color:red]',
+      '![color:red]',
       'h-13',
       'size-13',
       '-top-13',
+      'ps-13',
+      'pe-13',
+      'ms-13',
+      '-me-13',
+      'basis-13',
+      'start-13',
+      'end-13',
       'max-w-120',
       'style={{ color: "red" }}',
       'fill="red"',
@@ -249,6 +264,9 @@ describe('the code', () => {
     }
     for (const fine of [
       'group-data-[side=top]/menu:pb-1',
+      '[&:hover]:pb-1',
+      'bg-foreground/4',
+      'col-start-13',
       'max-w-3xl',
       'top-1/2',
       'fill="none"',

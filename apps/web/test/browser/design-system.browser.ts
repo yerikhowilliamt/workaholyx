@@ -95,7 +95,14 @@ test('shows every state', async ({ page }) => {
   await page.keyboard.press('Enter');
   await expect(save).toHaveAttribute('aria-busy', 'true');
   expect(await width()).toBe(before);
-  // The loading button keeps the focus and sends nothing twice.
+  // The loading button keeps the focus and sends nothing twice. Chromium takes the focus off a
+  // disabled button only when it paints, so the test reads it after a frame.
+  await page.evaluate(
+    () =>
+      new Promise((painted) => {
+        requestAnimationFrame(() => requestAnimationFrame(painted));
+      }),
+  );
   await expect(save).toBeFocused();
   await page.keyboard.press('Enter');
   await save.click({ force: true });
@@ -232,6 +239,14 @@ for (const [scheme, tint] of [
     await destructive.hover();
     await expect.poll(() => style(destructive, 'box-shadow')).toMatch(/0px 0px 0px 1px inset/);
     expect(await size()).toEqual(resting);
+
+    // Held down with the pointer moved away, it is pressed without a hover, as on a touch screen.
+    await page.mouse.down();
+    await page.mouse.move(0, 0);
+    await settled(page);
+    expect(await style(destructive, 'box-shadow')).toMatch(/0px 0px 0px 1px inset/);
+    await page.mouse.up();
+    await expect.poll(() => style(destructive, 'box-shadow')).not.toContain('inset');
   });
 }
 
