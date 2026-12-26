@@ -36,6 +36,21 @@ export function documentFits(): boolean {
   return loadedPath !== undefined && isGooglePage(loadedPath);
 }
 
+let clientIdSeen = false;
+
+/** Call it where the page shows that the server has a client ID: only then is a policy wider. */
+export function rememberClientId(): void {
+  clientIdSeen = true;
+}
+
+/**
+ * Whether the page at `pathname` needs a document of its own, because this one still has the wider
+ * policy and perhaps Google's script. The next one is loaded elsewhere, so this never repeats.
+ */
+export function mustLeaveDocument(pathname: string): boolean {
+  return clientIdSeen && documentFits() && !isGooglePage(pathname);
+}
+
 /**
  * Whether `pathname` should be loaded again without asking. Only for a document that has never
  * shown an account, so that nothing is lost, and never for one that was loaded at this address:
@@ -75,8 +90,11 @@ export function loadGoogle(): Promise<GoogleId> {
 /** The label of the button, as Google names it. */
 export type GoogleLabel = 'signin_with' | 'signup_with' | 'continue_with';
 
-/** The widest button Google draws. */
-const MAX_WIDTH = 400;
+/**
+ * What a card leaves on a screen of 320px: 16px of gutter and 16px of padding on each side. Google
+ * draws the width once, so one that followed the card would be too wide after the phone is turned.
+ */
+const WIDTH = 256;
 
 /**
  * Draws Google's button into `parent`. `onToken` gets the ID token of each sign-in that ends
@@ -103,7 +121,7 @@ export function showGoogleButton(
     shape: 'pill',
     text: label,
     locale: 'en',
-    width: Math.min(parent.clientWidth, MAX_WIDTH),
+    width: WIDTH,
   });
   return () => {
     wanted = false;

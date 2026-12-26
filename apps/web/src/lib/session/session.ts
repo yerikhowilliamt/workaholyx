@@ -32,8 +32,8 @@ let reading = new AbortController();
 // The generation this tab has asked to end. The API can have ended it although no answer, or a 500,
 // arrived; a later 401 then says that the sign-out had worked.
 let leaving: Generation | undefined;
-// The generation whose session cookie is being replaced; a new generation is never held by it.
-let replacing: Generation | undefined;
+// The session cookie of this generation is being replaced; a new generation is never held by it.
+let replacing: { readonly generation: Generation; ended: Promise<void> } | undefined;
 const listeners = new Set<() => void>();
 
 function subscribe(listener: () => void): () => void {
@@ -102,16 +102,24 @@ export async function isSamePerson(userId: string): Promise<boolean> {
 
 /**
  * Sends a change after which the API answers with a new session cookie for the same person. A read
- * of `/me` with the old cookie beside it would come back as signed out, so none runs meanwhile. The
- * other tabs are told, because a read of theirs can have met that too.
+ * of `/me` with the old cookie beside it would come back as signed out, so none runs meanwhile, and
+ * a sign-out waits. Any other request beside it must not be made: its 401 would end the generation.
+ * The other tabs are told, because a read of theirs can have met that too.
  *
  * After a failure `/me` is read before this rejects: the change can have been made without its
  * answer arriving.
  */
 export async function replaceSession(send: () => Promise<CurrentUser>): Promise<void> {
-  const generation = currentGeneration();
+  const hold = { generation: currentGeneration(), ended: Promise.resolve() };
   reading.abort();
-  replacing = generation;
+  replacing = hold;
+  const done = replace(hold.generation, send);
+  // Only that it has ended: its failure is for the caller.
+  hold.ended = done.catch(() => undefined);
+  await done;
+}
+
+async function replace(generation: Generation, send: () => Promise<CurrentUser>): Promise<void> {
   try {
     const user = await send();
     replacing = undefined;
@@ -137,11 +145,19 @@ export function startSession(user: CurrentUser): void {
 /**
  * Signs out; rejects with the failure when the person is still signed in. When another tab changes
  * the account meanwhile it ends without an error: the page already shows what came of it.
+ *
+ * Beside `replaceSession` it waits: sent with the old cookie, it would be answered as signed out
+ * while the browser gets a new session.
  */
 export async function signOut(): Promise<void> {
   const generation = currentGeneration();
   const before = leaving;
   leaving = generation;
+  if (replacing?.generation === generation) {
+    await replacing.ended;
+    // Signed out meanwhile, or somebody else is signed in, whose session is not ours to end.
+    if (generation.signal.aborted) return;
+  }
   try {
     await request('POST', '/auth/logout');
     endSession();
@@ -182,7 +198,7 @@ function startOver(): void {
 /** Reads the session and keeps it current, until the returned function is called. */
 export function watchSession(): () => void {
   const onFocus = () => {
-    if (replacing !== currentGeneration()) void refreshSession();
+    if (replacing?.generation !== currentGeneration()) void refreshSession();
   };
   const onPageShow = (event: PageTransitionEvent) => {
     // Back from the browser's page cache, where the page heard no message.

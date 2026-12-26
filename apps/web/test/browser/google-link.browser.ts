@@ -1,7 +1,7 @@
 // Linking Google on the settings pages. Google and the API's answers to the three Google routes
 // are stand-ins (google-stand-in.ts); the accounts, the sessions and what `/me` says are real.
 import { type BrowserContext, expect, type Page, test } from '@playwright/test';
-import { accountMenu, signOut } from './account-menu';
+import { accountMenu, openAccountMenu, signOut } from './account-menu';
 import {
   type Account,
   clientAddress,
@@ -14,6 +14,10 @@ import { expectFingerSize } from './finger-size';
 import {
   answer,
   chooseAccount,
+  endSession,
+  expectedOptions,
+  expectNoGoogle,
+  expectNoSideScroll,
   googleButton,
   googleOptions,
   ID_TOKEN,
@@ -99,7 +103,7 @@ test('links Google with the nonce of the API, and offers no way back', async ({
   await button(page, 'Continue').click();
   await expect(googleButton(page)).toHaveText('Google: continue_with');
   await expect(main(page).locator('[tabindex="-1"]').last()).toBeFocused();
-  expect((await googleOptions(page)).nonce).toBe(NONCE);
+  expect(await googleOptions(page)).toEqual(expectedOptions('continue_with', NONCE));
   await chooseAccount(page);
 
   await expect(status(page)).toHaveText(LINKED);
@@ -125,7 +129,7 @@ test('links Google with the nonce of the API, and offers no way back', async ({
   }
 
   await page.getByRole('link', { name: 'Back to the settings' }).click();
-  await expect(heading(page, 'Settings')).toBeVisible();
+  await expect(heading(page, 'Settings')).toBeFocused();
   await expect(main(page)).toContainText('Google is linked. You can sign in with it.');
   // The only controls: no way to unlink, and none to link another one.
   await expect(main(page).getByRole('button')).toHaveText(['Change password']);
@@ -134,6 +138,110 @@ test('links Google with the nonce of the API, and offers no way back', async ({
   await expect(main(page).getByRole('button')).toHaveCount(0);
   await expect(main(page).getByRole('link')).toHaveText(['Back to the settings']);
   expect(google.leaks).toEqual([]);
+});
+
+test('leaves the document of Google by a link, the menu and the back button', async ({
+  page,
+  context,
+}) => {
+  await prepare(context, await verifiedAccount());
+  const documents: string[] = [];
+  page.on('request', (request) => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+      documents.push(new URL(request.url()).pathname);
+    }
+  });
+  // Where the settings of the account were on the page, even for a moment.
+  const settingsIn = new Set<string>();
+  await page.exposeFunction('reportSettings', (path: string) => settingsIn.add(path));
+  await page.addInitScript(() => {
+    const loaded = location.pathname;
+    new MutationObserver(() => {
+      if (document.querySelector('input[type="password"]') === null) return;
+      (window as unknown as { reportSettings(path: string): void }).reportSettings(loaded);
+    }).observe(document, { subtree: true, childList: true });
+  });
+  const leave = async (how: () => Promise<unknown>, title: string, path: string) => {
+    documents.length = 0;
+    await how();
+    await expect(heading(page, title)).toBeFocused();
+    await expect(page).toHaveURL(`${googleWebOrigin()}${path}`);
+    await expect(accountMenu(page)).toBeVisible();
+    await expectNoGoogle(page);
+    expect(documents.filter((address) => address === path).length).toBeLessThanOrEqual(1);
+  };
+  await openGoogle(page);
+  await leave(() => page.getByRole('link', { name: 'Workaholyx' }).click(), 'Welcome', '/');
+  expect(documents).toEqual(['/']);
+  // Back on the page of Google in the other document: it asks for a load of its own.
+  await page.goBack();
+  await expect(heading(page, 'Link Google')).toBeVisible();
+  await expect(button(page, 'Continue')).toBeVisible();
+  await page.goForward();
+  await expect(heading(page, 'Welcome')).toBeVisible();
+
+  await openGoogle(page);
+  await leave(
+    async () => (await openAccountMenu(page)).getByRole('menuitem', { name: 'Settings' }).click(),
+    'Settings',
+    '/settings',
+  );
+  await expect(page.getByLabel('Current password', { exact: true })).toBeVisible();
+  expect(documents).toEqual(['/settings']);
+  expect([...settingsIn]).toEqual(['/settings']);
+  await page.getByRole('link', { name: 'Link a Google account' }).click();
+  await button(page, 'Continue').click();
+  await expect(googleButton(page)).toBeVisible();
+  await leave(() => page.goBack(), 'Settings', '/settings');
+});
+
+test('signs out for good while Google is being linked', async ({ page, context }) => {
+  const account = await verifiedAccount('Person A');
+  await prepare(context, account);
+  const other = await context.newPage();
+  await open(other, '/');
+  await expect(other.getByText(account.name)).toBeVisible();
+  await openGoogle(page);
+  const [asked, released] = [
+    Promise.withResolvers<undefined>(),
+    Promise.withResolvers<undefined>(),
+  ];
+  await page.route(LINK, async (route) => {
+    // As the API does: the old session ends first, and the new cookie comes with the answer.
+    await endSession(context);
+    asked.resolve(undefined);
+    await released.promise;
+    await route.fulfill({ json: await linkAs(context, account) });
+  });
+  let logouts = 0;
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/auth/logout') logouts += 1;
+  });
+  await answer(page);
+  await asked.promise;
+  await signOut(page);
+  const item = page.getByRole('menuitem', { name: 'Sign out' });
+  await expect(item).toHaveAttribute('aria-busy', 'true');
+  // Forced: Playwright waits for a disabled item, a person does not.
+  await item.click({ force: true });
+  expect(logouts).toBe(0);
+  released.resolve(undefined);
+  for (const tab of [page, other]) await expect(heading(tab, 'Sign in')).toBeVisible();
+  expect(logouts).toBe(1);
+  expect((await context.request.get(`${webOrigin()}/api/me`)).status()).toBe(401);
+  await focus(page);
+  await page.reload();
+  await expect(heading(page, 'Sign in')).toBeVisible();
+});
+
+test('fits a small screen, also when it gets smaller', async ({ page, context }) => {
+  await prepare(context, await verifiedAccount());
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await openGoogle(page);
+  for (const width of [320, 844, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expectNoSideScroll(page, width);
+  }
 });
 
 for (const [code, httpStatus, text] of [

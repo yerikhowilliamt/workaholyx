@@ -8,6 +8,9 @@ import { expectFingerSize } from './finger-size';
 import {
   answer,
   chooseAccount,
+  expectedOptions,
+  expectNoGoogle,
+  expectNoSideScroll,
   googleButton,
   googleOptions,
   ID_TOKEN,
@@ -15,7 +18,7 @@ import {
   sessionOf,
   withGoogle,
 } from './google-stand-in';
-import { GOOGLE_CLIENT_ID, googleWebOrigin, printed, webOrigin } from './stack';
+import { googleWebOrigin, printed, webOrigin } from './stack';
 
 test.beforeEach(async ({ context }) => {
   await context.setExtraHTTPHeaders({ 'X-Forwarded-For': clientAddress() });
@@ -107,16 +110,18 @@ test('signs in with Google, sends the token once and tells the other tabs', asyn
   await expect(googleButton(page)).toHaveCSS('height', '40px');
   await expect(googleButton(page)).toHaveCSS('cursor', 'pointer');
   await expect(page.frameLocator('iframe').getByRole('heading', { name: 'G' })).toBeVisible();
-  expect(await googleOptions(page)).toEqual({ client_id: GOOGLE_CLIENT_ID });
+  expect(await googleOptions(page)).toEqual(expectedOptions('signin_with'));
   await chooseAccount(page);
 
   await expect(page).toHaveURL(`${googleWebOrigin()}/`);
   await expect(page.getByText(account.name)).toBeVisible();
   await expect(other.getByText(account.name)).toBeVisible();
+  await expect(heading(page, 'Welcome')).toBeFocused();
   expect(bodies).toEqual([{ idToken: ID_TOKEN }]);
   expect(violations).toEqual([]);
   expect(google.leaks).toEqual([]);
   expect(new Set(google.asked)).toEqual(new Set(['client', 'style', 'status', 'button', 'select']));
+  for (const tab of [page, other]) await expectNoGoogle(tab);
 });
 
 for (const verified of [true, false]) {
@@ -129,6 +134,7 @@ for (const verified of [true, false]) {
     await chooseAccount(page);
     await expect(page).toHaveURL(`${googleWebOrigin()}${verified ? '/' : '/check-email'}`);
     await expect(heading(page, verified ? 'Welcome' : 'Check your email')).toBeFocused();
+    await expectNoGoogle(page);
     expect(bodies).toHaveLength(1);
   });
 }
@@ -179,6 +185,73 @@ test('loads the sign-in page once more when the router led there, before its for
   await chooseAccount(page);
   await expect(page).toHaveURL(`${googleWebOrigin()}/settings`);
   expect(google.leaks).toEqual([]);
+});
+
+test('shows an account only in a document of its own', async ({ page, context }) => {
+  const account = await verifiedAccount('Person A');
+  await withGoogle(context);
+  // Where the account was on the page, by the address its document was loaded at.
+  const shownIn = new Set<string>();
+  await page.exposeFunction('reportAccount', (path: string) => shownIn.add(path));
+  await page.addInitScript((name) => {
+    const loaded = location.pathname;
+    new MutationObserver(() => {
+      if (
+        document.querySelector('[aria-label^="Account menu"]') ||
+        document.documentElement.textContent.includes(name)
+      ) {
+        (window as unknown as { reportAccount(path: string): void }).reportAccount(loaded);
+      }
+    }).observe(document, { subtree: true, childList: true, characterData: true });
+  }, account.name);
+  const documents = documentsOf(page);
+  await open(page, '/sign-in?next=%2Fsettings%3Ffrom%3Dlink');
+  await submit(page, account);
+  await expect(page).toHaveURL(`${googleWebOrigin()}/settings?from=link`);
+  await expect(heading(page, 'Settings')).toBeFocused();
+  await expect(accountMenu(page)).toBeVisible();
+  expect(documents).toEqual(['/sign-in?next=%2Fsettings%3Ffrom%3Dlink', '/settings?from=link']);
+  expect([...shownIn]).toEqual(['/settings']);
+  await expectNoGoogle(page);
+
+  // Not again in the new document, and a page without an account needs none.
+  await page.getByRole('link', { name: 'Workaholyx' }).click();
+  await expect(heading(page, 'Welcome')).toBeFocused();
+  await signOut(page);
+  await page.getByRole('link', { name: 'Forgot your password?' }).click();
+  await expect(heading(page, 'Reset your password')).toBeFocused();
+  expect(documents).toHaveLength(2);
+});
+
+test('loads no page for the sake of Google without a client ID', async ({ page, context }) => {
+  const account = await verifiedAccount();
+  const documents = documentsOf(page);
+  await page.goto(`${webOrigin()}/sign-in`);
+  await submit(page, account);
+  await expect(heading(page, 'Welcome')).toBeFocused();
+  expect(documents).toEqual(['/sign-in']);
+  // The 404 of Google's page, whose link the router follows.
+  await page.goto(`${webOrigin()}/settings/google`);
+  await page.getByRole('link', { name: 'Go to the start page' }).click();
+  await expect(heading(page, 'Welcome')).toBeFocused();
+  expect(documents).toEqual(['/sign-in', '/settings/google']);
+  await context.clearCookies();
+});
+
+test('fits a small screen, also when it gets smaller', async ({ page, context }) => {
+  await withGoogle(context);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await open(page, '/sign-in');
+  await expect(googleButton(page)).toBeVisible();
+  for (const width of [320, 844, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expectNoSideScroll(page, width);
+    const button = (await googleButton(page).boundingBox()) ?? { x: 0, width: 0 };
+    const field = (await email(page).boundingBox()) ?? { x: 0, width: 0 };
+    expect(button.x + button.width / 2).toBeCloseTo(field.x + field.width / 2, 0);
+    // Inside the card's padding, as the field is.
+    expect(button.width).toBeLessThanOrEqual(field.width);
+  }
 });
 
 test('asks before it loads the page again after a sign-out, and loses nothing before', async ({

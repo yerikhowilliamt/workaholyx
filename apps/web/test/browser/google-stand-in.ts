@@ -4,7 +4,7 @@
 import { type BrowserContext, expect, type Page, type Route } from '@playwright/test';
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
 import type { Account } from './accounts';
-import { webOrigin } from './stack';
+import { GOOGLE_CLIENT_ID, webOrigin } from './stack';
 
 /** No ID token: only a text to look for in places where a token must never be. */
 export const ID_TOKEN = 'fake-google-id-token-0123456789';
@@ -22,6 +22,7 @@ function script(): void {
     callback: (answer: { credential: string }) => void;
   }
   let options: Options | undefined;
+  let look: Record<string, string | number> | undefined;
   const style = document.createElement('style');
   style.setAttribute('nonce', document.currentScript?.nonce ?? '');
   style.textContent = '.fake-google{height:40px;display:block;color:#111;background:#fff}';
@@ -35,7 +36,8 @@ function script(): void {
   });
   const id = {
     initialize: (given: Options) => (options = given),
-    renderButton: (parent: HTMLElement, look: Record<string, string | number>) => {
+    renderButton: (parent: HTMLElement, given: Record<string, string | number>) => {
+      look = given;
       const frame = document.createElement('iframe');
       frame.src = 'https://accounts.google.com/gsi/button';
       frame.title = 'Google';
@@ -43,19 +45,21 @@ function script(): void {
       frame.height = '20';
       const button = document.createElement('button');
       button.className = 'fake-google';
-      button.textContent = `Google: ${String(look.text)}`;
-      button.style.width = `${String(look.width)}px`;
+      button.textContent = `Google: ${String(given.text)}`;
+      button.style.width = `${String(given.width)}px`;
       button.onclick = () => {
         window.open('https://accounts.google.com/gsi/select', 'google', 'width=400,height=500');
       };
-      parent.append(button, frame);
+      const whole = document.createElement('div');
+      whole.append(button, frame);
+      parent.append(whole);
     },
   };
   Object.assign(window, {
     google: { accounts: { id } },
     // For a test that needs an answer without the popup.
     fakeGoogle: {
-      options: () => options,
+      options: () => ({ ...options, button: look }),
       answer: (credential: string) => options?.callback({ credential }),
     },
   });
@@ -121,16 +125,56 @@ export async function chooseAccount(page: Page): Promise<void> {
   await (await popup).getByRole('button', { name: 'Person' }).click();
 }
 
-/** What the page gave Google's script. */
-export function googleOptions(page: Page): Promise<{ client_id: string; nonce?: string }> {
-  return page.evaluate(() => {
-    const { client_id, nonce } = (
-      window as unknown as {
-        fakeGoogle: { options(): { client_id: string; nonce?: string } };
-      }
-    ).fakeGoogle.options();
-    return { client_id, ...(nonce !== undefined && { nonce }) };
+/** Everything the page gave Google's script; a function shows as its type. */
+export async function googleOptions(page: Page): Promise<Record<string, unknown>> {
+  const options = await page.evaluate(() =>
+    JSON.stringify(
+      (window as unknown as { fakeGoogle: { options(): object } }).fakeGoogle.options(),
+      (_key, value: unknown) => (typeof value === 'function' ? 'function' : value),
+    ),
+  );
+  return JSON.parse(options) as Record<string, unknown>;
+}
+
+/** All that Google may be given; a new option is a decision, for example a sign-in by itself. */
+export const expectedOptions = (text: string, nonce?: string) => ({
+  client_id: GOOGLE_CLIENT_ID,
+  callback: 'function',
+  ...(nonce !== undefined && { nonce }),
+  button: {
+    type: 'standard',
+    theme: 'outline',
+    size: 'large',
+    shape: 'pill',
+    text,
+    locale: 'en',
+    width: 256,
+  },
+});
+
+/** The document has nothing of Google: no script, and a policy that refuses its origin. */
+export async function expectNoGoogle(page: Page): Promise<void> {
+  const found = await page.evaluate(async () => {
+    const refused = new Promise<string>((resolve) => {
+      document.addEventListener('securitypolicyviolation', (event) => {
+        resolve(event.effectiveDirective);
+      });
+    });
+    const url = 'https://accounts.google.com/gsi/status';
+    const answered = await fetch(url).then(
+      () => 'answered',
+      () => refused,
+    );
+    return { script: 'google' in window, answered };
   });
+  expect(found).toEqual({ script: false, answered: 'connect-src' });
+}
+
+/** Nothing makes the page wider than the screen. */
+export async function expectNoSideScroll(page: Page, width: number): Promise<void> {
+  await expect
+    .poll(() => page.evaluate(() => [innerWidth, document.documentElement.scrollWidth]))
+    .toEqual([width, width]);
 }
 
 /** Google's answer without its popup; twice at once when asked. */
@@ -154,6 +198,16 @@ export async function sessionOf(context: BrowserContext, account: Account) {
   });
   expect(response.status()).toBe(200);
   return (await response.json()) as object;
+}
+
+/** Ends the session of this browser in the API, which leaves the old cookie in the browser. */
+export async function endSession(context: BrowserContext): Promise<void> {
+  const cookie = (await context.cookies()).map(({ name, value }) => `${name}=${value}`).join('; ');
+  const response = await fetch(`${webOrigin()}/api/auth/logout`, {
+    method: 'POST',
+    headers: { [CLIENT_VERSION_HEADER]: String(CLIENT_VERSION), Origin: webOrigin(), cookie },
+  });
+  expect(response.status).toBe(204);
 }
 
 export function refuse(route: Route, status: number, code: string): Promise<void> {

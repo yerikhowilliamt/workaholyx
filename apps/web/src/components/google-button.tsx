@@ -9,6 +9,7 @@ import {
   documentFits,
   type GoogleLabel,
   loadGoogle,
+  rememberClientId,
   shouldReload,
   showGoogleButton,
 } from '../lib/google';
@@ -40,6 +41,9 @@ export function GooglePage({
   const signedOut = useSession().status === 'signed-out';
   const reload = shouldReload(usePathname()) && signedOut && clientId !== undefined;
   const loadPage = useEffectEvent(useLoadPage());
+  useEffect(() => {
+    if (clientId !== undefined) rememberClientId();
+  }, [clientId]);
   useEffect(() => {
     if (reload) loadPage();
   }, [reload]);
@@ -89,7 +93,7 @@ export function GoogleButton({
       {state === 'loading' && <Spinner aria-label="Loading Google" />}
       {state === 'failed' && <Alert tone="warning">{whenFailed}</Alert>}
       {/* Google's frame is light; in a dark page the browser would paint a white box behind it. */}
-      <div ref={place} className="scheme-light" />
+      <div ref={place} className="flex justify-center scheme-light" />
     </>
   );
 }

@@ -569,3 +569,103 @@ describe('replacing the session', () => {
     expect(shown(other)).toMatchObject({ status: 'verified', user: linked });
   });
 });
+
+describe('a sign-out while the session is being replaced', () => {
+  const linked = account(1, { googleLinked: true });
+
+  /** One browser: a cookie for all its tabs, and the sessions the API knows. */
+  function browser() {
+    let cookie = 'old';
+    const valid = new Set(['old']);
+    const answer = Promise.withResolvers<'linked' | 'refused' | 'lost' | 'unread' | '401'>();
+    const answers = { logout: 0 };
+    const untilAborted = (init?: RequestInit) =>
+      new Promise<never>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(init.signal?.reason as Error);
+        });
+      });
+    fetched.mockImplementation(async (url, init) => {
+      const sent = cookie;
+      requests.push(`${init?.method ?? ''} ${url as string}`);
+      if (url === '/api/me/google-link') {
+        const result = await Promise.race([answer.promise, untilAborted(init)]);
+        if (result === '401') {
+          valid.clear();
+          return refused(401, 'UNAUTHENTICATED');
+        }
+        if (result === 'refused') return refused(409, 'GOOGLE_ACCOUNT_IN_USE');
+        valid.delete('old');
+        valid.add('new');
+        if (result === 'lost') throw new TypeError();
+        cookie = 'new';
+        return result === 'linked' ? signedIn(linked) : new Response('Error', { status: 500 });
+      }
+      if (!valid.has(sent)) return refused(401, 'UNAUTHENTICATED');
+      if (url !== '/api/auth/logout') return me();
+      answers.logout += 1;
+      valid.delete(sent);
+      return new Response(null, { status: 204 });
+    });
+    return { answer, answers, signedIn: () => valid.has(cookie) };
+  }
+
+  async function linking() {
+    const stub = browser();
+    const [tab, other] = [await openTab(), await openTab()];
+    const link = tab.session.replaceSession(() =>
+      tab.client.request('POST', '/me/google-link', { schema: currentUserSchema }),
+    );
+    // The caller gets the failure; the sign-out must not make a second, unhandled one of it.
+    const failed = link.then(
+      () => false,
+      () => true,
+    );
+    return { ...stub, tab, other, failed };
+  }
+
+  it.each([
+    ['linked', 1, false],
+    ['refused', 1, true],
+    ['unread', 1, true],
+    // The browser has the old cookie only, so there is no session left to end.
+    ['lost', 0, true],
+    ['401', 0, true],
+  ] as const)('leaves no session in the browser: %s', async (result, logouts, fails) => {
+    const { tab, other, answer, answers, failed, signedIn: still } = await linking();
+    const signingOut = [tab.session.signOut(), tab.session.signOut()];
+    await settled();
+    expect(requests.filter((sent) => sent.includes('logout'))).toEqual([]);
+    answer.resolve(result);
+    await expect(Promise.all(signingOut)).resolves.toBeDefined();
+    expect(await failed).toBe(fails);
+    await settled();
+    expect(answers.logout).toBe(logouts);
+    expect(still()).toBe(false);
+    expect([shown(tab), shown(other)]).toEqual([
+      { status: 'signed-out' },
+      { status: 'signed-out' },
+    ]);
+  });
+
+  it('sends nothing when somebody else is signed in by then', async () => {
+    const { tab, other, failed, signedIn: still } = await linking();
+    const signingOut = tab.session.signOut();
+    me = () => signedIn(B);
+    other.session.startSession(B);
+    await settled();
+    await expect(signingOut).resolves.toBeUndefined();
+    expect(await failed).toBe(true);
+    expect(requests.filter((sent) => sent.includes('logout'))).toEqual([]);
+    expect(still()).toBe(true);
+    expect(shown(tab)).toMatchObject({ status: 'verified', user: B });
+  });
+
+  it('waits no longer once the change has ended', async () => {
+    const { tab, answer, answers, failed } = await linking();
+    answer.resolve('linked');
+    await failed;
+    await tab.session.signOut();
+    expect(answers.logout).toBe(1);
+  });
+});

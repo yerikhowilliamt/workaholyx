@@ -47,3 +47,18 @@ describe('loading a page again', () => {
     expect([shouldReload('/sign-in'), documentFits()]).toEqual([false, false]);
   });
 });
+
+describe('leaving the document of Google', () => {
+  it.each([
+    ['/sign-in', true, '/', true],
+    ['/settings/google', true, '/settings', true],
+    ['/sign-in', true, '/settings/google', false],
+    ['/', true, '/settings', false],
+    ['/sign-in', false, '/', false],
+    [null, true, '/', false],
+  ])('loaded as %s, client ID %s, on the way to %s: %s', async (loaded, seen, to, expected) => {
+    const { mustLeaveDocument, rememberClientId } = await documentAt(loaded);
+    if (seen) rememberClientId();
+    expect(mustLeaveDocument(to)).toBe(expected);
+  });
+});
