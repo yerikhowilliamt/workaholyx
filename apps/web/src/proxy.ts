@@ -23,5 +23,5 @@ export function proxy(request: NextRequest): NextResponse {
 
 export const config = {
   // Not /api: the API's answers keep their own headers, a file download its stricter policy.
-  matcher: '/((?!api/|_next/static/|_next/image$).*)',
+  matcher: '/((?!api/|_next/static/).*)',
 };

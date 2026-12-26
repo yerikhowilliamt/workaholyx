@@ -12,6 +12,9 @@ const nextConfig: NextConfig = {
   agentRules: false,
   experimental: { agentUpgrade: false },
   poweredByHeader: false,
+  // Turns off /_next/image, which no page uses: it makes this server itself request any path of the
+  // site, /api included, so a caller could reach API paths that the reverse proxy refuses.
+  images: { unoptimized: true },
   rewrites: () => Promise.resolve([{ source: '/api/:path*', destination: `${apiTarget}/:path*` }]),
 };
 

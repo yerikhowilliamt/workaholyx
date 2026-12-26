@@ -177,6 +177,13 @@ test('stops a JSON request of another origin at the preflight', async ({ page })
   });
 });
 
+test('never requests a path of the API for the image route', async ({ request }) => {
+  const before = (await recorded()).length;
+  expect((await request.get(`${webOrigin()}${IMAGE_OF_API}`)).status()).toBe(404);
+  const paths = (await recorded()).slice(before).map(({ path }) => path);
+  expect(paths).not.toContain('/health/ready');
+});
+
 test('passes the answer through unchanged', async ({ page }) => {
   // Of the connection between two servers, not of the answer (RFC 9110 section 7.6.1), and the
   // body's transfer form, which the web app may change.
@@ -248,6 +255,9 @@ const GOOGLE_POLICY = POLICY.replace(
   .replace("connect-src 'self'", "connect-src 'self' https://accounts.google.com/gsi/")
   .replace('; object-src', '; frame-src https://accounts.google.com/gsi/; object-src');
 
+// Next.js's image route, asked for a path of the API that the reverse proxy keeps private.
+const IMAGE_OF_API = '/_next/image?url=%2Fapi%2Fhealth%2Fready&w=64&q=75';
+
 const PATHS = [
   '/',
   '/settings',
@@ -260,6 +270,7 @@ const PATHS = [
   '/no-such-page',
   // Only starts like the image route, so it is a page.
   '/_next/imagefoo',
+  IMAGE_OF_API,
 ];
 // Without a client ID the last one is a 404, with the policy of every other page.
 const GOOGLE_PATHS = ['/sign-in', '/register', '/settings/google'];
