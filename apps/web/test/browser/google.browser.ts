@@ -460,6 +460,7 @@ for (const scheme of ['dark', 'light'] as const) {
     await page.setViewportSize({ width: 390, height: 844 });
     await open(page, '/');
     await signOut(page);
+    await expect(button(page, 'Continue with Google')).toBeVisible();
     await expectAccessible(page);
     await expectFingerSize(button(page, 'Continue with Google'));
     await button(page, 'Sign in').focus();

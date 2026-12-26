@@ -459,6 +459,8 @@ test('works where the router led to the page without a load', async ({ page, con
   const { google, starts } = await prepare(context, account);
   await open(page, '/settings');
   await signOut(page);
+  // The router writes this address when its page has arrived, over any written before.
+  await expect(page).toHaveURL(`${googleWebOrigin()}/sign-in?next=%2Fsettings`);
   await page.evaluate(() => {
     history.replaceState(history.state, '', '/sign-in?next=%2Fsettings%2Fgoogle');
   });
