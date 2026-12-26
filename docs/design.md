@@ -1,9 +1,11 @@
 # Design System: Workaholyx
 
-**Version:** 1.3
-**Date:** 2026-12-24
+**Version:** 1.4
+**Date:** 2026-12-26
 **Status:** Agreed baseline for frontend implementation.
 **Inputs:** PRD v1.2 (FR-11, FR-16, FR-25–FR-28, FR-38–FR-40, NFR-05), System Design (D-10, D-23, §4.6).
+
+Version 1.4 records three details of the built account pages, decided by the project owner on 2026-12-26. The account menu is not modal, and the chosen item of a menu of choices shows a 16px `check` icon (§6.5). Google's own sign-in button may be less than 44px tall on phones, because Google draws it (§4.4, §6.1). Tokens, colors and every other rule are unchanged.
 
 Version 1.3 changes one component, decided by the project owner on 2026-12-24 after looking at the built design system: the Destructive button read as too thin in the dark theme. In both themes it now rests on the `state-danger` tint, and on hover and press its border reads as 2px (§6.1). Tokens, colors and contrast ratios are unchanged; `state-danger` on its tint stays as computed in §2.4.
 
@@ -213,7 +215,7 @@ The workflow has five columns with review enabled and three without it (FR-16). 
 | `768–1279px` (tablet / small laptop) | Horizontal scroll with scroll-snap per column. Columns are 288px wide. The card detail opens as a floating sheet over a scrim. |
 | `≥ 1280px` | Columns share the width equally (at least 220px each), so all five fit at 1280px. While the card detail is open, the board scrolls horizontally with 288px columns beside it. The card detail is a floating right-hand sheet (480px wide, starting 14px below the navigation capsule and inset 16px from the right and bottom edges, `radius-lg`, `elevation-sheet`), not a dialog, with no scrim. It never covers the capsule, and the selected card stays in view beside it. Below 1280px the sheet is modal: it traps focus and the board behind it is inert. |
 
-Touch targets: at least **44×44px** on phones and at least 24×24px everywhere (WCAG 2.2 SC 2.5.8).
+Touch targets: at least **44×44px** on phones and at least 24×24px everywhere (WCAG 2.2 SC 2.5.8). One exception: Google's own sign-in button may be less than 44px tall on phones, because Google draws it and offers only fixed sizes. It is asked for in Google's largest size, and the 24px minimum still holds.
 
 Every MVP function must be reachable on phone (FR-40). Administration tables become stacked row cards below 768px rather than scrolling horizontally.
 
@@ -291,7 +293,7 @@ All values reference the tokens above. The focus ring is identical everywhere: *
 | **Ghost** | transparent, `text-secondary` | `surface-hover` fill, `text-primary` | same as hover | `text-disabled` |
 | **Destructive** | `state-danger` tint fill, 1px `state-danger` border, `state-danger` text | the border thickens to 2px, inward, so the size stays | same as hover | no fill, `border-subtle`, `text-disabled` |
 
-- Sizes: `sm` 32px tall (padding x 12px), `md` 36px (padding x 16px), `lg` 44px (padding x 20px). **On phones every button renders at least 44px tall.**
+- Sizes: `sm` 32px tall (padding x 12px), `md` 36px (padding x 16px), `lg` 44px (padding x 20px). **On phones every button renders at least 44px tall**, except Google's own (§4.4).
 - Shape `radius-full`. No button has a gradient, an inset highlight or a drop shadow, except the `edge` + `hairline` of Secondary. Every enabled button scales to 0.98 while pressed (§6.9).
 - **At most one primary button per view region.** Confirming an irreversible action uses Destructive, never Primary.
 - Loading: the label stays visible, and a 14px spinner replaces the leading icon. Width does not change.
@@ -337,6 +339,8 @@ Avatars are monochrome initials (`text-primary` mixed 7% into `surface-card`, `e
 ### 6.5 Menus, popovers, dialogs, sheets
 
 - Menus and popovers use `surface-raised`, `elevation-3`, `radius-md`, padding `1.5`, with items at least 32px tall (44px on phone), `radius-sm`, and a hover fill of `text-primary` at 5%.
+- In a menu of choices, such as the theme, the chosen item shows a 16px `check` icon at its right end.
+- The **account menu is not modal**: the rest of the page stays available to screen readers while it is open, so the error of a sign-out is announced, and the focus stays on the heading of the page the menu led to. This is an option of Radix, not a change to its behaviour (§8.3).
 - The **"Move to…" menu** lists only transitions permitted for the current user (FR-16). A transition requiring text opens a dialog before anything is sent (FR-26).
 - Dialogs use `surface-raised`, `elevation-3`, `overlay-scrim` with a 3px backdrop blur, `radius-lg`, padding `6`, and a max width of 480px (560px for impact-preview confirmations).
 - On phones, dialogs and the card detail become bottom sheets (full width, 88% of the viewport height, 20px top corners, drag handle). Only the handle starts a drag, so the content scrolls normally; dragging it down far enough closes the sheet.

@@ -1,7 +1,7 @@
 # System Design: Workaholyx
 
-**Version:** 1.12  
-**Date:** 2026-12-22  
+**Version:** 1.13  
+**Date:** 2026-12-26  
 **Status:** Final — approved design baseline. Final means the design decisions are agreed; it does not claim implementation, passed verification, load testing, a recovery drill, or deployment.  
 **Product baseline:** [PRD v1.2](prd.md), dated 2026-09-24.
 
@@ -28,6 +28,8 @@ Version 1.10 states in Section 5.4.2 what the periodic reconciliation checks, as
 Version 1.11 corrects where recovery gets an ownership back in Section 5.4.4 step 2. The journal holds revocations and never a membership grant, so after a handover that the backup does not hold (an owner invited a successor, who accepted, and the first owner left) it names the owner who left and nobody who replaced them. The operator therefore restores that ownership from the database as it stood before the restore, which the runbook keeps for that purpose, together with the incident record, and not from the journal. If that copy is gone, recovery stays stopped and the project owner decides; no ownership is granted without a record of how the person came to it.
 
 Version 1.12 revises three statements before API v1 is frozen. Section 4.8.3 and Section 4.6 state what a `workspace` invalidation means for a client: the board summary shows the status labels, the review policy, the board name and, derived from memberships, each card's hold, and none of these changes advances the board revision, so a board or card client also subscribes to its workspace and refetches the board summary and the card detail on that invalidation. The revision probe guards only the changes that advance the revision, so a client that reconnects or regains focus fetches the board summary instead of trusting the comparison alone. Section 4.8.3 also records that anchor verification which moves an outcome's final time or a pending deletion's earliest deletion time, and a registration that joins a case and moves an outcome under case, advance the revision, as every summary-visible change does. Section 4.5 states that a competing proposal to request the card's deletion or to finalize an upload is not eligible, so only the saved result can be preserved. The pointer to the ERD in Section 9.3 names the current version.
+
+Version 1.13 states in Section 4.6 that the outcome of a password save can outlive a logout. When the outcome of a password save is not known, the page keeps the user ID of that save in memory, so that the same person, back on the same page, is told that the password may have changed. The ID is never stored, sent or shown to another account.
 
 ## 1. Overview
 
@@ -255,7 +257,7 @@ Keep shared manual order distinct from personal sorting. A proposed dense order 
 
 Personal sorting is High → Normal → Low, then deadline ascending with null deadlines last, and a stable ID tie-breaker proposed. It never writes shared order. Stage labels map to stable canonical meanings.
 
-Separate authoritative fetched data, local drafts, and pending/unknown operation state. A refetch must not overwrite a draft or silently replace its expected version. Under D-23, when an invalidation affects a card with an open draft, the client marks the draft outdated and shows what changed. It disables submission until the user explicitly rebases the draft onto the refreshed state, which replaces the draft's `expectedVersion` and `contextRef`. After a rebase, the command is judged against the new context like any fresh action. Cache keys include user and scope; logout/account switches clear old state, cancel reads, close sockets and advance a frontend generation so late responses cannot populate the new account's UI. Cancellation of a browser request does not undo a committed mutation.
+Separate authoritative fetched data, local drafts, and pending/unknown operation state. A refetch must not overwrite a draft or silently replace its expected version. Under D-23, when an invalidation affects a card with an open draft, the client marks the draft outdated and shows what changed. It disables submission until the user explicitly rebases the draft onto the refreshed state, which replaces the draft's `expectedVersion` and `contextRef`. After a rebase, the command is judged against the new context like any fresh action. Cache keys include user and scope; logout/account switches clear old state, cancel reads, close sockets and advance a frontend generation so late responses cannot populate the new account's UI. One exception outlives a logout or an account switch: when the outcome of a password save is not known, the user ID of that save stays in the memory of the page, so that the same person can still be told about it. It is never stored, sent or shown to another account, and it ends with the page. Cancellation of a browser request does not undo a committed mutation.
 
 On lost/stale connectivity, retain previously loaded data only with a visible stale indicator and disable mutations. Reconnect authenticates, reauthorizes subscriptions, reconciles unknown operations, obtains current snapshots, and only then enables actions. Revision probes on reconnect/focus and bounded periodic checks repair missing invalidations of the changes that advance the board revision (Section 4.8.3); a lost `workspace` invalidation does not move the revision, so reconnect and focus fetch the board summary instead of trusting the comparison alone. The interval and timeout are validation items, not established performance settings.
 
