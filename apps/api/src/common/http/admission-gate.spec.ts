@@ -83,7 +83,7 @@ describe('createAdmissionGate', () => {
     gate.middleware(late.request, late.asResponse, late.next);
     expect(late.next).not.toHaveBeenCalled();
     expect(socket.destroy).not.toHaveBeenCalled();
-    expect(running.response.setHeader).toHaveBeenCalledWith('Connection', 'close');
+    expect(running.response.setHeader).not.toHaveBeenCalled(); // Node would send no answer behind it
     expect(sent.response.setHeader).not.toHaveBeenCalled();
 
     running.response.emit('close');
@@ -160,7 +160,10 @@ describe('createAdmissionGate on a real connection', () => {
    * to stop. Its headers have left before that, unless `begun` is false: then they say
    * `Connection: close`. The client leaves its side open, as some proxies do.
    */
-  async function answering(size: number, { begun = true } = {}) {
+  async function answering(
+    size: number,
+    { begun = true, request: first = 'GET / HTTP/1.1\r\nHost: x\r\n\r\n' } = {},
+  ) {
     const gate = createAdmissionGate();
     const requests: { response: ServerResponse; served: boolean }[] = [];
     const server = createServer((request, response) => {
@@ -187,7 +190,7 @@ describe('createAdmissionGate on a real connection', () => {
     client.on('error', (error) => (reset = error));
     client.pause();
     const arrived = once(server, 'request');
-    client.write('GET / HTTP/1.1\r\nHost: x\r\n\r\n');
+    client.write(first);
     await arrived;
     gate.stop();
     const response = requests[0]?.response;
@@ -270,6 +273,141 @@ describe('createAdmissionGate on a real connection', () => {
     ended.server.closeIdleConnections();
     ended.client.write(queued(1_000) + 'x'.repeat(1_000));
     await ended.expectWhole();
+  });
+
+  it('keeps an answer handed over when the client then ends its side', async () => {
+    const { server, client, response, expectWhole } = await answering(LARGE);
+    const late = once(server, 'request');
+    client.write(queued(400_000) + 'x'.repeat(200_000));
+    await late;
+    response.end('x'.repeat(LARGE - 1));
+    client.end('x'.repeat(200_000));
+    await expectWhole();
+  });
+
+  it('still ends a running request whose client leaves', async () => {
+    const { server, client, response } = await answering(SMALL);
+    const late = once(server, 'request');
+    client.write(queued(400_000) + 'x'.repeat(200_000));
+    await late;
+    const closed = once(response, 'close');
+    client.end();
+    await closed;
+    expect(response.writableEnded).toBe(false);
+  });
+
+  it('parses hardly any of the requests a client goes on sending behind an answer', async () => {
+    const { server, client, finish, expectWhole } = await answering(SMALL);
+    let parsed = 0;
+    const late = once(server, 'request');
+    server.on('request', () => (parsed += 1));
+    const flood = 'GET /late HTTP/1.1\r\nHost: x\r\n\r\n'.repeat(20_000);
+    client.write(flood);
+    const [{ socket }] = (await late) as [IncomingMessage];
+    while (socket.bytesRead < flood.length) await new Promise((resolve) => setTimeout(resolve, 5));
+    // Those of the piece Node was parsing when the first one was dropped, 64 KiB at most.
+    expect(parsed).toBeLessThan(3_000);
+    await finish();
+    await expectWhole();
+  });
+
+  it.each([
+    ['in turn', [0, 1], false],
+    ['in turn, headers left before the signal', [0, 1], true],
+    ['the second one first', [1, 0], false],
+  ])(
+    'sends every answer that was running on one connection, then closes it: %s',
+    async (_name, order, begun) => {
+      const gate = createAdmissionGate();
+      const responses: ServerResponse[] = [];
+      const server = createServer((request, response) => {
+        gate.middleware(request, response, () => {
+          if (begun) response.write('x');
+          responses.push(response);
+        });
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const client = connect((server.address() as AddressInfo).port, '127.0.0.1');
+      cleanups.push(() => {
+        client.destroy();
+        server.close();
+      });
+      let received = '';
+      client.on('data', (chunk: Buffer) => (received += chunk.toString('latin1')));
+      const second = new Promise<void>((resolve) => {
+        server.on('request', () => {
+          if (responses.length === 2) resolve();
+        });
+      });
+      client.write('GET / HTTP/1.1\r\nHost: x\r\n\r\n'.repeat(2));
+      await second;
+      gate.stop();
+      server.close();
+      for (const index of order) {
+        responses[index]?.end(`answer ${String(index)}`);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      await once(client, 'end');
+      expect(received.match(/answer \d/g)).toEqual(['answer 0', 'answer 1']);
+      expect(received.match(/Connection: close/g)).toEqual(begun ? null : ['Connection: close']);
+    },
+  );
+
+  it('reads the body of a running upload to its end, also with a request behind it', async () => {
+    const gate = createAdmissionGate();
+    let running: IncomingMessage | undefined;
+    const server = createServer((request, response) => {
+      gate.middleware(request, response, () => {
+        running = request;
+        request.on('end', () => response.end('stored'));
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const client = connect((server.address() as AddressInfo).port, '127.0.0.1');
+    cleanups.push(() => {
+      client.destroy();
+      server.close();
+    });
+    let received = '';
+    client.on('data', (chunk: Buffer) => (received += chunk.toString('latin1')));
+    const arrived = once(server, 'request');
+    client.write(queued(400_000) + 'x'.repeat(100_000));
+    await arrived;
+    gate.stop();
+    client.write('x'.repeat(300_000) + queued(100_000) + 'x'.repeat(100_000));
+    let length = 0;
+    running?.on('data', (chunk: Buffer) => (length += chunk.length));
+    await once(client, 'end');
+    expect(length).toBe(400_000);
+    expect(received).toContain('stored');
+  });
+
+  it.each([
+    ['the request behind its answer', 'GET / HTTP/1.1\r\nHost: x\r\n\r\n', queued(1_000_000_000)],
+    ['the request that was answered', queued(1_000_000_000), ''],
+  ])('cuts a client that goes on sending without end: %s', async (_name, request, behind) => {
+    const { server, client, finish, expectWhole } = await answering(SMALL, { request });
+    if (behind !== '') {
+      const late = once(server, 'request');
+      client.write(behind);
+      await late;
+    }
+    const sending = setInterval(() => client.write('x'.repeat(1_000)), 20);
+    cleanups.push(() => {
+      clearInterval(sending);
+    });
+    const whole = expectWhole();
+    await finish();
+    const since = performance.now();
+    const closed = once(server, 'close');
+    server.close();
+    await closed;
+    const waited = performance.now() - since;
+    expect(waited).toBeGreaterThan(1_900);
+    expect(waited).toBeLessThan(3_000);
+    await whole;
   });
 
   it('cuts a client that never ends its request, so the server can close', async () => {
