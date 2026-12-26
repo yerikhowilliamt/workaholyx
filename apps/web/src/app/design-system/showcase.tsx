@@ -1,0 +1,238 @@
+'use client';
+
+import { Ellipsis, Plus, Trash2 } from 'lucide-react';
+import { useState } from 'react';
+import { toast } from 'sonner';
+import { Icon } from '../../components/icon';
+import { Alert } from '../../components/ui/alert';
+import { Button } from '../../components/ui/button';
+import { Card } from '../../components/ui/card';
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogFooter,
+  DialogTrigger,
+} from '../../components/ui/dialog';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '../../components/ui/dropdown-menu';
+import { Field } from '../../components/ui/field';
+import { Input } from '../../components/ui/input';
+import { Spinner } from '../../components/ui/spinner';
+import { Tooltip } from '../../components/ui/tooltip';
+import { Wordmark } from '../../components/wordmark';
+import { chooseTheme } from '../../lib/theme';
+
+const VARIANTS = ['primary', 'secondary', 'ghost', 'destructive'] as const;
+const SIZES = ['sm', 'md', 'lg'] as const;
+const TONES = ['success', 'warning', 'danger', 'info', 'case'] as const;
+const TYPE = [
+  ['text-display-xl', 'Display extra large'],
+  ['text-display-lg', 'Display large'],
+  ['text-display-md', 'Display medium'],
+  ['text-title-lg', 'Title large'],
+  ['text-title-md', 'Title medium'],
+  ['text-title-card', 'Card title'],
+  ['text-title-sm', 'Title small'],
+  ['text-body-lg', 'Body large'],
+  ['text-body', 'Body'],
+  ['text-label', 'Label'],
+  ['text-caption', 'Caption 12:00'],
+  ['text-overline uppercase', 'Overline'],
+] as const;
+
+function Section({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <section className="flex flex-col gap-3">
+      <h2 className="text-title-lg">{title}</h2>
+      {children}
+    </section>
+  );
+}
+
+export function Showcase({ fail }: { fail: boolean }) {
+  const [sent, setSent] = useState(0);
+  if (fail) throw new Error('The design page was asked to fail.');
+  return (
+    <main className="mx-auto flex max-w-3xl flex-col gap-8 px-gutter py-8">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="flex items-center gap-3">
+          <Wordmark />
+          <span className="text-muted-foreground">Design system</span>
+        </h1>
+        <div className="flex gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              chooseTheme('dark');
+            }}
+          >
+            Dark
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              chooseTheme('light');
+            }}
+          >
+            Light
+          </Button>
+        </div>
+      </header>
+
+      <Section title="Type">
+        {TYPE.map(([style, text]) => (
+          <p key={style} className={style}>
+            {text}
+          </p>
+        ))}
+      </Section>
+
+      <Section title="Buttons">
+        {VARIANTS.map((variant) => (
+          <div key={variant} className="flex flex-wrap items-center gap-2">
+            {SIZES.map((size) => (
+              <Button key={size} variant={variant} size={size}>
+                {variant} {size}
+              </Button>
+            ))}
+            <Button variant={variant} disabled>
+              {variant} disabled
+            </Button>
+            <Button variant={variant} loading icon={<Icon icon={Plus} />}>
+              {variant} loading
+            </Button>
+          </div>
+        ))}
+        <div className="flex items-center gap-2">
+          {/* Turns to loading once sent, keeps its width and sends nothing twice. */}
+          <form
+            className="flex items-center gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              setSent((count) => count + 1);
+            }}
+          >
+            <Button type="submit" variant="secondary" loading={sent > 0}>
+              Save without icon
+            </Button>
+            <span className="text-caption text-muted-foreground">Sent: {sent}</span>
+          </form>
+          <Tooltip label="Delete">
+            <Button variant="ghost" size="icon" aria-label="Delete">
+              <Icon icon={Trash2} />
+            </Button>
+          </Tooltip>
+          <Spinner aria-label="Loading" />
+        </div>
+      </Section>
+
+      <Section title="Inputs">
+        <Field label="Name" hint="As your colleagues know you.">
+          {(control) => <Input {...control} placeholder="Ada Lovelace" />}
+        </Field>
+        <Field label="Email" error="Enter an email address.">
+          {(control) => <Input {...control} type="email" defaultValue="ada" />}
+        </Field>
+        <Field label="Workspace">
+          {(control) => <Input {...control} disabled defaultValue="Accounting" />}
+        </Field>
+      </Section>
+
+      <Section title="Card">
+        <Card>
+          <h3 className="text-title-card">Close the October books</h3>
+          <p className="text-caption text-muted-foreground">Due 12 Oct 2026, 17:00 WIB</p>
+        </Card>
+      </Section>
+
+      <Section title="Banners">
+        {TONES.map((tone) => (
+          <Alert key={tone} tone={tone}>
+            This is the {tone} banner.
+          </Alert>
+        ))}
+        <Alert
+          tone="warning"
+          banner
+          action={
+            <Button variant="ghost" size="sm">
+              Reload
+            </Button>
+          }
+        >
+          A full-width banner with an action.
+        </Alert>
+      </Section>
+
+      <Section title="Menu, dialog, toasts">
+        <div className="flex flex-wrap gap-2">
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="secondary" icon={<Icon icon={Ellipsis} />}>
+                Open menu
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start">
+              <DropdownMenuLabel>Card</DropdownMenuLabel>
+              <DropdownMenuItem>Rename</DropdownMenuItem>
+              <DropdownMenuItem disabled>Move</DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuRadioGroup value="high" aria-label="Priority">
+                <DropdownMenuRadioItem value="high">High</DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="low">Low</DropdownMenuRadioItem>
+              </DropdownMenuRadioGroup>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem destructive>Delete</DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+
+          <Dialog>
+            <DialogTrigger asChild>
+              <Button variant="secondary">Open dialog</Button>
+            </DialogTrigger>
+            <DialogContent title="Rename board" description="Everyone on the board sees the name.">
+              <Field label="Board name">{(control) => <Input {...control} />}</Field>
+              <DialogFooter>
+                <DialogClose asChild>
+                  <Button variant="ghost">Cancel</Button>
+                </DialogClose>
+                <Button>Save</Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+
+          <Button variant="secondary" onClick={() => toast.success('Invitation accepted')}>
+            Success toast
+          </Button>
+          <Button variant="secondary" onClick={() => toast.error('The change was not saved')}>
+            Error toast
+          </Button>
+          <Button
+            variant="secondary"
+            onClick={() =>
+              toast.info('Order was updated by someone else', {
+                description: 'Showing the current order.',
+              })
+            }
+          >
+            Info toast
+          </Button>
+          <Button variant="secondary" onClick={() => toast.warning('You are offline')}>
+            Warning toast
+          </Button>
+        </div>
+      </Section>
+    </main>
+  );
+}

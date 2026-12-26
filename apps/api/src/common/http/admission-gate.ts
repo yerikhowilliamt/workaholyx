@@ -1,6 +1,63 @@
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { apiLogger, LogEvent } from '../logging/logger.module';
+
+/** How long a connection may go on sending after its last answer has left, before it is cut. */
+const LINGER_MS = 2_000;
+
+/**
+ * Closes a connection without cutting its last answer. A close with bytes of the client unread, or
+ * still on their way, is a reset, and a reset throws away what the client has not received yet. So
+ * our side ends first, what still arrives is read and discarded, and the connection is gone when
+ * the client closes too. One that does not may hold the shutdown for LINGER_MS, counted from the
+ * moment the kernel has taken the last byte. That is not the moment the client has it: when the
+ * process ends its container, what the kernel still holds for a slow client is lost.
+ */
+function closeGently(socket: Socket): void {
+  if (socket.writableEnded) return;
+  socket.end(() => {
+    if (socket.destroyed) return;
+    const limit = setTimeout(() => socket.destroy(), LINGER_MS);
+    socket.once('close', () => {
+      clearTimeout(limit);
+    });
+  });
+}
+
+/**
+ * Reads and discards what a connection still sends, without parsing it: Node keeps every request
+ * it parses until the connection closes, so a client that sends them without end would fill the
+ * memory.
+ */
+function discardRest(socket: Socket): void {
+  // Node's own listeners. The one for `end` takes a request it has parsed in part for an error,
+  // and destroys the connection.
+  socket.removeAllListeners('data').removeAllListeners('end');
+  socket.on('data', () => undefined);
+  // Node pauses the connection while the answer waits for a slow client, and until now read it
+  // without the stream. The stream believes that a read is under way, so `resume()` starts none;
+  // an empty push ends that read.
+  socket.push('');
+  socket.once('end', () => socket.end());
+}
+
+/**
+ * Keeps `sockets` out of `closeIdleConnections()`, which `server.close()` runs. It destroys every
+ * connection whose answer was handed over, also one whose last bytes wait for a slow client, and
+ * one that closes gently.
+ */
+function spare(sockets: readonly Socket[], server: Server): void {
+  const closeIdleConnections = server.closeIdleConnections.bind(server);
+  server.closeIdleConnections = () => {
+    for (const socket of sockets) socket.destroy = () => socket;
+    try {
+      closeIdleConnections();
+    } finally {
+      // Back to the method of the class.
+      for (const socket of sockets) Reflect.deleteProperty(socket, 'destroy');
+    }
+  };
+}
 
 /**
  * Stops the API admitting requests on every open connection once shutdown begins (System Design
@@ -19,7 +76,7 @@ export function createAdmissionGate(): {
   stop: () => void;
 } {
   let stopping = false;
-  const running = new Set<ServerResponse>();
+  const running = new Map<ServerResponse, Socket>();
   // Running requests per connection: one pipelined behind them must not cut their answers.
   const busy = new Map<Socket, number>();
   return {
@@ -33,17 +90,16 @@ export function createAdmissionGate(): {
             'Request dropped: the API is shutting down',
           ),
         );
-        if (!busy.has(socket)) {
+        if (!busy.has(socket) && !socket.writableEnded) {
           socket.destroy();
           return;
         }
-        // Behind a running request, the connection is closed after that answer (below). Its
-        // body is read and discarded: bytes still unread in the kernel turn the close into a
-        // reset, which cuts the running answer short at a slow client.
+        // Behind a running answer, or one that has just ended: the connection closes gently (below).
         request.resume();
+        discardRest(socket);
         return;
       }
-      running.add(response);
+      running.set(response, socket);
       busy.set(socket, (busy.get(socket) ?? 0) + 1);
       response.on('close', () => {
         running.delete(response);
@@ -53,10 +109,8 @@ export function createAdmissionGate(): {
           return;
         }
         busy.delete(socket);
-        // Closed fully once the answer is flushed: an answer whose headers left before the
-        // signal announced keep-alive, and a client that keeps its side open may not hold the
-        // connection, and with it the shutdown.
-        if (stopping) socket.destroySoon();
+        // An answer whose headers left before the signal announced keep-alive.
+        if (stopping) closeGently(socket);
       });
       next();
     },
@@ -70,7 +124,21 @@ export function createAdmissionGate(): {
           'API stopped admitting requests',
         ),
       );
-      for (const response of running) {
+      const last = new Map<Socket, ServerResponse>();
+      for (const [response, socket] of running) last.set(socket, response);
+      const answering = [...last.keys()];
+      // Node calls this by itself after an answer with `Connection: close`, and its own version
+      // closes at once.
+      for (const socket of answering) {
+        socket.destroySoon = () => {
+          closeGently(socket);
+        };
+      }
+      // Node keeps the server on each of its connections; the types do not say so.
+      const { server } = (answering[0] ?? {}) as { server?: Server };
+      if (server !== undefined) spare(answering, server);
+      // Only the last answer of a connection: Node sends none behind one that says so.
+      for (const response of last.values()) {
         if (!response.headersSent) response.setHeader('Connection', 'close');
       }
     },

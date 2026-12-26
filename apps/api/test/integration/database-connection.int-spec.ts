@@ -13,7 +13,8 @@ import { ApiLogger, createJsonLogger, StartupError } from '../../src/common/logg
 // milliseconds and never reaches the server, so the bound and the accepted socket together show
 // that the timeout ended the attempt.
 const LOWER_BOUND_MS = DATABASE_CONNECTION_TIMEOUT_MS - 100;
-// Prisma's first query also loads its query compiler; a retry would take a second timeout.
+// Counted from the accepted connection: before it, Prisma's first query loads its query compiler,
+// which takes seconds on a busy machine. A retry would take a second timeout.
 const UPPER_BOUND_MS = DATABASE_CONNECTION_TIMEOUT_MS + 2_000;
 
 // Obviously fake credentials; none of these parts may appear in the error or the log.
@@ -23,19 +24,23 @@ const FAKE_PARTS = ['fake-user', 'fake-password', 'fake_database', 'postgresql:/
 interface SilentServer {
   readonly port: number;
   readonly sockets: Socket[];
+  /** When the first connection was accepted (`performance.now()`). */
+  firstAcceptedAt: number | undefined;
   close(): Promise<void>;
 }
 
 async function startSilentServer(): Promise<SilentServer> {
   const sockets: Socket[] = [];
   const server: Server = createServer((socket) => {
+    silentServer.firstAcceptedAt ??= performance.now();
     sockets.push(socket);
     socket.on('error', () => undefined);
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return {
+  const silentServer: SilentServer = {
     port: (server.address() as AddressInfo).port,
     sockets,
+    firstAcceptedAt: undefined,
     close: async () => {
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve, reject) => {
@@ -46,6 +51,7 @@ async function startSilentServer(): Promise<SilentServer> {
       });
     },
   };
+  return silentServer;
 }
 
 let silent: SilentServer;
@@ -78,7 +84,7 @@ it('fails to start with the timeout reason when the database never answers', asy
     () => new Error('PrismaService started'),
     (error: unknown) => error,
   );
-  const elapsed = performance.now() - started;
+  const ended = performance.now();
   // Not module.close(): it awaits the failed initialization again and rethrows its error.
   await module.get(PrismaService).$disconnect();
 
@@ -89,7 +95,9 @@ it('fails to start with the timeout reason when the database never answers', asy
     'Cannot connect to the database: Connection terminated due to connection timeout',
   );
   expect(silent.sockets.length).toBeGreaterThanOrEqual(1);
-  expect(elapsed).toBeGreaterThanOrEqual(LOWER_BOUND_MS);
+  // From the start, not from the accepted connection: a stall can delay seeing that connection.
+  expect(ended - started).toBeGreaterThanOrEqual(LOWER_BOUND_MS);
+  const elapsed = ended - (silent.firstAcceptedAt ?? started);
   // `elapsed` and `sockets` are on both sides, so only the bound is asserted; a failure prints
   // the socket count, which tells a second connection attempt from one slow attempt under load.
   const sockets = silent.sockets.length;

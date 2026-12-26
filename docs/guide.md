@@ -2,7 +2,7 @@
 
 How to set up, run, test and extend Workaholyx. Each section ends with a **Source** line naming the files that are the truth for it. When a section and its source disagree, the source wins and this guide is the bug.
 
-Workaholyx is a real-time Kanban app. The backend is a NestJS API and worker on PostgreSQL, built first. The Next.js frontend (`apps/web`) is built only after the backend is finished and its API is frozen, so it does not exist yet.
+Workaholyx is a real-time Kanban app. The backend is a NestJS API and worker on PostgreSQL, built first. The Next.js frontend (`apps/web`) is built on the frozen API; so far it has the design system, the API client with the session and the cache, registration and sign-in with a password or Google, the pages of emailed links, the navigation with the account menu, the settings (password, theme and linking Google), and one plain home page.
 
 ## Contents
 
@@ -86,7 +86,19 @@ apps/api/                 NestJS 12: one codebase, two entrypoints
   prisma/                 schema.prisma and migrations
   test/                   integration and e2e tests, and test support code
   Dockerfile              API and worker image
-packages/contracts/       Zod schemas and inferred types shared with the future frontend
+apps/web/                 Next.js 16: the web app (App Router)
+  src/app/                pages; the root layout renders every page per request; `globals.css` holds the design tokens
+  src/components/         `ui/`: the base components; beside it the shared pieces, such as the navigation, the account menu and Google's button
+  src/proxy.ts            gives every page answer its security headers and nonce
+  src/instrumentation-client.ts  runs in the browser before the app and its router: takes the token of an emailed link out of the address, remembers the path of the document, and makes the setting Zod needs under the policy
+  src/lib/                code without a page: `security-headers.ts`, `emailed-token.ts`, `google.ts`, `theme.ts`, `cn.ts`
+    api/                  the API client, the check of an answer, the error texts
+    session/              who is signed in, the generation, the message between tabs
+    query/                the cache: its keys and defaults
+    forms/                a form and an action: what is pending, what failed
+  test/browser/           browser tests and the stack they run on
+  next.config.ts          the `/api` path to the API
+packages/contracts/       Zod schemas and inferred types shared with the web app
 deploy/                   production stack, its local smoke test and the host scripts (section 11)
 docs/                     approved design documents, the deployment runbook and this guide
 .github/workflows/        CI
@@ -162,11 +174,15 @@ Run everything from the repository root. The scripts in `package.json` are the t
 | Command | What it does | Needs the services? |
 | --- | --- | --- |
 | `pnpm install` | Installs dependencies, the git hook and the Prisma client | No |
-| `pnpm lint` | ESLint over the repository with type-aware rules; fails on any warning | No |
+| `pnpm run dev` | Starts the local services, builds once, then runs the API, the worker and the web app (`http://localhost:3001`) together. The API and the worker restart when the code of `apps/api` or `packages/contracts` changes; the web app shows a saved change without a restart. Ctrl+C stops all three; the services keep running. | Starts them (Docker must be running) |
+| `pnpm lint` | ESLint over the repository with type-aware rules; fails on any warning. Node gets a heap of 3 GB: its default on a machine with 8 GB is too small | No |
 | `pnpm format` | Prettier, write | No |
 | `pnpm format:check` | Prettier, check only. Markdown and `docs/` are not formatted. | No |
 | `pnpm typecheck` | `tsc --noEmit` in every package | No (the Prisma client must exist: run `pnpm install` first) |
-| `pnpm test` | Every package's `test` script: `contracts` and all three `apps/api` Jest projects | Yes |
+| `pnpm test` | Every package's `test` script: `contracts`, `web` and all three `apps/api` Jest projects | Yes |
+| `pnpm test:browser` | The browser tests of `apps/web` in Chromium and Firefox; builds the API and the web app first (section 6). Playwright arguments go without `--`, for example `--project=chromium` | Yes |
+| `pnpm --filter @workaholyx/web exec playwright install chromium firefox` | Downloads the test browsers, once per Playwright version | No |
+| `pnpm --filter @workaholyx/web build`, then `start` | Builds the web app (and `packages/contracts`) and serves it on `http://localhost:3001`. Build again after `pnpm test:browser`, which leaves its own build behind | `start` needs the API for `/api` |
 | `pnpm --filter @workaholyx/api test --selectProjects unit` | Unit tests only | No |
 | `pnpm --filter @workaholyx/api test --selectProjects integration` | Integration tests only (also `e2e`) | Yes |
 | `pnpm --filter @workaholyx/api test --selectProjects integration --testPathPatterns job-runner` | The specs whose path matches the pattern | Yes |
@@ -180,6 +196,7 @@ Run everything from the repository root. The scripts in `package.json` are the t
 
 Notes:
 
+- `pnpm run dev` runs every package script whose name starts with `dev:` at the same time, so a new application joins by adding one. It does not apply migrations: run `migrate` when there is a pending one.
 - `start` and `start:worker` need a prior `build`, and read the root `.env` if it exists. A SIGTERM closes either process with exit code 0.
 - Pass Jest arguments **without** `--`: `pnpm --filter @workaholyx/api test --selectProjects unit` works, while `... test -- --selectProjects unit` hands Jest a literal `--`.
 - The API `test` script starts Jest with `--experimental-vm-modules`, because NestJS 12 is ESM-only and Jest needs the flag to `require()` it. The `ExperimentalWarning` it prints is expected. It also starts Node with `--no-compilation-cache`, because V8's compilation cache otherwise keeps every test file's modules in memory and the single-worker CI run runs out of heap, and `jest.config.ts` caps Jest at half the CPUs.
@@ -187,7 +204,7 @@ Notes:
 - A fresh checkout needs the Prisma client before `typecheck` or `build`. `pnpm install` generates it; if you edit the schema or install produced nothing new, run the `postinstall` command above.
 - The commit hook runs `lint-staged`. CI sets `HUSKY=0` so installing there does not touch git configuration.
 
-**Source:** root `package.json`, `apps/api/package.json`, `packages/contracts/package.json`, `apps/api/jest.config.ts`.
+**Source:** root `package.json`, `apps/api/package.json`, `apps/web/package.json`, `packages/contracts/package.json`, `apps/api/jest.config.ts`.
 
 ## 4. Configuration
 
@@ -219,6 +236,73 @@ The API and the worker validate the environment at startup with the same schema.
 The API and worker connect to PostgreSQL at startup. If it is unreachable they exit with code 1 and write `Cannot connect to the database: <reason>` on a `startup.failed` line, never the URL or the password. The reason is the driver's one-line message, for example `Can't reach database server at 127.0.0.1:55432`, which names host, port and user; any other text is written as `unknown reason`. One connection attempt is abandoned after 5 s (`DATABASE_CONNECTION_TIMEOUT_MS`), also against a server that accepts and never answers. Start the services first.
 
 The validator is `apps/api/src/common/config/config.module.ts`. Adding a variable means adding it there, to `.env.example`, to the CI workflow's `integration` job if tests need it, and to this table.
+
+The web app reads three variables of its own: `API_PROXY_TARGET`, and `WEB_DESIGN_PAGE` and `GOOGLE_CLIENT_ID` (see the next paragraphs). The first is where `/api` goes, by default `http://127.0.0.1:3000`. Next.js reads it in `next dev` and `next build` and writes it into the build, so `next start` ignores it. Next.js holds the body of an `/api` request in memory and passes on at most 10 MiB (10,485,760 bytes); a JSON body above that ends in a plain-text 500 after 30 seconds. A file of the allowed size (at most 10,000,000 bytes) passes. The API refuses a larger one by its declared length, before it has read the body: Chromium nearly always shows that 413, Firefox often only a network error, so a page must check the size before it sends the file. The web app does not read the root `.env`. `PUBLIC_ORIGIN` must be the web app's origin, `http://localhost:3001` locally: with an older value every sign-in from the browser is refused with 403 `FORBIDDEN`.
+
+`WEB_DESIGN_PAGE=1`, set in the environment of `next dev` or `next start`, switches on `/design-system`: every component and state of the design system, in both themes. Without it the page answers 404, so a release does not set it. It is read when a request arrives, not at build time. Locally: `WEB_DESIGN_PAGE=1 pnpm run dev`.
+
+`GOOGLE_CLIENT_ID`, the value the API has, switches on Google's button (see "Google" below). It too is read when a request arrives, so one build serves environments with and without Google; a value of spaces only counts as absent. Locally: `GOOGLE_CLIENT_ID=<client ID> pnpm run dev`, which gives it to the API as well.
+
+The font, Figtree, is downloaded from Google Fonts while the web app is built, so `next build`, and with it `pnpm test:browser`, needs internet access.
+
+### Components and tokens
+
+Colours, sizes, radii, shadows and text styles are the tokens of `docs/design.md`, defined once in `apps/web/src/app/globals.css`. Components use their Tailwind names only; Tailwind's own colours, radii, shadows and text sizes are switched off, and a unit test fails on a raw colour, an arbitrary value or a spacing step outside the scale. The base components live in `src/components/ui/`, copied from shadcn and cut to what is used. A new text size, radius or shadow token is also named in `src/lib/cn.ts`, or `cn()` drops classes beside it.
+
+The content security policy allows the style sheet of the toast library by two hashes (`src/lib/security-headers.ts`). After a new version of `sonner` the unit test of the policy fails until the hashes are computed again.
+
+### API client, session and cache
+
+System Design §4.6 asks that nothing of one account ever shows under another. Three rules of the web app keep that:
+
+1. **Every request goes through `request()`** of `src/lib/api/client.ts`; a lint rule refuses `fetch` elsewhere in `src`. It adds `/api` and `X-Client-Version`, checks the answer against the schema of `packages/contracts`, and throws an `ApiError` with `status`, `code`, `errors` and `retryAfter` when the request fails. For a bug report the error also holds the `requestId` and the `cause`; neither is shown to a person. A field the schema does not know is ignored, so an old tab survives an additive deployment; any other difference is an error. It never repeats a request. Show `errorText(error)`, never the API's `message`; a code without its own text gets the text of its status.
+2. **A generation** (`src/lib/session/generation.ts`) is the time one person is signed in on a tab. It ends with a sign-in, a sign-out, a 401 `UNAUTHENTICATED`, another person from `/me` (also the first one after nobody was signed in), or a message from another tab. Its end cancels the running requests, drops every answer that still arrives (`request()` then throws an `AbortError`), empties the cache, closes the toasts and builds the page's components again, so what a person typed is gone too. A library that keeps its own state outside React must be emptied there as well (`src/app/providers.tsx`). A page that signs in calls `startSession(user)`, one that signs out calls `signOut()`; both tell the other tabs. A change after which the API answers with a new session cookie for the same person goes through `replaceSession(send)`: a read of `/me` with the old cookie beside it would look like a sign-out, so it holds those reads back, makes a sign-out wait, and reads `/me` itself when the change fails. Two limits: any other request of this tab beside it that is answered with 401 `UNAUTHENTICATED` still ends the generation, so a page must send none, and a sign-out in another tab does not wait.
+3. **Cache keys come from `cacheKey(session, scope, ...)`** (`src/lib/query/keys.ts`) and start with the user ID. Without a signed-in user there is no key.
+
+`signOut()` ends without an error when another tab changes the account meanwhile, and a sign-out whose answer was lost is still told to the other tabs when a later 401 shows that it had worked.
+
+`useSession()` gives the state: `loading`, `signed-out`, `unverified`, `verified`, or `unreachable` when `/me` failed, which is not the same as signed out. `/me` is read when the page loads, when the tab gets the focus back and after a message from another tab. When a later read fails, the page stays as it is, because the API still decides every request.
+
+Another tab can have signed in somebody else before this one hears of it. A change that asks for no password and cannot be undone therefore asks `isSamePerson(user.id)` first, as linking Google and adding a first password do. It rejects when `/me` cannot be read; then send nothing.
+
+Reads that got no answer or a 5xx are repeated at most twice, a 4xx never. So a read made while the browser is offline shows its error after about three seconds, not at once. A cached read that a page shows is read again when the tab becomes visible again (the focus of the window alone does not do it) or the browser is online again. Changes are never repeated, also not when the browser is online again. After 409 `CLIENT_OUTDATED` a banner asks for a reload and no further change is sent.
+
+### Pages and forms
+
+**Whom a page is for.** A page puts its content in `<RequireSession audience="signed-out | unverified | verified">` (`src/lib/session/require-session.tsx`). Everyone else is sent to their own page: signed out to `/sign-in`, with an unverified email to `/check-email`, verified to `/`. Nothing of the page shows before `/me` has answered. This decides only what the interface shows; the API decides every request.
+
+| Page | Signed out | Email not verified | Verified |
+| --- | --- | --- | --- |
+| `/sign-in`, `/register`, `/forgot-password` | the page | `/check-email` | `next`, or `/` |
+| `/check-email` | `/sign-in` | the page | `/` |
+| `/`, `/settings`, `/settings/google` | `/sign-in?next=…` | `/check-email` | the page |
+| `/verify-email`, `/reset-password` | the page | the page | the page |
+
+`next` is the path and the query of the page that asked for the sign-in. `returnPath()` (`src/lib/session/return-path.ts`) follows it only when it is a path of this site and leaves a fragment out; never redirect to a value from the address without it. A registration does not keep `next`.
+
+**Forms** use `useForm(schema, messages, send)` (`src/lib/forms/use-form.ts`) with the request's schema of `packages/contracts`. It sends nothing while a field is not valid, shows a refused field at that field with our own text, whether the page or the API refused it, shows any other failure above the fields, and moves the focus there. Give its `pending` to the button's `loading`, which stops a second request. A button without a form uses `useAction()`. Where a code means something else on one route, `request(…).catch(explain({ CODE: 'text' }))` (`src/lib/api/errors.ts`) gives it its own text; the second argument is the text for a change that may have been made. A form stays inside `RequireSession` or `<EmailedLink>`: in the server's HTML the browser itself could send it before React runs. `useForm` sets `method="post"`, so even then nothing typed reaches the address.
+
+**Google** (`src/lib/google.ts`, `src/components/google-button.tsx`). Without a client ID there is no button, no request to Google and no Google origin in the policy. With one, `/sign-in`, `/register` and `/settings/google`, the pages of `isGooglePage()` in `src/lib/security-headers.ts`, allow `https://accounts.google.com/gsi/` in `connect-src` and `frame-src` and its style sheet in `style-src`, and send `Cross-Origin-Opener-Policy: same-origin-allow-popups`, because Google's popup answers through its opener. Every other page sends `same-origin`.
+
+- A policy belongs to the document the browser loaded, not to the address the router shows later. `src/instrumentation-client.ts` therefore remembers the path of that document. When the router leads a person who has not been signed in here to `/sign-in` or `/register`, the page is loaded once more before its form shows. After a sign-out it waits for a click on "Continue with Google", because a load would forget what the document remembers, for example a password change without an answer. The settings open `/settings/google` with a load.
+- Linking asks the API for a nonce, then `isSamePerson()`, and only then shows Google's button with that nonce; the API refuses it for any other account. There is no way to unlink (AC-49). Without a client ID `/settings/google` is a 404.
+- No account shows in a document that was loaded as one of these pages, except on `/settings/google` itself. When the router would lead there, after a sign-in or on the way out of `/settings/google`, `RequireSession` loads the page instead, at most once and only with a client ID (`mustLeaveDocument()`). A page behind the sign-in therefore puts everything about the account inside `<RequireSession>`. The account menu of the navigation is outside it: on the way out of `/settings/google` it stays for the moment until the load, in a document that showed it already. `/forgot-password` can still be in the old document: it shows no account.
+- Limit: leaving `/settings/google` while a link is under way loads the next page and cuts the request off. Google can then be linked while the new session cookie never arrived, so the person has to sign in again, and a sign-out that was waiting for the link is not sent.
+- Limit: a load forgets what the document remembers. A sign-out on `/settings/google` whose answer was lost is then no longer told to the other tabs. "Link a Google account" and "Continue with Google" are loads too, so they also end the warning about a password change without an answer.
+- The ID token goes from Google's callback into one request and is kept nowhere. An answer that arrives when the person has left the page, or while another request of the form runs, is dropped.
+- The button is Google's own: we ask for its largest size, whose real height we have not measured, and a width of 256px, which fits a screen of 320px. The three pages send `Referrer-Policy: strict-origin` when there is a client ID, so the `Referer` header names our origin to Google and never a path or a `next` (Google's script runs in our page and could read the address itself, so no secret belongs in it); every other page, and these three without a client ID, sends `no-referrer`. Google's guide recommends `strict-origin-when-cross-origin`, and `no-referrer-when-downgrade` for `http://localhost`; it does not mention `strict-origin`, which sends other sites the same value as the first. Nothing has been checked against the real Google yet.
+
+**Emailed links** hold their single-use token in the fragment, `/reset-password#token=…`, which no request carries. `src/lib/emailed-token.ts` takes it out of the address before the router starts (called in `src/instrumentation-client.ts`), because the router keeps a copy of the address it starts with. The token is then in the memory of the page only, for the page its link opened, until it is used, refused or the person leaves the page, also when the browser keeps the whole page for its back button. It is not in component state, which a sign-in or sign-out in another tab clears. The browser's own list of visited addresses can still hold the link.
+
+A page for such a link is an `<EmailedLink>` (`src/components/emailed-link.tsx`), with its path added to `PATHS` in `emailed-token.ts`. It sends the token through `spendLink()`, on a click or submit and never in an effect: mail scanners open links, and React's development mode runs effects twice. Only a success and `TOKEN_INVALID` end the link; after any other failure the person can try again. A sign-in or sign-out cuts the request off, and then nobody knows whether the API used the link: the page shows its `unsure` text above the form.
+
+Each page starts with `<PageHeading>`, which takes the focus, and sets its own title. The home page, the 404 pages and `/design-system` keep the title of the root layout, `Workaholyx`. A page that can answer 404 sets its title in `generateMetadata()`, or the 404 page would show under it.
+
+**Pages behind the sign-in** live in `src/app/(app)/`, whose layout adds the navigation capsule (`src/components/top-navigation.tsx`) and the page's one `<main>`. A `notFound()` there shows the 404 page of that folder, which has no `<main>` of its own. The capsule shows before `/me` has answered, so a page still needs its own `<RequireSession>`; the account menu shows to a verified person only. The menu is not modal: a modal one hides the rest of the page from screen readers until it has faded, so they would miss an error or a new heading.
+
+**A change whose answer is lost** may have been made. The same holds for a 500, and for an answer that arrives when the person has left the page. A page that sends a change says so instead of showing an empty form: see `unseen` in `src/app/(app)/settings/password-form.tsx`, which remembers only whose change it was and never shows it to another account.
+
+**The theme** (`src/lib/theme.ts`) is the person's choice, kept in `localStorage` on this device, or the preference of the device when there is none. `chooseTheme()` applies it, and `watchTheme()` follows the device and the other tabs. `headScript()` copies the source text of `resolveTheme()` into the page's head, so that function must not use anything outside itself.
 
 ### Configured values (per release)
 
@@ -264,7 +348,7 @@ The runtime image carries no Prisma schema engine and cannot run `migrate`. A de
 
 ## 6. Tests
 
-`pnpm test` runs the `contracts` tests and the three Jest projects of `apps/api`:
+`pnpm test` runs the `contracts` and `web` unit tests and the three Jest projects of `apps/api`; `pnpm test:browser` runs the browser tests:
 
 | Project | Files | Uses services? | Purpose |
 | --- | --- | --- | --- |
@@ -272,8 +356,20 @@ The runtime image carries no Prisma schema engine and cannot run `migrate`. A de
 | `integration` | `apps/api/test/integration/**/*.int-spec.ts`, `apps/api/src/**/*.int-spec.ts` | PostgreSQL, MinIO, Mailpit, and Redis for the realtime part of `health.int-spec` | Database guarantees, transactions, health, worker readiness, tokens and sessions, the job runner, email delivery |
 | `e2e` | `apps/api/test/e2e/**/*.e2e-spec.ts` | PostgreSQL, MinIO, and Redis for `realtime-cross-process` | The real `AppModule` over HTTP: envelope, request ID, HTTP setup, origin check and rate limits, the account and Google routes, the organization, invitation and membership routes, the workspace and board routes, operation receipts and reconciliation, the card routes, the comments and files, the disputes and cases, the board archive, the notifications, the path table and the realtime sockets. `operations-cross-process.e2e-spec.ts` and `realtime-cross-process.e2e-spec.ts` also build the API and start it as other processes (below) |
 | `contracts` | `packages/contracts/src/**/*.spec.ts` | No | Zod schemas and rules |
+| `web` | `apps/web/src/**/*.spec.ts` | No | Pure logic of the web app |
+| browser (Playwright) | `apps/web/test/browser/**/*.browser.ts` | PostgreSQL, MinIO, Mailpit | What a person or a browser sees, in Chromium and Firefox: the `/api` path, the session cookie, the security headers, the design system, the error page, the session and cache when the account changes, registration and sign-in, emailed links, the navigation, the settings and the theme, Google against a stand-in, and that no page breaks its own policy |
 
 The integration and e2e projects read the root `.env` (the database, S3, `PUBLIC_ORIGIN`, `EMAILED_TOKEN_KEYS` and `SMTP_URL`), so `cp .env.example .env` and `docker compose up -d` (wait until the services are healthy, Redis included) come first. The tests never read `REDIS_URL` from `.env`: the harness clears it, and a spec that needs Redis sets its own from `REDIS_PORT`.
+
+### Browser tests
+
+`test/browser/stack.ts` starts everything once per run and stops it at the end, also after a failing test: its own database `workaholyx_test_<8 hex>_web`, the built API, the built worker and the built web app (three times from one build: with `/design-system`; as a release starts it, without; and with a fake Google client ID) on free ports. The development database is never used. A process or a database that is left behind fails the run.
+
+- **The recorder.** Requests go from the web app to the API through a small forwarder on port 3100, which keeps what the API received and sent: `recorded()`. A test uses it to compare the API's side with the browser's. The port is fixed because Next.js writes the API's address into the build, and it is also the lock: a second run on the machine stops at once with `another browser test run is active on this machine`.
+- **Accounts.** `test/browser/accounts.ts`: `registeredAccount()` and `verifiedAccount()` create a new account through the API; `removePassword()` takes the password away in the test database, for an account as Google sign-up leaves it; `emailedToken(email, path)` reads the newest link from Mailpit. `clientAddress()` gives a test its own address, sent as `X-Forwarded-For`, so tests do not share the API's rate limits.
+- **Google.** `test/browser/google-stand-in.ts`: `withGoogle(context)` replaces Google's script, frame and popup, and stops every other request that leaves this machine; the test opens `googleWebOrigin()` and writes the API's answers to a token. No test calls Google.
+- **When a test fails,** `apps/web/test-results/stack/` holds the output of that run's API, worker and web apps (`API.log`, `worker.log`, `web-app.log`, `web-app-plain.log`, `web-app-google.log`). CI prints the first two; the next run overwrites them.
+- **Rules.** No retry and no fixed waiting time: a test waits for something it can see. Sign-ins and other steps under test go through the page; only the preparation calls the API directly. Traces, screenshots and videos stay off, because they hold session cookies.
 
 ### Test helpers for identity, jobs and email
 
@@ -992,7 +1088,7 @@ Both are unauthenticated infrastructure probes, outside the envelope, with `Cach
 
 System Design §9.2 V-15; proven with the built API and worker as child processes in `test/e2e/shutdown.e2e-spec.ts`.
 
-- **API, SIGTERM, SIGINT or another signal Nest shuts down on:** from the signal on, no connection takes a new request. A request that arrives on an open keep-alive connection is dropped unprocessed, with one `http.request_dropped` line (the client reconciles it by its `operationId`); one pipelined behind a running request waits for that answer and is dropped with it. The answer of a request already running carries `Connection: close` when its headers have not left yet, and its connection closes after it in either case; the `http.shutdown_started` line counts those requests. Closing the Socket.IO server disconnects every socket and also closes the HTTP listener, so a new connection is refused at once while the requests already running finish, their transactions and downloads included. Only then are the storage client and the database pool closed, and the process exits 0. The API sets no time limit of its own: a request still running when the 30 s stop grace period ends is killed. Known limits: a running command whose client disconnects during shutdown is rolled back, as under SIGKILL; an upload answer does not carry `Connection: close`, though its connection still closes after it; Socket.IO polling requests do not pass this check (a client sends only `subscribe` and `unsubscribe` on them).
+- **API, SIGTERM, SIGINT or another signal Nest shuts down on:** from the signal on, no connection takes a new request. A request that arrives on an open keep-alive connection is dropped unprocessed, with one `http.request_dropped` line (the client reconciles it by its `operationId`); one pipelined behind a running request is dropped too, and does not cut that answer. Every request already running is answered, also when several run on one connection. The last answer of each connection carries `Connection: close` when its headers have not left yet, and the connection closes after that answer in either case: our side ends first, what the client still sends is read and discarded without being parsed, and the connection is cut when the client has closed or 2 s after the kernel has taken the last byte of the answer (`LINGER_MS` in `admission-gate.ts`), because closing over unread bytes is a reset and a reset throws away what the client has not received yet; the `http.shutdown_started` line counts those requests. Closing the Socket.IO server disconnects every socket and also closes the HTTP listener, so a new connection is refused at once while the requests already running finish, their transactions and downloads included. Only then are the storage client and the database pool closed, and the process exits 0. The API sets no time limit of its own: a request still running when the 30 s stop grace period ends is killed. Known limits: when the process ends, its container and network go with it, so a slow client loses what the kernel still held for it, also of an answer handed over just before the signal; a request that arrives behind such an answer, or one that is still being sent after those 2 s, can cut it too; a client that keeps its side open holds the shutdown for those 2 s; one that stops reading its answer holds it until the grace period ends, also when the API has already handed over all of it, and so does a connection that has not sent a whole request yet; a running command whose client disconnects during shutdown is rolled back, as under SIGKILL; an upload answer does not carry `Connection: close`, though its connection still closes after it; Socket.IO polling requests do not pass this check (a client sends only `subscribe` and `unsubscribe` on them).
 - **API, SIGKILL:** PostgreSQL rolls back the open transaction, so nothing of a command that had not committed stays (no receipt, no change, no version). The client's retry with the same `operationId` runs the command once, and a further retry gets the stored answer. A single statement that had already reached PostgreSQL still finishes without its client.
 - **Worker:** see "The runner" and "Shutdown" under "Jobs" below.
 
@@ -1104,12 +1200,13 @@ Exit codes (`EXIT` in `restore-steps.ts`): 0 done; 1 refused or failed (`restore
 
 | Job | Runs |
 | --- | --- |
-| `checks` | `pnpm install --frozen-lockfile`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, then unit tests: `pnpm --filter @workaholyx/contracts test` and `pnpm --filter @workaholyx/api test --selectProjects unit` |
+| `checks` | `pnpm install --frozen-lockfile`, `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, then unit tests: `pnpm --filter @workaholyx/contracts test`, `pnpm --filter @workaholyx/web test` and `pnpm --filter @workaholyx/api test --selectProjects unit` |
 | `integration` | `docker compose up -d --wait postgres minio mailpit redis`, `docker compose run --rm --no-deps minio-init`, then `pnpm --filter @workaholyx/api test --selectProjects integration e2e` with `DATABASE_URL`, the `S3_*` variables, `PUBLIC_ORIGIN`, `EMAILED_TOKEN_KEYS`, `SMTP_URL` and `MAIL_FROM` (fake values) set at job level |
+| `browser` | After `checks`, beside `integration`: installs Chromium and Firefox, starts the same services and runs `pnpm test:browser`. No other job waits for it |
 | `image` | For `linux/amd64` and `linux/arm64` (one build per platform): builds the runtime image, runs a smoke test and fails if it contains a `schema-engine*` file, then builds the migrate image. On arm64 it also starts PostgreSQL with `docker compose up -d --wait postgres`, runs the migrate image on the empty database, and checks `prisma migrate status` and the `_prisma_migrations` row count against the migration folders |
 | `publish` | Only for a push to `main` or a manual run started on `main`; skipped for every other branch, pull request and manual run. After `image` passed on both architectures: logs in to `ghcr.io` with `GITHUB_TOKEN`, rebuilds the runtime and migrate images for `linux/arm64`, pushes them under the full commit SHA, reads both back and prints their digests and compressed sizes, then logs out (see "Published images") |
 
-CI starts PostgreSQL, MinIO, Mailpit and Redis from `docker-compose.yml`, so images and settings are defined once. The `integration` job sets no `REDIS_URL`: the application under test uses the in-memory realtime adapter, as on a laptop, and only the cross-process realtime specs reach the Compose Redis, through the address they build from `REDIS_PORT`. A change that passes locally with `pnpm lint`, `pnpm format:check`, `pnpm typecheck` and `pnpm test` should pass CI.
+CI starts PostgreSQL, MinIO, Mailpit and Redis from `docker-compose.yml`, so images and settings are defined once. The `integration` job sets no `REDIS_URL`: the application under test uses the in-memory realtime adapter, as on a laptop, and only the cross-process realtime specs reach the Compose Redis, through the address they build from `REDIS_PORT`. A change that passes locally with `pnpm lint`, `pnpm format:check`, `pnpm typecheck`, `pnpm test` and `pnpm test:browser` should pass CI.
 
 ### The image
 
@@ -1289,8 +1386,11 @@ Two more rules apply to all changes:
 | `pnpm install` fails on an unreviewed build script | A new dependency ships an install script. It must be reviewed in `pnpm-workspace.yaml` (`allowBuilds`); adding a dependency needs approval. |
 | `pnpm install` times out on the registry | A slow link to the npm registry. Retry; the cache makes later runs fast. |
 | Port already in use on `docker compose up` | Something else holds 55432, 9000, 9001, 1025, 8025 or 56379. Stop it, or override the port in `.env`. |
+| Every sign-in from the web app answers 403 `FORBIDDEN` | `PUBLIC_ORIGIN` in `.env` is not the web app's origin: set it to `http://localhost:3001` and restart the API. |
+| Every `/api` request of a web app run with `start` fails with 500 | The build is the one of `pnpm test:browser`, whose `/api` goes to port 3100: run `pnpm --filter @workaholyx/web build` again. |
+| `browserType.launch: Executable doesn't exist` | The test browsers are not installed: `pnpm --filter @workaholyx/web exec playwright install chromium firefox`. |
 | Jest `ExperimentalWarning` about VM Modules | Expected (see [section 3](#3-commands)). |
-| Test databases left behind after an interrupted run | Ctrl-C skips the global teardown. With no test run active, list them with `SELECT datname FROM pg_database WHERE datname LIKE 'workaholyx\_test\_%';` and drop each one with `DROP DATABASE "<name>" WITH (FORCE);`. |
+| Test databases left behind after an interrupted run | Ctrl-C skips the global teardown of Jest, and that of a browser run in the few seconds in which its stack starts; such a browser run can also leave `node` processes of the API, the worker or `next start`, which you end first. With no test run active, list them with `SELECT datname FROM pg_database WHERE datname LIKE 'workaholyx\_test\_%';` and drop each one with `DROP DATABASE "<name>" WITH (FORCE);`. |
 | `Exceeded timeout of 30000 ms` in an integration or e2e test | More than 30 s is not a slow setup (clone up to 3.4 s, `TRUNCATE` up to 4.9 s as measured): look for a hang, such as a lock never released or a promise never settled. Do not raise the limit to get green. |
 | `operations-cross-process` fails in `beforeAll` with `The API build failed:` or `The API process exited with ...` | The spec builds and starts the API itself, and the error carries the output of `tsc` or of the process: fix what it names (a type error, a missing `.env` variable). `Exceeded timeout` there on a busy machine: the hook has 180 s and the build alone took 77 s under a load average of 19; wait for the load to drop, do not raise the limit. |
 | Two stacks, one host | Compose names the project `workaholyx`, so a second checkout reuses the first one's containers and volumes. Stop the first with `docker compose down`, or set `COMPOSE_PROJECT_NAME` and different ports. |
