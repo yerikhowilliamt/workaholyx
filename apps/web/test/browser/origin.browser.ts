@@ -239,7 +239,8 @@ const POLICY = [
   "frame-ancestors 'none'",
 ].join('; ');
 
-// What a page with Google's button adds: these three sources, and a popup that keeps its opener.
+// What a page with Google's button adds: these three sources, a popup that keeps its opener, and our origin
+// as the referrer.
 const GOOGLE_POLICY = POLICY.replace(
   '; style-src-attr',
   ' https://accounts.google.com/gsi/style; style-src-attr',
@@ -283,7 +284,7 @@ for (const [server, origin, google] of [
         nonces.push(nonce);
         expect(headers).toMatchObject({
           'cross-origin-opener-policy': withButton ? 'same-origin-allow-popups' : 'same-origin',
-          'referrer-policy': 'no-referrer',
+          'referrer-policy': withButton ? 'strict-origin' : 'no-referrer',
           'x-content-type-options': 'nosniff',
           'permissions-policy': 'camera=(), microphone=(), geolocation=()',
         });

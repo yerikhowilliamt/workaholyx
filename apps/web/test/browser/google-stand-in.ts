@@ -73,6 +73,8 @@ export interface Google {
   readonly leaks: string[];
   /** What was asked of Google, by path. */
   readonly asked: string[];
+  /** The page each of those requests named as its referrer. */
+  readonly referrers: (string | null)[];
 }
 
 /** Stands in for Google in this browser. The pages come from `googleWebOrigin()`. */
@@ -80,7 +82,7 @@ export async function withGoogle(
   context: BrowserContext,
   { scriptLoads = () => true }: { scriptLoads?: () => boolean } = {},
 ): Promise<Google> {
-  const google: Google = { leaks: [], asked: [] };
+  const google: Google = { leaks: [], asked: [], referrers: [] };
   await context.route(
     (url) => url.hostname !== 'localhost',
     async (route) => {
@@ -91,6 +93,7 @@ export async function withGoogle(
       }
       const path = url.slice(GOOGLE.length).split('?')[0] ?? '';
       google.asked.push(path);
+      google.referrers.push(await route.request().headerValue('referer'));
       const html = { contentType: 'text/html' };
       switch (path) {
         case 'client':

@@ -105,7 +105,7 @@ test('signs in with Google, sends the token once and tells the other tabs', asyn
     if (/content.security.policy/i.test(message.text())) violations.push(message.text());
   });
 
-  await open(page, '/sign-in');
+  await open(page, '/sign-in?next=%2Fsettings');
   await expect(googleButton(page)).toHaveText('Google: signin_with');
   await expect(googleButton(page)).toHaveCSS('height', '40px');
   await expect(googleButton(page)).toHaveCSS('cursor', 'pointer');
@@ -113,14 +113,16 @@ test('signs in with Google, sends the token once and tells the other tabs', asyn
   expect(await googleOptions(page)).toEqual(expectedOptions('signin_with'));
   await chooseAccount(page);
 
-  await expect(page).toHaveURL(`${googleWebOrigin()}/`);
+  await expect(page).toHaveURL(`${googleWebOrigin()}/settings`);
   await expect(page.getByText(account.name)).toBeVisible();
   await expect(other.getByText(account.name)).toBeVisible();
-  await expect(heading(page, 'Welcome')).toBeFocused();
+  await expect(heading(page, 'Settings')).toBeFocused();
   expect(bodies).toEqual([{ idToken: ID_TOKEN }]);
   expect(violations).toEqual([]);
   expect(google.leaks).toEqual([]);
   expect(new Set(google.asked)).toEqual(new Set(['client', 'style', 'status', 'button', 'select']));
+  // Our origin, and never the path or where the person was going.
+  expect(new Set(google.referrers)).toEqual(new Set([`${googleWebOrigin()}/`]));
   for (const tab of [page, other]) await expectNoGoogle(tab);
 });
 

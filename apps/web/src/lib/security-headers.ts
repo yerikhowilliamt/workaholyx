@@ -58,7 +58,9 @@ export function securityHeaders(
   return {
     'Content-Security-Policy': policy,
     'Cross-Origin-Opener-Policy': google ? 'same-origin-allow-popups' : 'same-origin',
-    'Referrer-Policy': 'no-referrer',
+    // Google's button may refuse a page that does not name its origin. Never the path: it can hold
+    // `next`.
+    'Referrer-Policy': google ? 'strict-origin' : 'no-referrer',
     'X-Content-Type-Options': 'nosniff',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
   };

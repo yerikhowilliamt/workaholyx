@@ -51,7 +51,7 @@ describe('securityHeaders', () => {
     });
   });
 
-  it('adds the sign-in origin of Google and nothing else', () => {
+  it('adds the sign-in origin of Google, names our own to it, and nothing else', () => {
     const strict = securityHeaders(NONCE, { development: false, google: false });
     expect(securityHeaders(NONCE, { development: false, google: true })).toEqual({
       ...strict,
@@ -62,6 +62,7 @@ describe('securityHeaders', () => {
           "connect-src 'self' https://accounts.google.com/gsi/; frame-src https://accounts.google.com/gsi/",
         ),
       'Cross-Origin-Opener-Policy': 'same-origin-allow-popups',
+      'Referrer-Policy': 'strict-origin',
     });
   });
 
