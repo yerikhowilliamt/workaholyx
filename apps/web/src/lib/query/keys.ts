@@ -1,0 +1,38 @@
+// The cache of one generation: how its entries are named and when a request is repeated.
+import { QueryClient } from '@tanstack/react-query';
+import { ApiError } from '../api/errors';
+import type { SignedIn } from '../session/session';
+
+/**
+ * The key of a cache entry: the user, the scope the data belongs to (for example `account`), then
+ * what it is. It takes the session, so there is no key without a signed-in user.
+ */
+export function cacheKey(
+  { user }: SignedIn,
+  scope: string,
+  ...parts: readonly string[]
+): readonly string[] {
+  return [user.id, scope, ...parts];
+}
+
+export function createQueryClient(): QueryClient {
+  return new QueryClient({
+    defaultOptions: {
+      // `always`: by default a request made while the browser is offline waits and is sent when it
+      // is back. For a change that would be a repeat nobody asked for, and a read would hang
+      // instead of showing its error.
+      queries: {
+        networkMode: 'always',
+        // `always` would switch it off.
+        refetchOnReconnect: true,
+        retry: (failures, error) => failures < 2 && isPassing(error),
+      },
+      mutations: { networkMode: 'always', retry: false },
+    },
+  });
+}
+
+/** No answer, or a failure of the server: the same read may work a moment later. */
+function isPassing(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === null || error.status >= 500);
+}

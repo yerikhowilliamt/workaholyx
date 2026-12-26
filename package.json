@@ -6,16 +6,20 @@
     "node": ">=24.21.0 <25"
   },
   "scripts": {
+    "dev": "docker compose up -d --wait postgres minio mailpit redis && docker compose up -d minio-init && pnpm --filter @workaholyx/api build && pnpm -r --parallel --if-present run \"/^dev:/\"",
     "typecheck": "pnpm -r --if-present run typecheck",
     "test": "pnpm -r --if-present run test",
-    "lint": "eslint . --max-warnings 0",
+    "test:browser": "pnpm --filter @workaholyx/web test:browser",
+    "lint": "NODE_OPTIONS=--max-old-space-size=3072 eslint . --max-warnings 0",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "prepare": "husky"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
+    "@next/eslint-plugin-next": "16.5.3",
     "eslint": "10.12.0",
+    "eslint-plugin-react-hooks": "7.1.1",
     "husky": "9.1.7",
     "lint-staged": "17.6.0",
     "prettier": "3.9.9",

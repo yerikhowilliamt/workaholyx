@@ -1342,8 +1342,9 @@ describe('details of the record', () => {
         )
       ).rows.map((row) => row.id);
     // The premise of this test: neither the heap nor the user order hands the sort its rows in
-    // ID order, so only the ID tie-break can produce it.
-    expect(await scanned('ctid')).toEqual([...tied].reverse());
+    // ID order, so only the ID tie-break can produce it. The heap order is not named exactly: an
+    // autovacuum during the updates frees positions that later versions of the rows take.
+    expect(await scanned('ctid')).not.toEqual(tied);
     expect(await scanned('user_id')).toEqual([...tied].reverse());
     const path = membersPath(workspaceId);
 

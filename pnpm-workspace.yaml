@@ -11,6 +11,8 @@ allowBuilds:
   # needs; the prisma preinstall only checks the Node version, so it stays disabled.
   "@prisma/engines": true
   prisma: false
+  # Optional dependency of Next.js for image optimization; it ships prebuilt binaries too.
+  sharp: false
 
 # @prisma/config 7.10.1 pins effect to exactly 3.20.0, inside the range of a ReDoS advisory
 # (patched in 3.22.1). Remove this entry when a Prisma release pins 3.22.1 or later.

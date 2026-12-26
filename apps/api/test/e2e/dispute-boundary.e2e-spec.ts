@@ -184,18 +184,16 @@ describe('the gate held across the close (V-05)', () => {
     const answer = expectRecorded(await holder);
     expectError(await waiter, 'STALE_FINAL', 409);
 
+    // Compared in the database: a JavaScript Date drops the microseconds, and the commit can follow
+    // the close by less than a millisecond.
     const [row] = await testDb().prisma.$queryRaw<
-      { registeredAt: Date; committedAt: Date; closesAt: Date }[]
+      { registeredBefore: boolean; committedAfter: boolean }[]
     >`
-      SELECT o.registered_at AS "registeredAt",
-             pg_xact_commit_timestamp(o.xmin) AS "committedAt",
-             ch.dispute_closes_at AS "closesAt"
+      SELECT o.registered_at < ch.dispute_closes_at AS "registeredBefore",
+             pg_xact_commit_timestamp(o.xmin) > ch.dispute_closes_at AS "committedAfter"
         FROM dispute_objections o JOIN card_changes ch ON ch.id = o.target_change_id
        WHERE o.id = ${answer.objectionId}::uuid`;
-    expect(row).toBeDefined();
-    if (row === undefined) return;
-    expect(row.registeredAt.getTime()).toBeLessThan(row.closesAt.getTime());
-    expect(row.committedAt.getTime()).toBeGreaterThan(row.closesAt.getTime());
+    expect(row).toEqual({ registeredBefore: true, committedAfter: true });
     expect(await objectionCount(s.cardId)).toBe(1);
   });
 });

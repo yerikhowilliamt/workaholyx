@@ -80,6 +80,7 @@ async function freePort(): Promise<number> {
 interface Child {
   readonly process: ChildProcess;
   readonly output: () => string;
+  /** Resolves once the process has ended and all it wrote has been read. */
   readonly exited: Promise<unknown>;
 }
 
@@ -110,7 +111,7 @@ function spawnChild(
   });
   child.stdout?.on('data', (chunk: Buffer) => output.push(chunk.toString()));
   child.stderr?.on('data', (chunk: Buffer) => output.push(chunk.toString()));
-  return { process: child, output: () => output.join(''), exited: once(child, 'exit') };
+  return { process: child, output: () => output.join(''), exited: once(child, 'close') };
 }
 
 /** Polls `isReady` until it is true; throws with the output if the child exits or 30 s pass. */
@@ -118,6 +119,8 @@ async function untilReady(child: Child, name: string, isReady: () => Promise<boo
   const deadline = Date.now() + READY_TIMEOUT_MS;
   for (;;) {
     if (child.process.exitCode !== null) {
+      // The exit can be seen before the last lines, which say why.
+      await child.exited;
       throw new Error(
         `The ${name} process exited with ${String(child.process.exitCode)}:\n${child.output()}`,
       );

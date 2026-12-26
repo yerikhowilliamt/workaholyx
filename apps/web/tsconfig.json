@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["dom", "dom.iterable", "es2024"],
+    // ts-jest asks for it; the whole repository, because the browser tests use test code of apps/api.
+    "rootDir": "../..",
+    // The bundler resolves the application's modules, not Node.
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "allowJs": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "incremental": true,
+    "plugins": [{ "name": "next" }],
+    "types": ["node", "jest"]
+  },
+  // Covers everything lint and typecheck must see. Next.js generates next-env.d.ts and the .next types.
+  "include": [
+    "next-env.d.ts",
+    "src",
+    "test",
+    "next.config.ts",
+    "jest.config.ts",
+    "playwright.config.ts",
+    ".next/types/**/*.ts",
+    ".next/dev/types/**/*.ts"
+  ],
+  "exclude": ["node_modules"]
+}

@@ -3,7 +3,7 @@
 **Version:** 1.8  
 **Date:** 2026-12-22  
 **Status:** Final — approved data-model baseline. Final means the model is agreed; no migration, schema, or query plan has been implemented or measured.  
-**Baseline:** [PRD v1.2](prd.md) and [System Design v1.12](system-design.md).
+**Baseline:** [PRD v1.2](prd.md) and [System Design v1.13](system-design.md).
 
 Version 1.1 applies the consistency review of 2026-09-24:
 - In-place promotion by invitation (D-20).
@@ -28,7 +28,7 @@ Version 1.6 changes when an `OperationReceipt` is deleted: once seven days have 
 
 Version 1.7 moves the baseline to System Design v1.6, which lets a file removed by a resolution be purged (System Design 5.4.3). The `Attachment` note now names a `RESOLUTION_APPLIED` removal change as settled: it has no window and cannot be disputed (FR-30). The invariant table of Section 5.3 and the retention table of Section 5.5 state the same rule. The data model is unchanged.
 
-Version 1.8 moves the baseline to System Design v1.12. System Design v1.7 to v1.12 change the deletion journal and the purge, the daily journal check, the recovery of an ownership, the meaning of a `workspace` invalidation and the outcomes a decision can choose; none adds or changes a table, column, type or constraint. The data model is unchanged.
+Version 1.8 moves the baseline to System Design v1.12. System Design v1.7 to v1.12 change the deletion journal and the purge, the daily journal check, the recovery of an ownership, the meaning of a `workspace` invalidation and the outcomes a decision can choose; none adds or changes a table, column, type or constraint. The data model is unchanged. On 2026-12-26 the baseline line moved to System Design v1.13, which changes only what a page of the web app keeps in memory (Section 4.6); this document stays at version 1.8.
 
 ## 1. Scope
 

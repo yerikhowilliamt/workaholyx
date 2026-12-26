@@ -58,6 +58,7 @@ jobs:
       - name: Unit tests
         run: |
           pnpm --filter @workaholyx/contracts test
+          pnpm --filter @workaholyx/web test
           pnpm --filter @workaholyx/api test --selectProjects unit
 
   # Integration and e2e tests against the PostgreSQL and MinIO of docker-compose.yml, so the images,
@@ -114,6 +115,65 @@ jobs:
         run: |
           docker compose ps -a
           docker compose logs --no-color --tail 100 postgres minio minio-init mailpit redis
+
+  # The web app in Chromium and Firefox against the built API and worker. No other job waits for it:
+  # the web app is not part of an image. Playwright's output is not uploaded, because it can hold
+  # session cookies and the repository is public.
+  browser:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DATABASE_URL: postgresql://workaholyx:workaholyx_dev_password_not_secret@127.0.0.1:55432/workaholyx
+      S3_ENDPOINT: http://127.0.0.1:9000
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY_ID: dev-minio-user
+      S3_SECRET_ACCESS_KEY: dev-minio-password-not-secret
+      S3_BUCKET_ATTACHMENTS: workaholyx-attachments
+      S3_BUCKET_OPERATIONS: workaholyx-operations
+      S3_FORCE_PATH_STYLE: "true"
+      EMAILED_TOKEN_KEYS: "1:d29ya2Fob2x5eC1mYWtlLXRva2VuLWtleS0xLW5vdC1hLXNlY3JldA"
+      SMTP_URL: smtp://127.0.0.1:1025
+      MAIL_FROM: no-reply@workaholyx.invalid
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # The browser versions belong to the @playwright/test version of the lockfile.
+      - name: Install the browsers
+        run: pnpm --filter @workaholyx/web exec playwright install --with-deps chromium firefox
+
+      - name: Start PostgreSQL, MinIO, Mailpit and Redis
+        run: docker compose up -d --wait postgres minio mailpit redis
+
+      - name: Create the buckets
+        run: docker compose run --rm --no-deps minio-init
+
+      # Builds the API and the web app itself, and migrates its own database.
+      - name: Browser tests
+        run: pnpm test:browser
+
+      - name: Service logs
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail 100 postgres minio minio-init mailpit redis
+          # Not web-app.log: only the API's and the worker's logs are known to hold no secret.
+          tail -n +1 apps/web/test-results/stack/API.log apps/web/test-results/stack/worker.log
 
   # Builds the API image and the migrate image for both architectures, one build per platform because
   # a multi-platform image cannot be loaded into the local daemon. The tags come from the commit SHA.
