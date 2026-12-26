@@ -175,7 +175,7 @@ Run everything from the repository root. The scripts in `package.json` are the t
 | --- | --- | --- |
 | `pnpm install` | Installs dependencies, the git hook and the Prisma client | No |
 | `pnpm run dev` | Starts the local services, builds once, then runs the API, the worker and the web app (`http://localhost:3001`) together. The API and the worker restart when the code of `apps/api` or `packages/contracts` changes; the web app shows a saved change without a restart. Ctrl+C stops all three; the services keep running. | Starts them (Docker must be running) |
-| `pnpm lint` | ESLint over the repository with type-aware rules; fails on any warning | No |
+| `pnpm lint` | ESLint over the repository with type-aware rules; fails on any warning. Node gets a heap of 3 GB: its default on a machine with 8 GB is too small | No |
 | `pnpm format` | Prettier, write | No |
 | `pnpm format:check` | Prettier, check only. Markdown and `docs/` are not formatted. | No |
 | `pnpm typecheck` | `tsc --noEmit` in every package | No (the Prisma client must exist: run `pnpm install` first) |

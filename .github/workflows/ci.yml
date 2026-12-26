@@ -122,7 +122,7 @@ jobs:
   browser:
     needs: checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       DATABASE_URL: postgresql://workaholyx:workaholyx_dev_password_not_secret@127.0.0.1:55432/workaholyx
       S3_ENDPOINT: http://127.0.0.1:9000

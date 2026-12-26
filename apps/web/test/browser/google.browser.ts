@@ -8,12 +8,14 @@ import { expectFingerSize } from './finger-size';
 import {
   answer,
   chooseAccount,
+  choosePerson,
   expectedOptions,
   expectNoGoogle,
   expectNoSideScroll,
   googleButton,
   googleOptions,
   ID_TOKEN,
+  openPopup,
   refuse,
   sessionOf,
   withGoogle,
@@ -381,29 +383,24 @@ test('drops an answer of Google that comes too late', async ({ page, context }) 
   const [a, b] = [await verifiedAccount('Person A'), await verifiedAccount('Person B')];
   await withGoogle(context);
   const bodies = await acceptAs(context, a);
-  const openPopup = async () => {
-    const popup = page.waitForEvent('popup');
-    await googleButton(page).click();
-    return popup;
-  };
 
   // The person has left the page.
   await open(page, '/sign-in');
-  let popup = await openPopup();
+  let popup = await openPopup(page);
   await page.getByRole('link', { name: 'Forgot your password?' }).click();
   await expect(heading(page, 'Reset your password')).toBeVisible();
-  await popup.getByRole('button', { name: 'Person' }).click();
+  await choosePerson(popup);
   await focusTab(page);
   await expect(heading(page, 'Reset your password')).toBeVisible();
 
   // Somebody signed in in another tab.
   await open(page, '/sign-in');
-  popup = await openPopup();
+  popup = await openPopup(page);
   const other = await context.newPage();
   await open(other, '/sign-in');
   await submit(other, b);
   await expect(page.getByText(b.name)).toBeVisible();
-  await popup.getByRole('button', { name: 'Person' }).click();
+  await choosePerson(popup);
   await focusTab(page);
   await expect(page.getByText(b.name)).toBeVisible();
   expect(bodies).toEqual([]);

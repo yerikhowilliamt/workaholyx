@@ -65,8 +65,10 @@ function script(): void {
   });
 }
 
+// Google's popup closes itself. This one leaves that to `choosePerson`: a page that is gone before
+// the browser has finished the click fails the click.
 const POPUP = `<!doctype html><html lang="en"><title>Choose an account</title>
-<button onclick="opener.postMessage('${ID_TOKEN}', '*'); window.close()">Person</button>`;
+<button onclick="opener.postMessage('${ID_TOKEN}', '*')">Person</button>`;
 
 export interface Google {
   /** Requests to a host that is neither this machine nor Google's sign-in. */
@@ -123,9 +125,20 @@ export const googleButton = (page: Page) => page.getByRole('button', { name: /^G
 
 /** Clicks Google's button and chooses the account in its popup. */
 export async function chooseAccount(page: Page): Promise<void> {
+  await choosePerson(await openPopup(page));
+}
+
+/** Clicks Google's button. */
+export async function openPopup(page: Page): Promise<Page> {
   const popup = page.waitForEvent('popup');
   await googleButton(page).click();
-  await (await popup).getByRole('button', { name: 'Person' }).click();
+  return popup;
+}
+
+/** Chooses the account in Google's popup, which closes. */
+export async function choosePerson(popup: Page): Promise<void> {
+  await popup.getByRole('button', { name: 'Person' }).click();
+  await popup.close();
 }
 
 /** Everything the page gave Google's script; a function shows as its type. */
