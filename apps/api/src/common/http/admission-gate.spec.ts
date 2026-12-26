@@ -13,6 +13,7 @@ function connection() {
     writableEnded: false,
     destroy: jest.fn(),
     destroySoon: jest.fn(),
+    push: jest.fn(),
     end: jest.fn((done: () => void) => {
       socket.writableEnded = true;
       flushed = done;
@@ -296,8 +297,26 @@ describe('createAdmissionGate on a real connection', () => {
     expect(response.writableEnded).toBe(false);
   });
 
-  it('parses hardly any of the requests a client goes on sending behind an answer', async () => {
+  it('keeps it when a slow client is still reading as the time to close is over', async () => {
+    const { server, client, response, expectWhole } = await answering(LARGE);
+    response.end('x'.repeat(LARGE - 1));
+    const late = once(server, 'request');
+    client.write(queued(400_000) + 'x'.repeat(200_000));
+    const [{ socket }] = (await late) as [IncomingMessage];
+    client.write('x'.repeat(200_000));
+    client.resume();
+    await once(response, 'close');
+    client.pause(); // the kernel holds the end of the answer
+    await once(socket, 'close');
+    await expectWhole();
+  });
+
+  it.each([
+    ['behind an answer', false],
+    ['after an answer', true],
+  ])('parses hardly any of the requests a client goes on sending %s', async (_name, after) => {
     const { server, client, finish, expectWhole } = await answering(SMALL);
+    if (after) await finish();
     let parsed = 0;
     const late = once(server, 'request');
     server.on('request', () => (parsed += 1));
@@ -307,7 +326,7 @@ describe('createAdmissionGate on a real connection', () => {
     while (socket.bytesRead < flood.length) await new Promise((resolve) => setTimeout(resolve, 5));
     // Those of the piece Node was parsing when the first one was dropped, 64 KiB at most.
     expect(parsed).toBeLessThan(3_000);
-    await finish();
+    if (!after) await finish();
     await expectWhole();
   });
 

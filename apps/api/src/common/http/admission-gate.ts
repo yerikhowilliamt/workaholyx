@@ -34,6 +34,10 @@ function discardRest(socket: Socket): void {
   // and destroys the connection.
   socket.removeAllListeners('data').removeAllListeners('end');
   socket.on('data', () => undefined);
+  // Node pauses the connection while the answer waits for a slow client, and until now read it
+  // without the stream. The stream believes that a read is under way, so `resume()` starts none;
+  // an empty push ends that read.
+  socket.push('');
   socket.once('end', () => socket.end());
 }
 
