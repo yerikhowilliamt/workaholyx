@@ -191,6 +191,57 @@ describe('the generation', () => {
     expect(shown(tab)).toEqual({ status: 'signed-out' });
   });
 
+  it.each([
+    ['by itself', () => undefined],
+    [
+      'after a sign-out whose answer was lost',
+      async (tab: Tab) => {
+        me = () => signedIn(A);
+        await tab.session.refreshSession();
+        fetched.mockRejectedValueOnce(new TypeError());
+        await expect(tab.session.signOut()).rejects.toMatchObject({ status: null });
+        me = () => refused(401, 'UNAUTHENTICATED');
+        await tab.session.refreshSession();
+      },
+    ],
+  ])('ends when /me finds somebody after nobody was signed in, %s', async (_name, signedOut) => {
+    me = () => refused(401, 'UNAUTHENTICATED');
+    const tab = await openTab();
+    await signedOut(tab);
+    expect(shown(tab)).toEqual({ status: 'signed-out' });
+    const { signal } = tab.generation.currentGeneration();
+    const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
+    // A request of the time before, for example one that uses an emailed link.
+    fetched.mockReturnValueOnce(new Promise(() => undefined));
+    void tab.client.request('POST', '/auth/password-reset/confirm').catch(() => undefined);
+    let shownAtTheEnd: unknown;
+    signal.addEventListener('abort', () => (shownAtTheEnd = shown(tab)));
+
+    me = () => signedIn(B);
+    tab.window.dispatchEvent(new Event('focus'));
+    await settled();
+    expect(fetched.mock.calls.at(-2)?.[1]?.signal?.aborted).toBe(true);
+    expect(shownAtTheEnd).toEqual({ status: 'signed-out' });
+    expect(shown(tab)).toMatchObject({ status: 'verified', user: B });
+    // Learned, not done here.
+    expect(messages).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the first read', 1],
+    ['a read after one that failed', 2],
+  ])('goes on when %s finds who is signed in', async (_name, reads) => {
+    if (reads === 2) me = () => Promise.reject(new TypeError());
+    else me = () => new Promise(() => undefined);
+    const tab = await openTab();
+    const { id } = tab.generation.currentGeneration();
+    expect(shown(tab)).toMatchObject({ status: reads === 2 ? 'unreachable' : 'loading' });
+    me = () => signedIn(A);
+    await tab.session.refreshSession();
+    expect(shown(tab)).toMatchObject({ status: 'verified', user: A });
+    expect(tab.generation.currentGeneration().id).toBe(id);
+  });
+
   it('stays signed in when the sign-out fails', async () => {
     const tab = await openTab();
     fetched.mockRejectedValueOnce(new TypeError());

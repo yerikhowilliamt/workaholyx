@@ -223,6 +223,20 @@ test('shows an account only in a document of its own', async ({ page, context })
   expect(documents).toHaveLength(2);
 });
 
+test('leaves no sign-in page behind for the back button', async ({ page, context }) => {
+  const account = await verifiedAccount();
+  await withGoogle(context);
+  const before = `${webOrigin()}/no-such-page`;
+  await page.goto(before);
+  await open(page, '/sign-in');
+  await submit(page, account);
+  await expect(page).toHaveURL(`${googleWebOrigin()}/`);
+  await expect(accountMenu(page)).toBeVisible();
+  // The sign-in page would lead straight back to the home page.
+  await page.goBack();
+  await expect(page).toHaveURL(before);
+});
+
 test('loads no page for the sake of Google without a client ID', async ({ page, context }) => {
   const account = await verifiedAccount();
   const documents = documentsOf(page);
@@ -303,6 +317,7 @@ for (const [code, status, text] of [
     'Google sign-in is not available right now. Use your email address and password.',
   ],
   ['INTERNAL_ERROR', 500, 'Something went wrong. Please try again.'],
+  ['RATE_LIMITED', 429, 'Too many attempts. Try again in 60 minutes.'],
 ] as const) {
   test(`says why Google did not sign the person in: ${code}`, async ({ page, context }) => {
     const account = await verifiedAccount();

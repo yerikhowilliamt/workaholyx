@@ -93,6 +93,45 @@ test('says that the address has an account already', async ({ page }) => {
   await expect(field(page, 'Name')).toHaveValue('Person A');
 });
 
+for (const result of ['no answer', 'a 500'] as const) {
+  test(`says that the account may be there after ${result}`, async ({ page }) => {
+    const account = newAccount();
+    await page.route(
+      '**/api/auth/register',
+      async (route) => {
+        // Not `route.fetch()`, which would give the browser the cookie of the lost answer.
+        const made = await fetch(route.request().url(), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: webOrigin(),
+            'X-Forwarded-For': clientAddress(),
+            [CLIENT_VERSION_HEADER]: String(CLIENT_VERSION),
+          },
+          body: route.request().postData(),
+        });
+        expect(made.status).toBe(201);
+        if (result === 'no answer') return route.abort();
+        const code = 'INTERNAL_ERROR';
+        const errors = [{ code, field: null, message: 'x' }];
+        await route.fulfill({ status: 500, json: { data: null, errors, code, status: 500 } });
+      },
+      { times: 1 },
+    );
+    await register(page, account);
+    await expect(alert(page)).toHaveText(
+      'The result was not shown, so your account may have been created already. Try to sign in to make sure.',
+    );
+    await expect(page.locator('[data-form-error]')).toBeFocused();
+    await page.getByRole('link', { name: 'Sign in', exact: true }).click();
+    await expect(heading(page, 'Sign in')).toBeFocused();
+    await field(page, 'Email').fill(account.email);
+    await field(page, 'Password').fill(account.password);
+    await button(page, 'Sign in').click();
+    await expect(heading(page, 'Check your email')).toBeVisible();
+  });
+}
+
 test('states the rule of a new password and sends nothing that breaks one', async ({ page }) => {
   let requests = 0;
   await page.route('**/api/auth/register', (route) => {

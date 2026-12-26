@@ -11,13 +11,18 @@ import { NEW_PASSWORD_ERROR, PasswordField } from '../../../components/password-
 import { Alert } from '../../../components/ui/alert';
 import { Button } from '../../../components/ui/button';
 import { request } from '../../../lib/api/client';
-import { ApiError } from '../../../lib/api/errors';
+import { ApiError, explain } from '../../../lib/api/errors';
 import { useForm } from '../../../lib/forms/use-form';
 import { isSamePerson, refreshSession } from '../../../lib/session/session';
 
 const MESSAGES = {
   currentPassword: 'Enter your current password.',
   newPassword: NEW_PASSWORD_ERROR,
+};
+
+const TEXTS = {
+  PASSWORD_RESET_REQUIRED:
+    'Your password must be reset. Sign out, then use "Forgot your password?" on the sign-in page.',
 };
 
 const SAVED = {
@@ -62,7 +67,7 @@ export function PasswordForm({ user: { id, hasPassword } }: { user: CurrentUser 
       unseen = unseen.filter(({ userId, pending }) => userId !== id || pending);
     };
     try {
-      await request(hasPassword ? 'PUT' : 'POST', '/me/password', { body });
+      await request(hasPassword ? 'PUT' : 'POST', '/me/password', { body }).catch(explain(TEXTS));
     } catch (error) {
       own.pending = false;
       const code = error instanceof ApiError ? error.code : null;

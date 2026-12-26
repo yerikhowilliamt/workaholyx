@@ -270,6 +270,16 @@ for (const [code, httpStatus, text] of [
   });
 }
 
+test('says how long to wait before another start', async ({ page, context }) => {
+  await prepare(context, await verifiedAccount());
+  await page.route(START, (route) => refuse(route, 429, 'RATE_LIMITED'));
+  await open(page);
+  await button(page, 'Continue').click();
+  await expect(alert(page)).toHaveText('Too many attempts. Try again in 60 minutes.');
+  await expect(button(page, 'Continue')).toBeVisible();
+  await expect(googleButton(page)).toHaveCount(0);
+});
+
 for (const step of ['start', 'link'] as const) {
   test(`says that another tab has linked Google already: at the ${step}`, async ({
     page,
@@ -482,6 +492,19 @@ test('is there for verified people only, and only with a client ID', async ({ pa
   await page.reload();
   await expect(main(page)).toContainText('Google is linked. You can sign in with it.');
 });
+
+for (const scheme of ['dark', 'light'] as const) {
+  test(`is a 404 page like any other without a client ID: ${scheme}`, async ({ page, context }) => {
+    await sessionOf(context, await verifiedAccount());
+    await page.emulateMedia({ colorScheme: scheme });
+    expect((await page.goto(`${webOrigin()}/settings/google`))?.status()).toBe(404);
+    await expect(heading(page, 'Page not found')).toBeVisible();
+    await expect(accountMenu(page)).toBeVisible();
+    await expect(page.locator('main')).toHaveCount(1);
+    await expect(page).toHaveTitle('Workaholyx');
+    await expectAccessible(page);
+  });
+}
 
 test('says so when Google does not load', async ({ page, context }) => {
   await prepare(context, await verifiedAccount());

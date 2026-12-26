@@ -80,7 +80,11 @@ async function goToSettings(page: Page): Promise<void> {
 /** The API never refuses a version and fails on no demand, so these answers are written here. */
 function refuse(route: Route, status: number, code: string): Promise<void> {
   const errors = [{ code, field: null, message: 'x' }];
-  return route.fulfill({ status, json: { data: null, errors, code, status } });
+  return route.fulfill({
+    status,
+    ...(status === 429 && { headers: { 'Retry-After': '3600' } }),
+    json: { data: null, errors, code, status },
+  });
 }
 
 /** The API answers the next save, and the page gets that answer, or none, on `release`. */
@@ -268,6 +272,31 @@ test('shows a wrong current password at its field', async ({ page }) => {
   await change(page, account.password, NEW);
   await expect(status(page)).toHaveText(CHANGED);
 });
+
+for (const [code, httpStatus, text] of [
+  [
+    'PASSWORD_RESET_REQUIRED',
+    403,
+    'Your password must be reset. Sign out, then use "Forgot your password?" on the sign-in page.',
+  ],
+  ['RATE_LIMITED', 429, 'Too many attempts. Try again in 60 minutes.'],
+] as const) {
+  test(`says why the password was not changed: ${code}`, async ({ page }) => {
+    const account = await verifiedAccount();
+    await openAs(page, account);
+    await page.route(PASSWORD, (route) => refuse(route, httpStatus, code));
+    await change(page, account.password, NEW);
+    await expect(alert(page)).toHaveText(text);
+    // Still signed in, and what was typed stays.
+    await expect(accountMenu(page)).toBeVisible();
+    await expect(current(page)).toHaveValue(account.password);
+    await expect(chosen(page)).toHaveValue(NEW);
+    if (code !== 'PASSWORD_RESET_REQUIRED') return;
+    // The way on that the text names is there.
+    await signOut(page);
+    await expect(page.getByRole('link', { name: 'Forgot your password?' })).toBeVisible();
+  });
+}
 
 test('adds a password that signs in', async ({ page, browser }) => {
   const account = await verifiedAccount();

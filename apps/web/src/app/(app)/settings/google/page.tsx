@@ -5,7 +5,11 @@ import { PageHeading } from '../../../../components/page-heading';
 import { googleClientId } from '../../../../lib/security-headers';
 import { GoogleLink } from './google-link';
 
-export const metadata: Metadata = { title: 'Link Google · Workaholyx' };
+export async function generateMetadata(): Promise<Metadata> {
+  await connection();
+  // The 404 page keeps the title of the app.
+  return googleClientId() === undefined ? {} : { title: 'Link Google · Workaholyx' };
+}
 
 export default async function GoogleLinkPage() {
   await connection();

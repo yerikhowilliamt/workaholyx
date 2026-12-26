@@ -10,6 +10,7 @@ import { Card } from '../../../components/ui/card';
 import { Field } from '../../../components/ui/field';
 import { Input } from '../../../components/ui/input';
 import { request } from '../../../lib/api/client';
+import { explain } from '../../../lib/api/errors';
 import { useForm } from '../../../lib/forms/use-form';
 import { RequireSession } from '../../../lib/session/require-session';
 import { startSession } from '../../../lib/session/session';
@@ -20,9 +21,16 @@ const MESSAGES = {
   password: NEW_PASSWORD_ERROR,
 };
 
+const UNKNOWN =
+  'The result was not shown, so your account may have been created already. Try to sign in to make sure.';
+
 export function RegisterForm({ googleClientId }: { googleClientId: string | undefined }) {
   const form = useForm(registerRequestSchema, MESSAGES, async (body) => {
-    startSession(await request('POST', '/auth/register', { body, schema: currentUserSchema }));
+    startSession(
+      await request('POST', '/auth/register', { body, schema: currentUserSchema }).catch(
+        explain({}, UNKNOWN),
+      ),
+    );
   });
   return (
     <RequireSession audience="signed-out">

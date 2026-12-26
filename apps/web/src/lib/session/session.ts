@@ -74,7 +74,10 @@ export async function refreshSession(): Promise<void> {
   const generation = currentGeneration().signal;
   try {
     const user = await request('GET', '/me', { schema: currentUserSchema, signal });
-    if ('user' in session && session.user.id !== user.id) nextGeneration();
+    // From nobody to somebody is another person too.
+    if (session.status === 'signed-out' || ('user' in session && session.user.id !== user.id)) {
+      nextGeneration();
+    }
     showUser(user);
   } catch (error) {
     if (signal.aborted || generation.aborted) return;

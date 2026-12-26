@@ -212,5 +212,9 @@ export async function endSession(context: BrowserContext): Promise<void> {
 
 export function refuse(route: Route, status: number, code: string): Promise<void> {
   const errors = [{ code, field: null, message: "the API's own text" }];
-  return route.fulfill({ status, json: { data: null, errors, code, status } });
+  return route.fulfill({
+    status,
+    ...(status === 429 && { headers: { 'Retry-After': '3600' } }),
+    json: { data: null, errors, code, status },
+  });
 }
