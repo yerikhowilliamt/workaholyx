@@ -1,6 +1,6 @@
 # Traceability: requirements to tests (Backend Gate)
 
-Maps every requirement of PRD v1.2 (FR-01 to FR-41, NFR-01 to NFR-06, AC-01 to AC-53) and every clause of the verification entries V-01 to V-17 of System Design v1.12 section 9.2 (ERD v1.8) to the automated tests that prove it, or to the item that is deferred with its reason. It is the requirement-to-test map the Backend Gate requires before frontend work starts.
+Maps every requirement of PRD v1.2 (FR-01 to FR-41, NFR-01 to NFR-06, AC-01 to AC-53) and every clause of the verification entries V-01 to V-17 of System Design v1.13 section 9.2 (ERD v1.8) to the automated tests that prove it, or to the item that is deferred with its reason. It is the requirement-to-test map the Backend Gate requires before frontend work starts.
 
 **How to read it.**
 
