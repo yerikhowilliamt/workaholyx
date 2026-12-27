@@ -861,6 +861,31 @@ describe('a sign-out without an answer', () => {
     expect(messages).not.toHaveBeenCalled();
   });
 
+  it('is not forgotten by a read of /me sent before a second sign-out', async () => {
+    const tab = await openTab();
+    fetched.mockRejectedValueOnce(new TypeError());
+    await expect(tab.session.signOut()).rejects.toMatchObject({ status: null });
+    const early = Promise.withResolvers<Response>();
+    me = () => early.promise;
+    focus(tab);
+    const logout = Promise.withResolvers<Response>();
+    fetched.mockImplementationOnce(() => logout.promise);
+    const signingOut = tab.session.signOut();
+    early.resolve(signedIn(A));
+    await settled();
+    me = () => Promise.reject(new TypeError());
+    logout.reject(new TypeError());
+    await expect(signingOut).rejects.toMatchObject({ status: null });
+
+    const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
+    me = nobody;
+    focus(tab);
+    await settled();
+    expect(shown(tab)).toEqual({ status: 'signed-out' });
+    expect(tab.session.signOutWasAsked()).toBe(true);
+    expect(messages.mock.calls).toEqual([['session changed']]);
+  });
+
   it.each(['before', 'while'])(
     'reads no /me beside a change of the session that starts %s it asks',
     async (when) => {

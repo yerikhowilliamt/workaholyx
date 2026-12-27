@@ -53,6 +53,13 @@ export function RequireSession({
     redirect(path, router);
     // The query too: a `next` that names this same page changes nothing else.
   }, [status, audience, router, query]);
+  useEffect(() => {
+    // This tab found nobody signed in before the other tab's message said that it was a sign-out,
+    // so its address names the last page.
+    if (forAccount || status !== 'signed-out' || !signOutWasAsked()) return;
+    const { pathname: page, search } = window.location;
+    if (new URLSearchParams(search).has('next')) redirect(page, router);
+  }, [forAccount, status, router]);
 
   if (session.status === 'unreachable') return <Unreachable error={session.error} />;
   if (status !== audience || reload) return <Spinner aria-label="Loading" />;

@@ -1,7 +1,19 @@
+'use client';
+
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { useEffect } from 'react';
+import { redirect } from '../lib/session/require-session';
+import { signOutWasAsked, useSession } from '../lib/session/session';
 
 /** What every 404 page says. The page around it has the `<main>`, which the app layout gives. */
 export function PageNotFound() {
+  const router = useRouter();
+  const { status } = useSession();
+  useEffect(() => {
+    // A 404 page is for everyone, so it has no RequireSession that leads away from its address.
+    if (status === 'signed-out' && signOutWasAsked()) redirect('/sign-in', router);
+  }, [status, router]);
   return (
     <div className="flex flex-col items-center gap-4 text-center">
       <h1 className="text-display-md">Page not found</h1>

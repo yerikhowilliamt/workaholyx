@@ -166,6 +166,64 @@ for (const who of ['nobody was signed in', 'the session ended by itself'] as con
   });
 }
 
+// The API has ended the session, but its answer has not reached the tab that asked for it.
+test('forgets the address when another tab tells about its sign-out late', async ({
+  page,
+  context,
+}) => {
+  await signIn(page, await verifiedAccount(), '/');
+  const other = await context.newPage();
+  await open(other, '/');
+  await expect(accountMenu(other)).toBeVisible();
+  await open(page, '/settings');
+  await expect(button(page, 'Change password')).toBeVisible();
+  const [ended, released] = [
+    Promise.withResolvers<undefined>(),
+    Promise.withResolvers<undefined>(),
+  ];
+  await other.route('**/api/auth/logout', async (route) => {
+    const response = await route.fetch();
+    ended.resolve(undefined);
+    await released.promise;
+    await route.fulfill({ response });
+  });
+  await signOut(other);
+  await ended.promise;
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page).toHaveURL(`${webOrigin()}/sign-in?next=%2Fsettings`);
+  released.resolve(undefined);
+  await expect(page).toHaveURL(`${webOrigin()}/sign-in`);
+  await expect(button(page, 'Sign in')).toBeVisible();
+});
+
+// The 404 page of an unknown address has no navigation.
+test('leaves the 404 page of an unknown address after a sign-out in another tab', async ({
+  page,
+  context,
+}) => {
+  const other = await context.newPage();
+  await open(page, '/no-such-page');
+  await signIn(other, await verifiedAccount(), '/');
+  // Nobody was signed in when it was opened: a sign-in elsewhere leaves it as it is.
+  await expect(heading(page, 'Page not found')).toBeVisible();
+  await expect(page).toHaveURL(`${webOrigin()}/no-such-page`);
+  await signOut(other);
+  await expect(heading(page, 'Sign in')).toBeVisible();
+  await expect(page).toHaveURL(`${webOrigin()}/sign-in`);
+});
+
+test('stays on the 404 page of an unknown address when nobody was signed in', async ({ page }) => {
+  await open(page, '/no-such-page');
+  // Twice: the first answer has been shown by the time the second one is here.
+  for (let read = 0; read < 2; read += 1) {
+    const answered = page.waitForResponse('**/api/me');
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    expect((await answered).status()).toBe(401);
+  }
+  await expect(heading(page, 'Page not found')).toBeVisible();
+  await expect(page).toHaveURL(`${webOrigin()}/no-such-page`);
+});
+
 test('signs out in every tab when the answer of the sign-out is lost', async ({
   page,
   context,
