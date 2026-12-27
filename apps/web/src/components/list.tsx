@@ -1,0 +1,116 @@
+'use client';
+
+import Link from 'next/link';
+import { type ReactNode, useEffect, useRef } from 'react';
+import type { PagedList } from '../lib/query/use-list';
+import { ReadFailure } from '../lib/session/require-session';
+import { Button } from './ui/button';
+import { Spinner } from './ui/spinner';
+
+/**
+ * A paged list in every state it can have (design.md 6.11). The children make the `<Row>` of an
+ * item:
+ *
+ *   <List label="Organizations" list={useList(…)} empty={…}>
+ *     {({ id, name }) => <Row key={id} name={name} />}
+ *   </List>
+ */
+export function List<Item>({
+  label,
+  list: { items, error, hasMore, readingMore, more, again },
+  empty,
+  children,
+}: {
+  label: string;
+  list: PagedList<Item>;
+  empty: ReactNode;
+  children: (item: Item) => ReactNode;
+}) {
+  const rows = useRef<HTMLUListElement>(null);
+  const failure = useRef<HTMLDivElement>(null);
+  // How many rows there were when the person asked for more.
+  const before = useRef<number>(undefined);
+  const count = items?.length ?? 0;
+  useEffect(() => {
+    if (before.current === undefined || count <= before.current) return;
+    // The first new row takes the focus: the button has moved down, or is gone.
+    (rows.current?.children[before.current] as HTMLElement | undefined)?.focus();
+    before.current = undefined;
+  }, [count]);
+  useEffect(() => {
+    if (before.current === undefined || error === null) return;
+    // The button is below the rows, and the error above them can be out of sight.
+    failure.current?.focus();
+    before.current = undefined;
+  }, [error]);
+
+  return (
+    <>
+      {error !== null && (
+        <div ref={failure} tabIndex={-1} className="flex flex-col gap-4 outline-none">
+          <ReadFailure error={error} again={again} variant="secondary" />
+        </div>
+      )}
+      {items === undefined && error === null && <Spinner aria-label="Loading" />}
+      {items?.length === 0 && empty}
+      {items !== undefined && count > 0 && (
+        <ul
+          ref={rows}
+          aria-label={label}
+          className="rounded-md bg-card text-card-foreground shadow-elevation-1"
+        >
+          {items.map(children)}
+        </ul>
+      )}
+      {hasMore && (
+        <Button
+          variant="secondary"
+          className="self-start"
+          loading={readingMore}
+          onClick={() => {
+            before.current = count;
+            void more();
+          }}
+        >
+          Load more
+        </Button>
+      )}
+    </>
+  );
+}
+
+/** One item of a `<List>`. With `href` the name is a link and the whole row its target. */
+export function Row({
+  name,
+  href,
+  meta,
+  children,
+}: {
+  name: string;
+  href?: string | undefined;
+  /** What a person should know about it besides its name, for example a role. */
+  meta?: ReactNode;
+  /** Its chips, then its buttons. */
+  children?: ReactNode;
+}) {
+  return (
+    <li
+      tabIndex={-1}
+      className="relative flex flex-col gap-1 border-border px-4 py-3 not-first:border-t first:rounded-t-md last:rounded-b-md has-[a]:hover:bg-accent md:flex-row md:items-center md:gap-3"
+    >
+      <span className="min-w-0 text-title-sm wrap-anywhere">
+        {href === undefined ? (
+          name
+        ) : (
+          <Link href={href} className="after:absolute after:inset-0">
+            {name}
+          </Link>
+        )}
+      </span>
+      {meta !== undefined && (
+        <span className="shrink-0 text-label text-muted-foreground">{meta}</span>
+      )}
+      {children}
+    </li>
+  );
+}

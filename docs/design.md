@@ -1,9 +1,11 @@
 # Design System: Workaholyx
 
-**Version:** 1.4
-**Date:** 2026-12-26
+**Version:** 1.5
+**Date:** 2026-12-27
 **Status:** Agreed baseline for frontend implementation.
 **Inputs:** PRD v1.2 (FR-11, FR-16, FR-25–FR-28, FR-38–FR-40, NFR-05), System Design (D-10, D-23, §4.6).
+
+Version 1.5 adds the patterns of administration pages, decided on 2026-12-27: the link above a heading, sections, lists, the empty state and the confirmation dialog (§6.11). Textarea and select get their own rules (§6.3), and a link may look like the Primary button (§6.1). DQ-03 is closed. Tokens, colors and every other rule are unchanged.
 
 Version 1.4 records three details of the built account pages, decided by the project owner on 2026-12-26. The account menu is not modal, and the chosen item of a menu of choices shows a 16px `check` icon (§6.5). Google's own sign-in button may be less than 44px tall on phones, because Google draws it (§4.4, §6.1). Tokens, colors and every other rule are unchanged.
 
@@ -298,6 +300,7 @@ All values reference the tokens above. The focus ring is identical everywhere: *
 - **At most one primary button per view region.** Confirming an irreversible action uses Destructive, never Primary.
 - Loading: the label stays visible, and a 14px spinner replaces the leading icon. Width does not change.
 - Disabled controls that are disabled *because of a state* (offline, hold, outdated draft) show a tooltip, or a helper line on touch, naming that state.
+- A link that starts something, such as "New organization", may look like the Primary button. It stays a link, and it counts as the region's one Primary button.
 
 ### 6.2 Cards (board card preview)
 
@@ -330,6 +333,8 @@ Avatars are monochrome initials (`text-primary` mixed 7% into `surface-card`, `e
 - Labels always sit **above** the field (`label`, `text-secondary`). Placeholder text is never used as a label.
 - Required transition text (work summary, revision reason, FR-16) is validated before submit. A whitespace-only value is invalid (OQ-09).
 - Deadline inputs show the workspace timezone as a fixed suffix (FR-38).
+- **Textarea:** the states, radius and padding x of the other inputs, padding y `2`, at least four lines tall. A person can make it taller, never wider.
+- **Select:** the browser's own `<select>` with the height, states and radius of an input and a 16px `chevron-down` icon at its right end. The open list is the browser's.
 
 ### 6.4 State chips and banners
 
@@ -390,6 +395,17 @@ Avatars are monochrome initials (`text-primary` mixed 7% into `surface-card`, `e
 
 - Use lucide icons with **stroke width 1.5** (not the default 2), at 16px in the UI, including the top navigation, and 20px in empty states. Icons take `currentColor`.
 - Icon-only buttons always have an `aria-label` and a tooltip.
+
+### 6.11 Administration pages and lists
+
+- **Heading.** Every page of an organization or a workspace has its name as the heading, in `display-lg`. Above the heading is a link to what it belongs to: "Organizations", the home page, above an organization, and the organization above a workspace. Below it is a meta line in `label`, `text-secondary`, for example the person's own role. A page that creates something has the heading "New organization" or "New workspace", with the same link above it.
+- **Sections.** The pages of one organization or workspace are segmented links in the style of §6.6, below the meta line. They are links, not tabs, and the current one carries `aria-current="page"`. A section the person may not open is not shown. When the links do not fit, the track scrolls sideways and the page does not. On phones each link is at least 44px tall.
+- **List.** A list is one panel: `surface-card`, `radius-md`, `elevation-1`, with a 1px `border-subtle` line between rows. A row has padding x `4` and y `3` and holds, left to right, the name (`title-sm`), metadata (`label`, `text-secondary`), chips (§6.4) and, at the right end, its buttons. Below 768px these parts stack in the same order; this is the row card of §4.4.
+- **A row that leads to a page.** The name is the link and the whole row is its target, with a `surface-hover` fill on hover. A row the person cannot open has no link and no hover fill. When their membership is deactivated, it shows the chip "Deactivated" in `state-warning` with the icon `user-x`.
+- **More rows.** While the server has more rows, a Secondary button "Load more" stands below the panel. The total is never shown, because the server does not give it.
+- **Loading and error.** While the first rows load, a spinner stands in the place of the list. When a read fails, a danger banner with "Try again" stands there; rows that are already shown stay below it.
+- **Empty state.** Typography only, no illustration: a headline in `display-md`, one sentence in `body-lg`, `text-secondary`, and the one Primary action of the region, if the person has one.
+- **Confirmation dialog.** On these pages only an action that takes away a person's access asks for confirmation. The title asks the question and names whom it is about, the text says what follows, and the buttons are a Ghost "Cancel" and a Destructive one that names the action. A refusal shows inside the dialog as a danger banner, and the dialog stays open.
 
 ---
 
@@ -461,5 +477,5 @@ Workaholyx-specific components (`StateIndicator`, `ConnectionBanner`, `SaveStatu
 |---|---|---|
 | DQ-01 | Closed in version 1.2: the text wordmark (§6.6) is final and no logo is designed. | n/a |
 | DQ-02 | Browser and device verification targets (PRD OQ-08, e.g. latest two versions of Chrome/Safari/Firefox, iOS Safari 17+, Android Chrome) to be fixed in the verification plan. | Frontend QA plan |
-| DQ-03 | Empty-state and onboarding illustration style: none (typography only) vs. line illustrations. The default assumption is typography only. | Empty-state tasks |
+| DQ-03 | Closed in version 1.5: empty states are typography only, without an illustration (§6.11). | n/a |
 | DQ-04 | Closed in version 1.1; Figtree, the only family since version 1.2, has no hairline strokes either. | n/a |

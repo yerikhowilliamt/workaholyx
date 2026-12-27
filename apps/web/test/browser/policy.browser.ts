@@ -3,6 +3,7 @@
 // error page are watched in design-system.browser.ts.
 import { type BrowserContext, expect, type Page, test } from '@playwright/test';
 import { type Account, clientAddress, registeredAccount, verifiedAccount } from './accounts';
+import { insertedOrganization } from './organizations';
 import { googleButton, sessionOf, withGoogle } from './google-stand-in';
 import { googleWebOrigin, webOrigin } from './stack';
 
@@ -85,8 +86,14 @@ for (const withClientId of [false, true]) {
 
     for (const each of SIGNED_OUT) await visit(each);
     await visitAs(await registeredAccount(), [['/check-email', 'Check your email']]);
-    await visitAs(await verifiedAccount(), [
+    const verified = await verifiedAccount();
+    const organization = await insertedOrganization({ member: verified, name: 'Acme' });
+    await visitAs(verified, [
       ['/', 'Welcome'],
+      ['/organizations/new', 'New organization'],
+      [`/organizations/${organization}`, 'Acme'],
+      [`/organizations/${organization}/settings`, 'Acme'],
+      ['/organizations/no-such-id', 'Page not found'],
       ['/settings', 'Settings'],
       ['/settings/google', withClientId ? 'Link Google' : 'Page not found'],
     ]);

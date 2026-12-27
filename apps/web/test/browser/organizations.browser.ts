@@ -1,0 +1,735 @@
+// Organizations: the list on the home page, creating, reading and changing one, and what an address
+// that must not open looks like. Nothing is stood in for, except where a test says so.
+import { expect, type Page, type Route, test } from '@playwright/test';
+import { expectAccessible } from './accessible';
+import { accountMenu, signOut } from './account-menu';
+import { type Account, clientAddress, verifiedAccount } from './accounts';
+import { expectFingerSize } from './finger-size';
+import { endSession, sessionOf } from './google-stand-in';
+import {
+  insertedOrganization,
+  insertOrganizations,
+  setAccess,
+  setDescription,
+} from './organizations';
+import { recorded, webOrigin } from './stack';
+
+test.beforeEach(async ({ context }) => {
+  await context.setExtraHTTPHeaders({ 'X-Forwarded-For': clientAddress() });
+});
+
+const LIST = '**/api/organizations';
+const ME = '**/api/me';
+const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+const link = (page: Page, name: string) => page.getByRole('link', { name, exact: true });
+const heading = (page: Page, name: string) =>
+  page.getByRole('heading', { name, level: 1, exact: true });
+const rows = (page: Page) =>
+  page.getByRole('list', { name: 'Organizations' }).getByRole('listitem');
+const main = (page: Page) => page.getByRole('main');
+const name = (page: Page) => page.getByLabel('Name', { exact: true });
+const description = (page: Page) => page.getByLabel('Description (optional)', { exact: true });
+const MAY_EXIST = /the organization may exist already/;
+
+async function open(page: Page, path: string): Promise<void> {
+  await page.goto(`${webOrigin()}${path}`);
+}
+
+/** Opens a page as this person, whose session is new. */
+async function openAs(page: Page, account: Account, path: string): Promise<void> {
+  await sessionOf(page.context(), account);
+  await open(page, path);
+  await expect(accountMenu(page)).toBeVisible();
+}
+
+/** The person comes back to the tab: it is hidden, then visible again. */
+async function comeBack(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    for (const state of ['hidden', 'visible']) {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => state });
+      document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+    }
+  });
+}
+
+/** What another tab sends when it has changed the session. */
+async function hearFromAnotherTab(page: Page): Promise<void> {
+  const other = await page.context().newPage();
+  await open(other, '/no-such-page');
+  await other.evaluate(() => {
+    new BroadcastChannel('workaholyx-session').postMessage('session changed');
+  });
+  await other.close();
+}
+
+/** The requests the API received from the web app while `steps` ran, as `<method> <path>`. */
+async function received(steps: () => Promise<void>): Promise<string[]> {
+  const before = (await recorded()).length;
+  await steps();
+  return (await recorded())
+    .slice(before)
+    .map(({ method, path }) => `${method} ${path.split('?')[0] ?? ''}`);
+}
+
+const changes = (requests: string[]) => requests.filter((request) => !request.startsWith('GET '));
+
+/** Holds the answer the API has given, until the function it returns is called. */
+async function holdAnswer(page: Page, url: string, method: string) {
+  const [arrived, released, done] = [
+    Promise.withResolvers<undefined>(),
+    Promise.withResolvers<undefined>(),
+    Promise.withResolvers<undefined>(),
+  ];
+  let held = false;
+  await page.route(url, async (route) => {
+    if (held || route.request().method() !== method) {
+      await route.fallback();
+      return;
+    }
+    held = true;
+    const response = await route.fetch();
+    arrived.resolve(undefined);
+    await released.promise;
+    // The page can have cancelled the request by then.
+    await route.fulfill({ response }).catch(() => undefined);
+    done.resolve(undefined);
+  });
+  return {
+    arrived: arrived.promise,
+    release: async () => {
+      released.resolve(undefined);
+      await done.promise;
+    },
+  };
+}
+
+function refuse(route: Route, status: number, code: string, field: string | null = null) {
+  const errors = [{ code, field, message: "the API's own text" }];
+  return route.fulfill({ status, json: { data: null, errors, code, status } });
+}
+
+test.describe('the list', () => {
+  test("lists every organization with the person's role", async ({ page }) => {
+    const account = await verifiedAccount();
+    await insertedOrganization({ member: account, name: 'Owned' });
+    const joined = await insertedOrganization({ member: account, name: 'Joined', role: 'MEMBER' });
+    await openAs(page, account, '/');
+    await expect(rows(page)).toHaveText(['OwnedOwner', 'JoinedMember']);
+    await link(page, 'Joined').click();
+    await expect(page).toHaveURL(`${webOrigin()}/organizations/${joined}`);
+    await expect(heading(page, 'Joined')).toBeFocused();
+    await expect(main(page).getByText('Your role: Member')).toBeVisible();
+  });
+
+  test('shows the way to create the first organization', async ({ page }) => {
+    await openAs(page, await verifiedAccount(), '/');
+    await expect(page.getByRole('heading', { name: 'No organizations yet' })).toBeVisible();
+    await expect(rows(page)).toHaveCount(0);
+    // One way, not two.
+    await expect(link(page, 'New organization')).toHaveCount(1);
+    await link(page, 'New organization').click();
+    await expect(heading(page, 'New organization')).toBeFocused();
+  });
+
+  test('reads 120 organizations to the end', async ({ page }) => {
+    const account = await verifiedAccount();
+    const names = Array.from({ length: 120 }, (_, index) => `Organization ${String(index + 1)}`);
+    await insertOrganizations(account, names);
+    await openAs(page, account, '/');
+    await expect(rows(page)).toHaveCount(50);
+    await button(page, 'Load more').click();
+    await expect(rows(page)).toHaveCount(100);
+    await expect(rows(page).nth(50)).toBeFocused();
+    await button(page, 'Load more').click();
+    await expect(rows(page)).toHaveCount(120);
+    await expect(rows(page).nth(100)).toBeFocused();
+    await expect(button(page, 'Load more')).toHaveCount(0);
+    await expect(rows(page).getByRole('link')).toHaveText(names);
+  });
+
+  // The answers without a right `meta` are written here: the API never gives one.
+  for (const [what, meta] of [
+    ['without its meta', undefined],
+    ['whose meta contradicts itself', { nextCursor: null, hasMore: true, limit: 50 }],
+  ] as const) {
+    test(`never takes a list ${what} for complete`, async ({ page }) => {
+      const account = await verifiedAccount();
+      await insertedOrganization({ member: account, name: 'Acme' });
+      await page.route(LIST, async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({ response, json: { ...((await response.json()) as object), meta } });
+      });
+      await openAs(page, account, '/');
+      await expect(main(page).getByRole('alert')).toHaveText(
+        'Something went wrong. Please try again.',
+      );
+      await expect(page.getByRole('heading', { name: 'No organizations yet' })).toHaveCount(0);
+      await page.unroute(LIST);
+      await button(page, 'Try again').click();
+      await expect(rows(page)).toHaveText(['AcmeOwner']);
+      await expect(main(page).getByRole('alert')).toHaveCount(0);
+    });
+  }
+
+  test('keeps the rows when a later read fails', async ({ page }) => {
+    const account = await verifiedAccount();
+    await insertedOrganization({ member: account, name: 'Acme' });
+    await openAs(page, account, '/');
+    await expect(rows(page)).toHaveCount(1);
+    await page.route(LIST, (route) => refuse(route, 429, 'RATE_LIMITED'));
+    await comeBack(page);
+    await expect(main(page).getByRole('alert')).toContainText('Too many attempts');
+    await expect(rows(page)).toHaveCount(1);
+  });
+
+  test('shows why the next page could not be read, and reads it at the next try', async ({
+    page,
+  }) => {
+    const account = await verifiedAccount();
+    await insertOrganizations(
+      account,
+      Array.from({ length: 51 }, (_, index) => `Organization ${String(index + 1)}`),
+    );
+    await openAs(page, account, '/');
+    await expect(rows(page)).toHaveCount(50);
+    await page.route(`${LIST}?*`, (route) => refuse(route, 429, 'RATE_LIMITED'));
+    await button(page, 'Load more').click();
+    // It stands above the rows, far from the button.
+    await expect(main(page).getByRole('alert')).toBeInViewport();
+    await expect(rows(page)).toHaveCount(50);
+    await page.unroute(`${LIST}?*`);
+    await button(page, 'Load more').click();
+    await expect(rows(page)).toHaveCount(51);
+    await expect(rows(page).last()).toBeFocused();
+    await expect(main(page).getByRole('alert')).toHaveCount(0);
+  });
+
+  // V-11.2 with real data.
+  test('never shows a late list of A to B', async ({ page, context }) => {
+    const [a, b] = [await verifiedAccount('Person A'), await verifiedAccount('Person B')];
+    await insertedOrganization({ member: a, name: 'Secret of A' });
+    await insertedOrganization({ member: b, name: 'Acme of B' });
+    const answer = await holdAnswer(page, LIST, 'GET');
+    await openAs(page, a, '/');
+    await answer.arrived;
+    await sessionOf(context, b);
+    await hearFromAnotherTab(page);
+    await expect(rows(page)).toHaveText(['Acme of BOwner']);
+    await page.evaluate(() => {
+      new MutationObserver(() => {
+        if (document.body.textContent.includes('Secret of A')) {
+          Object.assign(window, { sawA: true });
+        }
+      }).observe(document.body, { subtree: true, childList: true, characterData: true });
+    });
+    await answer.release();
+    // One more full round, so that the late answer had its time.
+    const again = page.waitForResponse(LIST);
+    await comeBack(page);
+    await (await again).finished();
+    await expect(rows(page)).toHaveText(['Acme of BOwner']);
+    expect(await page.evaluate(() => 'sawA' in window)).toBe(false);
+  });
+});
+
+test.describe('reads again', () => {
+  test('when the tab is visible again: every page of a list that was open', async ({ page }) => {
+    const account = await verifiedAccount();
+    await insertOrganizations(
+      account,
+      Array.from({ length: 51 }, (_, index) => `Organization ${String(index + 1)}`),
+    );
+    await openAs(page, account, '/');
+    await button(page, 'Load more').click();
+    await expect(rows(page)).toHaveCount(51);
+    await insertedOrganization({ member: account, name: 'Newest' });
+    await comeBack(page);
+    await expect(rows(page)).toHaveCount(52);
+    await expect(rows(page).last()).toHaveText('NewestOwner');
+  });
+
+  test('when the network returns', async ({ page, context }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme' });
+    await openAs(page, account, `/organizations/${id}`);
+    await expect(main(page).getByText('No description.')).toBeVisible();
+    await context.setOffline(true);
+    await setDescription(id, 'Written meanwhile');
+    await context.setOffline(false);
+    await expect(main(page).getByText('Written meanwhile')).toBeVisible();
+  });
+
+  test('an open organization, when the access has ended', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme', role: 'MEMBER' });
+    await openAs(page, account, `/organizations/${id}`);
+    await expect(heading(page, 'Acme')).toBeVisible();
+    await setAccess(id, account, 'DEACTIVATED');
+    await comeBack(page);
+    await expect(heading(page, 'Access suspended')).toBeVisible();
+    await expect(main(page)).not.toContainText('Acme');
+    await setAccess(id, account, 'ACTIVE');
+    await comeBack(page);
+    await expect(heading(page, 'Acme')).toBeVisible();
+    await setAccess(id, account, 'ENDED');
+    await comeBack(page);
+    await expect(heading(page, 'Page not found')).toBeVisible();
+  });
+
+  test('after a change that was refused', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme' });
+    await openAs(page, account, `/organizations/${id}/settings`);
+    await name(page).fill('Acme Studio');
+    await setAccess(id, account, 'DEACTIVATED');
+    await button(page, 'Save changes').click();
+    await expect(heading(page, 'Access suspended')).toBeVisible();
+  });
+});
+
+test.describe('creating', () => {
+  test('creates an organization and opens it as its Owner', async ({ page }) => {
+    await openAs(page, await verifiedAccount(), '/');
+    await link(page, 'New organization').click();
+    await name(page).fill('  Acme  ');
+    await description(page).fill('Makes everything.\nSince 1950.');
+    await button(page, 'Create organization').click();
+    await expect(page).toHaveURL(/\/organizations\/[0-9a-f-]{36}$/);
+    await expect(heading(page, 'Acme')).toBeFocused();
+    await expect(main(page).getByText('Your role: Owner')).toBeVisible();
+    await expect(main(page).getByText('Makes everything.')).toHaveText(
+      'Makes everything.\nSince 1950.',
+    );
+    // The form is not in the history: it would offer to create it again.
+    await page.goBack();
+    await expect(page).toHaveURL(`${webOrigin()}/`);
+    await expect(rows(page)).toHaveText(['AcmeOwner']);
+  });
+
+  test('points at a refused field, and sends nothing that is not valid', async ({ page }) => {
+    await openAs(page, await verifiedAccount(), '/organizations/new');
+    const requests = await received(async () => {
+      await name(page).fill('   ');
+      await description(page).fill('x'.repeat(1001));
+      await button(page, 'Create organization').click();
+      await expect(name(page)).toBeFocused();
+      await expect(name(page)).toHaveAccessibleDescription(/at most 100 characters/);
+      await expect(description(page)).toHaveAccessibleDescription(/at most 1,000 characters/);
+    });
+    expect(changes(requests)).toEqual([]);
+    // The page checks with the API's own schema, so a refusal by the API is written here.
+    await page.route(LIST, (route) => refuse(route, 400, 'VALIDATION_ERROR', 'body.name'));
+    await name(page).fill('Acme');
+    await description(page).fill('');
+    await button(page, 'Create organization').click();
+    await expect(name(page)).toHaveAccessibleDescription(/at most 100 characters/);
+    await expect(description(page)).not.toHaveAttribute('aria-invalid');
+    await expect(name(page)).toHaveValue('Acme');
+    // A refusal is an answer: nothing was created.
+    await expect(main(page).getByText(MAY_EXIST)).toHaveCount(0);
+  });
+
+  // The API creates it; what the page gets is written here.
+  for (const [what, answer] of [
+    ['no answer', (route: Route) => route.abort()],
+    ['a 500', (route: Route) => refuse(route, 500, 'INTERNAL_ERROR')],
+  ] as const) {
+    test(`says that it may exist after ${what}, reads the list and sends nothing again`, async ({
+      page,
+    }) => {
+      const account = await verifiedAccount();
+      await insertedOrganization({ member: account, name: 'Older' });
+      await openAs(page, account, '/organizations/new');
+      await page.route(LIST, async (route) => {
+        if (route.request().method() !== 'POST') return route.fallback();
+        await route.fetch();
+        await answer(route);
+      });
+      const requests = await received(async () => {
+        await name(page).fill('Acme');
+        await button(page, 'Create organization').click();
+        await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
+        await expect(rows(page)).toHaveText(['OlderOwner', 'AcmeOwner']);
+        await comeBack(page);
+        await expect(rows(page)).toHaveCount(2);
+      });
+      expect(changes(requests)).toEqual(['POST /organizations']);
+      await expect(page).toHaveURL(`${webOrigin()}/organizations/new`);
+      await expect(name(page)).toHaveValue('Acme');
+
+      // A refusal of the next request says nothing about this one.
+      await page.unroute(LIST);
+      await page.route(LIST, (route) =>
+        route.request().method() === 'POST' ? refuse(route, 429, 'RATE_LIMITED') : route.fallback(),
+      );
+      await button(page, 'Create organization').click();
+      await expect(main(page).getByRole('alert')).toContainText('Too many attempts');
+      await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
+
+      // The warning ends when the person leaves the page.
+      await main(page).getByRole('link', { name: 'Organizations' }).click();
+      await link(page, 'New organization').click();
+      await expect(name(page)).toBeVisible();
+      await expect(main(page).getByText(MAY_EXIST)).toHaveCount(0);
+    });
+  }
+
+  test('still says so after the page was built again, but not to another account', async ({
+    page,
+    context,
+  }) => {
+    const [a, b] = [await verifiedAccount('Person A'), await verifiedAccount('Person B')];
+    await openAs(page, a, '/organizations/new');
+    const answer = await holdAnswer(page, LIST, 'POST');
+    await name(page).fill('Acme of A');
+    await button(page, 'Create organization').click();
+    await answer.arrived;
+    await hearFromAnotherTab(page);
+    await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
+    await expect(name(page)).toHaveValue('');
+    await expect(rows(page)).toHaveText(['Acme of AOwner']);
+    await answer.release();
+
+    await sessionOf(context, b);
+    await hearFromAnotherTab(page);
+    await expect(accountMenu(page)).toHaveAccessibleName('Account menu, PB');
+    await expect(name(page)).toBeVisible();
+    await expect(main(page).getByText(MAY_EXIST)).toHaveCount(0);
+    await expect(main(page)).not.toContainText('Acme of A');
+  });
+
+  test('stays where the person went when the answer comes late', async ({ page }) => {
+    await openAs(page, await verifiedAccount(), '/organizations/new');
+    const answer = await holdAnswer(page, LIST, 'POST');
+    await name(page).fill('Acme');
+    await button(page, 'Create organization').click();
+    await answer.arrived;
+    await main(page).getByRole('link', { name: 'Organizations' }).click();
+    await expect(heading(page, 'Welcome')).toBeVisible();
+    await answer.release();
+    // Read again after the change, wherever the person is.
+    await expect(rows(page)).toHaveText(['AcmeOwner']);
+    await expect(page).toHaveURL(`${webOrigin()}/`);
+  });
+});
+
+test.describe('the account guard', () => {
+  test('sends nothing for somebody else, and changes to that person', async ({ page, context }) => {
+    const [a, b] = [await verifiedAccount('Person A'), await verifiedAccount('Person B')];
+    await openAs(page, a, '/organizations/new');
+    await name(page).fill('Acme of A');
+    await sessionOf(context, b);
+    const requests = await received(async () => {
+      await button(page, 'Create organization').click();
+      await expect(accountMenu(page)).toHaveAccessibleName('Account menu, PB');
+      await expect(name(page)).toHaveValue('');
+    });
+    expect(requests).toContain('GET /me');
+    expect(changes(requests)).toEqual([]);
+  });
+
+  // The API is well; that it cannot be reached or fails is written here.
+  for (const [what, answer] of [
+    ['gets no answer', (route: Route) => route.abort()],
+    ['fails', (route: Route) => refuse(route, 500, 'INTERNAL_ERROR')],
+  ] as const) {
+    test(`sends nothing when the read of who is signed in ${what}`, async ({ page }) => {
+      await openAs(page, await verifiedAccount(), '/organizations/new');
+      await page.route(ME, answer);
+      const requests = await received(async () => {
+        await name(page).fill('Acme');
+        await button(page, 'Create organization').click();
+        await expect(main(page).getByRole('alert')).toHaveText(/^Nothing was sent, /);
+      });
+      expect(changes(requests)).toEqual([]);
+      await expect(main(page).getByText(MAY_EXIST)).toHaveCount(0);
+      await expect(name(page)).toHaveValue('Acme');
+    });
+  }
+
+  test('sends one request for a double click, after /me', async ({ page }) => {
+    await openAs(page, await verifiedAccount(), '/organizations/new');
+    await name(page).fill('Acme');
+    const requests = await received(async () => {
+      await button(page, 'Create organization').dblclick();
+      await expect(heading(page, 'Acme')).toBeVisible();
+    });
+    expect(requests.slice(0, 2)).toEqual(['GET /me', 'POST /organizations']);
+    expect(changes(requests)).toHaveLength(1);
+  });
+
+  test('ends at the sign-in page when the session is over', async ({ page, context }) => {
+    await openAs(page, await verifiedAccount(), '/organizations/new');
+    await name(page).fill('Acme');
+    await endSession(context);
+    const requests = await received(async () => {
+      await button(page, 'Create organization').click();
+      await expect(heading(page, 'Sign in')).toBeVisible();
+    });
+    expect(changes(requests)).toEqual([]);
+  });
+});
+
+test.describe('the settings', () => {
+  test('changes the name and clears the description', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({
+      member: account,
+      name: 'Acme',
+      description: 'Makes everything.',
+    });
+    await openAs(page, account, `/organizations/${id}`);
+    await link(page, 'Settings').click();
+    await expect(page).toHaveURL(`${webOrigin()}/organizations/${id}/settings`);
+    await expect(page).toHaveTitle('Organization settings · Workaholyx');
+    await expect(heading(page, 'Acme')).toBeFocused();
+    await expect(link(page, 'Settings')).toHaveAttribute('aria-current', 'page');
+    await expect(link(page, 'Overview')).not.toHaveAttribute('aria-current');
+
+    await name(page).fill('  Acme Studio ');
+    await button(page, 'Save changes').click();
+    await expect(main(page).getByRole('status')).toHaveText('Your changes are saved.');
+    await expect(heading(page, 'Acme Studio')).toBeVisible();
+    // As it is stored, without the spaces.
+    await expect(name(page)).toHaveValue('Acme Studio');
+
+    await description(page).fill('  ');
+    await button(page, 'Save changes').click();
+    await expect(main(page).getByRole('status')).toHaveText('Your changes are saved.');
+    await expect(description(page)).toHaveValue('');
+    await link(page, 'Overview').click();
+    await expect(main(page).getByText('No description.')).toBeVisible();
+  });
+
+  test('sends nothing when nothing is changed, and says so', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme', description: 'A\nB' });
+    await openAs(page, account, `/organizations/${id}/settings`);
+    const requests = await received(async () => {
+      await button(page, 'Save changes').click();
+      await expect(main(page).getByRole('status')).toHaveText('There are no changes to save.');
+    });
+    expect(changes(requests)).toEqual([]);
+  });
+
+  test('keeps the change of another owner to the other field', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme', description: 'Old' });
+    await openAs(page, account, `/organizations/${id}/settings`);
+    await name(page).fill('Acme Studio');
+    await setDescription(id, 'Written by another owner');
+    await button(page, 'Save changes').click();
+    await expect(main(page).getByRole('status')).toHaveText('Your changes are saved.');
+    await expect(description(page)).toHaveValue('Written by another owner');
+    await link(page, 'Overview').click();
+    await expect(main(page).getByText('Written by another owner')).toBeVisible();
+  });
+
+  test('shows a Member text and no form', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({
+      member: account,
+      name: 'Acme',
+      description: 'Makes everything.',
+      role: 'MEMBER',
+    });
+    await openAs(page, account, `/organizations/${id}/settings`);
+    await expect(main(page).getByRole('definition')).toHaveText(['Acme', 'Makes everything.']);
+    await expect(main(page).getByRole('textbox')).toHaveCount(0);
+    await expect(main(page).getByRole('button')).toHaveCount(0);
+  });
+
+  test('says that the changes may be saved after no answer', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme' });
+    await openAs(page, account, `/organizations/${id}/settings`);
+    await page.route(`${LIST}/${id}`, async (route) => {
+      if (route.request().method() !== 'PATCH') return route.fallback();
+      await route.fetch();
+      await route.abort();
+    });
+    await name(page).fill('Acme Studio');
+    await button(page, 'Save changes').click();
+    await expect(main(page).getByRole('alert')).toHaveText(/Save them again to make sure/);
+    // Read again: it was saved.
+    await expect(heading(page, 'Acme Studio')).toBeVisible();
+  });
+});
+
+test.describe('an address that must not open', () => {
+  const UNKNOWN = '0190c1de-0000-7000-8000-000000000000';
+
+  test('shows a suspended organization without a link, and says so at its address', async ({
+    page,
+  }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme', role: 'MEMBER' });
+    await setAccess(id, account, 'DEACTIVATED');
+    await openAs(page, account, '/');
+    await expect(rows(page)).toHaveText(['AcmeMemberDeactivated']);
+    await expect(rows(page).getByRole('link')).toHaveCount(0);
+    for (const path of [`/organizations/${id}`, `/organizations/${id}/settings`]) {
+      await open(page, path);
+      await expect(heading(page, 'Access suspended')).toBeFocused();
+      await expect(main(page)).toContainText('An owner of the organization can restore it.');
+      await expect(main(page)).not.toContainText('Acme');
+    }
+    await expectAccessible(page);
+    await link(page, 'Go to the start page').click();
+    await expect(heading(page, 'Welcome')).toBeVisible();
+  });
+
+  // Written here: a person without a verified address never gets this far.
+  test('takes only FORBIDDEN for a suspended access', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme' });
+    await page.route(`${LIST}/${id}`, (route) => refuse(route, 403, 'EMAIL_NOT_VERIFIED'));
+    await openAs(page, account, `/organizations/${id}`);
+    await expect(main(page).getByRole('alert')).toHaveText('Verify your email address first.');
+    await expect(heading(page, 'Access suspended')).toHaveCount(0);
+  });
+
+  test('looks the same for an unknown, a malformed and a foreign ID', async ({ page }) => {
+    const [account, stranger] = [await verifiedAccount(), await verifiedAccount()];
+    const foreign = await insertedOrganization({ member: stranger, name: 'Secret' });
+    await sessionOf(page.context(), account);
+    for (const section of ['', '/settings']) {
+      const seen: unknown[] = [];
+      for (const id of [UNKNOWN, foreign, 'no-such-id', '..%2Fme']) {
+        const response = await page.goto(`${webOrigin()}/organizations/${id}${section}`);
+        await expect(heading(page, 'Page not found')).toBeVisible();
+        seen.push({
+          status: response?.status(),
+          title: await page.title(),
+          main: await main(page).innerHTML(),
+        });
+      }
+      expect(seen).toEqual(seen.map(() => seen[0]));
+      expect(JSON.stringify(seen)).not.toContain('Secret');
+    }
+  });
+
+  test('asks the API nothing about a malformed ID', async ({ page }) => {
+    await sessionOf(page.context(), await verifiedAccount());
+    const requests = await received(async () => {
+      await open(page, '/organizations/..%2Fme');
+      await expect(heading(page, 'Page not found')).toBeVisible();
+    });
+    expect(requests.filter((request) => request !== 'GET /me')).toEqual([]);
+  });
+
+  test('leaves no address behind after a sign-out, here and in another tab', async ({
+    page,
+    context,
+  }) => {
+    const [account, stranger] = [await verifiedAccount(), await verifiedAccount()];
+    const foreign = await insertedOrganization({ member: stranger, name: 'Secret' });
+    const suspended = await insertedOrganization({ member: account, name: 'Acme', role: 'MEMBER' });
+    await setAccess(suspended, account, 'DEACTIVATED');
+    const other = await context.newPage();
+    for (const id of [UNKNOWN, 'no-such-id', foreign, suspended]) {
+      await openAs(page, account, `/organizations/${id}`);
+      await open(other, `/organizations/${id}`);
+      for (const tab of [page, other]) {
+        await expect(
+          heading(tab, id === suspended ? 'Access suspended' : 'Page not found'),
+        ).toBeVisible();
+      }
+      await signOut(page);
+      for (const tab of [page, other]) {
+        await expect(heading(tab, 'Sign in'), id).toBeVisible();
+        await expect(tab, id).toHaveURL(`${webOrigin()}/sign-in`);
+      }
+    }
+  });
+
+  test('comes back to the address after a session that ended by itself', async ({ page }) => {
+    const [account, stranger] = [await verifiedAccount(), await verifiedAccount()];
+    const foreign = await insertedOrganization({ member: stranger, name: 'Secret' });
+    for (const id of [UNKNOWN, foreign, 'no-such-id']) {
+      await page.context().clearCookies();
+      await open(page, `/organizations/${id}`);
+      await expect(page).toHaveURL(`${webOrigin()}/sign-in?next=%2Forganizations%2F${id}`);
+      await page.getByLabel('Email', { exact: true }).fill(account.email);
+      await page.getByLabel('Password', { exact: true }).fill(account.password);
+      await button(page, 'Sign in').click();
+      await expect(heading(page, 'Page not found')).toBeVisible();
+      await expect(page).toHaveURL(`${webOrigin()}/organizations/${id}`);
+    }
+  });
+});
+
+for (const scheme of ['dark', 'light'] as const) {
+  test(`is accessible, by keyboard and on a phone: ${scheme}`, async ({ page }) => {
+    const account = await verifiedAccount();
+    await page.emulateMedia({ colorScheme: scheme });
+    const wide = { width: 1280, height: 800 };
+    const phone = { width: 390, height: 844 };
+    const check = async () => {
+      for (const size of [phone, wide]) {
+        await page.setViewportSize(size);
+        await expectAccessible(page);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(size.width);
+      }
+      await page.setViewportSize(phone);
+    };
+
+    await openAs(page, account, '/');
+    await expect(link(page, 'New organization')).toBeVisible();
+    await check();
+    await expectFingerSize(link(page, 'New organization'));
+    await page.keyboard.press('Tab');
+    await expect(link(page, 'New organization')).toBeFocused();
+    await page.keyboard.press('Enter');
+
+    await expect(heading(page, 'New organization')).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(name(page)).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(name(page)).toHaveAttribute('aria-invalid', 'true');
+    await check();
+    for (const target of [
+      main(page).getByRole('link', { name: 'Organizations' }),
+      name(page),
+      description(page),
+      button(page, 'Create organization'),
+    ]) {
+      await expectFingerSize(target);
+    }
+    // The longest name, without a place to break.
+    const longest = 'W'.repeat(100);
+    await page.keyboard.type(longest);
+    await page.keyboard.press('Tab');
+    await page.keyboard.type('Makes everything.');
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Space');
+
+    await expect(heading(page, longest)).toBeFocused();
+    await check();
+    for (const section of ['Overview', 'Settings']) await expectFingerSize(link(page, section));
+    await page.keyboard.press('Tab');
+    await expect(link(page, 'Overview')).toBeFocused();
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Enter');
+    await expect(button(page, 'Save changes')).toBeVisible();
+    await expect(heading(page, longest)).toBeFocused();
+    await check();
+    await expectFingerSize(button(page, 'Save changes'));
+
+    await insertedOrganization({ member: account, name: 'Second', role: 'MEMBER' });
+    const suspended = await insertedOrganization({
+      member: account,
+      name: 'Third',
+      role: 'MEMBER',
+    });
+    await setAccess(suspended, account, 'DEACTIVATED');
+    await main(page).getByRole('link', { name: 'Organizations' }).click();
+    await expect(rows(page)).toHaveCount(3);
+    await check();
+    // The whole row is the target of its link.
+    await expectFingerSize(rows(page).nth(1));
+    const box = await rows(page).nth(1).boundingBox();
+    await page.mouse.click((box?.x ?? 0) + (box?.width ?? 0) - 8, (box?.y ?? 0) + 8);
+    await expect(heading(page, 'Second')).toBeFocused();
+  });
+}

@@ -1,4 +1,11 @@
-import { CircleAlert, CircleCheck, GitCompare, Info, TriangleAlert } from 'lucide-react';
+import {
+  CircleAlert,
+  CircleCheck,
+  GitCompare,
+  Info,
+  type LucideIcon,
+  TriangleAlert,
+} from 'lucide-react';
 import type { ReactNode } from 'react';
 import { cn } from '../../lib/cn';
 import { Icon } from '../icon';
@@ -71,5 +78,30 @@ export function Alert({
       <div className="min-w-0 flex-1">{children}</div>
       {action}
     </div>
+  );
+}
+
+/** A state chip (design.md 6.4): the state of one row or card, always with its text. */
+export function Chip({
+  tone,
+  icon,
+  children,
+}: {
+  tone: keyof typeof TONES;
+  icon: LucideIcon;
+  children: ReactNode;
+}) {
+  const style = TONES[tone];
+  return (
+    <span
+      className={cn(
+        'inline-flex w-fit items-center gap-1 rounded-xs px-2 py-1 text-caption font-medium',
+        style.box,
+        style.text,
+      )}
+    >
+      <Icon icon={icon} size={12} className="shrink-0" />
+      {children}
+    </span>
   );
 }

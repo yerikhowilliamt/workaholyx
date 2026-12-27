@@ -167,6 +167,40 @@ describe('request', () => {
   });
 });
 
+describe('requestAnswer', () => {
+  it('returns the status beside the data', async () => {
+    fetched.mockResolvedValue(success(user, 201));
+    await expect(
+      client.requestAnswer('POST', '/auth/register', { body: {}, schema: currentUserSchema }),
+    ).resolves.toMatchObject({ data: user, status: 201 });
+  });
+});
+
+describe('requestPage', () => {
+  const page = (meta: unknown) =>
+    answer(200, { data: [user], errors: null, code: 'OK', ...(meta !== undefined && { meta }) });
+  const read = () => client.requestPage('/users', { schema: currentUserSchema });
+
+  it('returns the rows and whether more follow', async () => {
+    const meta = { nextCursor: user.id, hasMore: true, limit: 50 };
+    fetched.mockResolvedValue(page(meta));
+    await expect(read()).resolves.toMatchObject({ data: [user], meta });
+    expect(fetched.mock.calls[0]?.[1]).toMatchObject({ method: 'GET', body: null });
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['null', null],
+    ['without hasMore', { nextCursor: null, limit: 50 }],
+    ['without nextCursor', { hasMore: true, limit: 50 }],
+    ['against itself: more, but no cursor', { nextCursor: null, hasMore: true, limit: 50 }],
+    ['against itself: a cursor, but no more', { nextCursor: user.id, hasMore: false, limit: 50 }],
+  ])('fails when the meta is %s: the list would look complete', async (_name, meta) => {
+    fetched.mockResolvedValue(page(meta));
+    expect(await failure(read())).toMatchObject({ name: 'ApiError', status: 200, code: null });
+  });
+});
+
 describe('the end of the generation', () => {
   it('cancels a running request', async () => {
     fetched.mockImplementation(

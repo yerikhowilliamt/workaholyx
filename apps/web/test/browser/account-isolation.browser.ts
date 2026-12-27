@@ -55,7 +55,7 @@ async function focus(page: Page): Promise<void> {
 }
 
 interface Cache {
-  getQueryCache(): { getAll(): unknown[] };
+  getQueryCache(): { getAll(): { queryKey: readonly string[] }[] };
   setQueryData(key: readonly string[], data: unknown): void;
 }
 
@@ -98,7 +98,8 @@ test("drops account A's late answer after B signed in, from the page and the cac
   await cacheOfA.evaluate((cache) => {
     cache.setQueryData(['user-a', 'account'], 'data of A');
   });
-  expect(await entries(cacheOfA)).toBe(1);
+  // The home page's list of organizations, and the entry above.
+  await expect.poll(() => entries(cacheOfA)).toBe(2);
 
   // The API has answered for A, but the answer is held on its way to the page.
   const [arrived, released] = [
@@ -146,7 +147,17 @@ test("drops account A's late answer after B signed in, from the page and the cac
   await expect(page.getByText(b.name)).toBeVisible();
   expect(await page.evaluate(() => (window as unknown as { sawA: boolean }).sawA)).toBe(false);
   const cacheOfB = await cacheOf(page);
-  expect(await entries(cacheOfB)).toBe(0);
+  // Every entry belongs to B.
+  const owners = await cacheOfB.evaluate((client) =>
+    client
+      .getQueryCache()
+      .getAll()
+      .map(({ queryKey }) => queryKey[0]),
+  );
+  const { data } = (await (await page.request.get(`${webOrigin()}/api/me`)).json()) as {
+    data: { id: string };
+  };
+  expect(owners).toEqual([data.id]);
   // Another cache, because the page was built again for B; the one A leaves behind is emptied too.
   expect(await cacheOfA.evaluate((cache, other) => cache === other, cacheOfB)).toBe(false);
   expect(await entries(cacheOfA)).toBe(0);

@@ -5,10 +5,10 @@ import type { SignedIn } from '../session/session';
 
 /**
  * The key of a cache entry: the user, the scope the data belongs to (for example `account`), then
- * what it is. It takes the session, so there is no key without a signed-in user.
+ * what it is. It takes the user, so there is no key without a signed-in one.
  */
 export function cacheKey(
-  { user }: SignedIn,
+  { user }: Pick<SignedIn, 'user'> & Partial<SignedIn>,
   scope: string,
   ...parts: readonly string[]
 ): readonly string[] {

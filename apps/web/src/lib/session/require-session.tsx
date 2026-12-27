@@ -61,7 +61,9 @@ export function RequireSession({
     if (new URLSearchParams(search).has('next')) redirect(page, router);
   }, [forAccount, status, router]);
 
-  if (session.status === 'unreachable') return <Unreachable error={session.error} />;
+  if (session.status === 'unreachable') {
+    return <ReadFailure error={session.error} again={refreshSession} />;
+  }
   if (status !== audience || reload) return <Spinner aria-label="Loading" />;
   if (typeof children !== 'function') return children;
   return 'user' in session ? children(session.user) : null;
@@ -74,8 +76,19 @@ export function redirect(path: string, router: ReturnType<typeof useRouter>): vo
   } else router.replace(path);
 }
 
-function Unreachable({ error }: { error: unknown }) {
-  const retry = useAction(refreshSession);
+/** Why something could not be read, and the way to read it again. */
+export function ReadFailure({
+  error,
+  again,
+  variant,
+}: {
+  error: unknown;
+  again: () => Promise<unknown>;
+  variant?: 'secondary';
+}) {
+  const retry = useAction(async () => {
+    await again();
+  });
   useEffect(
     () => () => {
       // The button is gone, and the page shows below its heading. Not when the focus was
@@ -87,7 +100,7 @@ function Unreachable({ error }: { error: unknown }) {
   return (
     <>
       <Alert tone="danger">{errorText(error)}</Alert>
-      <Button loading={retry.pending} onClick={() => void retry.run()}>
+      <Button variant={variant} loading={retry.pending} onClick={() => void retry.run()}>
         Try again
       </Button>
     </>
