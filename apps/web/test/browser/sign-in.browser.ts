@@ -82,6 +82,65 @@ test('signs in and out, and shows nothing of the account after it, with the back
   expect(seen()).toBe(false);
 });
 
+for (const [path, ended] of [
+  ['/', false],
+  ['/settings', false],
+  // The session is gone before the sign-out, so the API answers it with a 401.
+  ['/settings', true],
+] as const) {
+  test(`does not keep the address after a sign-out: ${path}${ended ? ', by a 401' : ''}`, async ({
+    page,
+    context,
+  }) => {
+    const account = await verifiedAccount();
+    await signIn(page, account, '/');
+    await open(page, path);
+    await expect(accountMenu(page)).toBeVisible();
+    if (ended) await context.clearCookies();
+    const answered = page.waitForResponse('**/api/auth/logout');
+    await signOut(page);
+    expect((await answered).status()).toBe(ended ? 401 : 204);
+    await expect(heading(page, 'Sign in')).toBeVisible();
+    await expect(page).toHaveURL(`${webOrigin()}/sign-in`);
+    await submit(page, account);
+    await expect(page).toHaveURL(`${webOrigin()}/`);
+  });
+}
+
+test('keeps the address in no tab after a sign-out in one', async ({ page, context }) => {
+  const [a, b] = [await verifiedAccount('Person A'), await verifiedAccount('Person B')];
+  await signIn(page, a, '/');
+  const other = await context.newPage();
+  for (const tab of [page, other]) {
+    await open(tab, '/settings');
+    await expect(button(tab, 'Change password')).toBeVisible();
+  }
+  await signOut(other);
+  for (const tab of [page, other]) {
+    await expect(heading(tab, 'Sign in')).toBeVisible();
+    await expect(tab).toHaveURL(`${webOrigin()}/sign-in`);
+  }
+  // The next person gets the home page in both, not where A was.
+  await submit(other, b);
+  for (const tab of [page, other]) {
+    await expect(tab.getByText(b.name)).toBeVisible();
+    await expect(tab).toHaveURL(`${webOrigin()}/`);
+  }
+});
+
+test('comes back to the page after a session that ended by itself', async ({ page, context }) => {
+  const account = await verifiedAccount();
+  await signIn(page, account, '/');
+  await open(page, '/settings');
+  await expect(button(page, 'Change password')).toBeVisible();
+  await context.clearCookies();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page).toHaveURL(`${webOrigin()}/sign-in?next=%2Fsettings`);
+  await submit(page, account);
+  await expect(page).toHaveURL(`${webOrigin()}/settings`);
+  await expect(button(page, 'Change password')).toBeVisible();
+});
+
 // Every cell of the table that says who sees which page.
 const PAGES = {
   '/sign-in': 'Sign in',

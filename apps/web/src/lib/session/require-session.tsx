@@ -11,7 +11,7 @@ import { useAction } from '../forms/use-form';
 import { mustLeaveDocument, rememberClientId } from '../google';
 import { isGooglePage } from '../security-headers';
 import { type Audience, destination } from './return-path';
-import { refreshSession, useSession } from './session';
+import { refreshSession, signOutWasAsked, useSession } from './session';
 
 /**
  * Shows its children to the people a page is for and sends everyone else to their own page:
@@ -48,7 +48,7 @@ export function RequireSession({
   }, [reload]);
   useEffect(() => {
     if (status === 'loading' || status === 'unreachable') return;
-    const path = destination(status, audience, window.location);
+    const path = destination(status, audience, window.location, signOutWasAsked());
     if (path === null) return;
     // Replaced, so that the back button does not lead to a page that only redirects.
     if (mustLeaveDocument(new URL(path, window.location.origin).pathname)) {

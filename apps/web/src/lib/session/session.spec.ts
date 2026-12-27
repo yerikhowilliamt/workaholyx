@@ -502,6 +502,205 @@ describe('two tabs', () => {
   });
 });
 
+describe('why the session ended', () => {
+  const nobody = () => refused(401, 'UNAUTHENTICATED');
+  const back = ({ window }: Tab) =>
+    window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+  const focus = ({ window }: Tab) => window.dispatchEvent(new Event('focus'));
+  const message = () => {
+    const other = new BroadcastChannel('workaholyx-session');
+    other.postMessage('session changed');
+    other.close();
+  };
+  /** A sign-out that ended the session, but whose answer never arrived. */
+  async function lostSignOut({ session }: Tab): Promise<void> {
+    fetched.mockRejectedValueOnce(new TypeError());
+    await expect(session.signOut()).rejects.toMatchObject({ status: null });
+  }
+
+  it.each<[string, (tab: Tab) => unknown]>([
+    ['a sign-out', ({ session }) => session.signOut()],
+    [
+      'a sign-out answered with a 401',
+      ({ session }) => {
+        fetched.mockResolvedValueOnce(nobody());
+        return session.signOut();
+      },
+    ],
+    [
+      'a sign-out without an answer, and a later 401',
+      async (tab) => {
+        await lostSignOut(tab);
+        me = nobody;
+        focus(tab);
+      },
+    ],
+    [
+      'a sign-out without an answer, and the way back from the page cache',
+      async (tab) => {
+        await lostSignOut(tab);
+        me = nobody;
+        back(tab);
+      },
+    ],
+    [
+      'a sign-out in another tab',
+      () => {
+        me = nobody;
+        message();
+      },
+    ],
+    [
+      'a sign-out in another tab, while the server is not reached at first',
+      async (tab) => {
+        me = () => Promise.reject(new TypeError());
+        message();
+        await settled();
+        expect(shown(tab)).toMatchObject({ status: 'unreachable' });
+        me = nobody;
+        focus(tab);
+      },
+    ],
+  ])('was asked for: %s', async (_name, end) => {
+    const tab = await openTab();
+    await end(tab);
+    me = nobody;
+    await settled();
+    expect(shown(tab)).toEqual({ status: 'signed-out' });
+    expect(tab.session.signOutWasAsked()).toBe(true);
+    // Read again, nobody is there still, and the reason stays.
+    focus(tab);
+    await settled();
+    expect(tab.session.signOutWasAsked()).toBe(true);
+  });
+
+  it.each<[string, (tab: Tab) => unknown]>([
+    ['by itself', focus],
+    ['by itself, seen on the way back from the page cache', back],
+    [
+      'after a sign-out that was refused',
+      async (tab) => {
+        fetched.mockResolvedValueOnce(refused(429, 'RATE_LIMITED'));
+        await expect(tab.session.signOut()).rejects.toMatchObject({ code: 'RATE_LIMITED' });
+        focus(tab);
+      },
+    ],
+    [
+      'after the sign-out of somebody else before',
+      async (tab) => {
+        await tab.session.signOut();
+        tab.session.startSession(B);
+        focus(tab);
+      },
+    ],
+    [
+      'after a sign-in in another tab',
+      async (tab) => {
+        me = () => signedIn(B);
+        message();
+        await settled();
+        expect(shown(tab)).toMatchObject({ user: B });
+        me = nobody;
+        focus(tab);
+      },
+    ],
+  ])('was not asked for: %s', async (_name, end) => {
+    const tab = await openTab();
+    me = nobody;
+    await end(tab);
+    await settled();
+    expect(shown(tab)).toEqual({ status: 'signed-out' });
+    expect(tab.session.signOutWasAsked()).toBe(false);
+  });
+
+  it('a sign-out without an answer is told once after the way back from the page cache', async () => {
+    const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
+    const one = await openTab();
+    const other = await openTab();
+    await lostSignOut(one);
+    me = nobody;
+    back(one);
+    // A browser gives the page the focus too, which replaces the read of /me.
+    focus(one);
+    await settled();
+    expect([shown(one), shown(other)]).toEqual([
+      { status: 'signed-out' },
+      { status: 'signed-out' },
+    ]);
+    expect(messages.mock.calls).toEqual([['session changed']]);
+  });
+
+  it('the way back from the page cache without a sign-out is told to nobody', async () => {
+    const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
+    const tab = await openTab();
+    me = nobody;
+    back(tab);
+    await settled();
+    expect(shown(tab)).toEqual({ status: 'signed-out' });
+    expect(messages).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, (tab: Tab) => Promise<void>]>([
+    [
+      'the way back from the page cache',
+      async (tab) => {
+        await lostSignOut(tab);
+        me = () => signedIn(B);
+        back(tab);
+      },
+    ],
+    [
+      'that way back, with the focus beside it',
+      async (tab) => {
+        await lostSignOut(tab);
+        me = () => signedIn(B);
+        back(tab);
+        focus(tab);
+      },
+    ],
+    [
+      'the way back while the server is not reached',
+      async (tab) => {
+        await lostSignOut(tab);
+        me = () => Promise.reject(new TypeError());
+        back(tab);
+        await settled();
+        me = () => signedIn(B);
+        focus(tab);
+      },
+    ],
+    [
+      'a focus while the sign-out is under way',
+      async (tab) => {
+        fetched.mockImplementationOnce(
+          (_url, init) =>
+            new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => {
+                reject(init.signal?.reason as Error);
+              });
+            }),
+        );
+        const signingOut = tab.session.signOut();
+        me = () => signedIn(B);
+        focus(tab);
+        await signingOut;
+      },
+    ],
+  ])('an open sign-out is not taken for the next account: %s', async (_name, change) => {
+    const tab = await openTab();
+    await change(tab);
+    await settled();
+    expect(shown(tab)).toMatchObject({ status: 'verified', user: B });
+    const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
+    me = nobody;
+    focus(tab);
+    await settled();
+    expect(shown(tab)).toEqual({ status: 'signed-out' });
+    expect(tab.session.signOutWasAsked()).toBe(false);
+    expect(messages).not.toHaveBeenCalled();
+  });
+});
+
 describe('whose session it is', () => {
   it('knows the person on the page', async () => {
     const tab = await openTab();

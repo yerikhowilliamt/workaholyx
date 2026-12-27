@@ -228,6 +228,7 @@ test('signs out for good while Google is being linked', async ({ page, context }
   released.resolve(undefined);
   for (const tab of [page, other]) await expect(heading(tab, 'Sign in')).toBeVisible();
   expect(logouts).toBe(1);
+  await expect(page).toHaveURL(`${googleWebOrigin()}/sign-in`);
   expect((await context.request.get(`${webOrigin()}/api/me`)).status()).toBe(401);
   await focus(page);
   await page.reload();
@@ -423,8 +424,11 @@ test('leaves the account when another tab changes it while Google is being linke
   await other.getByLabel('Password', { exact: true }).fill(b.password);
   await button(other, 'Sign in').click();
   await expect(other.getByText(b.name)).toBeVisible();
+  // The page of A's link is not B's: the tab opens the home page, in a document of its own.
+  await expect(main(page)).toContainText(b.name);
+  await expect(page).toHaveURL(`${googleWebOrigin()}/`);
   await focus(page);
-  await expect(main(page)).toContainText(b.email);
+  await expect(main(page)).toContainText(b.name);
   await expect(status(page)).toHaveCount(0);
 });
 
@@ -460,7 +464,7 @@ test('works where the router led to the page without a load', async ({ page, con
   await open(page, '/settings');
   await signOut(page);
   // The router writes this address when its page has arrived, over any written before.
-  await expect(page).toHaveURL(`${googleWebOrigin()}/sign-in?next=%2Fsettings`);
+  await expect(page).toHaveURL(`${googleWebOrigin()}/sign-in`);
   await page.evaluate(() => {
     history.replaceState(history.state, '', '/sign-in?next=%2Fsettings%2Fgoogle');
   });

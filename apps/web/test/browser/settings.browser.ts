@@ -26,7 +26,7 @@ const ME = '**/api/me';
 const NEW = 'fake-new-password';
 const CHANGED = 'Your password is changed. Your other devices are signed out.';
 const UNSURE =
-  'The result of an earlier request was not shown, so your new password may be saved already. Enter it as your current password first. If it is refused, it was not saved. If you do not know your password, sign out and reset it by email.';
+  'The result of an earlier request was not shown, so your new password may be saved already. Enter it as your current password first. If it is refused and you do not know your password, sign out and reset it by email.';
 const UNSURE_ADDED =
   'The result of an earlier request was not shown, so your password may be saved already. Save it again to make sure.';
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
@@ -451,6 +451,9 @@ for (const cause of [
       await other.getByLabel('Email', { exact: true }).fill(account.email);
       await other.getByLabel('Password', { exact: true }).fill(NEW);
       await button(other, 'Sign in').click();
+      // After a sign-out no tab goes back to its page.
+      await expect(accountMenu(page)).toBeVisible();
+      await goToSettings(page);
     }
     await expect(heading(page, 'Settings')).toBeVisible();
     await expect(status(page)).toHaveText(UNSURE);
@@ -527,6 +530,59 @@ test('an answer settles no other save that is still under way', async ({ page })
   await expect(status(page)).toHaveCount(0);
 });
 
+test('a success settles a save that is still under way', async ({ page }) => {
+  const account = await verifiedAccount();
+  await openAs(page, account);
+  const first = await delayAnswer(page);
+  await change(page, account.password, NEW);
+  expect(await first.status).toBe(204);
+  await goHome(page);
+  await goToSettings(page);
+  await expect(status(page)).toHaveText(UNSURE);
+  await change(page, NEW, 'fake-newest-password');
+  await expect(status(page)).toHaveText([CHANGED]);
+  // Neither before the late answer nor after it.
+  for (const late of [false, true]) {
+    if (late) await first.release();
+    await goHome(page);
+    await goToSettings(page);
+    await expect(status(page)).toHaveCount(0);
+  }
+});
+
+for (const earlier of [false, true]) {
+  test(`too many attempts ${earlier ? 'keep the' : 'add no'} warning about a save`, async ({
+    page,
+  }) => {
+    const account = await verifiedAccount();
+    await openAs(page, account);
+    // The API's own limit: 10 saves per account in an hour.
+    for (let attempt = 0; attempt < (earlier ? 9 : 10); attempt += 1) {
+      const answer = await page.request.put(`${webOrigin()}/api/me/password`, {
+        headers: { [CLIENT_VERSION_HEADER]: String(CLIENT_VERSION), Origin: webOrigin() },
+        data: { currentPassword: 'fake-wrong-password', newPassword: NEW },
+      });
+      expect(answer.status()).toBe(401);
+    }
+    if (earlier) {
+      const answer = await delayAnswer(page, true);
+      await change(page, account.password, NEW);
+      expect(await answer.status).toBe(204);
+      await answer.release();
+      await expect(alert(page)).toHaveText(/could not be reached/);
+    }
+    await change(page, account.password, NEW);
+    await expect(alert(page)).toHaveText(/^Too many attempts\./);
+    for (const visit of ['the same', 'the next']) {
+      if (visit === 'the next') {
+        await goHome(page);
+        await goToSettings(page);
+      }
+      await expect(status(page), visit).toHaveText(earlier ? [UNSURE] : []);
+    }
+  });
+}
+
 for (const earlier of [false, true]) {
   test(`an outdated page ${earlier ? 'keeps' : 'adds no'} warning about a save`, async ({
     page,
@@ -582,9 +638,10 @@ test('tells no other account about a save without an answer', async ({ page, con
     await page.getByLabel('Email', { exact: true }).fill(account.email);
     await page.getByLabel('Password', { exact: true }).fill(password);
     await button(page, 'Sign in').click();
-    await expect(page.getByText(account.email)).toBeVisible();
+    await expect(accountMenu(page)).toBeVisible();
   };
   await signIn(b, b.password);
+  await expect(page.getByText(b.email)).toBeVisible();
   await expect(button(page, 'Change password')).toBeVisible();
   await expect(status(page)).toHaveCount(0);
   // Not even after B's own save, which says nothing about A's.
@@ -593,6 +650,9 @@ test('tells no other account about a save without an answer', async ({ page, con
   await signOut(page);
   await expect(heading(page, 'Sign in')).toBeVisible();
   await signIn(a, NEW);
+  // B signed out on purpose, so the sign-in does not lead back to the settings.
+  await goToSettings(page);
+  await expect(page.getByText(a.email)).toBeVisible();
   await expect(status(page)).toHaveText(UNSURE);
 
   // Any answer of the API to the next save ends it; the text stays while the person tries.
@@ -836,6 +896,34 @@ test('shows a sign-out at work, sends it once and says when it fails', async ({ 
   await expect(heading(page, 'Sign in')).toBeFocused();
   await expect(alert(page)).toHaveCount(0);
   await expect(page.getByRole('banner')).toHaveCount(0);
+});
+
+test('tells the other tab about a sign-out without an answer after the page cache', async ({
+  page,
+  context,
+}) => {
+  const account = await verifiedAccount('Person A');
+  await openAs(page, account);
+  const other = await context.newPage();
+  await other.goto(webOrigin());
+  await expect(other.getByText(account.name)).toBeVisible();
+  // The API ends the session, and its answer is lost.
+  await page.route(LOGOUT, async (route) => {
+    expect((await route.fetch()).status()).toBe(204);
+    await route.abort();
+  });
+  await signOut(page);
+  await expectSignOutError(page, /could not be reached/);
+  await expect(other.getByText(account.name)).toBeVisible();
+  // Playwright switches the page cache off, so the test sends what a browser sends after it.
+  await page.evaluate(() =>
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })),
+  );
+  await expect(heading(page, 'Sign in')).toBeVisible();
+  await expect(page).toHaveURL(`${webOrigin()}/sign-in`);
+  // Nobody touched the other tab.
+  await expect(heading(other, 'Sign in')).toBeVisible();
+  await expect(other.getByText(account.name)).toHaveCount(0);
 });
 
 test('ends the error of a sign-out when another page opens', async ({ page }) => {
