@@ -11,6 +11,7 @@ import {
   insertOrganizations,
   setAccess,
   setDescription,
+  setName,
 } from './organizations';
 import { recorded, webOrigin } from './stack';
 
@@ -30,6 +31,8 @@ const main = (page: Page) => page.getByRole('main');
 const name = (page: Page) => page.getByLabel('Name', { exact: true });
 const description = (page: Page) => page.getByLabel('Description (optional)', { exact: true });
 const MAY_EXIST = /the organization may exist already/;
+const numbered = (count: number) =>
+  Array.from({ length: count }, (_, index) => `Organization ${String(index + 1)}`);
 
 async function open(page: Page, path: string): Promise<void> {
   await page.goto(`${webOrigin()}${path}`);
@@ -50,6 +53,16 @@ async function comeBack(page: Page): Promise<void> {
       document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
     }
   });
+}
+
+/** Comes back to the tab, and waits until the page has dealt with what it then read at `url`. */
+async function comeBackAndRead(page: Page, url: string): Promise<void> {
+  // The second round starts only after the answer of the first one was used.
+  for (let round = 0; round < 2; round += 1) {
+    const answer = page.waitForResponse(url);
+    await comeBack(page);
+    await (await answer).finished();
+  }
 }
 
 /** What another tab sends when it has changed the session. */
@@ -196,12 +209,98 @@ test.describe('the list', () => {
     await button(page, 'Load more').click();
     // It stands above the rows, far from the button.
     await expect(main(page).getByRole('alert')).toBeInViewport();
+    await expect(main(page).locator('[tabindex="-1"]:has([role="alert"])')).toBeFocused();
     await expect(rows(page)).toHaveCount(50);
     await page.unroute(`${LIST}?*`);
     await button(page, 'Load more').click();
     await expect(rows(page)).toHaveCount(51);
     await expect(rows(page).last()).toBeFocused();
     await expect(main(page).getByRole('alert')).toHaveCount(0);
+  });
+
+  test('ends a read of the whole list before it reads the next page', async ({ page }) => {
+    const account = await verifiedAccount();
+    const [first = ''] = await insertOrganizations(account, numbered(60));
+    await openAs(page, account, '/');
+    await expect(rows(page)).toHaveCount(50);
+    await setName(first, 'New name');
+    const answer = await holdAnswer(page, LIST, 'GET');
+    await comeBack(page);
+    await answer.arrived;
+    await button(page, 'Load more').click();
+    await expect(button(page, 'Load more')).toHaveAttribute('aria-busy', 'true');
+    await answer.release();
+    await expect(rows(page)).toHaveCount(60);
+    await expect(rows(page).first()).toHaveText('New nameOwner');
+    await expect(rows(page).nth(50)).toBeFocused();
+  });
+
+  test('reads the whole list again when that had failed before the next page', async ({ page }) => {
+    const account = await verifiedAccount();
+    const [first = ''] = await insertOrganizations(account, numbered(60));
+    await openAs(page, account, '/');
+    await expect(rows(page)).toHaveCount(50);
+    await setName(first, 'New name');
+    await page.route(LIST, (route) => refuse(route, 429, 'RATE_LIMITED'));
+    await comeBack(page);
+    await expect(main(page).getByRole('alert')).toBeVisible();
+    // Not a page of new rows below old ones.
+    await button(page, 'Load more').click();
+    await expect(main(page).locator('[tabindex="-1"]:has([role="alert"])')).toBeFocused();
+    await expect(rows(page)).toHaveCount(50);
+    await page.unroute(LIST);
+    await button(page, 'Load more').click();
+    await expect(rows(page)).toHaveCount(60);
+    await expect(rows(page).first()).toHaveText('New nameOwner');
+    await expect(main(page).getByRole('alert')).toHaveCount(0);
+  });
+
+  test('keeps the focus in the list when there is no next page any more', async ({ page }) => {
+    const account = await verifiedAccount();
+    const [first = ''] = await insertOrganizations(account, numbered(51));
+    await openAs(page, account, '/');
+    await expect(rows(page)).toHaveCount(50);
+    await setAccess(first, account, 'ENDED');
+    const answer = await holdAnswer(page, LIST, 'GET');
+    await comeBack(page);
+    await answer.arrived;
+    await button(page, 'Load more').click();
+    await answer.release();
+    await expect(button(page, 'Load more')).toHaveCount(0);
+    await expect(rows(page)).toHaveCount(50);
+    await expect(rows(page).last()).toHaveText('Organization 51Owner');
+    await expect(rows(page).last()).toBeFocused();
+  });
+
+  test('stays where the person is when an error above the rows goes away by itself', async ({
+    page,
+  }) => {
+    const account = await verifiedAccount();
+    await insertOrganizations(account, numbered(50));
+    await openAs(page, account, '/');
+    await expect(rows(page)).toHaveCount(50);
+    const alert = main(page).getByRole('alert');
+    for (const again of ['by itself', 'by the button']) {
+      await page.route(LIST, (route) => refuse(route, 429, 'RATE_LIMITED'));
+      await comeBack(page);
+      await expect(alert).toBeVisible();
+      await page.unroute(LIST);
+      if (again === 'by itself') {
+        await page.evaluate(() => {
+          if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+        });
+        await rows(page).last().scrollIntoViewIfNeeded();
+        await comeBack(page);
+        await expect(alert).toHaveCount(0);
+        await expect(rows(page).last()).toBeInViewport();
+        await expect(heading(page, 'Welcome')).not.toBeFocused();
+      } else {
+        // The button had the focus and is gone.
+        await button(page, 'Try again').click();
+        await expect(alert).toHaveCount(0);
+        await expect(heading(page, 'Welcome')).toBeFocused();
+      }
+    }
   });
 
   // V-11.2 with real data.
@@ -274,6 +373,94 @@ test.describe('reads again', () => {
     await setAccess(id, account, 'ENDED');
     await comeBack(page);
     await expect(heading(page, 'Page not found')).toBeVisible();
+  });
+
+  test('a suspended organization, which stays so until a read says otherwise', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme' });
+    const url = `${LIST}/${id}`;
+    await openAs(page, account, `/organizations/${id}/settings`);
+    await setAccess(id, account, 'DEACTIVATED');
+    await comeBack(page);
+    await expect(heading(page, 'Access suspended')).toBeFocused();
+    await page.route(url, (route) => refuse(route, 429, 'RATE_LIMITED'));
+    await comeBackAndRead(page, url);
+    await expect(heading(page, 'Access suspended')).toBeVisible();
+    await expect(main(page)).not.toContainText('Acme');
+    await expect(name(page)).toHaveCount(0);
+    await page.unroute(url);
+    await setAccess(id, account, 'ACTIVE');
+    await comeBack(page);
+    await expect(heading(page, 'Acme')).toBeVisible();
+  });
+
+  for (const [access, refusal] of [
+    ['DEACTIVATED', 'Access suspended'],
+    ['ENDED', 'Page not found'],
+  ] as const) {
+    test(`an organization opened again after "${refusal}"`, async ({ page }) => {
+      const account = await verifiedAccount();
+      const id = await insertedOrganization({ member: account, name: 'Acme', role: 'MEMBER' });
+      const url = `${LIST}/${id}`;
+      await openAs(page, account, `/organizations/${id}`);
+      await expect(heading(page, 'Acme')).toBeVisible();
+      await setAccess(id, account, access);
+      await comeBack(page);
+      await expect(heading(page, refusal)).toBeFocused();
+      await setAccess(id, account, 'ACTIVE');
+      await link(page, 'Go to the start page').click();
+      const answer = await holdAnswer(page, url, 'GET');
+      await link(page, 'Acme').click();
+      await answer.arrived;
+      // Neither what was read before nor the refusal, until the API has said.
+      await expect(main(page).getByRole('status', { name: 'Loading' })).toBeVisible();
+      await expect(page.getByRole('heading', { level: 1 })).toHaveCount(0);
+      await expect(main(page)).not.toContainText('Acme');
+      await answer.release();
+      await expect(heading(page, 'Acme')).toBeFocused();
+    });
+  }
+
+  test('an organization whose first read after a 404 fails', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme', role: 'MEMBER' });
+    const url = `${LIST}/${id}`;
+    await openAs(page, account, `/organizations/${id}`);
+    await expect(heading(page, 'Acme')).toBeVisible();
+    await setAccess(id, account, 'ENDED');
+    await comeBack(page);
+    await expect(heading(page, 'Page not found')).toBeVisible();
+    await setAccess(id, account, 'ACTIVE');
+    await link(page, 'Go to the start page').click();
+    await page.route(url, (route) => refuse(route, 429, 'RATE_LIMITED'));
+    await link(page, 'Acme').click();
+    await expect(main(page).getByRole('alert')).toContainText('Too many attempts');
+    await page.unroute(url);
+    await button(page, 'Try again').click();
+    await expect(heading(page, 'Acme')).toBeFocused();
+  });
+
+  test('an open organization, and says so when that fails, without touching the form', async ({
+    page,
+  }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme' });
+    const url = `${LIST}/${id}`;
+    await openAs(page, account, `/organizations/${id}/settings`);
+    await description(page).fill('Not saved yet');
+    await page.route(url, (route) => refuse(route, 429, 'RATE_LIMITED'));
+    await comeBack(page);
+    await expect(main(page).getByRole('alert')).toContainText('Too many attempts');
+    await expect(heading(page, 'Acme')).toBeVisible();
+    await expect(description(page)).toHaveValue('Not saved yet');
+    await expect(description(page)).toBeFocused();
+    await expectAccessible(page);
+    await page.unroute(url);
+    await setName(id, 'New name');
+    await button(page, 'Try again').click();
+    await expect(heading(page, 'New name')).toBeFocused();
+    await expect(main(page).getByRole('alert')).toHaveCount(0);
+    await expect(description(page)).toHaveValue('Not saved yet');
   });
 
   test('after a change that was refused', async ({ page }) => {
@@ -349,6 +536,11 @@ test.describe('creating', () => {
         await name(page).fill('Acme');
         await button(page, 'Create organization').click();
         await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
+        // Nothing says "try again" before the person has looked.
+        await expect(main(page).getByRole('alert')).toHaveText(
+          'We could not find out whether the organization was created.',
+        );
+        await expect(main(page)).not.toContainText(/try again/i);
         await expect(rows(page)).toHaveText(['OlderOwner', 'AcmeOwner']);
         await comeBack(page);
         await expect(rows(page)).toHaveCount(2);
@@ -396,6 +588,82 @@ test.describe('creating', () => {
     await expect(name(page)).toBeVisible();
     await expect(main(page).getByText(MAY_EXIST)).toHaveCount(0);
     await expect(main(page)).not.toContainText('Acme of A');
+  });
+
+  // The answers to the change are written here; the read of `/me` before it is held.
+  for (const [what, answer, warned] of [
+    ['refused', (route: Route) => refuse(route, 429, 'RATE_LIMITED'), false],
+    ['lost', (route: Route) => route.abort(), true],
+  ] as const) {
+    test(`knows at the next visit what came of a request that was ${what}`, async ({ page }) => {
+      await openAs(page, await verifiedAccount(), '/organizations/new');
+      await page.route(LIST, (route) =>
+        route.request().method() === 'POST' ? answer(route) : route.fallback(),
+      );
+      const me = await holdAnswer(page, ME, 'GET');
+      await name(page).fill('Acme');
+      await button(page, 'Create organization').click();
+      await me.arrived;
+      await main(page).getByRole('link', { name: 'Organizations' }).click();
+      await expect(heading(page, 'Welcome')).toBeVisible();
+      const sent = page.waitForRequest((request) => request.method() === 'POST');
+      await me.release();
+      await sent;
+      // The change has ended when the list was read again after it.
+      await page.waitForResponse(LIST);
+      await link(page, 'New organization').first().click();
+      await expect(name(page)).toBeVisible();
+      await expect(main(page).getByText(MAY_EXIST)).toHaveCount(warned ? 1 : 0);
+    });
+  }
+
+  test('warns at the next visit when the answer was lost after the person had left', async ({
+    page,
+  }) => {
+    await openAs(page, await verifiedAccount(), '/organizations/new');
+    const [arrived, left] = [
+      Promise.withResolvers<undefined>(),
+      Promise.withResolvers<undefined>(),
+    ];
+    await page.route(LIST, async (route) => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      arrived.resolve(undefined);
+      await left.promise;
+      await route.abort();
+    });
+    await name(page).fill('Acme');
+    await button(page, 'Create organization').click();
+    await arrived.promise;
+    await main(page).getByRole('link', { name: 'Organizations' }).click();
+    await expect(heading(page, 'Welcome')).toBeVisible();
+    const again = page.waitForResponse(LIST);
+    left.resolve(undefined);
+    await again;
+    await link(page, 'New organization').first().click();
+    await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
+  });
+
+  test('forgets a refused request, but not an earlier one without an answer', async ({ page }) => {
+    await openAs(page, await verifiedAccount(), '/organizations/new');
+    const post = async (answer: (route: Route) => Promise<void>, text: RegExp) => {
+      await page.unroute(LIST);
+      await page.route(LIST, (route) =>
+        route.request().method() === 'POST' ? answer(route) : route.fallback(),
+      );
+      await name(page).fill('Acme');
+      await button(page, 'Create organization').click();
+      await expect(main(page).getByRole('alert')).toHaveText(text);
+      // Builds the form again.
+      await hearFromAnotherTab(page);
+      await expect(name(page)).toHaveValue('');
+    };
+    const refused = (route: Route) => refuse(route, 429, 'RATE_LIMITED');
+    await post(refused, /Too many attempts/);
+    await expect(main(page).getByText(MAY_EXIST)).toHaveCount(0);
+    await post((route) => route.abort(), /could not find out/);
+    await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
+    await post(refused, /Too many attempts/);
+    await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
   });
 
   test('stays where the person went when the answer comes late', async ({ page }) => {
@@ -525,6 +793,102 @@ test.describe('the settings', () => {
     await expect(main(page).getByText('Written by another owner')).toBeVisible();
   });
 
+  test('shows and keeps what another owner wrote into a field the person did not change', async ({
+    page,
+  }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme', description: 'Old' });
+    await openAs(page, account, `/organizations/${id}/settings`);
+    // Typed, and put back: not a change.
+    await description(page).fill('Something');
+    await description(page).fill('Old');
+    await name(page).fill('Acme Studio');
+    await setDescription(id, 'Written by another owner');
+    await comeBack(page);
+    await expect(description(page)).toHaveValue('Written by another owner');
+    await expect(name(page)).toHaveValue('Acme Studio');
+    await expect(name(page)).toBeFocused();
+    await button(page, 'Save changes').click();
+    await expect(main(page).getByRole('status')).toHaveText('Your changes are saved.');
+    await comeBackAndRead(page, `${LIST}/${id}`);
+    await expect(heading(page, 'Acme Studio')).toBeVisible();
+    await expect(description(page)).toHaveValue('Written by another owner');
+  });
+
+  test('sends nothing for a field that was put back after another owner had changed it', async ({
+    page,
+  }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme', description: 'Old' });
+    await openAs(page, account, `/organizations/${id}/settings`);
+    await description(page).fill('Something');
+    await setDescription(id, 'Written by another owner');
+    await setName(id, 'New name');
+    await comeBack(page);
+    await expect(name(page)).toHaveValue('New name');
+    await expect(description(page)).toHaveValue('Something');
+    await description(page).fill('Old');
+    const requests = await received(async () => {
+      await button(page, 'Save changes').click();
+      await expect(main(page).getByRole('status')).toHaveText('There are no changes to save.');
+      await expect(description(page)).toHaveValue('Written by another owner');
+    });
+    expect(changes(requests)).toEqual([]);
+  });
+
+  test('keeps what is typed while a save is under way, and sends it with the next one', async ({
+    page,
+  }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme' });
+    await openAs(page, account, `/organizations/${id}/settings`);
+    const answer = await holdAnswer(page, `${LIST}/${id}`, 'PATCH');
+    await name(page).fill(' Acme Studio ');
+    await button(page, 'Save changes').click();
+    await answer.arrived;
+    await description(page).fill('Typed meanwhile');
+    await answer.release();
+    await expect(main(page).getByRole('status')).toHaveText('Your changes are saved.');
+    await expect(name(page)).toHaveValue('Acme Studio');
+    await expect(description(page)).toHaveValue('Typed meanwhile');
+    await expect(description(page)).toBeFocused();
+    await button(page, 'Save changes').click();
+    await expect(main(page).getByRole('status')).toHaveText('Your changes are saved.');
+    await link(page, 'Overview').click();
+    await expect(main(page).getByText('Typed meanwhile')).toBeVisible();
+  });
+
+  test('takes back what it said about the last save when a field is refused', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme' });
+    await openAs(page, account, `/organizations/${id}/settings`);
+    for (const [value, said] of [
+      ['Acme Studio', 'Your changes are saved.'],
+      ['Acme Studio', 'There are no changes to save.'],
+    ] as const) {
+      await name(page).fill(value);
+      await button(page, 'Save changes').click();
+      await expect(main(page).getByRole('status')).toHaveText(said);
+      await name(page).fill('');
+      await button(page, 'Save changes').click();
+      await expect(name(page)).toHaveAttribute('aria-invalid', 'true');
+      await expect(main(page).getByRole('status')).toHaveCount(0);
+    }
+  });
+
+  test('sends nothing for a description with the line breaks of another system', async ({
+    page,
+  }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme', description: 'A\r\nB' });
+    await openAs(page, account, `/organizations/${id}/settings`);
+    const requests = await received(async () => {
+      await button(page, 'Save changes').click();
+      await expect(main(page).getByRole('status')).toHaveText('There are no changes to save.');
+    });
+    expect(changes(requests)).toEqual([]);
+  });
+
   test('shows a Member text and no form', async ({ page }) => {
     const account = await verifiedAccount();
     const id = await insertedOrganization({
@@ -553,6 +917,10 @@ test.describe('the settings', () => {
     await expect(main(page).getByRole('alert')).toHaveText(/Save them again to make sure/);
     // Read again: it was saved.
     await expect(heading(page, 'Acme Studio')).toBeVisible();
+    // So the field is not a change of this person any more.
+    await setName(id, 'New name');
+    await comeBack(page);
+    await expect(name(page)).toHaveValue('New name');
   });
 });
 
@@ -613,7 +981,7 @@ test.describe('an address that must not open', () => {
     await sessionOf(page.context(), await verifiedAccount());
     const requests = await received(async () => {
       await open(page, '/organizations/..%2Fme');
-      await expect(heading(page, 'Page not found')).toBeVisible();
+      await expect(heading(page, 'Page not found')).toBeFocused();
     });
     expect(requests.filter((request) => request !== 'GET /me')).toEqual([]);
   });

@@ -15,7 +15,7 @@ import { Field } from '../../../../components/ui/field';
 import { Input } from '../../../../components/ui/input';
 import { Textarea } from '../../../../components/ui/textarea';
 import { request } from '../../../../lib/api/client';
-import { ApiError } from '../../../../lib/api/errors';
+import { ApiError, explain } from '../../../../lib/api/errors';
 import { useForm } from '../../../../lib/forms/use-form';
 import { useChange } from '../../../../lib/session/change';
 import { RequireSession } from '../../../../lib/session/require-session';
@@ -28,12 +28,14 @@ export const ORGANIZATION_MESSAGES = {
   description: 'Enter a description of at most 1,000 characters.',
 };
 
+const UNKNOWN = 'We could not find out whether the organization was created.';
+
 /**
- * Whose request ended without a result the person has seen. Outside the component, because what
- * cuts a request off (a message of another tab) also builds the form again. Compared with the
- * person on the page: never shown to another account.
+ * The last request that ended, or can still end, without a result the person has seen. Outside the
+ * component, because what cuts a request off (a message of another tab) also builds the form
+ * again. Compared with the person on the page: never shown to another account.
  */
-let unseen: string | undefined;
+let unseen: { readonly userId: string } | undefined;
 
 export function CreateOrganization() {
   return (
@@ -44,7 +46,7 @@ export function CreateOrganization() {
 function CreateForm({ user }: { user: CurrentUser }) {
   const router = useRouter();
   const change = useChange(user);
-  const [unsure, setUnsure] = useState(() => unseen === user.id);
+  const [unsure, setUnsure] = useState(() => unseen?.userId === user.id);
   const submit = useRef<HTMLButtonElement>(null);
   useEffect(
     () => () => {
@@ -59,27 +61,35 @@ function CreateForm({ user }: { user: CurrentUser }) {
     ORGANIZATION_MESSAGES,
     async ({ name, description }) => {
       const { id } = await change(async () => {
-        const before = unseen;
-        unseen = user.id;
+        const earlier = unseen;
+        const own = { userId: user.id };
+        unseen = own;
+        // A known result says nothing about an earlier request. When the person has left the page,
+        // the notes are gone already.
+        const known = () => {
+          if (unseen === own) unseen = earlier;
+        };
         try {
-          return await request('POST', '/organizations', {
+          const created = await request('POST', '/organizations', {
             // The API takes no null here.
             body: { name, description: description ?? undefined },
             schema: organizationSchema,
-          });
+          }).catch(explain({}, UNKNOWN));
+          known();
+          return created;
         } catch (error) {
-          // Without a code, or with a 500, it can have been created; a refusal says nothing about
-          // an earlier request.
-          if (error instanceof ApiError && submit.current !== null) {
-            if (error.code === null || error.code === 'INTERNAL_ERROR') setUnsure(true);
-            else unseen = before;
+          if (error instanceof ApiError) {
+            // Without a code, or with a 500, it can have been created.
+            if (error.code === null || error.code === 'INTERNAL_ERROR') {
+              unseen = own;
+              setUnsure(true);
+            } else known();
           }
           throw error;
         }
       });
       // The person has gone to another page and stays there.
       if (submit.current === null) return;
-      unseen = undefined;
       // Not kept in the history: the back button would offer to create it again.
       router.replace(`/organizations/${id}`);
     },
@@ -126,7 +136,7 @@ export function OrganizationFields({
   stored,
 }: {
   errors: Partial<Readonly<Record<string, string>>>;
-  /** A field the person has not touched follows its stored value. */
+  /** What the fields start with. */
   stored?: Pick<Organization, 'name' | 'description'>;
 }) {
   return (

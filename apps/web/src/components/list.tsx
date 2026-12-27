@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { type ReactNode, useEffect, useRef } from 'react';
+import { useAction } from '../lib/forms/use-form';
 import type { PagedList } from '../lib/query/use-list';
 import { ReadFailure } from '../lib/session/require-session';
 import { Button } from './ui/button';
@@ -17,7 +18,7 @@ import { Spinner } from './ui/spinner';
  */
 export function List<Item>({
   label,
-  list: { items, error, hasMore, readingMore, more, again },
+  list: { items, error, hasMore, more, again },
   empty,
   children,
 }: {
@@ -31,12 +32,15 @@ export function List<Item>({
   // How many rows there were when the person asked for more.
   const before = useRef<number>(undefined);
   const count = items?.length ?? 0;
+  const next = useAction(more);
   useEffect(() => {
-    if (before.current === undefined || count <= before.current) return;
-    // The first new row takes the focus: the button has moved down, or is gone.
-    (rows.current?.children[before.current] as HTMLElement | undefined)?.focus();
+    if (before.current === undefined || (count <= before.current && hasMore)) return;
+    // The first new row takes the focus: the button has moved down, or is gone. The last row does
+    // when the list turned out to have no more.
+    const row = Math.min(before.current, count - 1);
+    (rows.current?.children[row] as HTMLElement | undefined)?.focus();
     before.current = undefined;
-  }, [count]);
+  }, [count, hasMore]);
   useEffect(() => {
     if (before.current === undefined || error === null) return;
     // The button is below the rows, and the error above them can be out of sight.
@@ -66,10 +70,10 @@ export function List<Item>({
         <Button
           variant="secondary"
           className="self-start"
-          loading={readingMore}
+          loading={next.pending}
           onClick={() => {
             before.current = count;
-            void more();
+            void next.run();
           }}
         >
           Load more

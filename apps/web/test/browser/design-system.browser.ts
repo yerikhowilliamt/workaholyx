@@ -101,6 +101,16 @@ test('shows every state', async ({ page }) => {
     'As your colleagues know you.',
   );
   await expect(page.getByLabel('Workspace')).toBeDisabled();
+  await expect(page.getByLabel('Description')).toBeEditable();
+  await expect(page.getByLabel('Reason')).toHaveAccessibleDescription('Enter a reason.');
+  await expect(page.getByLabel('Notes')).toBeDisabled();
+  for (const tone of ['success', 'warning', 'danger', 'info', 'case']) {
+    await expect(page.getByText(`${tone} chip`, { exact: true })).toBeVisible();
+  }
+  // A link in the look of the Primary button.
+  const link = page.getByRole('link', { name: 'A link that starts something' });
+  await page.mouse.move(0, 0);
+  await expect.poll(() => style(link, 'background-color')).toBe(flat);
 
   await button(page, 'Open menu').click();
   await expect(page.getByRole('menuitem', { name: 'Move' })).toHaveAttribute('data-disabled', '');
@@ -263,7 +273,9 @@ test('works by keyboard alone', async ({ page }) => {
       };
     });
 
-  const controls = await page.locator('button:enabled, input:enabled').count();
+  const controls = await page
+    .locator('button:enabled, input:enabled, textarea:enabled, main a')
+    .count();
   for (let step = 0; step < controls; step += 1) {
     await page.keyboard.press('Tab');
     // The ring fades in.
@@ -324,7 +336,9 @@ test.describe('on a phone', () => {
         expect(Math.round(box?.height ?? 0), await target.innerText()).toBeGreaterThanOrEqual(44);
       }
     };
-    await atLeast44(page.locator('button:visible, input:visible'));
+    await atLeast44(
+      page.locator('button:visible, input:visible, textarea:visible, main a:visible'),
+    );
     // The two largest sizes are one level smaller.
     expect(await style(page.getByText('Display extra large'), 'font-size')).toBe('40px');
     expect(await style(page.getByText('Display large', { exact: true }), 'font-size')).toBe('36px');
@@ -415,6 +429,7 @@ for (const scheme of ['dark', 'light'] as const) {
     await page.goto(`${webOrigin()}/no-such-page`, { waitUntil: 'networkidle' });
 
     const heading = page.getByRole('heading', { name: 'Page not found' });
+    await expect(heading).toBeFocused();
     expect(await style(heading, 'font-size')).toBe('36px');
     await expect(page.getByRole('link', { name: 'Go to the start page' })).toHaveAttribute(
       'href',

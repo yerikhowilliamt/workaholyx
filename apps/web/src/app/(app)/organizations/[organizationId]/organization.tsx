@@ -61,16 +61,23 @@ export function OrganizationPage({ children }: { children: ReactNode }) {
 
 function Read({ user, id, children }: { user: CurrentUser; id: string; children: ReactNode }) {
   const pathname = usePathname();
-  const { data, error, refetch } = useQuery({
+  const { data, error, isFetchedAfterMount, refetch } = useQuery({
     queryKey: organizationKey(user, id),
+    // A refusal takes the place of what was read before. As an error it would stand beside it, and
+    // the next read without an answer would bring the organization back.
     queryFn: ({ signal }) =>
-      request('GET', `/organizations/${id}`, { schema: organizationSchema, signal }),
+      request('GET', `/organizations/${id}`, { schema: organizationSchema, signal }).catch(
+        (failure: unknown) => {
+          const code = failure instanceof ApiError ? failure.code : null;
+          if (code === 'FORBIDDEN' || code === 'NOT_FOUND') return code;
+          throw failure;
+        },
+      ),
   });
 
-  // Before the data: what was read earlier must not stay when the access has ended.
-  const code = error instanceof ApiError ? error.code : null;
-  if (code === 'NOT_FOUND') notFound();
-  if (code === 'FORBIDDEN') {
+  // A refusal of an earlier visit says nothing about now, so each visit waits for its own answer.
+  if (data === 'NOT_FOUND' && isFetchedAfterMount && error === null) notFound();
+  if (data === 'FORBIDDEN' && isFetchedAfterMount) {
     return (
       <>
         <PageHeading className="text-display-lg">Access suspended</PageHeading>
@@ -84,8 +91,8 @@ function Read({ user, id, children }: { user: CurrentUser; id: string; children:
       </>
     );
   }
-  if (data === undefined) {
-    if (error === null) return <Spinner aria-label="Loading" />;
+  if (data === undefined || typeof data === 'string') {
+    if (error === null || !isFetchedAfterMount) return <Spinner aria-label="Loading" />;
     return (
       <>
         <PageHeading className="text-display-lg">Organization</PageHeading>
@@ -112,6 +119,7 @@ function Read({ user, id, children }: { user: CurrentUser; id: string; children:
           { href: `/organizations/${id}/settings`, text: 'Settings' },
         ]}
       />
+      {error !== null && <ReadFailure error={error} again={refetch} variant="secondary" />}
       <ShownContext value={{ user, organization: data }}>{children}</ShownContext>
     </>
   );

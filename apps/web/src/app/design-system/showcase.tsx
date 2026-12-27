@@ -1,11 +1,11 @@
 'use client';
 
-import { Ellipsis, Plus, Trash2 } from 'lucide-react';
+import { CircleDot, Ellipsis, Plus, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
 import { Icon } from '../../components/icon';
-import { Alert } from '../../components/ui/alert';
-import { Button } from '../../components/ui/button';
+import { Alert, Chip } from '../../components/ui/alert';
+import { Button, ButtonLink } from '../../components/ui/button';
 import { Card } from '../../components/ui/card';
 import {
   Dialog,
@@ -27,6 +27,7 @@ import {
 import { Field } from '../../components/ui/field';
 import { Input } from '../../components/ui/input';
 import { Spinner } from '../../components/ui/spinner';
+import { Textarea } from '../../components/ui/textarea';
 import { Tooltip } from '../../components/ui/tooltip';
 import { Wordmark } from '../../components/wordmark';
 import { chooseTheme } from '../../lib/theme';
@@ -135,6 +136,9 @@ export function Showcase({ fail }: { fail: boolean }) {
           </Tooltip>
           <Spinner aria-label="Loading" />
         </div>
+        <ButtonLink href="/design-system" className="self-start">
+          A link that starts something
+        </ButtonLink>
       </Section>
 
       <Section title="Inputs">
@@ -146,6 +150,15 @@ export function Showcase({ fail }: { fail: boolean }) {
         </Field>
         <Field label="Workspace">
           {(control) => <Input {...control} disabled defaultValue="Accounting" />}
+        </Field>
+        <Field label="Description" hint="What the team works on.">
+          {(control) => <Textarea {...control} placeholder="Month-end closing" />}
+        </Field>
+        <Field label="Reason" error="Enter a reason.">
+          {(control) => <Textarea {...control} />}
+        </Field>
+        <Field label="Notes">
+          {(control) => <Textarea {...control} disabled defaultValue="Closed" />}
         </Field>
       </Section>
 
@@ -173,6 +186,16 @@ export function Showcase({ fail }: { fail: boolean }) {
         >
           A full-width banner with an action.
         </Alert>
+      </Section>
+
+      <Section title="Chips">
+        <div className="flex flex-wrap gap-2">
+          {TONES.map((tone) => (
+            <Chip key={tone} tone={tone} icon={CircleDot}>
+              {tone} chip
+            </Chip>
+          ))}
+        </div>
       </Section>
 
       <Section title="Menu, dialog, toasts">

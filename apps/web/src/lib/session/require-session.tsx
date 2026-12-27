@@ -2,7 +2,7 @@
 
 import type { CurrentUser } from '@workaholyx/contracts';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { type ReactNode, useEffect } from 'react';
+import { type ReactNode, useEffect, useLayoutEffect, useRef } from 'react';
 import { Alert } from '../../components/ui/alert';
 import { Button } from '../../components/ui/button';
 import { Spinner } from '../../components/ui/spinner';
@@ -89,11 +89,21 @@ export function ReadFailure({
   const retry = useAction(async () => {
     await again();
   });
+  const focused = useRef<Element>(null);
+  // Runs while the button is still in the page.
+  useLayoutEffect(
+    () => () => {
+      focused.current = document.activeElement;
+    },
+    [],
+  );
   useEffect(
     () => () => {
-      // The button is gone, and the page shows below its heading. Not when the focus was
-      // elsewhere, for example in the navigation.
-      if (document.activeElement === document.body) document.querySelector('h1')?.focus();
+      // The button is gone and took the focus with it, and the page shows below its heading. Not
+      // when the focus was elsewhere: the page would jump to its top.
+      if (focused.current?.isConnected === false && document.activeElement === document.body) {
+        document.querySelector('h1')?.focus();
+      }
     },
     [],
   );

@@ -51,19 +51,23 @@ export async function insertedOrganization({
   });
 }
 
-/** Organizations of `member`, joined one second apart in the order of `names`. */
-export async function insertOrganizations(member: Account, names: string[]): Promise<void> {
-  await inDatabase(async (client) => {
+/** Organizations of `member`, joined one second apart in the order of `names`, and their IDs. */
+export async function insertOrganizations(member: Account, names: string[]): Promise<string[]> {
+  return inDatabase(async (client) => {
+    const ids: string[] = [];
     const owner = await userId(client, member);
     const start = Date.now() - names.length * 1000;
     for (const [index, name] of names.entries()) {
+      const id = await insertOrganization(client, { createdByUserId: owner, name });
+      ids.push(id);
       await insertOrganizationMembership(client, {
-        organizationId: await insertOrganization(client, { createdByUserId: owner, name }),
+        organizationId: id,
         userId: owner,
         role: 'OWNER',
         joinedAt: new Date(start + index * 1000),
       });
     }
+    return ids;
   });
 }
 
@@ -95,5 +99,11 @@ export async function setDescription(organizationId: string, description: string
       organizationId,
       description,
     ]);
+  });
+}
+
+export async function setName(organizationId: string, name: string): Promise<void> {
+  await inDatabase(async (client) => {
+    await client.query('UPDATE organizations SET name = $2 WHERE id = $1', [organizationId, name]);
   });
 }
