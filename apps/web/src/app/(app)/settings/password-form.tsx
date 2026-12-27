@@ -77,8 +77,13 @@ export function PasswordForm({ user: { id, hasPassword } }: { user: CurrentUser 
       const code = error instanceof ApiError ? error.code : null;
       // A 500 can come after the password was saved.
       if (code === null || code === 'INTERNAL_ERROR') setUnsure(true);
-      // Refused before anything is looked at, so it says nothing about an earlier save.
-      else if (code === 'CLIENT_OUTDATED' || code === 'RATE_LIMITED') {
+      // Refused before anything is looked at, so it says nothing about an earlier save. A save
+      // that the 401 of another request cuts off has no code.
+      else if (
+        code === 'CLIENT_OUTDATED' ||
+        code === 'RATE_LIMITED' ||
+        code === 'UNAUTHENTICATED'
+      ) {
         unseen = unseen.filter((save) => save !== own);
       } else seen(false);
       if (code === 'PASSWORD_ALREADY_SET' || code === 'PASSWORD_NOT_SET') await refreshSession();

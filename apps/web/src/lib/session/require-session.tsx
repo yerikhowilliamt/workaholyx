@@ -50,10 +50,7 @@ export function RequireSession({
     if (status === 'loading' || status === 'unreachable') return;
     const path = destination(status, audience, window.location, signOutWasAsked());
     if (path === null) return;
-    // Replaced, so that the back button does not lead to a page that only redirects.
-    if (mustLeaveDocument(new URL(path, window.location.origin).pathname)) {
-      window.location.replace(path);
-    } else router.replace(path);
+    redirect(path, router);
     // The query too: a `next` that names this same page changes nothing else.
   }, [status, audience, router, query]);
 
@@ -61,6 +58,13 @@ export function RequireSession({
   if (status !== audience || reload) return <Spinner aria-label="Loading" />;
   if (typeof children !== 'function') return children;
   return 'user' in session ? children(session.user) : null;
+}
+
+/** Replaces the page, so that the back button does not lead to one that only redirects. */
+export function redirect(path: string, router: ReturnType<typeof useRouter>): void {
+  if (mustLeaveDocument(new URL(path, window.location.origin).pathname)) {
+    window.location.replace(path);
+  } else router.replace(path);
 }
 
 function Unreachable({ error }: { error: unknown }) {

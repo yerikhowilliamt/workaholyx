@@ -4,7 +4,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, type Page, type Route, test } from '@playwright/test';
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
-import { accountMenu, signOut } from './account-menu';
+import { accountMenu, expectSignOutError, signOut } from './account-menu';
 import { type Account, clientAddress, registeredAccount, verifiedAccount } from './accounts';
 import { expectFingerSize } from './finger-size';
 import { webOrigin } from './stack';
@@ -126,6 +126,85 @@ test('keeps the address in no tab after a sign-out in one', async ({ page, conte
     await expect(tab.getByText(b.name)).toBeVisible();
     await expect(tab).toHaveURL(`${webOrigin()}/`);
   }
+});
+
+// The app's own 404 page has the account menu, but is for everyone. This server has no client ID.
+for (const where of ['here', 'in another tab'] as const) {
+  test(`leaves the 404 page after a sign-out ${where}`, async ({ page, context }) => {
+    await signIn(page, await verifiedAccount(), '/');
+    await open(page, '/settings/google');
+    await expect(heading(page, 'Page not found')).toBeVisible();
+    await expect(accountMenu(page)).toBeVisible();
+    if (where === 'here') await signOut(page);
+    else {
+      const other = await context.newPage();
+      await open(other, '/');
+      await signOut(other);
+    }
+    await expect(heading(page, 'Sign in')).toBeVisible();
+    await expect(page).toHaveURL(`${webOrigin()}/sign-in`);
+  });
+}
+
+for (const who of ['nobody was signed in', 'the session ended by itself'] as const) {
+  test(`stays on the 404 page when ${who}`, async ({ page, context }) => {
+    if (who === 'the session ended by itself') await signIn(page, await verifiedAccount(), '/');
+    await open(page, '/settings/google');
+    if (who === 'the session ended by itself') {
+      await expect(accountMenu(page)).toBeVisible();
+      await context.clearCookies();
+    }
+    // Twice: the first answer has been shown by the time the second one is here.
+    for (let read = 0; read < 2; read += 1) {
+      const answered = page.waitForResponse('**/api/me');
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      expect((await answered).status()).toBe(401);
+    }
+    await expect(accountMenu(page)).toHaveCount(0);
+    await expect(heading(page, 'Page not found')).toBeVisible();
+    await expect(page).toHaveURL(`${webOrigin()}/settings/google`);
+  });
+}
+
+test('signs out in every tab when the answer of the sign-out is lost', async ({
+  page,
+  context,
+}) => {
+  await signIn(page, await verifiedAccount(), '/');
+  const other = await context.newPage();
+  for (const tab of [page, other]) {
+    await open(tab, '/settings');
+    await expect(button(tab, 'Change password')).toBeVisible();
+  }
+  await page.route('**/api/auth/logout', async (route) => {
+    expect((await route.fetch()).status()).toBe(204);
+    await route.abort();
+  });
+  await signOut(page);
+  for (const tab of [page, other]) {
+    await expect(heading(tab, 'Sign in')).toBeVisible();
+    await expect(tab).toHaveURL(`${webOrigin()}/sign-in`);
+  }
+});
+
+test('comes back to the page after a sign-out that failed and a session that ended by itself', async ({
+  page,
+  context,
+}) => {
+  await signIn(page, await verifiedAccount(), '/');
+  await open(page, '/settings');
+  await page.route('**/api/auth/logout', (route) => route.abort());
+  await signOut(page);
+  await expectSignOutError(page, /could not be reached/);
+  for (const status of [200, 401]) {
+    if (status === 401) await context.clearCookies();
+    const answered = page.waitForResponse('**/api/me');
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    const answer = await answered;
+    expect(answer.status()).toBe(status);
+    await answer.finished();
+  }
+  await expect(page).toHaveURL(`${webOrigin()}/sign-in?next=%2Fsettings`);
 });
 
 test('comes back to the page after a session that ended by itself', async ({ page, context }) => {

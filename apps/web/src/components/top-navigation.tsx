@@ -1,11 +1,12 @@
 'use client';
 
 import Link from 'next/link';
-import { usePathname } from 'next/navigation';
-import { useState } from 'react';
+import { usePathname, useRouter } from 'next/navigation';
+import { useEffect, useState } from 'react';
 import { errorText } from '../lib/api/errors';
 import { useAction } from '../lib/forms/use-form';
-import { signOut, useSession } from '../lib/session/session';
+import { redirect } from '../lib/session/require-session';
+import { signOut, signOutWasAsked, useSession } from '../lib/session/session';
 import { AccountMenu } from './account-menu';
 import { Alert } from './ui/alert';
 import { Wordmark } from './wordmark';
@@ -18,6 +19,12 @@ import { Wordmark } from './wordmark';
 export function TopNavigation() {
   const session = useSession();
   const { pending, failure, run } = useAction(signOut);
+  const router = useRouter();
+  const { status } = session;
+  useEffect(() => {
+    // The 404 page is for everyone, so it has no RequireSession that leads away from its address.
+    if (status === 'signed-out' && signOutWasAsked()) redirect('/sign-in', router);
+  }, [status, router]);
   return (
     <header className="sticky top-3 z-40 mx-3 md:top-3.5 md:mx-4">
       <div className="mx-auto flex h-12 max-w-dock items-center justify-between rounded-full bg-popover pr-1.5 pl-4 shadow-elevation-2">

@@ -29,9 +29,11 @@ const LOADING: Session = { status: 'loading' };
 
 let session: Session = LOADING;
 let reading = new AbortController();
-// The generation this tab has asked to end. The API can have ended it although no answer, or a 500,
-// arrived; a later 401 then says that the sign-out had worked.
-let leaving: Generation | undefined;
+// What was started last of all that finds out who is signed in: a read, or a change of the session.
+let newest = Promise.resolve();
+// The last sign-out of this tab, and the generation it asked to end. The API can have ended it
+// although no answer, or a 500, arrived; a later 401 then says that the sign-out had worked.
+let leaving: { generation: Generation; over: boolean } | undefined;
 // The generation that started with a message of another tab.
 let told: Generation | undefined;
 // Whether the last session ended by a sign-out, here or in another tab.
@@ -80,16 +82,22 @@ export function useGeneration(): Generation {
 }
 
 /** Reads `/me` again; a newer read replaces an older one. Never rejects. */
-export async function refreshSession(): Promise<void> {
+export function refreshSession(): Promise<void> {
+  newest = readSession();
+  return newest;
+}
+
+async function readSession(): Promise<void> {
+  const open = leaving?.over === true ? leaving : undefined;
   reading.abort();
   reading = new AbortController();
   const { signal } = reading;
   const generation = currentGeneration().signal;
   try {
     const user = await request('GET', '/me', { schema: currentUserSchema, signal });
-    // Asked who is there after a sign-out without an answer, and somebody is: it had not worked, so
-    // a later 401 is not its result.
-    if (!('user' in session)) leaving = undefined;
+    // Asked after a sign-out without an answer had ended, and somebody is there: it had not worked,
+    // so a later 401 is not its result.
+    if (leaving === open) leaving = undefined;
     // From nobody to somebody is another person too.
     if (session.status === 'signed-out' || ('user' in session && session.user.id !== user.id)) {
       nextGeneration();
@@ -135,6 +143,7 @@ export async function replaceSession(send: () => Promise<CurrentUser>): Promise<
   const done = replace(hold.generation, send);
   // Only that it has ended: its failure is for the caller.
   hold.ended = done.catch(() => undefined);
+  newest = hold.ended;
   await done;
 }
 
@@ -171,11 +180,15 @@ export function startSession(user: CurrentUser): void {
 export async function signOut(): Promise<void> {
   const generation = currentGeneration();
   const before = leaving;
-  leaving = generation;
+  const own = { generation, over: false };
+  leaving = own;
   if (replacing?.generation === generation) {
     await replacing.ended;
     // Signed out meanwhile, or somebody else is signed in, whose session is not ours to end.
-    if (generation.signal.aborted) return;
+    if (generation.signal.aborted) {
+      leaving = before;
+      return;
+    }
   }
   try {
     await request('POST', '/auth/logout');
@@ -184,23 +197,35 @@ export async function signOut(): Promise<void> {
     // Signed out by a 401: this request's own, when an earlier attempt had worked but its answer
     // was lost, or that of a request that ran beside it.
     if (currentSession().status === 'signed-out') return;
-    if (!generation.signal.aborted) {
-      // Refused, so this attempt ended nothing. An earlier one still can have.
-      if (error instanceof ApiError && error.code !== null && error.code !== 'INTERNAL_ERROR') {
-        leaving = before;
-      }
+    const { aborted } = generation.signal;
+    // Refused, so this attempt ended nothing. An earlier one still can have.
+    if (!aborted && error instanceof ApiError && ![null, 'INTERNAL_ERROR'].includes(error.code)) {
+      leaving = before;
       throw error;
     }
-    // The other tabs may have read `/me` before this sign-out reached the API, so they are told if
-    // the person turns out to be signed out, by this read or by one that replaces it.
-    leaving = currentGeneration();
-    await refreshSession();
+    // It can have worked all the same. The other tabs may have read `/me` before it reached the
+    // API, so they are told if the person turns out to be signed out.
+    own.generation = currentGeneration();
+    await findOut();
+    // Only a read after this one closes it: the API can still be at work on the sign-out.
+    own.over = true;
+    if (!generation.signal.aborted) throw error;
     if ('user' in currentSession()) leaving = undefined;
   }
 }
 
+/** Reads `/me` and waits, also for what replaces that read: a focus, a message, another change. */
+async function findOut(): Promise<void> {
+  if (replacing?.generation !== currentGeneration()) void refreshSession();
+  let last: Promise<void> | undefined;
+  while (last !== newest) {
+    last = newest;
+    await last;
+  }
+}
+
 function endSession(): void {
-  const askedHere = leaving === currentGeneration();
+  const askedHere = leaving?.generation === currentGeneration();
   // The message does not say what happened. A sign-in leaves somebody, a sign-out nobody.
   const askedElsewhere = told === currentGeneration() && !('user' in session);
   leaving = undefined;
@@ -211,9 +236,14 @@ function endSession(): void {
   if (askedHere) tellOtherTabs();
 }
 
-/** The account may be another one: leaves the old one before asking which. */
+/**
+ * The account may be another one: leaves the old one before asking which. A sign-out that got no
+ * answer before is still open: the other tabs are told if it turns out to have worked.
+ */
 function startOver(): void {
+  const open = leaving?.generation === currentGeneration() ? leaving : undefined;
   nextGeneration();
+  if (open !== undefined) open.generation = currentGeneration();
   show(LOADING);
   void refreshSession();
 }
@@ -224,12 +254,8 @@ export function watchSession(): () => void {
     if (replacing?.generation !== currentGeneration()) void refreshSession();
   };
   const onPageShow = (event: PageTransitionEvent) => {
-    if (!event.persisted) return;
-    // Back from the browser's page cache, where the page heard no message. A sign-out that got no
-    // answer before is still open: the other tabs are told if it turns out to have worked.
-    const open = leaving === currentGeneration();
-    startOver();
-    if (open) leaving = currentGeneration();
+    // Back from the browser's page cache, where the page heard no message.
+    if (event.persisted) startOver();
   };
   const stopListening = listenToOtherTabs(() => {
     startOver();

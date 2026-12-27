@@ -701,6 +701,190 @@ describe('why the session ended', () => {
   });
 });
 
+describe('a sign-out without an answer', () => {
+  const nobody = () => refused(401, 'UNAUTHENTICATED');
+  const focus = ({ window }: Tab) => window.dispatchEvent(new Event('focus'));
+  const message = () => {
+    const other = new BroadcastChannel('workaholyx-session');
+    other.postMessage('session changed');
+    other.close();
+  };
+  /** The sign-out gets no answer, nor does the read of `/me` after it, until it is aborted. */
+  function loseSignOut({ session }: Tab) {
+    const asked = Promise.withResolvers<undefined>();
+    fetched.mockRejectedValueOnce(new TypeError()).mockImplementationOnce(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(init.signal?.reason as Error);
+          });
+          asked.resolve(undefined);
+        }),
+    );
+    return { signingOut: session.signOut(), asked: asked.promise };
+  }
+
+  it.each<[string, () => Response | Promise<Response>]>([
+    ['a lost answer', () => Promise.reject(new TypeError())],
+    ['INTERNAL_ERROR', () => refused(500, 'INTERNAL_ERROR')],
+    ['an answer of the proxy', () => new Response('Bad gateway', { status: 502 })],
+  ])('that had worked ends as one with an answer: %s', async (_name, answer) => {
+    const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
+    const [one, other] = [await openTab(), await openTab()];
+    me = nobody;
+    fetched.mockImplementationOnce(() => Promise.resolve(answer()));
+    await expect(one.session.signOut()).resolves.toBeUndefined();
+    await settled();
+    for (const tab of [one, other]) {
+      expect(shown(tab)).toEqual({ status: 'signed-out' });
+      expect(tab.session.signOutWasAsked()).toBe(true);
+    }
+    expect(messages.mock.calls).toEqual([['session changed']]);
+  });
+
+  it.each<[string, () => Response | Promise<Response>]>([
+    ['never arrived', () => signedIn(A)],
+    ['is unknown, because the server is not reached', () => Promise.reject(new TypeError())],
+  ])('rejects with its own failure when it %s', async (_name, answer) => {
+    const tab = await openTab();
+    me = answer;
+    fetched.mockResolvedValueOnce(refused(500, 'INTERNAL_ERROR'));
+    await expect(tab.session.signOut()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(shown(tab)).toMatchObject({ status: 'verified', user: A });
+  });
+
+  // The generation stays with the focus, so the page can show the error. After a message the page
+  // is built again, and shows by itself who is signed in.
+  it.each([
+    ['a focus', 'nobody', 'resolved', focus],
+    ['a focus', 'the same person', 'rejected', focus],
+    ['a message', 'nobody', 'resolved', message],
+    ['a message', 'the same person', 'resolved', message],
+  ] as const)(
+    'waits for the read of %s that replaces its own: %s, %s',
+    async (_name, who, result, replace) => {
+      const tab = await openTab();
+      const later = Promise.withResolvers<Response>();
+      me = () => later.promise;
+      const { signingOut, asked } = loseSignOut(tab);
+      let ended: string | undefined;
+      const done = signingOut.then(
+        () => (ended = 'resolved'),
+        () => (ended = 'rejected'),
+      );
+      await asked;
+      replace(tab);
+      await settled();
+      expect(ended).toBeUndefined();
+      later.resolve(who === 'nobody' ? nobody() : signedIn(A));
+      await done;
+      expect(ended).toBe(result);
+      expect(shown(tab)).toMatchObject({ status: who === 'nobody' ? 'signed-out' : 'verified' });
+    },
+  );
+
+  it('counts when it met the session of somebody else, whom a focus showed meanwhile', async () => {
+    const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
+    const tab = await openTab();
+    fetched.mockImplementationOnce(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            me = nobody;
+            reject(init.signal?.reason as Error);
+          });
+        }),
+    );
+    const signingOut = tab.session.signOut();
+    me = () => signedIn(B);
+    focus(tab);
+    await signingOut;
+    expect(shown(tab)).toEqual({ status: 'signed-out' });
+    expect(tab.session.signOutWasAsked()).toBe(true);
+    expect(messages.mock.calls).toEqual([['session changed']]);
+  });
+
+  it('is told to the other tabs, also when a message replaces its read of /me', async () => {
+    const tab = await openTab();
+    me = nobody;
+    const { signingOut, asked } = loseSignOut(tab);
+    await asked;
+    message();
+    const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
+    await signingOut;
+    await settled();
+    expect(shown(tab)).toEqual({ status: 'signed-out' });
+    expect(messages.mock.calls).toEqual([['session changed']]);
+  });
+
+  it.each<[string, (tab: Tab) => Promise<void>]>([
+    [
+      'a later read finds the same person',
+      async (tab) => {
+        fetched.mockRejectedValueOnce(new TypeError());
+        await expect(tab.session.signOut()).rejects.toMatchObject({ status: null });
+        focus(tab);
+      },
+    ],
+    [
+      'the server was not reached for a while',
+      async (tab) => {
+        me = () => Promise.reject(new TypeError());
+        fetched.mockRejectedValueOnce(new TypeError());
+        await expect(tab.session.signOut()).rejects.toMatchObject({ status: null });
+        focus(tab);
+        await settled();
+        me = () => signedIn(A);
+        focus(tab);
+      },
+    ],
+    [
+      'a message replaces its read of /me',
+      async (tab) => {
+        const { signingOut, asked } = loseSignOut(tab);
+        await asked;
+        message();
+        await signingOut;
+      },
+    ],
+  ])('that had not worked does not make a later 401 one: %s', async (_name, fail) => {
+    const tab = await openTab();
+    await fail(tab);
+    await settled();
+    expect(shown(tab)).toMatchObject({ status: 'verified', user: A });
+    const messages = jest.spyOn(BroadcastChannel.prototype, 'postMessage');
+    me = nobody;
+    focus(tab);
+    await settled();
+    expect(shown(tab)).toEqual({ status: 'signed-out' });
+    expect(tab.session.signOutWasAsked()).toBe(false);
+    expect(messages).not.toHaveBeenCalled();
+  });
+
+  it.each(['before', 'while'])(
+    'reads no /me beside a change of the session that starts %s it asks',
+    async (when) => {
+      const tab = await openTab();
+      const { signingOut, asked } = loseSignOut(tab);
+      if (when === 'while') await asked;
+      requests = [];
+      const change = Promise.withResolvers<typeof A>();
+      const replaced = tab.session.replaceSession(() => change.promise);
+      let ended = false;
+      const rejected = expect(signingOut.finally(() => (ended = true))).rejects.toMatchObject({
+        status: null,
+      });
+      await settled();
+      expect(requests).toEqual([]);
+      expect(ended).toBe(false);
+      change.resolve(A);
+      await replaced;
+      await rejected;
+      expect(shown(tab)).toMatchObject({ status: 'verified', user: A });
+    },
+  );
+});
+
 describe('whose session it is', () => {
   it('knows the person on the page', async () => {
     const tab = await openTab();
@@ -909,6 +1093,21 @@ describe('a sign-out while the session is being replaced', () => {
     expect(requests.filter((sent) => sent.includes('logout'))).toEqual([]);
     expect(still()).toBe(true);
     expect(shown(tab)).toMatchObject({ status: 'verified', user: B });
+  });
+
+  it('that was never sent does not make a later 401 one', async () => {
+    const { tab, other, failed } = await linking();
+    const signingOut = tab.session.signOut();
+    // The other tab tells that the session changed, and the same person is still signed in.
+    other.session.startSession(A);
+    await signingOut;
+    expect(await failed).toBe(true);
+    await settled();
+    expect(shown(tab)).toMatchObject({ status: 'verified', user: A });
+    me = () => refused(401, 'UNAUTHENTICATED');
+    await tab.session.refreshSession();
+    expect(shown(tab)).toEqual({ status: 'signed-out' });
+    expect(tab.session.signOutWasAsked()).toBe(false);
   });
 
   it('waits no longer once the change has ended', async () => {

@@ -584,6 +584,31 @@ for (const earlier of [false, true]) {
 }
 
 for (const earlier of [false, true]) {
+  test(`a save after the session ended ${earlier ? 'keeps the' : 'adds no'} warning about a save`, async ({
+    page,
+    context,
+  }) => {
+    const account = await verifiedAccount();
+    await openAs(page, account);
+    if (earlier) {
+      await page.route(PASSWORD, (route) => route.abort(), { times: 1 });
+      await change(page, account.password, NEW);
+      await expect(alert(page)).toHaveText(/could not be reached/);
+    }
+    await context.clearCookies();
+    const answered = page.waitForResponse(PASSWORD);
+    await change(page, account.password, NEW);
+    expect((await answered).status()).toBe(401);
+    await page.getByLabel('Email', { exact: true }).fill(account.email);
+    await page.getByLabel('Password', { exact: true }).fill(account.password);
+    await button(page, 'Sign in').click();
+    await expect(heading(page, 'Settings')).toBeVisible();
+    await expect(chosen(page)).toBeVisible();
+    await expect(status(page)).toHaveText(earlier ? [UNSURE] : []);
+  });
+}
+
+for (const earlier of [false, true]) {
   test(`an outdated page ${earlier ? 'keeps' : 'adds no'} warning about a save`, async ({
     page,
   }) => {
@@ -907,15 +932,19 @@ test('tells the other tab about a sign-out without an answer after the page cach
   const other = await context.newPage();
   await other.goto(webOrigin());
   await expect(other.getByText(account.name)).toBeVisible();
-  // The API ends the session, and its answer is lost.
+  // The API ends the session, and its answer is lost. The connection stays away, so the page
+  // cannot find out.
   await page.route(LOGOUT, async (route) => {
     expect((await route.fetch()).status()).toBe(204);
     await route.abort();
   });
+  await page.route(ME, (route) => route.abort());
   await signOut(page);
   await expectSignOutError(page, /could not be reached/);
   await expect(other.getByText(account.name)).toBeVisible();
-  // Playwright switches the page cache off, so the test sends what a browser sends after it.
+  await page.unroute(ME);
+  // The test sends the event of the page cache itself. Chromium loads these pages again instead,
+  // because of their `no-store`; a load forgets the sign-out, and the other tab is not told.
   await page.evaluate(() =>
     window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })),
   );
