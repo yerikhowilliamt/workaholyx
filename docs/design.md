@@ -1,9 +1,11 @@
 # Design System: Workaholyx
 
-**Version:** 1.5
-**Date:** 2026-12-27
+**Version:** 1.6
+**Date:** 2026-12-28
 **Status:** Agreed baseline for frontend implementation.
 **Inputs:** PRD v1.2 (FR-11, FR-16, FR-25–FR-28, FR-38–FR-40, NFR-05), System Design (D-10, D-23, §4.6).
+
+Version 1.6 adds one rule to lists, decided by the project owner on 2026-12-28: a refusal (403 or 404) takes the rows away, while every other failed read leaves them (§6.11). Tokens, colors and every other rule are unchanged.
 
 Version 1.5 adds the patterns of administration pages, decided on 2026-12-27: the link above a heading, sections, lists, the empty state and the confirmation dialog (§6.11). Textarea and select get their own rules (§6.3), and a link may look like the Primary button (§6.1). DQ-03 is closed. Tokens, colors and every other rule are unchanged.
 
@@ -403,7 +405,7 @@ Avatars are monochrome initials (`text-primary` mixed 7% into `surface-card`, `e
 - **List.** A list is one panel: `surface-card`, `radius-md`, `elevation-1`, with a 1px `border-subtle` line between rows. A row has padding x `4` and y `3` and holds, left to right, the name (`title-sm`), metadata (`label`, `text-secondary`), chips (§6.4) and, at the right end, its buttons. Below 768px these parts stack in the same order; this is the row card of §4.4.
 - **A row that leads to a page.** The name is the link and the whole row is its target, with a `surface-hover` fill on hover. A row the person cannot open has no link and no hover fill. When their membership is deactivated, it shows the chip "Deactivated" in `state-warning` with the icon `user-x`.
 - **More rows.** While the server has more rows, a Secondary button "Load more" stands below the panel. The total is never shown, because the server does not give it.
-- **Loading and error.** While the first rows load, a spinner stands in the place of the list. When a read fails, a danger banner with "Try again" stands there; rows that are already shown stay below it.
+- **Loading and error.** While the first rows load, a spinner stands in the place of the list. When a read fails, a danger banner with "Try again" stands there; rows that are already shown stay below it. A refusal (403 or 404) is different: the rows go away, because the person may no longer see them, and they return only when a read succeeds.
 - **Empty state.** Typography only, no illustration: a headline in `display-md`, one sentence in `body-lg`, `text-secondary`, and the one Primary action of the region, if the person has one.
 - **Confirmation dialog.** On these pages only an action that takes away a person's access asks for confirmation. The title asks the question and names whom it is about, the text says what follows, and the buttons are a Ghost "Cancel" and a Destructive one that names the action. A refusal shows inside the dialog as a danger banner, and the dialog stays open.
 

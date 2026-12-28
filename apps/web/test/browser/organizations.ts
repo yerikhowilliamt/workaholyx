@@ -1,11 +1,13 @@
 // What the browser tests of an organization share: its pages, held and refused answers, and
 // organizations written straight into the test database: other people's, many at once, and changes
 // made by somebody else.
+import { randomBytes } from 'node:crypto';
 import { expect, type Page, type Route } from '@playwright/test';
 import { databaseUrl, runPrefix } from '../../../api/test/integration/global-setup';
 import {
   insertOrganization,
   insertOrganizationMembership,
+  insertUser,
   insertWorkspace,
   insertWorkspaceMembership,
   type Role,
@@ -46,10 +48,21 @@ export async function comeBack(page: Page): Promise<void> {
 
 /** Comes back to the tab, and waits until the page has dealt with what it then read at `url`. */
 export async function comeBackAndRead(page: Page, url: string): Promise<void> {
-  // The second round starts only after the answer of the first one was used.
+  // The page sends no second request while it still deals with the first answer, so the second round
+  // starts only after that.
   for (let round = 0; round < 2; round += 1) {
+    let isAsked = false;
     const answer = page.waitForResponse(url);
-    await comeBack(page);
+    const asked = page.waitForRequest(url).then(() => {
+      isAsked = true;
+    });
+    await expect
+      .poll(async () => {
+        if (!isAsked) await comeBack(page);
+        return isAsked;
+      })
+      .toBe(true);
+    await asked;
     await (await answer).finished();
   }
 }
@@ -110,7 +123,12 @@ async function inDatabase<T>(work: (client: SchemaSession['client']) => Promise<
   }
 }
 
-async function userId(client: SchemaSession['client'], { email }: Account): Promise<string> {
+type Person = Pick<Account, 'name' | 'email'>;
+
+async function userId(
+  client: SchemaSession['client'],
+  { email }: Pick<Account, 'email'>,
+): Promise<string> {
   const { rows } = await client.query<{ id: string }>('SELECT id FROM users WHERE email = $1', [
     email,
   ]);
@@ -168,7 +186,7 @@ export type Access = 'ACTIVE' | 'DEACTIVATED' | 'ENDED';
 /** What another owner does to a member. */
 export async function setAccess(
   organizationId: string,
-  member: Account,
+  member: Person,
   access: Access,
 ): Promise<void> {
   await inDatabase(async (client) => {
@@ -201,7 +219,7 @@ export async function setName(organizationId: string, name: string): Promise<voi
 }
 
 /** An active workspace of the organization with `owner` as its only owner. */
-export async function insertedWorkspace(organizationId: string, owner: Account): Promise<void> {
+export async function insertedWorkspace(organizationId: string, owner: Person): Promise<void> {
   await inDatabase(async (client) => {
     const user = await userId(client, owner);
     const { rows } = await client.query<{ id: string }>(
@@ -219,5 +237,41 @@ export async function insertedWorkspace(organizationId: string, owner: Account):
       organizationMembershipId: rows[0]?.id,
       role: 'OWNER',
     });
+  });
+}
+
+/**
+ * Members of an organization in this order, who cannot sign in. Unless `joinedAt` says otherwise,
+ * they joined before now, one second apart.
+ */
+export async function insertMembers(
+  organizationId: string,
+  members: readonly {
+    name: string;
+    email?: string;
+    role?: Role;
+    status?: 'ACTIVE' | 'DEACTIVATED';
+    joinedAt?: Date;
+  }[],
+): Promise<Person[]> {
+  return inDatabase(async (client) => {
+    const people: Person[] = [];
+    const start = Date.now() - (members.length + 60) * 1000;
+    for (const [
+      index,
+      { name, role, status = 'ACTIVE', joinedAt, ...member },
+    ] of members.entries()) {
+      const email = member.email ?? `member-${randomBytes(8).toString('hex')}@workaholyx.invalid`;
+      await insertOrganizationMembership(client, {
+        organizationId,
+        userId: await insertUser(client, { name, email }),
+        role: role ?? 'MEMBER',
+        status,
+        deactivatedAt: status === 'DEACTIVATED' ? new Date() : null,
+        joinedAt: joinedAt ?? new Date(start + index * 1000),
+      });
+      people.push({ name, email });
+    }
+    return people;
   });
 }

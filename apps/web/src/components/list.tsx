@@ -49,6 +49,13 @@ export function List<Item>({
     if (isLeftAt(button.current)) failure.current?.focus();
     before.current = undefined;
   }, [error]);
+  const isShown = items !== undefined;
+  const wasShown = useRef(false);
+  useLayoutEffect(() => {
+    // A refusal has taken the rows away, and the focus with them.
+    if (wasShown.current && !isShown && isLeftAt(null)) failure.current?.focus();
+    wasShown.current = isShown;
+  }, [isShown]);
 
   return (
     <>

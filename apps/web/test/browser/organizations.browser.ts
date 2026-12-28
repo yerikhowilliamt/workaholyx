@@ -975,7 +975,9 @@ test.describe('an address that must not open', () => {
     await openAs(page, account, '/');
     await expect(rows(page)).toHaveText(['AcmeMemberDeactivated']);
     await expect(rows(page).getByRole('link')).toHaveCount(0);
-    for (const path of [`/organizations/${id}`, `/organizations/${id}/settings`]) {
+    for (const path of ['', '/members', '/settings'].map(
+      (section) => `/organizations/${id}${section}`,
+    )) {
       await open(page, path);
       await expect(heading(page, 'Access suspended')).toBeFocused();
       await expect(main(page)).toContainText('An owner of the organization can restore it.');
@@ -1000,7 +1002,7 @@ test.describe('an address that must not open', () => {
     const [account, stranger] = [await verifiedAccount(), await verifiedAccount()];
     const foreign = await insertedOrganization({ member: stranger, name: 'Secret' });
     await sessionOf(page.context(), account);
-    for (const section of ['', '/settings']) {
+    for (const section of ['', '/members', '/settings']) {
       const seen: unknown[] = [];
       for (const id of [UNKNOWN, foreign, 'no-such-id', '..%2Fme']) {
         const response = await page.goto(`${webOrigin()}/organizations/${id}${section}`);
@@ -1113,9 +1115,11 @@ for (const scheme of ['dark', 'light'] as const) {
 
     await expect(heading(page, longest)).toBeFocused();
     await check();
-    for (const section of ['Overview', 'Settings']) await expectFingerSize(link(page, section));
+    for (const section of ['Overview', 'Members', 'Settings'])
+      await expectFingerSize(link(page, section));
     await page.keyboard.press('Tab');
     await expect(link(page, 'Overview')).toBeFocused();
+    await page.keyboard.press('Tab');
     await page.keyboard.press('Tab');
     await page.keyboard.press('Enter');
     await expect(button(page, 'Save changes')).toBeVisible();

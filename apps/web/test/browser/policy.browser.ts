@@ -92,6 +92,7 @@ for (const withClientId of [false, true]) {
       ['/', 'Welcome'],
       ['/organizations/new', 'New organization'],
       [`/organizations/${organization}`, 'Acme'],
+      [`/organizations/${organization}/members`, 'Acme'],
       [`/organizations/${organization}/settings`, 'Acme'],
       ['/organizations/no-such-id', 'Page not found'],
       ['/settings', 'Settings'],

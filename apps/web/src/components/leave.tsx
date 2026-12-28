@@ -48,13 +48,14 @@ export function Leave({
         ),
       ),
     );
-    const left = { queryKey: cacheKey({ user }, id) };
-    // Every change reads the screen again, and this page would turn into a 404 on the way out.
-    void cache.cancelQueries(left);
     // What is not on the screen, such as the list the next page would show at first.
     cache.removeQueries({ type: 'inactive' });
-    // The person has gone to another page and stays there.
+    // The person has gone to another page and stays there. If it is one of what they left, the read
+    // that follows every change closes it.
     if (section.current === null) return;
+    const left = { queryKey: cacheKey({ user }, id) };
+    // That same read would turn this page into a 404 on the way out.
+    void cache.cancelQueries(left);
     // Only when this page is gone: it would read again what it misses.
     forget.current = () => {
       cache.removeQueries(left);
