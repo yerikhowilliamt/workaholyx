@@ -76,6 +76,9 @@ function MemberList() {
       // The rows hold email addresses: each visit shows only what the API has just answered.
       gcTime: 0,
       refused: () => {
+        // They name a member too.
+        setAsked(null);
+        setProblem(undefined);
         void cache.invalidateQueries({
           queryKey: organizationKey(user, organization.id),
           exact: true,
@@ -121,7 +124,8 @@ function MemberList() {
       <p className="text-muted-foreground">
         A member becomes an owner by accepting an invitation as an owner.
       </p>
-      {problem !== undefined && (
+      {/* A command can be answered after the list was refused. */}
+      {problem !== undefined && list.items !== undefined && (
         <div ref={problemRef} tabIndex={-1} className="outline-none">
           <Alert tone="danger">{errorText(problem)}</Alert>
         </div>

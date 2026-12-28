@@ -62,9 +62,9 @@ export function OrganizationPage({ children }: { children: ReactNode }) {
 function Read({ user, id, children }: { user: CurrentUser; id: string; children: ReactNode }) {
   const pathname = usePathname();
   const key = organizationKey(user, id);
-  const answers = useQueryClient().getQueryState(key)?.dataUpdateCount ?? 0;
-  const [earlier] = useState(answers);
-  const { data, error, isFetchedAfterMount, refetch } = useQuery({
+  const cache = useQueryClient();
+  const [earlier] = useState(() => cache.getQueryState(key)?.dataUpdatedAt ?? 0);
+  const { data, dataUpdatedAt, error, isFetchedAfterMount, refetch } = useQuery({
     queryKey: key,
     // A refusal takes the place of what was read before. As an error it would stand beside it, and
     // the next read without an answer would bring the organization back.
@@ -80,7 +80,7 @@ function Read({ user, id, children }: { user: CurrentUser; id: string; children:
 
   // A refusal of an earlier visit says nothing about now, so each visit waits for its own answer. A
   // read that fails is none: `isFetchedAfterMount` counts it too.
-  const isAnswered = answers > earlier;
+  const isAnswered = dataUpdatedAt !== earlier;
   if (data === 'NOT_FOUND' && isAnswered) notFound();
   if (data === 'FORBIDDEN' && isAnswered) {
     return (

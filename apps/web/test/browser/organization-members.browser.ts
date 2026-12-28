@@ -1,7 +1,7 @@
 // The members of an organization, and leaving it. Nothing is stood in for, except where a test
 // says so.
 import { expect, type Page, test } from '@playwright/test';
-import { expectAccessible } from './accessible';
+import { expectAccessible, settled } from './accessible';
 import { accountMenu } from './account-menu';
 import { clientAddress, verifiedAccount } from './accounts';
 import { expectFingerSize } from './finger-size';
@@ -36,6 +36,19 @@ const dialog = (page: Page) => page.getByRole('dialog');
 const inDialog = (page: Page, name: string) =>
   dialog(page).getByRole('button', { name, exact: true });
 
+/** Holds the way to the home page until the promise it returns is resolved. */
+async function holdHomePage(page: Page): Promise<PromiseWithResolvers<undefined>> {
+  const onTheWay = Promise.withResolvers<undefined>();
+  await page.route(
+    ({ pathname, searchParams }) => pathname === '/' && searchParams.has('_rsc'),
+    async (route) => {
+      await onTheWay.promise;
+      await route.continue();
+    },
+  );
+  return onTheWay;
+}
+
 test.describe('leaving', () => {
   test('asks before leaving, and sends nothing after Cancel', async ({ page }) => {
     const account = await verifiedAccount();
@@ -50,6 +63,7 @@ test.describe('leaving', () => {
         );
         // The first control is the one that changes nothing.
         await expect(inDialog(page, 'Cancel')).toBeFocused();
+        await expect(inDialog(page, 'Leave organization')).toHaveClass(/state-danger/);
         if (close === 'Escape') await page.keyboard.press('Escape');
         else await inDialog(page, close).click();
         await expect(dialog(page)).toHaveCount(0);
@@ -64,15 +78,8 @@ test.describe('leaving', () => {
     const id = await insertedOrganization({ member: account, name: 'Acme', role: 'MEMBER' });
     await insertedOrganization({ member: account, name: 'Other' });
     const url = `${LIST}/${id}`;
-    // The way to the home page is held, so that what shows on the way out has its time.
-    const onTheWay = Promise.withResolvers<undefined>();
-    await page.route(
-      ({ pathname, searchParams }) => pathname === '/' && searchParams.has('_rsc'),
-      async (route) => {
-        await onTheWay.promise;
-        await route.continue();
-      },
-    );
+    // What shows on the way out has its time.
+    const onTheWay = await holdHomePage(page);
     await openAs(page, account, '/');
     await expect(rows(page)).toHaveText(['AcmeMember', 'OtherOwner']);
     await link(page, 'Acme').click();
@@ -179,6 +186,46 @@ test.describe('leaving', () => {
     await answer.release();
     await expect(heading(page, 'Page not found')).toBeFocused();
     await expect(main(page)).not.toContainText('Acme');
+  });
+
+  test('sends one leave when Enter comes again after the answer', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme', role: 'MEMBER' });
+    const onTheWay = await holdHomePage(page);
+    await openAs(page, account, `/organizations/${id}/settings`);
+    const requests = await received(async () => {
+      await button(page, 'Leave organization').click();
+      await inDialog(page, 'Leave organization').focus();
+      const answer = page.waitForResponse(`${LIST}/${id}/leave`);
+      await page.keyboard.press('Enter');
+      await (await answer).finished();
+      await expect(dialog(page).and(page.locator('[data-state="closed"]'))).toBeVisible();
+      await page.keyboard.press('Enter');
+      await expect(dialog(page)).toHaveCount(0);
+      onTheWay.resolve(undefined);
+      await expect(heading(page, 'Welcome')).toBeFocused();
+    });
+    expect(changes(requests)).toEqual([`POST /organizations/${id}/leave`]);
+  });
+
+  test('says "Page not found" in another section opened on the way out', async ({ page }) => {
+    const account = await verifiedAccount();
+    await insertedOrganization({ member: account, name: 'Acme', role: 'MEMBER' });
+    // Opened twice, so that the page knows an answer from an earlier visit.
+    await openAs(page, account, '/');
+    await link(page, 'Acme').click();
+    await expect(link(page, 'Settings')).toBeVisible();
+    await link(page, 'Organizations').click();
+    await link(page, 'Acme').click();
+    await link(page, 'Settings').click();
+    const onTheWay = await holdHomePage(page);
+    await button(page, 'Leave organization').click();
+    await inDialog(page, 'Leave organization').click();
+    await expect(dialog(page)).toHaveCount(0);
+    await link(page, 'Overview').click();
+    await expect(heading(page, 'Page not found')).toBeVisible();
+    await expect(main(page)).not.toContainText('Acme');
+    onTheWay.resolve(undefined);
   });
 
   test('sends no leave for somebody else', async ({ page, context }) => {
@@ -333,13 +380,55 @@ test.describe('the members', () => {
         await button(page, `${action} Anna`).click();
         await expect(dialog(page)).toHaveAccessibleName(`${action} Anna?`);
         await expect(dialog(page)).toHaveAccessibleDescription(text);
-        await expect(inDialog(page, action)).toBeVisible();
+        await expect(inDialog(page, action)).toHaveClass(/state-danger/);
         await page.keyboard.press('Escape');
         await expect(dialog(page)).toHaveCount(0);
         await expect(button(page, `${action} Anna`)).toBeFocused();
       }
     });
     expect(changes(requests)).toEqual([]);
+  });
+
+  // The dialog takes about 0.3 s to go, and its buttons are there until then.
+  test('sends nothing from a dialog that was closed', async ({ page }) => {
+    const { owner, page: path } = await acme([{ name: 'Anna' }]);
+    await openAs(page, owner, path);
+    const requests = await received(async () => {
+      for (const wait of [0, 100, 250]) {
+        await button(page, 'Remove Anna').click();
+        await inDialog(page, 'Remove').focus();
+        await page.keyboard.press('Escape');
+        await page.waitForTimeout(wait);
+        await page.keyboard.press('Enter');
+        // On a slow machine the dialog was gone, and Enter has opened it again.
+        await page.keyboard.press('Escape');
+        await expect(dialog(page)).toHaveCount(0);
+        await expect(row(page, 'Anna')).toBeVisible();
+      }
+    });
+    expect(changes(requests)).toEqual([]);
+  });
+
+  test('sends one request when the second click comes after the answer', async ({ page }) => {
+    const { owner, id, page: path, url } = await acme([{ name: 'Anna' }, { name: 'Ben' }]);
+    await openAs(page, owner, path);
+    const requests = await received(async () => {
+      await button(page, 'Remove Anna').click();
+      await settled(page);
+      const box = await inDialog(page, 'Remove').boundingBox();
+      const [x, y] = [(box?.x ?? 0) + 8, (box?.y ?? 0) + 8];
+      const answer = page.waitForResponse(`${url}/*/remove`);
+      await page.mouse.click(x, y);
+      await (await answer).finished();
+      await expect(dialog(page).and(page.locator('[data-state="closed"]'))).toBeVisible();
+      await page.mouse.click(x, y);
+      await expect(dialog(page)).toHaveCount(0);
+      await expect(memberRows(page)).toHaveCount(2);
+    });
+    expect(changes(requests)).toHaveLength(1);
+    expect(changes(requests)[0]).toMatch(
+      new RegExp(`^POST /organizations/${id}/members/.*/remove$`),
+    );
   });
 
   test('shows the new state from the answer', async ({ page }) => {
@@ -458,7 +547,8 @@ test.describe('the members', () => {
       await inDialog(page, 'Cancel').click();
       await expect(dialog(page)).toHaveCount(0);
       await expect(
-        meanwhile === 'ENDED' ? row(page, 'Ben') : button(page, 'Reactivate Anna'),
+        // The button says "Reactivate" now, and does it without asking.
+        row(page, meanwhile === 'ENDED' ? 'Ben' : 'Anna'),
       ).toBeFocused();
     });
   }
@@ -521,6 +611,58 @@ test.describe('the members', () => {
     });
   }
 
+  test('closes the dialog about a member when the list is refused', async ({ page }) => {
+    const { owner, id, page: path, url } = await acme([{ name: 'Anna' }]);
+    await openAs(page, owner, path);
+    await button(page, 'Remove Anna').click();
+    await page.route(url, (route) => refuse(route, 403, 'FORBIDDEN'));
+    await page.route(`${LIST}/${id}`, (route) => refuse(route, 429, 'RATE_LIMITED'));
+    await comeBackAndRead(page, url);
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(page.locator('body')).not.toContainText('@workaholyx.invalid');
+    await expect(page.locator('h1:focus, [tabindex="-1"]:focus')).toBeVisible();
+    await page.unroute(url);
+    await page.unroute(`${LIST}/${id}`);
+    await main(page).getByRole('button', { name: 'Try again' }).last().click();
+    await expect(memberRows(page)).toHaveCount(2);
+    await expect(dialog(page)).toHaveCount(0);
+  });
+
+  for (const order of ['before', 'after'] as const) {
+    test(`says nothing about a member who was asked about ${order} the list is refused`, async ({
+      page,
+    }) => {
+      const setup = await acme([{ name: 'Ben', status: 'DEACTIVATED' }]);
+      const { owner, id, page: path, url, members } = setup;
+      await openAs(page, owner, path);
+      await expect(memberRows(page)).toHaveCount(2);
+      if (members[0] !== undefined) await setAccess(id, members[0], 'ACTIVE');
+      const answer = await holdAnswer(page, `${url}/*/reactivate`, 'POST');
+      await button(page, 'Reactivate Ben').click();
+      await answer.arrived;
+      if (order === 'before') {
+        await answer.release();
+        await expect(main(page).getByText('Ben is already active.')).toBeVisible();
+      }
+      await page.route(url, (route) => refuse(route, 403, 'FORBIDDEN'));
+      await comeBackAndRead(page, url);
+      await expect(memberRows(page)).toHaveCount(0);
+      if (order === 'after') {
+        await page.route(url, (route) => refuse(route, 429, 'RATE_LIMITED'));
+        const again = page.waitForResponse(url);
+        await answer.release();
+        await (await again).finished();
+        await expect(main(page).getByRole('alert')).toHaveText(/Too many attempts/);
+      }
+      await expect(main(page)).not.toContainText('Ben');
+      if (order === 'after') return;
+      await page.unroute(url);
+      await button(page, 'Try again').click();
+      await expect(memberRows(page)).toHaveCount(2);
+      await expect(main(page).getByRole('alert')).toHaveCount(0);
+    });
+  }
+
   test('turns to "Access suspended" when only the list was refused', async ({ page }) => {
     const { owner, id, page: path } = await acme(crowd);
     await openAs(page, owner, path);
@@ -552,6 +694,9 @@ test.describe('the members', () => {
     );
     await button(page, 'Load more').click();
     await expect(main(page).getByRole('alert')).toHaveText('You are not allowed to do this.');
+    await expect(memberRows(page)).toHaveCount(0);
+    // From here on no read says anything, so only the answer of the change could.
+    await page.route(url, (route) => refuse(route, 429, 'RATE_LIMITED'));
     const again = page.waitForResponse(url);
     await answer.release();
     await (await again).finished();
