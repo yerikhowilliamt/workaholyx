@@ -110,7 +110,10 @@ function SettingsForm() {
           body,
           schema: organizationSchema,
         }).catch(explain({}, UNKNOWN));
-        cache.setQueryData(organizationKey(user, organization.id), answer);
+        // Not over a refusal that came meanwhile: the organization would show again.
+        cache.setQueryData(organizationKey(user, organization.id), (read: unknown) =>
+          typeof read === 'object' ? answer : undefined,
+        );
         return answer;
       });
       // Not what the person has typed since they sent it.

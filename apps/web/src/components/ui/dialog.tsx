@@ -58,6 +58,16 @@ function DragHandle({ close }: { close: () => void }) {
 }
 
 /**
+ * Without a control the content cannot take the focus, and the keyboard then scrolls nothing: the
+ * focus stays on Close, outside of it.
+ */
+function focusableWithoutControl(content: HTMLDivElement | null) {
+  if (content?.querySelector('a[href], button, input, select, textarea') === null) {
+    content.tabIndex = 0;
+  }
+}
+
+/**
  * A centred dialog from 768px and a bottom sheet below it (design.md 6.5). `title` names it to
  * screen readers; `description` is optional.
  */
@@ -86,10 +96,15 @@ export function DialogContent({
         {...props}
       >
         <DragHandle close={() => closeButton.current?.click()} />
-        {/* Only this scrolls, so the handle and the close button stay in view. */}
-        <div className="flex flex-col gap-4 overflow-y-auto p-6 max-md:pt-4">
-          {/* Beside the close button, which sits in the corner. */}
-          <Primitive.Title className="pr-12 text-title-lg">{title}</Primitive.Title>
+        {/* Beside the close button, which sits in the corner. */}
+        <Primitive.Title className="shrink-0 pt-6 pr-16 pb-3 pl-6 text-title-lg wrap-anywhere max-md:pt-4">
+          {title}
+        </Primitive.Title>
+        {/* Only this scrolls, so nothing passes under the close button. */}
+        <div
+          ref={focusableWithoutControl}
+          className="flex flex-col gap-4 overflow-y-auto px-6 pt-1 pb-6"
+        >
           {description === undefined ? null : (
             <Primitive.Description className="text-body text-muted-foreground">
               {description}

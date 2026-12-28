@@ -1,6 +1,6 @@
 'use client';
 
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   type CurrentUser,
   idParamSchema,
@@ -8,7 +8,7 @@ import {
   organizationSchema,
 } from '@workaholyx/contracts';
 import { notFound, useParams, usePathname } from 'next/navigation';
-import { createContext, type ReactNode, useContext } from 'react';
+import { createContext, type ReactNode, useContext, useState } from 'react';
 import { PageHeading } from '../../../../components/page-heading';
 import { Sections } from '../../../../components/sections';
 import { TextLink } from '../../../../components/text-link';
@@ -61,8 +61,11 @@ export function OrganizationPage({ children }: { children: ReactNode }) {
 
 function Read({ user, id, children }: { user: CurrentUser; id: string; children: ReactNode }) {
   const pathname = usePathname();
+  const key = organizationKey(user, id);
+  const answers = useQueryClient().getQueryState(key)?.dataUpdateCount ?? 0;
+  const [earlier] = useState(answers);
   const { data, error, isFetchedAfterMount, refetch } = useQuery({
-    queryKey: organizationKey(user, id),
+    queryKey: key,
     // A refusal takes the place of what was read before. As an error it would stand beside it, and
     // the next read without an answer would bring the organization back.
     queryFn: ({ signal }) =>
@@ -75,9 +78,11 @@ function Read({ user, id, children }: { user: CurrentUser; id: string; children:
       ),
   });
 
-  // A refusal of an earlier visit says nothing about now, so each visit waits for its own answer.
-  if (data === 'NOT_FOUND' && isFetchedAfterMount && error === null) notFound();
-  if (data === 'FORBIDDEN' && isFetchedAfterMount) {
+  // A refusal of an earlier visit says nothing about now, so each visit waits for its own answer. A
+  // read that fails is none: `isFetchedAfterMount` counts it too.
+  const isAnswered = answers > earlier;
+  if (data === 'NOT_FOUND' && isAnswered) notFound();
+  if (data === 'FORBIDDEN' && isAnswered) {
     return (
       <>
         <PageHeading className="text-display-lg">Access suspended</PageHeading>

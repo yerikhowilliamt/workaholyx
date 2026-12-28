@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { type ReactNode, useEffect, useRef } from 'react';
+import { type ReactNode, useLayoutEffect, useRef } from 'react';
 import { useAction } from '../lib/forms/use-form';
 import type { PagedList } from '../lib/query/use-list';
 import { ReadFailure } from '../lib/session/require-session';
@@ -29,22 +29,24 @@ export function List<Item>({
 }) {
   const rows = useRef<HTMLUListElement>(null);
   const failure = useRef<HTMLDivElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
   // How many rows there were when the person asked for more.
   const before = useRef<number>(undefined);
   const count = items?.length ?? 0;
   const next = useAction(more);
-  useEffect(() => {
+  // Layout effects: an error that goes away moves the focus in an effect of its own, after these.
+  useLayoutEffect(() => {
     if (before.current === undefined || (count <= before.current && hasMore)) return;
     // The first new row takes the focus: the button has moved down, or is gone. The last row does
     // when the list turned out to have no more.
     const row = Math.min(before.current, count - 1);
-    (rows.current?.children[row] as HTMLElement | undefined)?.focus();
+    if (isLeftAt(button.current)) (rows.current?.children[row] as HTMLElement | undefined)?.focus();
     before.current = undefined;
   }, [count, hasMore]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (before.current === undefined || error === null) return;
     // The button is below the rows, and the error above them can be out of sight.
-    failure.current?.focus();
+    if (isLeftAt(button.current)) failure.current?.focus();
     before.current = undefined;
   }, [error]);
 
@@ -68,6 +70,7 @@ export function List<Item>({
       )}
       {hasMore && (
         <Button
+          ref={button}
           variant="secondary"
           className="self-start"
           loading={next.pending}
@@ -81,6 +84,12 @@ export function List<Item>({
       )}
     </>
   );
+}
+
+/** Whether the focus is where a click on `button` left it; the person can have moved on since. */
+function isLeftAt(button: HTMLButtonElement | null): boolean {
+  const { activeElement, body } = document;
+  return activeElement === body || activeElement === button;
 }
 
 /** One item of a `<List>`. With `href` the name is a link and the whole row its target. */

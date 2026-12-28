@@ -1,4 +1,5 @@
 import { useInfiniteQuery } from '@tanstack/react-query';
+import { useEffect, useRef } from 'react';
 import { requestPage } from '../api/client';
 import type { Schema } from '../api/parse';
 
@@ -27,19 +28,34 @@ export function useList<T extends Schema>(
     getNextPageParam: ({ meta }) => meta.nextCursor,
   });
   // Read here, not in `more`: the query tells this component only of what it reads while rendering.
-  const { isFetching, isRefetchError } = query;
+  const { isFetching, isRefetchError, data } = query;
+  const isOpen = useRef(false);
+  useEffect(() => {
+    isOpen.current = true;
+    return () => {
+      isOpen.current = false;
+    };
+  }, []);
   return {
-    items: query.data?.pages.flatMap(({ data }) => data),
+    items: data?.pages.flatMap((page) => page.data),
     error: query.error,
     hasMore: query.hasNextPage,
     more: async () => {
+      const before = data?.pages.length ?? 0;
+      // Not `hasNextPage`: the result of a `refetch` has no such type.
+      const isCut = ({ isError, data: now }: Awaited<ReturnType<typeof query.refetch>>) =>
+        !isError &&
+        (now?.pages.length ?? 0) <= before &&
+        typeof now?.pages.at(-1)?.meta.nextCursor === 'string';
+      const readWhole = () => query.refetch({ cancelRefetch: false });
       // The next page alone would cancel a read of the whole list, or hide that it failed, and
       // leave its old rows as if they were new.
-      if (isFetching || isRefetchError) {
-        const { isError } = await query.refetch({ cancelRefetch: false });
-        if (isError) return;
+      let read = await (isFetching || isRefetchError ? readWhole() : query.fetchNextPage());
+      // An own change reads the whole list again, which ends the read of the next page without a
+      // word. So does leaving the page, and then nothing more is read.
+      while (isOpen.current && isCut(read)) {
+        read = await (read.isFetching ? readWhole() : query.fetchNextPage());
       }
-      await query.fetchNextPage();
     },
     again: () => query.refetch(),
   };

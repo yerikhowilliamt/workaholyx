@@ -440,6 +440,50 @@ for (const scheme of ['dark', 'light'] as const) {
   });
 }
 
+for (const [device, viewport] of [
+  ['desktop', { width: 1000, height: 200 }],
+  ['phone', { width: 390, height: 260 }],
+] as const) {
+  for (const [content, opener] of [
+    ['a control', 'Open dialog'],
+    ['text only', 'Open long dialog'],
+  ] as const) {
+    test(`keeps the title and Close above the content of a tall dialog: ${content}, ${device}`, async ({
+      page,
+    }) => {
+      await page.setViewportSize(viewport);
+      await open(page);
+      await button(page, opener).click();
+      await settled(page);
+      const dialog = page.getByRole('dialog');
+      const title = dialog.getByRole('heading');
+      const last = content === 'text only' ? dialog.locator('p').last() : button(page, 'Save');
+      await expect(last).not.toBeInViewport({ ratio: 1 });
+      const [titleBefore, closeBefore] = [
+        await title.boundingBox(),
+        await button(page, 'Close').boundingBox(),
+      ];
+      // By keyboard alone, from where the focus is after opening.
+      if (content === 'text only') await page.keyboard.press('End');
+      else for (const key of ['Tab', 'Tab']) await page.keyboard.press(key);
+      await expect(last).toBeInViewport({ ratio: 1 });
+      await settled(page);
+      expect(await title.boundingBox()).toEqual(titleBefore);
+      expect(await button(page, 'Close').boundingBox()).toEqual(closeBefore);
+      // What scrolls ends below Close.
+      const top = await last.evaluate((element) => {
+        let parent = element.parentElement;
+        while (parent !== null && getComputedStyle(parent).overflowY !== 'auto') {
+          parent = parent.parentElement;
+        }
+        return parent?.getBoundingClientRect().top ?? 0;
+      });
+      expect(top).toBeGreaterThanOrEqual((closeBefore?.y ?? 0) + (closeBefore?.height ?? 0));
+      await expectNoAxeViolation(page, '[role="dialog"]');
+    });
+  }
+}
+
 test.describe('in a low window', () => {
   test.use({ viewport: { width: 1000, height: 150 } });
 

@@ -235,6 +235,17 @@ export function Showcase({ fail }: { fail: boolean }) {
             </DialogContent>
           </Dialog>
 
+          <Dialog>
+            <DialogTrigger asChild>
+              <Button variant="secondary">Open long dialog</Button>
+            </DialogTrigger>
+            <DialogContent title="What everyone on the board can see">
+              {Array.from({ length: 30 }, (_, index) => (
+                <p key={index}>Everyone on the board sees its name, its cards and their history.</p>
+              ))}
+            </DialogContent>
+          </Dialog>
+
           <Button variant="secondary" onClick={() => toast.success('Invitation accepted')}>
             Success toast
           </Button>
