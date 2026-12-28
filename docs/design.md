@@ -272,7 +272,7 @@ The top navigation's connection pill mirrors these states as **Live**, **Offline
 
 ### 5.3 Workflow columns
 
-Columns have no background of their own: cards sit directly on `surface-canvas`. The header shows, left to right, a 16px status icon in `text-secondary`, the column name (the customised label, FR-11) in `title-sm`, and and, at the right end of the column, the card count as plain text (`label`, `text-tertiary`, `tnum`), with no badge. The icon follows the canonical status, not the label: To Do `circle-dashed`, In Progress `circle-dot`, Awaiting Review `circle-pause`, In Review `scan-eye`, Done `circle-check`. It is monochrome and decorative (`aria-hidden`), because the name beside it carries the meaning. There is no colored header bar or colored dot per status.
+Columns have no background of their own: cards sit directly on `surface-canvas`. The header shows, left to right, a 16px status icon in `text-secondary`, the column name (the customised label, FR-11) in `title-sm`, and, at the right end of the column, the card count as plain text (`label`, `text-tertiary`, `tnum`), with no badge. The icon follows the canonical status, not the label: To Do `circle-dashed`, In Progress `circle-dot`, Awaiting Review `circle-pause`, In Review `scan-eye`, Done `circle-check`. It is monochrome and decorative (`aria-hidden`), because the name beside it carries the meaning. There is no colored header bar or colored dot per status.
 
 ### 5.4 Priority
 
@@ -359,10 +359,10 @@ Avatars are monochrome initials (`text-primary` mixed 7% into `surface-card`, `e
 ### 6.6 Navigation and tabs
 
 - **Navigation bar.** One bar spans the page at the top, and there is no sidebar. It is 64px tall (56px on phones), with the page gutter as its padding x. It stays at the top while the page scrolls, so it is filled with `surface-canvas`; it has no ring, shadow or radius. Left to right: the logo mark, the wordmark, and the location (workspace › board, with the board name in `text-primary` 600). Each location segment opens a menu of the workspaces or boards the user can open. On the right: the connection pill (§5.2), the notifications button with its unread badge, and the user's avatar. Below 768px the location and the connection pill are hidden from the bar, and `ConnectionBanner` still shows every connection state.
-- **Logo mark.** A "W" of two crossing strokes in `accent`, so it is ink in the light theme and ivory in the dark one. It has no color of its own: a red mark would read as `state-danger`. It is 32px wide and about 22px tall, without a background, 10px left of the wordmark. It is an inline SVG with the view box `0 0 697 473` and this one path, and it is decorative (`aria-hidden`) because the wordmark beside it is the name:
+- **Logo mark.** A "W" in three parts: two slanted outer strokes with pointed feet and, apart from them, an "X" between them whose legs widen at the foot and leave a gap. It is filled with `accent`, so it is ink in the light theme and ivory in the dark one. It has no color of its own: a red mark would read as `state-danger`. It is 32px wide and about 22px tall, without a background, 10px left of the wordmark. It is an inline SVG with the view box `0 0 830 565` and this one path, and it is decorative (`aria-hidden`) because the wordmark beside it is the name:
 
   ```text
-  M0 0H56L254 417L323 270L195 0H251L351 210L450 0H506L379 270L447 413L641 0H697L475 473H419L351 330L284 473H224Z
+  M0 0H67L268 425L235 496ZM230 0H297L416 252L534 0H601L450 323L564 565H439L468 503L416 394L367 499L398 565H269L383 323ZM762 0H830L598 494L564 423Z
   ```
 
 - The wordmark is the text "Workaholyx" in Figtree 600 at 17px with -0.02em tracking. It always stands beside the logo mark in the navigation bar.
