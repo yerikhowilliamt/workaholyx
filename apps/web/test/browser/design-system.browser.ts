@@ -211,7 +211,7 @@ for (const scheme of ['dark', 'light'] as const) {
 
 // state-danger-tint of each theme (design.md 2.4).
 for (const [scheme, tint] of [
-  ['dark', 'rgb(55, 41, 46)'],
+  ['dark', 'rgb(55, 39, 38)'],
   ['light', 'rgb(244, 225, 224)'],
 ] as const) {
   test(`fills the destructive button: ${scheme}`, async ({ page }) => {
@@ -340,7 +340,7 @@ test.describe('on a phone', () => {
       page.locator('button:visible, input:visible, textarea:visible, main a:visible'),
     );
     // The two largest sizes are one level smaller.
-    expect(await style(page.getByText('Display extra large'), 'font-size')).toBe('40px');
+    expect(await style(page.getByText('Display extra large'), 'font-size')).toBe('48px');
     expect(await style(page.getByText('Display large', { exact: true }), 'font-size')).toBe('36px');
     expect(await style(page.getByLabel('Email'), 'font-size')).toBe('16px');
 

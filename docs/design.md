@@ -1,9 +1,11 @@
 # Design System: Workaholyx
 
-**Version:** 1.6
+**Version:** 2.0
 **Date:** 2026-12-28
 **Status:** Agreed baseline for frontend implementation.
 **Inputs:** PRD v1.2 (FR-11, FR-16, FR-25–FR-28, FR-38–FR-40, NFR-05), System Design (D-10, D-23, §4.6).
+
+Version 2.0 replaces the visual identity and the board layout, decided by the project owner on 2026-12-28 after looking at a working study. The palette Obsidian & Platinum becomes Ivory & Ink: warm neutrals, with an accent that is ink in the light theme and ivory in the dark one (§1, §2.1–§2.4, §4.3). The state hues are unchanged; their dark tints are recomputed for the new card surface. The floating capsule becomes a navigation bar of full width with a logo mark, which reopens and closes DQ-01 (§6.6). The board header is centered, `display-lg` grows to 48px (§3.2), and the actions of the board move into a dock at the bottom of the screen (§6.6). Cards and columns get a little more room (§4.1, §5.3, §6.2). Three details of the study were rejected: its display typeface, whose license does not allow the font file in a public repository (§3.1); a "Completed" dial, because `Done` is not final while its dispute window is open (§2.4 rule 2); and a board overview, which the PRD does not specify. The dock also holds the search and the filters that FR-26 requires. The navigation bar, the logo mark and the dock are specified here before they are built: until then the pages show the capsule of version 1.6. Every contrast ratio was recomputed. Statements in the notes below that differ from this one are superseded.
 
 Version 1.6 adds one rule to lists, decided by the project owner on 2026-12-28: a refusal (403 or 404) takes the rows away, while every other failed read leaves them (§6.11). Tokens, colors and every other rule are unchanged.
 
@@ -27,10 +29,10 @@ Workaholyx should feel **premium, elegant, modern, and quiet**, like a private o
 
 The following choices express that direction:
 
-- **Obsidian & Platinum.** The UI uses cool near-black surfaces (dark) or cool white (light) with a single platinum accent: neutral silver in dark mode and graphite in light mode. About 90% of any screen is neutral.
-- **Restraint carries meaning.** The chrome is monochrome, so the few colors that appear always mean something. Platinum means *you can act here*. A state color means *the system is telling you something* (§2.4).
+- **Ivory & Ink.** The UI uses warm near-black surfaces (dark) or a warm paper white (light) with a single accent: ivory in dark mode and ink in light mode. About 90% of any screen is neutral.
+- **Restraint carries meaning.** The chrome is monochrome, so the few colors that appear always mean something. The accent means *you can act here*. A state color means *the system is telling you something* (§2.4).
 - **Precise typography.** One family, Figtree, carries the whole product. Display sizes differ by size, weight and tracking, not by a second typeface.
-- **Soft geometry, quiet depth.** Corners are generous (6–18px, pills for controls), edges are hairline rings, shadows are barely visible on resting surfaces and deeper only on floating ones, and motion is quick and settles gently. Navigation floats as one capsule above the board (§6.6).
+- **Soft geometry, quiet depth.** Corners are generous (6–18px, pills for controls), edges are hairline rings, shadows are barely visible on resting surfaces and deeper only on floating ones, and motion is quick and settles gently. Navigation is one quiet bar at the top, and the actions of a board float in one dock at the bottom (§6.6).
 
 Luxury styling must never cost clarity. This is a daily work tool for accounting, legal, and administration teams, and NFR-05 requires every system state to be distinguishable. When elegance and legibility conflict, legibility wins.
 
@@ -46,15 +48,15 @@ All contrast ratios below were computed with the WCAG 2.x relative-luminance for
 
 | Token | Dark | Light | Usage |
 |---|---|---|---|
-| `surface-canvas` | `#0F1217` | `#F3F5F9` | App background, page body |
-| `surface-column` | `#14171D` | `#E9EBEF` | Sunken areas |
-| `surface-card` | `#191C22` | `#FFFFFF` | Cards, panels, list rows |
-| `surface-raised` | `#1F2228` | `#FFFFFF` | Popovers, menus, dialogs, dragged card |
-| `surface-hover` | `#24262C` | `#EEF0F4` | Hover background of rows, ghost buttons, menu items |
-| `border-subtle` | `#2D3037` | `#DCDEE2` | Decorative dividers |
-| `border-strong` | `#3F4249` | `#C5C7CB` | Emphasised dividers, column separators |
-| `border-input` | `#7D8088` | `#7E8084` | Input and checkbox boundaries (≥ 3:1 against every surface, WCAG 1.4.11) |
-| `overlay-scrim` | `rgba(6, 8, 12, 0.72)` | `rgba(25, 27, 30, 0.32)` | Behind dialogs and sheets |
+| `surface-canvas` | `#101110` | `#F7F6F3` | App background, page body |
+| `surface-column` | `#151615` | `#EFEEEA` | Sunken areas |
+| `surface-card` | `#191A19` | `#FFFFFF` | Cards, panels, list rows |
+| `surface-raised` | `#1F201E` | `#FFFFFF` | Popovers, menus, dialogs, dragged card |
+| `surface-hover` | `#292A27` | `#EBEAE4` | Hover background of rows, ghost buttons, menu items |
+| `border-subtle` | `#30312F` | `#E2E1DC` | Decorative dividers |
+| `border-strong` | `#454641` | `#C9C8C2` | Emphasised dividers, column separators |
+| `border-input` | `#81837C` | `#7E7E77` | Input and checkbox boundaries (≥ 3:1 against every surface, WCAG 1.4.11) |
+| `overlay-scrim` | `rgba(8, 8, 7, 0.72)` | `rgba(36, 36, 33, 0.32)` | Behind dialogs and sheets |
 
 In both themes, elevation comes from the depth tokens in §4.3: a hairline ring and a soft offset shadow, plus an edge highlight on floating surfaces.
 
@@ -62,25 +64,27 @@ In both themes, elevation comes from the depth tokens in §4.3: a hairline ring 
 
 | Token | Dark | Light | Usage | Worst-case contrast |
 |---|---|---|---|---|
-| `text-primary` | `#E9EBF0` | `#191B1E` | Titles, body, card titles | 12.68 (dark, hover) / 14.46 (light, column) |
-| `text-secondary` | `#ABAEB4` | `#535559` | Metadata, labels, assignee names | 6.80 / 6.26 |
-| `text-tertiary` | `#9A9DA3` | `#67696D` | Timestamps, hints, placeholders | 5.56 / 4.61 (4.73 / 4.56 on `accent-subtle`) |
-| `text-disabled` | `#5A5E65` | `#A3A5A8` | Disabled controls only (exempt from contrast minimums) | n/a |
+| `text-primary` | `#EDEDE9` | `#242421` | Titles, body, card titles | 12.30 / 12.91 (hover) |
+| `text-secondary` | `#ABADA7` | `#55554F` | Metadata, labels, assignee names | 6.37 / 6.23 (hover) |
+| `text-tertiary` | `#9A9C96` | `#666660` | Timestamps, hints, placeholders | 5.20 / 4.79 (hover); 4.79 / 4.79 on `accent-subtle` |
+| `text-disabled` | `#5C5E58` | `#A5A49E` | Disabled controls only (exempt from contrast minimums) | n/a |
 
 Text must never be lighter (dark mode) or darker (light mode) than `text-tertiary`. Thin grey text that looks elegant in a mock-up fails for eight-hour use.
 
-### 2.3 Accent (platinum)
+### 2.3 Accent (ivory and ink)
 
 | Token | Dark | Light | Usage |
 |---|---|---|---|
-| `accent` | `#B4B8BC` | `#393D44` | Primary buttons, links, selected state, focus ring |
-| `accent-hover` | `#C7CBD0` | `#2A2E34` | Hover and pressed state of accent elements |
-| `accent-subtle` | `#2F3238` | `#E9EAEA` | Background of a selected row, tab, or segmented item |
-| `on-accent` | `#0F1217` | `#FFFFFF` | Text and icons on an `accent` fill |
+| `accent` | `#E2E2DC` | `#282825` | Primary buttons, links, selected state, focus ring |
+| `accent-hover` | `#F4F4EF` | `#11110F` | Hover and pressed state of accent elements |
+| `accent-subtle` | `#2F302C` | `#EBEAE4` | Background of a selected row, tab, or segmented item |
+| `on-accent` | `#101110` | `#F7F6F3` | Text and icons on an `accent` fill |
 
-Contrast: `on-accent` on `accent` is 9.40 (dark) and 10.91 (light). As text, `accent` reaches ≥ 6.44 on every dark surface and ≥ 9.05 on every light surface, including `accent-subtle`. `border-input` reaches ≥ 3.83 (dark) and ≥ 3.31 (light) against every surface.
+Contrast: `on-accent` on `accent` is 14.55 (dark) and 13.68 (light). As text, `accent` reaches ≥ 10.22 on every dark surface and ≥ 12.26 on every light surface, including `accent-subtle`. `border-input` reaches ≥ 3.46 (dark) and ≥ 3.39 (light) against every surface, including `accent-subtle`.
 
-> **Rule: platinum is for interaction only.** Use it for primary action, link, selection, and focus. It **never** marks a system state. Platinum is close in luminance to two state hues: warning orange (a ratio of 1.19 in dark mode and 1.67 in light) and info blue (1.14 and 1.53). It stays distinguishable only because it is nearly neutral: its HSL saturation is 6% (dark) and 9% (light), against 38% and 45% for `state-info`. **Never add hue to the accent.** A blue-tinted platinum and a "not yet final" chip would read as the same color, and a "selected" card and a "held" card would be indistinguishable to many users if both used a coloured border.
+> **Rule: the accent is for interaction only.** Use it for primary action, link, selection, and focus. It **never** marks a system state. It is close in luminance to two state hues: warning orange (a ratio of 1.82 in dark mode and 2.26 in light) and info blue (1.76 and 2.07). It stays distinguishable because it is nearly neutral: its HSL saturation is 9% (dark) and 4% (light), against 38% and 45% for `state-info`. **Never add hue to the accent.** A "selected" card and a "held" card would be indistinguishable to many users if both used a coloured border.
+>
+> **Rule: the accent alone does not mark a link.** It is almost the color of `text-primary`, so a link inside text is always underlined.
 
 ### 2.4 State colors
 
@@ -88,13 +92,13 @@ Workaholyx has five state hues. Each has a foreground token (text, icon, border)
 
 | Token | Dark fg / tint | Light fg / tint | Meaning | Contrast (fg on tint, worst) |
 |---|---|---|---|---|
-| `state-success` | `#7CC49A` / `#273433` | `#2B7148` / `#E1EBE5` | A positive event completed (connection restored, upload finished, invitation accepted) | 6.29 / 4.84 |
-| `state-warning` | `#E8955A` / `#362D2A` | `#9A440F` / `#F1E5DD` | Attention needed, action blocked (hold, disconnected, outdated draft, uncertain save, due soon) | 5.67 / 5.30 |
-| `state-danger` | `#EC7A78` / `#37292E` | `#B3261E` / `#F4E1E0` | Failure, rejection, irreversible action, overdue | 5.02 / 5.20 |
-| `state-info` | `#93AECF` / `#2A303A` | `#35598A` / `#E3E8EF` | Neutral system information: **not yet final**, resynchronising, read-only | 5.81 / 5.79 |
-| `state-case` | `#B99AD6` / `#2F2E3B` | `#6D4691` / `#EBE5F0` | Owner decision territory: conflict, open dispute case | 5.50 / 5.79 |
+| `state-success` | `#7CC49A` / `#27322B` | `#2B7148` / `#E1EBE5` | A positive event completed (connection restored, upload finished, invitation accepted) | 6.48 / 4.84 |
+| `state-warning` | `#E8955A` / `#362B22` | `#9A440F` / `#F1E5DD` | Attention needed, action blocked (hold, disconnected, outdated draft, uncertain save, due soon) | 5.82 / 5.30 |
+| `state-danger` | `#EC7A78` / `#372726` | `#B3261E` / `#F4E1E0` | Failure, rejection, irreversible action, overdue | 5.15 / 5.20 |
+| `state-info` | `#93AECF` / `#2A2F32` | `#35598A` / `#E3E8EF` | Neutral system information: **not yet final**, resynchronising, read-only | 5.93 / 5.79 |
+| `state-case` | `#B99AD6` / `#2F2C33` | `#6D4691` / `#EBE5F0` | Owner decision territory: conflict, open dispute case | 5.66 / 5.79 |
 
-`text-primary` on any tint is ≥ 10.83 (dark) and ≥ 13.72 (light).
+`text-primary` on any tint is ≥ 11.34 (dark) and ≥ 12.36 (light).
 
 Rules:
 
@@ -127,7 +131,7 @@ No second family is added. Code-like values such as IDs also use Figtree with `t
 | Token | Size / line-height | Weight | Tracking | Usage |
 |---|---|---|---|---|
 | `display-xl` | 64 / 68px | 500 | -0.03em | Auth pages, landing hero |
-| `display-lg` | 40 / 46px | 500 | -0.03em | Board name header, organization/workspace home title |
+| `display-lg` | 48 / 52px | 500 | -0.03em | Board name header, organization/workspace home title |
 | `display-md` | 36 / 40px | 500 | -0.03em | Empty-state headline; board name on phones |
 
 Rules:
@@ -169,19 +173,19 @@ Rules:
 
 This matches Tailwind's default numeric scale. Arbitrary values (`p-[13px]`) are not allowed. If a value is missing, extend the scale here first.
 
-Common assignments: card padding `4` (16px); dialog padding `6` (24px); gap between cards `3` (12px); gap between columns `4.5` (18px); page gutter `4` on phone and `clamp(24px, 3vw, 56px)` from 768px (the one fluid value, token `gutter`).
+Common assignments: card padding `4.5` (18px); dialog padding `6` (24px); gap between cards `3` (12px); gap between columns `5` (20px); page gutter `4` on phone and `clamp(24px, 3vw, 56px)` from 768px (the one fluid value, token `gutter`).
 
 ### 4.2 Radius
 
 | Token | Value | Usage |
 |---|---|---|
 | `radius-none` | 0 | Full-bleed banners, table cells |
-| `radius-xs` | 6px | Chips, the logo mark |
+| `radius-xs` | 6px | Chips |
 | `radius-sm` | 10px | Inputs, menu and notification items, banners inside a card or sheet |
 | `radius-card` | 14px | Cards on the board |
 | `radius-md` | 16px | Popovers, menus, toasts, panels (**base `--radius`**) |
 | `radius-lg` | 18px | Dialogs, the card detail sheet (20px top corners for phone bottom sheets) |
-| `radius-full` | 9999px | Buttons, the top navigation capsule, segmented controls, the unread badge, the connection pill, avatars, status dots |
+| `radius-full` | 9999px | Buttons, the board dock, segmented controls, the unread badge, the connection pill, avatars, status dots |
 
 Pill shapes are for controls and small badges only. Containers that hold content (cards, sheets, dialogs) never become pills.
 
@@ -192,20 +196,20 @@ Every raised element has a **hairline** ring in place of a border and a soft off
 | Token | Dark | Light |
 |---|---|---|
 | `edge` | `inset 0 1px 0 rgba(255,255,255,0.055)` | `inset 0 1px 0 rgba(255,255,255,0.9)` |
-| `hairline` | `0 0 0 1px rgba(255,255,255,0.07)` | `0 0 0 1px rgba(20,24,32,0.08)` |
+| `hairline` | `0 0 0 1px rgba(255,255,255,0.11)` | `0 0 0 1px rgba(40,40,37,0.125)` |
 | `shadow-card` | `0 2px 4px rgba(0,0,0,0.02)` | same |
-| `shadow-soft` | `0 5px 16px rgba(0,0,0,0.04)` | same |
+| `shadow-soft` | `0 6px 20px rgba(38,35,20,0.07)` | same |
 | `shadow-sheet` | `0 16px 48px rgba(0,0,0,0.08)` | same |
-| `shadow-lift` | `0 2px 4px rgba(0,0,0,0.3), 0 18px 36px -16px rgba(0,0,0,0.85)` | `0 2px 4px rgba(20,24,32,0.06), 0 18px 36px -16px rgba(20,24,32,0.26)` |
-| `shadow-float` | `0 2px 6px rgba(0,0,0,0.35), 0 32px 80px -24px rgba(0,0,0,0.8)` | `0 2px 6px rgba(20,24,32,0.08), 0 32px 80px -24px rgba(20,24,32,0.32)` |
+| `shadow-lift` | `0 2px 4px rgba(0,0,0,0.3), 0 18px 36px -16px rgba(0,0,0,0.85)` | `0 2px 4px rgba(38,35,20,0.06), 0 18px 36px -16px rgba(38,35,20,0.26)` |
+| `shadow-float` | `0 2px 6px rgba(0,0,0,0.35), 0 32px 80px -24px rgba(0,0,0,0.8)` | `0 2px 6px rgba(38,35,20,0.08), 0 32px 80px -24px rgba(38,35,20,0.32)` |
 
 | Level | Composition | Usage |
 |---|---|---|
 | `elevation-0` | `hairline` only | Ghost surfaces, the empty-column outline |
 | `elevation-1` | `hairline` + `shadow-card` | Cards at rest, the active segment |
-| `elevation-2` | `hairline` + `shadow-soft` | The top navigation capsule. A hovered card uses the same shadow with a 1px `border-strong` ring (§6.2) |
+| `elevation-2` | `hairline` + `shadow-soft` | A hovered card (§6.2) |
 | `elevation-sheet` | `hairline` + `shadow-sheet` | The card detail sheet |
-| `elevation-3` | `edge` + `hairline` + `shadow-float` | Popovers, menus, toasts, dialogs, a dragged card, a card in flight (§6.9) |
+| `elevation-3` | `edge` + `hairline` + `shadow-float` | Popovers, menus, toasts, dialogs, the board dock, a dragged card, a card in flight (§6.9) |
 
 `hairline` is decorative. It never replaces `border-input` on a form control, which keeps its ≥ 3:1 boundary (§2.3).
 
@@ -217,7 +221,7 @@ The workflow has five columns with review enabled and three without it (FR-16). 
 |---|---|
 | `< 768px` (phone) | **One column per screen.** A segmented switcher at the top shows each column name and its count. Every card has a "Move to…" menu, and every column has an order menu for Workspace Owners (FR-39, FR-40). Drag-and-drop is optional here and never the only path. |
 | `768–1279px` (tablet / small laptop) | Horizontal scroll with scroll-snap per column. Columns are 288px wide. The card detail opens as a floating sheet over a scrim. |
-| `≥ 1280px` | Columns share the width equally (at least 220px each), so all five fit at 1280px. While the card detail is open, the board scrolls horizontally with 288px columns beside it. The card detail is a floating right-hand sheet (480px wide, starting 14px below the navigation capsule and inset 16px from the right and bottom edges, `radius-lg`, `elevation-sheet`), not a dialog, with no scrim. It never covers the capsule, and the selected card stays in view beside it. Below 1280px the sheet is modal: it traps focus and the board behind it is inert. |
+| `≥ 1280px` | Columns share the width equally (at least 220px each), so all five fit at 1280px. While the card detail is open, the board scrolls horizontally with 288px columns beside it. The card detail is a floating right-hand sheet (480px wide, starting 12px below the navigation bar and inset 16px from the right and bottom edges, `radius-lg`, `elevation-sheet`), not a dialog, with no scrim. It never covers the navigation bar, the dock is centered on the board that stays visible, and the selected card stays in view beside it. Below 1280px the sheet is modal: it traps focus and the board behind it is inert. |
 
 Touch targets: at least **44×44px** on phones and at least 24×24px everywhere (WCAG 2.2 SC 2.5.8). One exception: Google's own sign-in button may be less than 44px tall on phones, because Google draws it and offers only fixed sizes. It is asked for in Google's largest size, and the 24px minimum still holds.
 
@@ -268,7 +272,7 @@ The top navigation's connection pill mirrors these states as **Live**, **Offline
 
 ### 5.3 Workflow columns
 
-Columns have no background of their own: cards sit directly on `surface-canvas`. The header shows, left to right, a 16px status icon in `text-secondary`, the column name (the customised label, FR-11) in `title-sm`, and the card count as plain text (`label`, `text-tertiary`, `tnum`), with no badge. The icon follows the canonical status, not the label: To Do `circle-dashed`, In Progress `circle-dot`, Awaiting Review `circle-pause`, In Review `scan-eye`, Done `circle-check`. It is monochrome and decorative (`aria-hidden`), because the name beside it carries the meaning. There is no colored header bar or colored dot per status.
+Columns have no background of their own: cards sit directly on `surface-canvas`. The header shows, left to right, a 16px status icon in `text-secondary`, the column name (the customised label, FR-11) in `title-sm`, and and, at the right end of the column, the card count as plain text (`label`, `text-tertiary`, `tnum`), with no badge. The icon follows the canonical status, not the label: To Do `circle-dashed`, In Progress `circle-dot`, Awaiting Review `circle-pause`, In Review `scan-eye`, Done `circle-check`. It is monochrome and decorative (`aria-hidden`), because the name beside it carries the meaning. There is no colored header bar or colored dot per status.
 
 ### 5.4 Priority
 
@@ -306,12 +310,12 @@ All values reference the tokens above. The focus ring is identical everywhere: *
 
 ### 6.2 Cards (board card preview)
 
-- `surface-card`, `radius-card` (14px), padding `4`, gap `3.5` between its rows, `elevation-1`. No border: the `hairline` ring outlines it.
+- `surface-card`, `radius-card` (14px), padding `4.5`, gap `4` between its rows, `elevation-1`. No border: the `hairline` ring outlines it.
 - Content order: title (`title-card`, max 3 lines) → state chips (§5.1, max 2) → meta row: priority glyph, deadline (`caption`, `tnum`), assignee and reviewer avatars (22px, `radius-full`, overlapping by 2px with a 3px ring in the card color). The meta row wraps when the column is narrow.
 
 | State | Treatment |
 |---|---|
-| Hover (pointer) | 1px `border-strong` ring in place of `hairline`, `shadow-soft`, raised 2px (`motion-fast`) |
+| Hover (pointer) | `elevation-2`, raised 2px (`motion-fast`) |
 | Pressed | Scales to 0.98, except while pending |
 | Focus-visible | Focus ring |
 | Selected (open in detail panel) | 1px `accent` ring in place of `hairline`, `accent` mixed 7% into `surface-card`, `shadow-lift` |
@@ -354,9 +358,21 @@ Avatars are monochrome initials (`text-primary` mixed 7% into `surface-card`, `e
 
 ### 6.6 Navigation and tabs
 
-- **Top navigation (Pill Dock).** Navigation is one floating capsule, and there is no sidebar. The capsule is 48px tall, min(760px, viewport − 32px) wide, centered 14px below the top of the viewport (12px and full width minus 24px on phones), `radius-full`, `surface-raised`, `elevation-2`. Left to right: the logo mark (22px, `radius-xs`, flat `accent`), the wordmark, a vertical `border-strong` divider, and the location (workspace › board, with the board name in `text-primary` 600). Each location segment opens a menu of the workspaces or boards the user can open. On the right: the connection pill (§5.2), the notifications button with its unread badge, and the user's avatar. Below 768px the location and the connection pill are hidden from the capsule, and `ConnectionBanner` still shows every connection state.
-- The wordmark is the text "Workaholyx" in Figtree 600 at 17px with -0.02em tracking. It is final: no separate logo is designed.
-- **Board header.** Below the capsule: the board name in `display-lg` (`display-md` on phones); a meta line in `label` `text-secondary` (review mode, workspace timezone, card count, overdue count, cards due within 24h, all `tnum`); the member avatar stack (28px); and the region's one Primary button (New card). On phones the button sits beside the board name, and the avatar stack is hidden.
+- **Navigation bar.** One bar spans the page at the top, and there is no sidebar. It is 64px tall (56px on phones), with the page gutter as its padding x. It stays at the top while the page scrolls, so it is filled with `surface-canvas`; it has no ring, shadow or radius. Left to right: the logo mark, the wordmark, and the location (workspace › board, with the board name in `text-primary` 600). Each location segment opens a menu of the workspaces or boards the user can open. On the right: the connection pill (§5.2), the notifications button with its unread badge, and the user's avatar. Below 768px the location and the connection pill are hidden from the bar, and `ConnectionBanner` still shows every connection state.
+- **Logo mark.** A "W" of two crossing strokes in `accent`, so it is ink in the light theme and ivory in the dark one. It has no color of its own: a red mark would read as `state-danger`. It is 32px wide and about 22px tall, without a background, 10px left of the wordmark. It is an inline SVG with the view box `0 0 697 473` and this one path, and it is decorative (`aria-hidden`) because the wordmark beside it is the name:
+
+  ```text
+  M0 0H56L254 417L323 270L195 0H251L351 210L450 0H506L379 270L447 413L641 0H697L475 473H419L351 330L284 473H224Z
+  ```
+
+- The wordmark is the text "Workaholyx" in Figtree 600 at 17px with -0.02em tracking. It always stands beside the logo mark in the navigation bar.
+- **Board header.** Below the navigation bar, centered: the board name in `display-lg` (`display-md` on phones), and a meta line in `label` `text-secondary` (review mode, workspace timezone, card count, overdue count, cards due within 24h, all `tnum`). It holds no buttons and no avatars. Every other page keeps its heading at the left (§6.11).
+- **Board dock.** The actions of a board float in one dock, centered 24px above the bottom of the screen (12px on phones, and never inside the safe area of the device). It is `radius-full`, `surface-raised` at 90% over a 20px backdrop blur, `elevation-3`, padding x `3` and y `1.5`, with a gap of `1`. Its buttons are icon-only, 44×44px, with 20px icons:
+  - **Search**, `search`: a Ghost button that opens a popover above the dock with one input for card titles (FR-26). Each result shows the title and its column, and choosing one opens the card. Without a match the popover says "No matching cards".
+  - **New card**, `plus`: the region's one Primary button, shown only to a Workspace Owner on an active board (FR-14, FR-34).
+  - **Filter**, `sliders-horizontal`: a Ghost button that opens a menu with the filters of FR-26: assignee, reviewer (only while review is enabled), priority, due date, and "Cancelled cards", which shows those in place of the active ones. While a filter is on, the button is Secondary, and above the columns stands one Secondary button per filter, with its value and an `x` icon, that ends it.
+
+  The dock is a group with the name "Board actions", and it comes before the columns in the reading and tab order. The board keeps 112px free below its last card, so the dock never hides one. On a screen at most 580px tall the dock does not float: its buttons stand at the right of the board header, which is then left-aligned.
 - Tabs and the phone column switcher are segmented controls with `radius-full`. The track is `text-primary` at 5%. The active item is `surface-card` with `elevation-1` and `text-primary`, and inactive items use `text-secondary`. There is no thick underline bar. The phone column switcher has no track: it scrolls horizontally, its items are at least 44px tall, and the active one is `surface-card` with `hairline`.
 
 ### 6.7 Notifications (FR-25)
@@ -395,12 +411,12 @@ Avatars are monochrome initials (`text-primary` mixed 7% into `surface-card`, `e
 
 ### 6.10 Icons
 
-- Use lucide icons with **stroke width 1.5** (not the default 2), at 16px in the UI, including the top navigation, and 20px in empty states. Icons take `currentColor`.
+- Use lucide icons with **stroke width 1.5** (not the default 2), at 16px in the UI, including the navigation bar, and 20px in empty states and the board dock. Icons take `currentColor`.
 - Icon-only buttons always have an `aria-label` and a tooltip.
 
 ### 6.11 Administration pages and lists
 
-- **Heading.** Every page of an organization or a workspace has its name as the heading, in `display-lg`. Above the heading is a link to what it belongs to: "Organizations", the home page, above an organization, and the organization above a workspace. Below it is a meta line in `label`, `text-secondary`, for example the person's own role. A page that creates something has the heading "New organization" or "New workspace", with the same link above it.
+- **Heading.** Every page of an organization or a workspace has its name as the heading, in `display-lg`, at the left. Above the heading is a link to what it belongs to: "Organizations", the home page, above an organization, and the organization above a workspace. Below it is a meta line in `label`, `text-secondary`, for example the person's own role. A page that creates something has the heading "New organization" or "New workspace", with the same link above it.
 - **Sections.** The pages of one organization or workspace are segmented links in the style of §6.6, below the meta line. They are links, not tabs, and the current one carries `aria-current="page"`. A section the person may not open is not shown. When the links do not fit, the track scrolls sideways and the page does not. On phones each link is at least 44px tall.
 - **List.** A list is one panel: `surface-card`, `radius-md`, `elevation-1`, with a 1px `border-subtle` line between rows. A row has padding x `4` and y `3` and holds, left to right, the name (`title-sm`), metadata (`label`, `text-secondary`), chips (§6.4) and, at the right end, its buttons. Below 768px these parts stack in the same order; this is the row card of §4.4.
 - **A row that leads to a page.** The name is the link and the whole row is its target, with a `surface-hover` fill on hover. A row the person cannot open has no link and no hover fill. When their membership is deactivated, it shows the chip "Deactivated" in `state-warning` with the icon `user-x`.
@@ -428,7 +444,7 @@ Avatars are monochrome initials (`text-primary` mixed 7% into `surface-card`, `e
 
 ### 8.1 Token → shadcn CSS variable
 
-shadcn's `--accent` means *subtle hover background*, not brand accent. Workaholyx's platinum therefore maps to `--primary`.
+shadcn's `--accent` means *subtle hover background*, not brand accent. Workaholyx's accent therefore maps to `--primary`.
 
 | shadcn variable | Workaholyx token |
 |---|---|
@@ -477,7 +493,8 @@ Workaholyx-specific components (`StateIndicator`, `ConnectionBanner`, `SaveStatu
 
 | ID | Question | Needed before |
 |---|---|---|
-| DQ-01 | Closed in version 1.2: the text wordmark (§6.6) is final and no logo is designed. | n/a |
+| DQ-01 | Closed in version 2.0: a logo mark stands beside the text wordmark (§6.6). | n/a |
 | DQ-02 | Browser and device verification targets (PRD OQ-08, e.g. latest two versions of Chrome/Safari/Firefox, iOS Safari 17+, Android Chrome) to be fixed in the verification plan. | Frontend QA plan |
 | DQ-03 | Closed in version 1.5: empty states are typography only, without an illustration (§6.11). | n/a |
 | DQ-04 | Closed in version 1.1; Figtree, the only family since version 1.2, has no hairline strokes either. | n/a |
+| DQ-05 | Which choices the due date filter (§6.6) offers. FR-26 requires the filter and names none. | The board page |

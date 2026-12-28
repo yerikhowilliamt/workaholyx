@@ -44,7 +44,7 @@ function rows(from: string, to: string): string[][] {
 
 const quoted = (cell: string) => [...cell.matchAll(/`([^`]+)`/g)].map(([, value = '']) => value);
 
-// Section 8.1: the platinum accent carries shadcn's names.
+// Section 8.1: the accent carries shadcn's names.
 const RENAMED: Record<string, string> = { accent: 'primary', 'on-accent': 'primary-foreground' };
 const variable = (token: string) => `--${RENAMED[token] ?? token}`;
 

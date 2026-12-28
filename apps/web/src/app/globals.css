@@ -10,42 +10,42 @@
 :root {
   color-scheme: dark;
 
-  --surface-canvas: #0f1217;
-  --surface-column: #14171d;
-  --surface-card: #191c22;
-  --surface-raised: #1f2228;
-  --surface-hover: #24262c;
-  --border-subtle: #2d3037;
-  --border-strong: #3f4249;
-  --border-input: #7d8088;
-  --overlay-scrim: rgba(6, 8, 12, 0.72);
+  --surface-canvas: #101110;
+  --surface-column: #151615;
+  --surface-card: #191a19;
+  --surface-raised: #1f201e;
+  --surface-hover: #292a27;
+  --border-subtle: #30312f;
+  --border-strong: #454641;
+  --border-input: #81837c;
+  --overlay-scrim: rgba(8, 8, 7, 0.72);
 
-  --text-primary: #e9ebf0;
-  --text-secondary: #abaeb4;
-  --text-tertiary: #9a9da3;
-  --text-disabled: #5a5e65;
+  --text-primary: #edede9;
+  --text-secondary: #abada7;
+  --text-tertiary: #9a9c96;
+  --text-disabled: #5c5e58;
 
-  /* The platinum accent and the text on it: shadcn's names, because its --accent means hover. */
-  --primary: #b4b8bc;
-  --primary-foreground: #0f1217;
-  --accent-hover: #c7cbd0;
-  --accent-subtle: #2f3238;
+  /* The accent and the text on it: shadcn's names, because its --accent means hover. */
+  --primary: #e2e2dc;
+  --primary-foreground: #101110;
+  --accent-hover: #f4f4ef;
+  --accent-subtle: #2f302c;
 
   --state-success: #7cc49a;
-  --state-success-tint: #273433;
+  --state-success-tint: #27322b;
   --state-warning: #e8955a;
-  --state-warning-tint: #362d2a;
+  --state-warning-tint: #362b22;
   --state-danger: #ec7a78;
-  --state-danger-tint: #37292e;
+  --state-danger-tint: #372726;
   --state-info: #93aecf;
-  --state-info-tint: #2a303a;
+  --state-info-tint: #2a2f32;
   --state-case: #b99ad6;
-  --state-case-tint: #2f2e3b;
+  --state-case-tint: #2f2c33;
 
   --edge: inset 0 1px 0 rgba(255, 255, 255, 0.055);
-  --hairline: 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --hairline: 0 0 0 1px rgba(255, 255, 255, 0.11);
   --shadow-card: 0 2px 4px rgba(0, 0, 0, 0.02);
-  --shadow-soft: 0 5px 16px rgba(0, 0, 0, 0.04);
+  --shadow-soft: 0 6px 20px rgba(38, 35, 20, 0.07);
   --shadow-sheet: 0 16px 48px rgba(0, 0, 0, 0.08);
   --shadow-lift: 0 2px 4px rgba(0, 0, 0, 0.3), 0 18px 36px -16px rgba(0, 0, 0, 0.85);
   --shadow-float: 0 2px 6px rgba(0, 0, 0, 0.35), 0 32px 80px -24px rgba(0, 0, 0, 0.8);
@@ -82,25 +82,25 @@
 [data-theme='light'] {
   color-scheme: light;
 
-  --surface-canvas: #f3f5f9;
-  --surface-column: #e9ebef;
+  --surface-canvas: #f7f6f3;
+  --surface-column: #efeeea;
   --surface-card: #ffffff;
   --surface-raised: #ffffff;
-  --surface-hover: #eef0f4;
-  --border-subtle: #dcdee2;
-  --border-strong: #c5c7cb;
-  --border-input: #7e8084;
-  --overlay-scrim: rgba(25, 27, 30, 0.32);
+  --surface-hover: #ebeae4;
+  --border-subtle: #e2e1dc;
+  --border-strong: #c9c8c2;
+  --border-input: #7e7e77;
+  --overlay-scrim: rgba(36, 36, 33, 0.32);
 
-  --text-primary: #191b1e;
-  --text-secondary: #535559;
-  --text-tertiary: #67696d;
-  --text-disabled: #a3a5a8;
+  --text-primary: #242421;
+  --text-secondary: #55554f;
+  --text-tertiary: #666660;
+  --text-disabled: #a5a49e;
 
-  --primary: #393d44;
-  --primary-foreground: #ffffff;
-  --accent-hover: #2a2e34;
-  --accent-subtle: #e9eaea;
+  --primary: #282825;
+  --primary-foreground: #f7f6f3;
+  --accent-hover: #11110f;
+  --accent-subtle: #ebeae4;
 
   --state-success: #2b7148;
   --state-success-tint: #e1ebe5;
@@ -114,9 +114,9 @@
   --state-case-tint: #ebe5f0;
 
   --edge: inset 0 1px 0 rgba(255, 255, 255, 0.9);
-  --hairline: 0 0 0 1px rgba(20, 24, 32, 0.08);
-  --shadow-lift: 0 2px 4px rgba(20, 24, 32, 0.06), 0 18px 36px -16px rgba(20, 24, 32, 0.26);
-  --shadow-float: 0 2px 6px rgba(20, 24, 32, 0.08), 0 32px 80px -24px rgba(20, 24, 32, 0.32);
+  --hairline: 0 0 0 1px rgba(40, 40, 37, 0.125);
+  --shadow-lift: 0 2px 4px rgba(38, 35, 20, 0.06), 0 18px 36px -16px rgba(38, 35, 20, 0.26);
+  --shadow-float: 0 2px 6px rgba(38, 35, 20, 0.08), 0 32px 80px -24px rgba(38, 35, 20, 0.32);
 }
 
 @media (min-width: 48rem) {
@@ -128,8 +128,8 @@
 /* Phones step the two largest sizes down one level (section 3.2). */
 @media (width < 48rem) {
   :root {
-    --text-display-xl: 40px;
-    --text-display-xl--line-height: 46px;
+    --text-display-xl: 48px;
+    --text-display-xl--line-height: 52px;
     --text-display-lg: 36px;
     --text-display-lg--line-height: 40px;
   }
@@ -217,8 +217,8 @@
   --text-display-xl--line-height: 68px;
   --text-display-xl--font-weight: 500;
   --text-display-xl--letter-spacing: -0.03em;
-  --text-display-lg: 40px;
-  --text-display-lg--line-height: 46px;
+  --text-display-lg: 48px;
+  --text-display-lg--line-height: 52px;
   --text-display-lg--font-weight: 500;
   --text-display-lg--letter-spacing: -0.03em;
   --text-display-md: 36px;
