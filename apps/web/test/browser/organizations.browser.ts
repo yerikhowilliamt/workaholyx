@@ -3,67 +3,43 @@
 import { expect, type Page, type Route, test } from '@playwright/test';
 import { expectAccessible } from './accessible';
 import { accountMenu, signOut } from './account-menu';
-import { type Account, clientAddress, verifiedAccount } from './accounts';
+import { clientAddress, verifiedAccount } from './accounts';
 import { expectFingerSize } from './finger-size';
 import { endSession, sessionOf } from './google-stand-in';
 import {
+  button,
+  changes,
+  comeBack,
+  comeBackAndRead,
+  heading,
+  holdAnswer,
   insertedOrganization,
   insertOrganizations,
+  link,
+  LIST,
+  main,
+  open,
+  openAs,
+  received,
+  refuse,
   setAccess,
   setDescription,
   setName,
 } from './organizations';
-import { recorded, webOrigin } from './stack';
+import { webOrigin } from './stack';
 
 test.beforeEach(async ({ context }) => {
   await context.setExtraHTTPHeaders({ 'X-Forwarded-For': clientAddress() });
 });
 
-const LIST = '**/api/organizations';
 const ME = '**/api/me';
-const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
-const link = (page: Page, name: string) => page.getByRole('link', { name, exact: true });
-const heading = (page: Page, name: string) =>
-  page.getByRole('heading', { name, level: 1, exact: true });
 const rows = (page: Page) =>
   page.getByRole('list', { name: 'Organizations' }).getByRole('listitem');
-const main = (page: Page) => page.getByRole('main');
 const name = (page: Page) => page.getByLabel('Name', { exact: true });
 const description = (page: Page) => page.getByLabel('Description (optional)', { exact: true });
 const MAY_EXIST = /the organization may exist already/;
 const numbered = (count: number) =>
   Array.from({ length: count }, (_, index) => `Organization ${String(index + 1)}`);
-
-async function open(page: Page, path: string): Promise<void> {
-  await page.goto(`${webOrigin()}${path}`);
-}
-
-/** Opens a page as this person, whose session is new. */
-async function openAs(page: Page, account: Account, path: string): Promise<void> {
-  await sessionOf(page.context(), account);
-  await open(page, path);
-  await expect(accountMenu(page)).toBeVisible();
-}
-
-/** The person comes back to the tab: it is hidden, then visible again. */
-async function comeBack(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    for (const state of ['hidden', 'visible']) {
-      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => state });
-      document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
-    }
-  });
-}
-
-/** Comes back to the tab, and waits until the page has dealt with what it then read at `url`. */
-async function comeBackAndRead(page: Page, url: string): Promise<void> {
-  // The second round starts only after the answer of the first one was used.
-  for (let round = 0; round < 2; round += 1) {
-    const answer = page.waitForResponse(url);
-    await comeBack(page);
-    await (await answer).finished();
-  }
-}
 
 /** What another tab sends when it has changed the session. */
 async function hearFromAnotherTab(page: Page): Promise<void> {
@@ -73,52 +49,6 @@ async function hearFromAnotherTab(page: Page): Promise<void> {
     new BroadcastChannel('workaholyx-session').postMessage('session changed');
   });
   await other.close();
-}
-
-/** The requests the API received from the web app while `steps` ran, as `<method> <path>`. */
-async function received(steps: () => Promise<void>): Promise<string[]> {
-  const before = (await recorded()).length;
-  await steps();
-  return (await recorded())
-    .slice(before)
-    .map(({ method, path }) => `${method} ${path.split('?')[0] ?? ''}`);
-}
-
-const changes = (requests: string[]) => requests.filter((request) => !request.startsWith('GET '));
-
-/** Holds the answer the API has given, until the function it returns is called. */
-async function holdAnswer(page: Page, url: string, method: string) {
-  const [arrived, released, done] = [
-    Promise.withResolvers<undefined>(),
-    Promise.withResolvers<undefined>(),
-    Promise.withResolvers<undefined>(),
-  ];
-  let held = false;
-  await page.route(url, async (route) => {
-    if (held || route.request().method() !== method) {
-      await route.fallback();
-      return;
-    }
-    held = true;
-    const response = await route.fetch();
-    arrived.resolve(undefined);
-    await released.promise;
-    // The page can have cancelled the request by then.
-    await route.fulfill({ response }).catch(() => undefined);
-    done.resolve(undefined);
-  });
-  return {
-    arrived: arrived.promise,
-    release: async () => {
-      released.resolve(undefined);
-      await done.promise;
-    },
-  };
-}
-
-function refuse(route: Route, status: number, code: string, field: string | null = null) {
-  const errors = [{ code, field, message: "the API's own text" }];
-  return route.fulfill({ status, json: { data: null, errors, code, status } });
 }
 
 test.describe('the list', () => {
@@ -1009,7 +939,7 @@ test.describe('the settings', () => {
     await openAs(page, account, `/organizations/${id}/settings`);
     await expect(main(page).getByRole('definition')).toHaveText(['Acme', 'Makes everything.']);
     await expect(main(page).getByRole('textbox')).toHaveCount(0);
-    await expect(main(page).getByRole('button')).toHaveCount(0);
+    await expect(main(page).getByRole('button')).toHaveText(['Leave organization']);
   });
 
   test('says that the changes may be saved after no answer', async ({ page }) => {

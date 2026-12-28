@@ -69,17 +69,20 @@ function focusableWithoutControl(content: HTMLDivElement | null) {
 
 /**
  * A centred dialog from 768px and a bottom sheet below it (design.md 6.5). `title` names it to
- * screen readers; `description` is optional.
+ * screen readers; `description` is optional. While `locked`, Close is disabled; whoever holds `open`
+ * also has to ignore `onOpenChange`, which Escape and the scrim still call.
  */
 export function DialogContent({
   title,
   description,
+  locked,
   children,
   className,
   ...props
 }: Omit<ComponentProps<typeof Primitive.Content>, 'title'> & {
   title: ReactNode;
   description?: ReactNode;
+  locked?: boolean;
 }) {
   const closeButton = useRef<HTMLButtonElement>(null);
   return (
@@ -120,6 +123,7 @@ export function DialogContent({
               variant="ghost"
               size="icon"
               aria-label="Close"
+              disabled={locked}
               className="absolute top-5 right-3 max-md:top-12"
             >
               <Icon icon={X} />

@@ -1,13 +1,105 @@
-// Organizations for the browser tests, written straight into the test database: other people's,
-// many at once, and changes made by somebody else.
+// What the browser tests of an organization share: its pages, held and refused answers, and
+// organizations written straight into the test database: other people's, many at once, and changes
+// made by somebody else.
+import { expect, type Page, type Route } from '@playwright/test';
 import { databaseUrl, runPrefix } from '../../../api/test/integration/global-setup';
 import {
   insertOrganization,
   insertOrganizationMembership,
+  insertWorkspace,
+  insertWorkspaceMembership,
   type Role,
 } from '../../../api/test/support/fixtures';
 import { openSchemaSession, type SchemaSession } from '../../../api/test/support/schema';
+import { accountMenu } from './account-menu';
 import type { Account } from './accounts';
+import { sessionOf } from './google-stand-in';
+import { recorded, webOrigin } from './stack';
+
+export const LIST = '**/api/organizations';
+export const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+export const link = (page: Page, name: string) => page.getByRole('link', { name, exact: true });
+export const heading = (page: Page, name: string) =>
+  page.getByRole('heading', { name, level: 1, exact: true });
+export const main = (page: Page) => page.getByRole('main');
+
+export async function open(page: Page, path: string): Promise<void> {
+  await page.goto(`${webOrigin()}${path}`);
+}
+
+/** Opens a page as this person, whose session is new. */
+export async function openAs(page: Page, account: Account, path: string): Promise<void> {
+  await sessionOf(page.context(), account);
+  await open(page, path);
+  await expect(accountMenu(page)).toBeVisible();
+}
+
+/** The person comes back to the tab: it is hidden, then visible again. */
+export async function comeBack(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    for (const state of ['hidden', 'visible']) {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => state });
+      document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+    }
+  });
+}
+
+/** Comes back to the tab, and waits until the page has dealt with what it then read at `url`. */
+export async function comeBackAndRead(page: Page, url: string): Promise<void> {
+  // The second round starts only after the answer of the first one was used.
+  for (let round = 0; round < 2; round += 1) {
+    const answer = page.waitForResponse(url);
+    await comeBack(page);
+    await (await answer).finished();
+  }
+}
+
+/** The requests the API received from the web app while `steps` ran, as `<method> <path>`. */
+export async function received(steps: () => Promise<void>): Promise<string[]> {
+  const before = (await recorded()).length;
+  await steps();
+  return (await recorded())
+    .slice(before)
+    .map(({ method, path }) => `${method} ${path.split('?')[0] ?? ''}`);
+}
+
+export const changes = (requests: string[]) =>
+  requests.filter((request) => !request.startsWith('GET '));
+
+/** Holds the answer the API has given, until the function it returns is called. */
+export async function holdAnswer(page: Page, url: string, method: string) {
+  const [arrived, released, done] = [
+    Promise.withResolvers<undefined>(),
+    Promise.withResolvers<undefined>(),
+    Promise.withResolvers<undefined>(),
+  ];
+  let held = false;
+  await page.route(url, async (route) => {
+    if (held || route.request().method() !== method) {
+      await route.fallback();
+      return;
+    }
+    held = true;
+    const response = await route.fetch();
+    arrived.resolve(undefined);
+    await released.promise;
+    // The page can have cancelled the request by then.
+    await route.fulfill({ response }).catch(() => undefined);
+    done.resolve(undefined);
+  });
+  return {
+    arrived: arrived.promise,
+    release: async () => {
+      released.resolve(undefined);
+      await done.promise;
+    },
+  };
+}
+
+export function refuse(route: Route, status: number, code: string, field: string | null = null) {
+  const errors = [{ code, field, message: "the API's own text" }];
+  return route.fulfill({ status, json: { data: null, errors, code, status } });
+}
 
 async function inDatabase<T>(work: (client: SchemaSession['client']) => Promise<T>): Promise<T> {
   const database = await openSchemaSession({ url: databaseUrl(`${runPrefix()}_web`) });
@@ -105,5 +197,27 @@ export async function setDescription(organizationId: string, description: string
 export async function setName(organizationId: string, name: string): Promise<void> {
   await inDatabase(async (client) => {
     await client.query('UPDATE organizations SET name = $2 WHERE id = $1', [organizationId, name]);
+  });
+}
+
+/** An active workspace of the organization with `owner` as its only owner. */
+export async function insertedWorkspace(organizationId: string, owner: Account): Promise<void> {
+  await inDatabase(async (client) => {
+    const user = await userId(client, owner);
+    const { rows } = await client.query<{ id: string }>(
+      'SELECT id FROM organization_memberships WHERE organization_id = $1 AND user_id = $2',
+      [organizationId, user],
+    );
+    await insertWorkspaceMembership(client, {
+      organizationId,
+      workspaceId: await insertWorkspace(client, {
+        organizationId,
+        status: 'ACTIVE',
+        activatedAt: new Date(),
+      }),
+      userId: user,
+      organizationMembershipId: rows[0]?.id,
+      role: 'OWNER',
+    });
   });
 }

@@ -8,6 +8,7 @@ import {
 } from '@workaholyx/contracts';
 import { useEffect, useRef, useState } from 'react';
 import { FormError } from '../../../../../components/form-error';
+import { Leave } from '../../../../../components/leave';
 import { Alert } from '../../../../../components/ui/alert';
 import { Button } from '../../../../../components/ui/button';
 import { request } from '../../../../../lib/api/client';
@@ -21,8 +22,25 @@ const UNKNOWN =
   'We could not find out whether your changes are saved. Save them again to make sure.';
 
 export function OrganizationSettings() {
+  const { user, organization } = useOrganization();
+  return (
+    <>
+      {organization.membership.role === 'OWNER' ? <SettingsForm /> : <SettingsText />}
+      <Leave
+        user={user}
+        kind="organization"
+        id={organization.id}
+        name={organization.name}
+        consequences="You lose access to this organization, and your membership in every workspace of it ends. Invitations you have sent that nobody has accepted yet are cancelled. To come back, you need a new invitation."
+        lastOwner="You are the last active owner of this organization or of one of its workspaces. It needs another active owner first."
+        next="/"
+      />
+    </>
+  );
+}
+
+function SettingsText() {
   const { organization } = useOrganization();
-  if (organization.membership.role === 'OWNER') return <SettingsForm />;
   return (
     <dl className="flex flex-col gap-4">
       <div>
