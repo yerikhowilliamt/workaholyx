@@ -583,6 +583,27 @@ test.describe('the members', () => {
     expect(changes(requests)).toHaveLength(2);
   });
 
+  test('leaves the focus where the person has gone since', async ({ page }) => {
+    const {
+      owner,
+      id,
+      page: path,
+      url,
+      members,
+    } = await acme([{ name: 'Ben', status: 'DEACTIVATED' }]);
+    await openAs(page, owner, path);
+    await expect(memberRows(page)).toHaveCount(2);
+    // Somebody else was faster, so the answer is a refusal.
+    if (members[0] !== undefined) await setAccess(id, members[0], 'ACTIVE');
+    const answer = await holdAnswer(page, `${url}/*/reactivate`, 'POST');
+    await button(page, 'Reactivate Ben').click();
+    await answer.arrived;
+    await link(page, 'Overview').focus();
+    await answer.release();
+    await expect(main(page).getByText('Ben is already active.')).toBeVisible();
+    await expect(link(page, 'Overview')).toBeFocused();
+  });
+
   // The API refuses only somebody it also refuses the organization, so the refusals are written.
   for (const [status, code, text] of [
     [403, 'FORBIDDEN', 'You are not allowed to do this.'],

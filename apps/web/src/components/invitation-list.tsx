@@ -5,11 +5,12 @@ import { useEffect, useRef, useState } from 'react';
 import { ROLE_NAMES } from '../app/(app)/organizations/organization-list';
 import { request } from '../lib/api/client';
 import { errorText, explain } from '../lib/api/errors';
+import { useAction } from '../lib/forms/use-form';
 import { cacheKey } from '../lib/query/keys';
 import { useList } from '../lib/query/use-list';
 import { useChange } from '../lib/session/change';
 import { hasRoleAlready, notKnownWhetherSent, TOO_MANY_INVITATIONS } from './invite-form';
-import { List, Row } from './list';
+import { isLeftAt, List, Row } from './list';
 import { ActionButton, MOMENT } from './member-row';
 import { Alert } from './ui/alert';
 
@@ -23,19 +24,33 @@ export function InvitationList({
   kind,
   id,
   refused,
+  onCommand,
+  otherCommands,
 }: {
   user: CurrentUser;
   kind: 'organization' | 'workspace';
   id: string;
   refused: () => void;
+  onCommand: () => void;
+  /** How many commands were started outside the list; each one makes its message old. */
+  otherCommands: number;
 }) {
   const change = useChange(user);
-  const [notice, setNotice] = useState<{ tone: 'success' | 'danger'; text: string }>();
+  const [notice, setNotice] = useState<{
+    tone: 'success' | 'danger';
+    text: string;
+    opener: HTMLElement;
+  }>();
   const noticeRef = useRef<HTMLDivElement>(null);
-  // The row and its button can be gone.
+  // The row and its button can be gone, and the person can have moved on since the click.
   useEffect(() => {
-    if (notice !== undefined) noticeRef.current?.focus();
+    if (notice !== undefined && isLeftAt(notice.opener)) noticeRef.current?.focus();
   }, [notice]);
+  const [seen, setSeen] = useState(otherCommands);
+  if (seen !== otherCommands) {
+    setSeen(otherCommands);
+    setNotice(undefined);
+  }
 
   const list = useList(
     cacheKey({ user }, id, 'invitations'),
@@ -51,7 +66,7 @@ export function InvitationList({
     },
   );
 
-  const act = async (verb: 'resend' | 'cancel', invitation: Invitation) => {
+  const act = async (verb: 'resend' | 'cancel', invitation: Invitation, opener: HTMLElement) => {
     const { email, workspace } = invitation;
     // The routes of an organization answer 404 for an invitation of its workspaces.
     const scope =
@@ -59,6 +74,7 @@ export function InvitationList({
         ? (`/organizations/${id}` as const)
         : (`/workspaces/${workspace.id}` as const);
     setNotice(undefined);
+    onCommand();
     try {
       const answer = await change(async () => {
         const changed = await request('POST', `${scope}/invitations/${invitation.id}/${verb}`, {
@@ -86,15 +102,19 @@ export function InvitationList({
       });
       setNotice({
         tone: 'success',
+        opener,
         text:
           verb === 'resend'
             ? `A new link is on its way to ${email}. It works until ${MOMENT.format(new Date(answer.expiresAt))}, and the old link no longer works.`
             : `The invitation for ${email} is cancelled. Its link no longer works.`,
       });
     } catch (error) {
-      setNotice({ tone: 'danger', text: errorText(error) });
+      setNotice({ tone: 'danger', text: errorText(error), opener });
     }
   };
+  // One command at a time for the whole list: a second one would replace what the first has to say,
+  // or call an invitation closed that the first has just replaced.
+  const command = useAction(act);
 
   return (
     // An address in a message can be longer than a phone is wide.
@@ -136,8 +156,16 @@ export function InvitationList({
                 </p>
               </div>
               <div className="flex shrink-0 gap-2 max-md:mt-2 md:ml-auto">
-                <ActionButton name={which} label="Resend" run={() => act('resend', invitation)} />
-                <ActionButton name={which} label="Cancel" run={() => act('cancel', invitation)} />
+                <ActionButton
+                  name={which}
+                  label="Resend"
+                  run={(opener) => command.run('resend', invitation, opener)}
+                />
+                <ActionButton
+                  name={which}
+                  label="Cancel"
+                  run={(opener) => command.run('cancel', invitation, opener)}
+                />
               </div>
             </Row>
           );

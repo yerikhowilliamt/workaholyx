@@ -36,17 +36,25 @@ export function InviteForm({
   user,
   kind,
   id,
+  onCommand,
+  otherCommands,
 }: {
   user: CurrentUser;
   kind: 'organization' | 'workspace';
   id: string;
+  onCommand: () => void;
+  /** How many commands were started outside the form; each one makes its message old. */
+  otherCommands: number;
 }) {
   const change = useChange(user);
   const [sent, setSent] = useState<{ tone: 'success' | 'info'; text: string }>();
   const submit = useRef<HTMLButtonElement>(null);
+  const [isOld, setOld] = useState(false);
 
   const form = useForm(createInvitationRequestSchema, MESSAGES, async (body) => {
     setSent(undefined);
+    setOld(false);
+    onCommand();
     const fields = submit.current?.form?.elements;
     if (!fields) return;
     const email = fields.namedItem('email') as HTMLInputElement;
@@ -83,6 +91,14 @@ export function InviteForm({
     );
   });
 
+  const [seen, setSeen] = useState(otherCommands);
+  if (seen !== otherCommands) {
+    setSeen(otherCommands);
+    setSent(undefined);
+    // The failure of a request that is still on its way has yet to be said.
+    if (!form.pending) setOld(true);
+  }
+
   return (
     // An address in a message can be longer than a phone is wide.
     <section aria-labelledby="invite" className="flex flex-col gap-4 wrap-anywhere">
@@ -90,9 +106,9 @@ export function InviteForm({
         Invite someone
       </h2>
       <form {...form.props} className="flex flex-col gap-4">
-        {/* A field that is refused before anything is sent leaves `sent` as it was. */}
-        {form.code === null && sent !== undefined && <Alert tone={sent.tone}>{sent.text}</Alert>}
-        <FormError error={form.error} />
+        {/* A field refused before anything is sent leaves this: it names its own address. */}
+        {sent !== undefined && <Alert tone={sent.tone}>{sent.text}</Alert>}
+        <FormError error={isOld ? undefined : form.error} />
         <Field label="Email" error={form.errors.email}>
           {(control) => <Input name="email" type="email" autoComplete="off" {...control} />}
         </Field>

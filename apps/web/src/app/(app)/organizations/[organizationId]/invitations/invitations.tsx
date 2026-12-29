@@ -16,13 +16,29 @@ function OwnerInvitations() {
   const cache = useQueryClient();
   // What the form says holds an address too: a refused list builds the form again, empty.
   const [refusals, setRefusals] = useState(0);
+  // A new command, in the form or in the list, takes away what the other one still says.
+  const [sends, setSends] = useState(0);
+  const [commands, setCommands] = useState(0);
   return (
     <>
-      <InviteForm key={refusals} user={user} kind="organization" id={organization.id} />
+      <InviteForm
+        key={refusals}
+        user={user}
+        kind="organization"
+        id={organization.id}
+        onCommand={() => {
+          setSends((count) => count + 1);
+        }}
+        otherCommands={commands}
+      />
       <InvitationList
         user={user}
         kind="organization"
         id={organization.id}
+        onCommand={() => {
+          setCommands((count) => count + 1);
+        }}
+        otherCommands={sends}
         refused={() => {
           setRefusals((count) => count + 1);
           void cache.invalidateQueries({

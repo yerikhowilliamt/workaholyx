@@ -9,7 +9,7 @@ import {
 } from '@workaholyx/contracts';
 import { useEffect, useRef, useState } from 'react';
 import { ConfirmDialog } from '../../../../../components/confirm-dialog';
-import { List } from '../../../../../components/list';
+import { isLeftAt, List } from '../../../../../components/list';
 import { MemberRow } from '../../../../../components/member-row';
 import { Alert } from '../../../../../components/ui/alert';
 import { request } from '../../../../../lib/api/client';
@@ -61,10 +61,11 @@ function MemberList() {
     member: OrganizationMember;
     opener: HTMLElement;
   } | null>(null);
-  const [problem, setProblem] = useState<unknown>();
+  const [problem, setProblem] = useState<{ error: unknown; opener: HTMLElement }>();
   const problemRef = useRef<HTMLDivElement>(null);
+  // The person can have moved on since the click.
   useEffect(() => {
-    if (problem !== undefined) problemRef.current?.focus();
+    if (problem !== undefined && isLeftAt(problem.opener)) problemRef.current?.focus();
   }, [problem]);
 
   const path = `/organizations/${organization.id}/members` as const;
@@ -112,10 +113,12 @@ function MemberList() {
   });
   const reactivate = (member: OrganizationMember) => ({
     label: 'Reactivate',
-    run: async () => {
+    run: async (opener: HTMLElement) => {
       setProblem(undefined);
       // Above the list: the row itself can go away.
-      await send('reactivate', member).catch(setProblem);
+      await send('reactivate', member).catch((error: unknown) => {
+        setProblem({ error, opener });
+      });
     },
   });
 
@@ -127,7 +130,7 @@ function MemberList() {
       {/* A command can be answered after the list was refused. */}
       {problem !== undefined && list.items !== undefined && (
         <div ref={problemRef} tabIndex={-1} className="outline-none">
-          <Alert tone="danger">{errorText(problem)}</Alert>
+          <Alert tone="danger">{errorText(problem.error)}</Alert>
         </div>
       )}
       <List label="Members" list={list} empty={null}>

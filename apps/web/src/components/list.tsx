@@ -94,7 +94,7 @@ export function List<Item>({
 }
 
 /** Whether the focus is where a click on `button` left it; the person can have moved on since. */
-function isLeftAt(button: HTMLButtonElement | null): boolean {
+export function isLeftAt(button: HTMLElement | null): boolean {
   const { activeElement, body } = document;
   return activeElement === body || activeElement === button;
 }

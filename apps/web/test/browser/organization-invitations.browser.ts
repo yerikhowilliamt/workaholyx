@@ -92,6 +92,9 @@ test.describe('inviting', () => {
     await sendTo(page, first);
     await expect(says(page, invited(first))).toBeVisible();
     await expect(row(page, first)).toContainText(/Member · Expires \d/);
+    await expect(says(page, invited(first))).toContainText(
+      await row(page, first).locator('time').innerText(),
+    );
     const expiry = await row(page, first).locator('time').getAttribute('datetime');
     const left = Date.parse(expiry ?? '') - Date.now();
     expect(left).toBeGreaterThan(6 * DAY);
@@ -262,6 +265,7 @@ test.describe('resending and cancelling', () => {
     await expect(listMessage(page)).toHaveText(RESENT(invitee.email));
     await expect(listMessage(page)).toBeFocused();
     await expect(expiry).not.toHaveAttribute('datetime', before);
+    await expect(listMessage(page)).toContainText(await expiry.innerText());
     // Never compared in the open: a failure would print the tokens.
     await expect
       .poll(async () => (await emailedToken(invitee.email, '/accept-invitation')) !== old, {
@@ -295,6 +299,14 @@ test.describe('resending and cancelling', () => {
     await invite(page.context(), `/workspaces/${workspace}`, address);
     await show(page, path);
     await expect(row(page, address)).toContainText('Workspace: Finance');
+    // Written here: the API refuses so once the person holds the role in the workspace.
+    const resend = `**/api/workspaces/${workspace}/invitations/*/resend`;
+    await page.route(resend, (route) => refuse(route, 409, 'ALREADY_HAS_ROLE'));
+    await button(page, `Resend ${address}, Member, Finance`).click();
+    await expect(listMessage(page)).toHaveText(
+      `${address} is already a member or an owner of Finance.`,
+    );
+    await page.unroute(resend);
     const requests = await received(async () => {
       await button(page, `Resend ${address}, Member, Finance`).click();
       await expect(listMessage(page)).toHaveText(RESENT(address));
@@ -359,6 +371,115 @@ test.describe('resending and cancelling', () => {
   });
 });
 
+test.describe('commands that meet', () => {
+  test('sends one command of the list at a time', async ({ page }) => {
+    const { path, url, scope } = await acme(page);
+    const [first, second] = [newAddress(), newAddress()];
+    await invite(page.context(), scope, first);
+    await invite(page.context(), scope, second);
+    await show(page, path);
+    await expect(rows(page)).toHaveCount(2);
+    const requests = await received(async () => {
+      const answer = await holdAnswer(page, `${url}/*/resend`, 'POST');
+      await button(page, `Resend ${first}, Member`).click();
+      await answer.arrived;
+      await button(page, `Cancel ${first}, Member`).click();
+      await button(page, `Cancel ${second}, Member`).click();
+      await answer.release();
+      await expect(listMessage(page)).toHaveText(RESENT(first));
+      await expect(rows(page)).toHaveCount(2);
+      await button(page, `Cancel ${second}, Member`).click();
+      await expect(listMessage(page)).toHaveText(CANCELLED(second));
+    });
+    expect(changes(requests).map((request) => request.split('/').at(-1))).toEqual([
+      'resend',
+      'cancel',
+    ]);
+  });
+
+  test('takes away what the form said when the list is asked, and the other way', async ({
+    page,
+  }) => {
+    const { id, path, scope } = await acme(page);
+    const [address, member, other] = [newAddress(), newAddress(), newAddress()];
+    await insertMembers(id, [{ name: 'Anna', email: member }]);
+    await invite(page.context(), scope, other);
+    await show(page, path);
+    await sendTo(page, address);
+    await expect(says(page, invited(address))).toBeVisible();
+    await button(page, `Cancel ${address}, Member`).click();
+    await expect(listMessage(page)).toHaveText(CANCELLED(address));
+    await expect(says(page, invited(address))).toHaveCount(0);
+
+    await sendTo(page, address);
+    await expect(says(page, invited(address))).toBeVisible();
+    await expect(listMessage(page)).toHaveCount(0);
+
+    await sendTo(page, member);
+    await expect(main(page).getByRole('alert')).toHaveText(HAS_ROLE(member));
+    await button(page, `Cancel ${other}, Member`).click();
+    await expect(listMessage(page)).toHaveText(CANCELLED(other));
+    await expect(main(page).getByRole('alert')).toHaveCount(0);
+  });
+
+  test('still says why an invitation on its way was refused', async ({ page }) => {
+    const { id, path, url, scope } = await acme(page);
+    const [member, other] = [newAddress(), newAddress()];
+    await insertMembers(id, [{ name: 'Anna', email: member }]);
+    await invite(page.context(), scope, other);
+    await show(page, path);
+    const answer = await holdAnswer(page, url, 'POST');
+    await sendTo(page, member);
+    await answer.arrived;
+    await button(page, `Cancel ${other}, Member`).click();
+    await expect(listMessage(page)).toHaveText(CANCELLED(other));
+    await answer.release();
+    await expect(main(page).getByRole('alert')).toHaveText(HAS_ROLE(member));
+  });
+
+  test('leaves the focus where the person has gone since', async ({ page }) => {
+    const { path, url, scope } = await acme(page);
+    const address = newAddress();
+    await invite(page.context(), scope, address);
+    await show(page, path);
+    const answer = await holdAnswer(page, `${url}/*/resend`, 'POST');
+    await button(page, `Resend ${address}, Member`).click();
+    await answer.arrived;
+    await email(page).click();
+    await answer.release();
+    await expect(listMessage(page)).toHaveText(RESENT(address));
+    await expect(email(page)).toBeFocused();
+  });
+
+  test('keeps the success message after a second Enter', async ({ page }) => {
+    const { path } = await acme(page);
+    const address = newAddress();
+    await show(page, path);
+    await email(page).fill(address);
+    await email(page).press('Enter');
+    await expect(says(page, invited(address))).toBeVisible();
+    // The field is empty by now.
+    await email(page).press('Enter');
+    await expect(email(page)).toHaveAttribute('aria-invalid', 'true');
+    await expect(says(page, invited(address))).toBeVisible();
+  });
+
+  test('drops the last success when the next result is not known', async ({ page }) => {
+    const { path, url } = await acme(page);
+    const [sent, lost] = [newAddress(), newAddress()];
+    await show(page, path);
+    await sendTo(page, sent);
+    await expect(says(page, invited(sent))).toBeVisible();
+    await page.route(url, async (route) => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      await route.abort();
+    });
+    await sendTo(page, lost);
+    await expect(main(page).getByRole('alert')).toContainText(lost);
+    await expect(says(page, invited(sent))).toHaveCount(0);
+  });
+});
+
 test.describe('who may see them', () => {
   test('tells a Member that only owners see the invitations', async ({ page }) => {
     const member = await verifiedAccount();
@@ -404,6 +525,41 @@ test.describe('who may see them', () => {
       await expect(says(page, invited(address))).toHaveCount(0);
     });
   }
+
+  test('says nothing about an invitation answered after the list is refused', async ({ page }) => {
+    const { id, path, url, scope } = await acme(page);
+    const address = newAddress();
+    await invite(page.context(), scope, address);
+    await show(page, path);
+    const answer = await holdAnswer(page, `${url}/*/resend`, 'POST');
+    await button(page, `Resend ${address}, Member`).click();
+    await answer.arrived;
+    await page.route(`${LIST}/${id}`, (route) => refuse(route, 429, 'RATE_LIMITED'));
+    await page.route(url, (route) => refuse(route, 403, 'FORBIDDEN'));
+    await comeBackAndRead(page, url);
+    await expect(rows(page)).toHaveCount(0);
+    await page.route(url, (route) => refuse(route, 429, 'RATE_LIMITED'));
+    const again = page.waitForResponse(url);
+    await answer.release();
+    await (await again).finished();
+    await expect(
+      main(page)
+        .getByRole('alert')
+        .filter({ hasText: /Too many/ }),
+    ).not.toHaveCount(0);
+    await expect(main(page)).not.toContainText('@workaholyx.invalid');
+  });
+
+  test('reads the organization again when the list is refused', async ({ page }) => {
+    const { id, url } = await acme(page);
+    await show(page, `/organizations/${id}`);
+    await expect(link(page, 'Invitations')).toBeVisible();
+    await page.route(url, (route) => refuse(route, 403, 'FORBIDDEN'));
+    // Opening a section reads only what the section shows.
+    const reread = page.waitForRequest(`${LIST}/${id}`);
+    await link(page, 'Invitations').click();
+    await reread;
+  });
 
   test('shows no address before the API has answered this visit', async ({ page }) => {
     const { path, url, scope } = await acme(page);
