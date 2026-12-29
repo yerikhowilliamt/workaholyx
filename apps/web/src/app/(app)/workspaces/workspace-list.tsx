@@ -15,6 +15,8 @@ import { cacheKey } from '../../../lib/query/keys';
 import { type PagedList, useList } from '../../../lib/query/use-list';
 import { organizationKey, ROLE_NAMES } from '../organizations/organization-list';
 
+export const workspaceKey = (user: CurrentUser, id: string) => cacheKey({ user }, id, 'workspace');
+
 /** The organization's workspaces that the person can see, the newest last. */
 export function useWorkspaces(user: CurrentUser, organizationId: string): PagedList<Workspace> {
   const cache = useQueryClient();

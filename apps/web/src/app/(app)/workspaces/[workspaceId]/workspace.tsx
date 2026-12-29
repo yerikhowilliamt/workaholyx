@@ -9,8 +9,8 @@ import {
 } from '@workaholyx/contracts';
 import { createContext, type ReactNode, useContext } from 'react';
 import { Scope, ScopeAddress, ScopeHead } from '../../../../components/scope';
-import { cacheKey } from '../../../../lib/query/keys';
 import { organizationKey, ROLE_NAMES } from '../../organizations/organization-list';
+import { workspaceKey } from '../workspace-list';
 
 interface Shown {
   readonly user: CurrentUser;
@@ -26,8 +26,6 @@ export function useWorkspace(): Shown {
   if (shown === null) throw new Error('useWorkspace() is for the pages of a workspace.');
   return shown;
 }
-
-export const workspaceKey = (user: CurrentUser, id: string) => cacheKey({ user }, id, 'workspace');
 
 /**
  * What every page of one workspace shares. It reads the workspace, then its organization, whose

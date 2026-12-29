@@ -33,7 +33,8 @@ export function AccountMenu({
     // they would miss the error of a sign-out, and it takes the focus back from the heading of the
     // page the menu led to.
     <DropdownMenu modal={false} open={open} onOpenChange={setOpen}>
-      <Tooltip label="Account menu">
+      {/* Beside the button: below it would lie the error of a sign-out. */}
+      <Tooltip label="Account menu" side="left">
         <DropdownMenuTrigger asChild>
           <Button variant="ghost" size="icon" aria-label={`Account menu, ${initials(name)}`}>
             <Avatar name={name} />

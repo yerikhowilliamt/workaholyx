@@ -14,6 +14,7 @@ import {
   comeBack,
   comeBackAndRead,
   createEnded,
+  deactivateInWorkspace,
   heading,
   holdAnswer,
   holdCreate,
@@ -428,6 +429,147 @@ test.describe('one workspace', () => {
       await expect(main(page)).not.toContainText('Acme');
     });
   }
+});
+
+const location = (page: Page) => page.getByRole('navigation', { name: 'Location' });
+const switcher = (page: Page, workspace: string) =>
+  location(page).getByRole('button', { name: workspace });
+const items = (page: Page) => page.getByRole('menu').getByRole('menuitem');
+
+test.describe('the location', () => {
+  async function three(account: Account) {
+    const { organization, other } = await organizationWithOwner(account, 'MEMBER');
+    const ids: string[] = [];
+    for (const each of ['Alpha', 'Beta', 'Delta']) {
+      const id = await insertedWorkspace(organization, other, each);
+      const status = each === 'Delta' ? 'DEACTIVATED' : 'ACTIVE';
+      await addToWorkspace(organization, id, account, 'MEMBER', status);
+      ids.push(id);
+    }
+    return { organization, alpha: ids[0] ?? '' };
+  }
+
+  test('leads to another workspace, and to all of them', async ({ page }) => {
+    const account = await verifiedAccount();
+    const { organization, alpha } = await three(account);
+    await openAs(page, account, `/workspaces/${alpha}`);
+    await switcher(page, 'Alpha').click();
+    // Neither the one on the page nor the one the person may not open.
+    await expect(items(page)).toHaveText(['Beta', 'All workspaces']);
+    await items(page).filter({ hasText: 'Beta' }).click();
+    await expect(heading(page, 'Beta')).toBeFocused();
+    await switcher(page, 'Beta').click();
+    await expect(items(page)).toHaveText(['Alpha', 'All workspaces']);
+    await items(page).filter({ hasText: 'All workspaces' }).click();
+    await expect(heading(page, 'Acme')).toBeFocused();
+    await expect(page).toHaveURL(`${webOrigin()}/organizations/${organization}`);
+    await expect(location(page)).toHaveCount(0);
+  });
+
+  test('reads the list only when the menu is opened', async ({ page }) => {
+    const account = await verifiedAccount();
+    const { organization, alpha } = await three(account);
+    // As the API is asked, without the web app's `/api`.
+    const read = `GET /organizations/${organization}/workspaces`;
+    const before = await received(async () => {
+      await openAs(page, account, `/workspaces/${alpha}`);
+      await expect(switcher(page, 'Alpha')).toBeVisible();
+    });
+    expect(before).not.toContain(read);
+    const answer = await holdAnswer(page, listUrl(organization), 'GET');
+    await switcher(page, 'Alpha').click();
+    await answer.arrived;
+    // The way to the organization does not wait for the list.
+    await expect(items(page).last()).toHaveText('All workspaces');
+    await expect(page.getByRole('menu').getByRole('status', { name: 'Loading' })).toBeVisible();
+    await answer.release();
+    await expect(items(page)).toHaveText(['Beta', 'All workspaces']);
+  });
+
+  test('keeps the way to the organization after more workspaces than one page', async ({
+    page,
+  }) => {
+    const account = await verifiedAccount();
+    const organization = await insertedOrganization({ member: account, name: 'Acme' });
+    const first = await insertedWorkspace(organization, account, 'Alpha');
+    for (let number = 0; number < 50; number += 1) {
+      await insertedWorkspace(organization, undefined, `Workspace ${String(number)}`);
+    }
+    await openAs(page, account, `/workspaces/${first}`);
+    await switcher(page, 'Alpha').click();
+    await expect(items(page).last()).toHaveText('All workspaces');
+    await expect(items(page)).toHaveCount(50);
+  });
+
+  test('is left out on a phone', async ({ page }) => {
+    const account = await verifiedAccount();
+    const organization = await insertedOrganization({ member: account, name: 'Acme' });
+    const id = await insertedWorkspace(organization, account, 'W'.repeat(100));
+    await openAs(page, account, `/workspaces/${id}`);
+    await page.setViewportSize({ width: 768, height: 800 });
+    await expect(location(page)).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(768);
+    await expect(accountMenu(page)).toBeInViewport({ ratio: 1 });
+    await switcher(page, 'W'.repeat(100)).click();
+    await expectAccessible(page);
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 767, height: 800 });
+    await expect(location(page)).toBeHidden();
+  });
+
+  for (const where of ['workspace', 'organization'] as const) {
+    test(`goes when the access to the ${where} is taken away`, async ({ page }) => {
+      const account = await verifiedAccount();
+      const { organization, other } = await organizationWithOwner(account, 'MEMBER');
+      const id = await insertedWorkspace(organization, other, 'Design');
+      await addToWorkspace(organization, id, account);
+      await openAs(page, account, `/workspaces/${id}`);
+      await expect(switcher(page, 'Design')).toBeVisible();
+      if (where === 'workspace') await deactivateInWorkspace(id, account);
+      else await setAccess(organization, account, 'DEACTIVATED');
+      await comeBack(page);
+      await expect(heading(page, 'Access suspended')).toBeVisible();
+      await expect(location(page)).toHaveCount(0);
+      await expect(page.getByRole('banner')).not.toContainText('Design');
+    });
+  }
+
+  test('never shows the workspace of the person before', async ({ page, context }) => {
+    const [a, b] = [await verifiedAccount('Person A'), await verifiedAccount('Person B')];
+    const organization = await insertedOrganization({ member: a, name: 'Acme' });
+    const id = await insertedWorkspace(organization, a, 'Design');
+    await openAs(page, a, `/workspaces/${id}`);
+    await expect(switcher(page, 'Design')).toBeVisible();
+    await sessionOf(context, b);
+    // The window getting the focus is when the page asks again who is signed in.
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(accountMenu(page)).toHaveAccessibleName('Account menu, PB');
+    await expect(heading(page, 'Page not found')).toBeVisible();
+    await expect(location(page)).toHaveCount(0);
+    await expect(page.getByRole('banner')).not.toContainText('Design');
+  });
+});
+
+test('keeps the bar above the rows that scroll under it', async ({ page }) => {
+  const account = await verifiedAccount();
+  const organization = await insertedOrganization({ member: account, name: 'Acme' });
+  for (let number = 0; number < 8; number += 1) {
+    await insertedWorkspace(organization, account, `Workspace ${String(number)}`);
+  }
+  await openAs(page, account, `/organizations/${organization}`);
+  await page.setViewportSize({ width: 390, height: 400 });
+  await expect(rows(page)).toHaveCount(8);
+  const topmostInBar = await rows(page)
+    .nth(3)
+    .evaluate((row) => {
+      const bar = document.querySelector('header');
+      // The middle of the row, behind the middle of the bar.
+      const box = row.getBoundingClientRect();
+      window.scrollBy(0, box.top + box.height / 2 - 28);
+      const at = row.getBoundingClientRect();
+      return bar?.contains(document.elementFromPoint(at.left + 8, 28)) ?? false;
+    });
+  expect(topmostInBar).toBe(true);
 });
 
 for (const scheme of ['dark', 'light'] as const) {

@@ -46,6 +46,16 @@ export function ScopeAddress({
   );
 }
 
+/** The read of one organization or workspace, with a refusal in place of the data. */
+export function readScope<T extends Schema>(path: `/${string}`, schema: T) {
+  return ({ signal }: { signal: AbortSignal }) =>
+    request('GET', path, { schema, signal }).catch((failure: unknown) => {
+      const code = failure instanceof ApiError ? failure.code : null;
+      if (code === 'FORBIDDEN' || code === 'NOT_FOUND') return code;
+      throw failure;
+    });
+}
+
 /**
  * Reads one organization or workspace and shows `children` only when the read is not refused.
  * Otherwise: loading, the 404 page (the API answers so for an unknown ID and for one of others, so
@@ -74,12 +84,7 @@ export function Scope<T extends Schema>({
     refetchOnMount: 'always',
     // A refusal takes the place of what was read before. As an error it would stand beside it, and
     // the next read without an answer would bring the content back.
-    queryFn: ({ signal }) =>
-      request('GET', path, { schema, signal }).catch((failure: unknown) => {
-        const code = failure instanceof ApiError ? failure.code : null;
-        if (code === 'FORBIDDEN' || code === 'NOT_FOUND') return code;
-        throw failure;
-      }),
+    queryFn: readScope(path, schema),
   });
 
   // A refusal of an earlier visit says nothing about now, so each visit waits for its own answer. A

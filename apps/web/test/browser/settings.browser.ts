@@ -21,6 +21,7 @@ import {
 } from './accounts';
 import { expectFingerSize } from './finger-size';
 import { expectAccessible, settled } from './accessible';
+import { insertedOrganization } from './organizations';
 import { initials } from '../../src/components/avatar';
 import { webOrigin } from './stack';
 
@@ -299,6 +300,80 @@ for (const state of ['', ' and its error', ', its error and the banner above it'
           return ((await field.boundingBox())?.y ?? 0) - (header?.y ?? 0) - (header?.height ?? 0);
         })
         .toBeGreaterThanOrEqual(0);
+    }
+  });
+}
+
+for (const width of [320, 390, 1280]) {
+  test(`shows the label of the account menu beside the error of a sign-out, ${String(width)}px`, async ({
+    page,
+  }) => {
+    await openAs(page, await verifiedAccount());
+    await page.setViewportSize({ width, height: 700 });
+    await page.route(LOGOUT, (route) => route.abort());
+    await signOut(page);
+    await expectSignOutError(page, 'The server could not be reached. Check your connection.');
+    // The focus is back on the button, so its label shows.
+    const label = page
+      .locator('[data-radix-popper-content-wrapper]')
+      .filter({ hasText: 'Account menu' });
+    await expect(label).toBeVisible();
+    const error = await page.getByRole('banner').getByRole('alert').boundingBox();
+    const box = await label.boundingBox();
+    if (error === null || box === null) throw new Error('Not on the screen.');
+    const apart =
+      box.y + box.height <= error.y ||
+      box.y >= error.y + error.height ||
+      box.x + box.width <= error.x ||
+      box.x >= error.x + error.width;
+    expect(apart, JSON.stringify({ error, box })).toBe(true);
+  });
+}
+
+for (const state of ['', ' and its error'] as const) {
+  // 8px covered is where Firefox does not scroll; a filled text box is where no browser does.
+  test(`brings a control that Tab reaches out from under the bar${state}`, async ({ page }) => {
+    const account = await verifiedAccount();
+    const organization = await insertedOrganization({ member: account, name: 'Acme' });
+    await openAs(page, account, `/organizations/${organization}/workspaces/new`);
+    const name = page.getByLabel('Name', { exact: true });
+    const text = page.getByLabel('Description (optional)', { exact: true });
+    const zone = page.getByLabel('Time zone', { exact: true });
+    await text.fill(Array.from({ length: 12 }, (_, line) => `line ${String(line)}`).join('\n'));
+    if (state !== '') {
+      await page.route(LOGOUT, (route) => route.abort());
+      await signOut(page);
+      await expectSignOutError(page, 'The server could not be reached. Check your connection.');
+    }
+    await page.setViewportSize({ width: 390, height: 400 });
+    // Room below, so that every field can be scrolled under the bar.
+    await page.evaluate(() => {
+      document.body.style.paddingBottom = '2000px';
+    });
+    for (const [field, next] of [
+      [name, text],
+      [text, zone],
+    ] as const) {
+      for (const covered of [8, 40]) {
+        await next.evaluate((element) => {
+          (element as HTMLElement).focus({ preventScroll: true });
+        });
+        await field.evaluate((element, hidden) => {
+          const bar = document.querySelector('header')?.getBoundingClientRect().bottom ?? 0;
+          window.scrollBy(0, element.getBoundingClientRect().top - (bar - hidden));
+        }, covered);
+        await page.keyboard.press('Shift+Tab');
+        await expect(field).toBeFocused();
+        await expect
+          .poll(() =>
+            field.evaluate(
+              (element) =>
+                element.getBoundingClientRect().top -
+                (document.querySelector('header')?.getBoundingClientRect().bottom ?? 0),
+            ),
+          )
+          .toBeGreaterThanOrEqual(0);
+      }
     }
   });
 }

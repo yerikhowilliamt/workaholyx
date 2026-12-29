@@ -248,6 +248,17 @@ export async function setAccess(
   });
 }
 
+/** What an owner of a workspace does to a member of it. */
+export async function deactivateInWorkspace(workspaceId: string, member: Person): Promise<void> {
+  await inDatabase(async (client) => {
+    await client.query(
+      `UPDATE workspace_memberships SET status = 'DEACTIVATED', deactivated_at = now()
+        WHERE workspace_id = $1 AND user_id = $2`,
+      [workspaceId, await userId(client, member)],
+    );
+  });
+}
+
 /** What another owner writes into the settings. */
 export async function setDescription(organizationId: string, description: string): Promise<void> {
   await inDatabase(async (client) => {
