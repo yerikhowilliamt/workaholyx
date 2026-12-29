@@ -12,8 +12,10 @@ import {
   button,
   changes,
   comeBack,
+  comeBackAndRead,
   createEnded,
   heading,
+  holdAnswer,
   holdCreate,
   insertedOrganization,
   insertedWorkspace,
@@ -217,6 +219,9 @@ test.describe('creating', () => {
       await request.arrived;
       request.end(end);
       await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
+      await expect(
+        main(page).getByText('We could not find out whether the workspace was created.'),
+      ).toBeVisible();
       if (listed.length === 0) {
         await expect(main(page).getByText('There are no workspaces yet.')).toBeVisible();
       } else await expect(rows(page)).toHaveText(listed);
@@ -224,6 +229,34 @@ test.describe('creating', () => {
       expect(posts).toBe(1);
     });
   }
+
+  test('leaves a person who has gone elsewhere where they are', async ({ page }) => {
+    const account = await verifiedAccount();
+    const organization = await insertedOrganization({ member: account, name: 'Acme' });
+    await openAs(page, account, form(organization));
+    const request = await holdCreate(page, listUrl(organization));
+    await create(page, 'Design');
+    await request.arrived;
+    await main(page).getByRole('link', { name: 'Acme' }).click();
+    await expect(main(page).getByText('No workspaces yet')).toBeVisible();
+    const ended = createEnded(page, listPath(organization));
+    request.end((route) => route.continue());
+    await ended;
+    await expect(rows(page)).toHaveText(['DesignPending']);
+    await expect(page).toHaveURL(`${webOrigin()}/organizations/${organization}`);
+  });
+
+  test('keeps the form out of the history', async ({ page }) => {
+    const account = await verifiedAccount();
+    const organization = await insertedOrganization({ member: account, name: 'Acme' });
+    await openAs(page, account, `/organizations/${organization}`);
+    await link(page, 'New workspace').click();
+    await create(page, 'Design');
+    await expect(heading(page, 'Design')).toBeVisible();
+    await page.goBack();
+    await expect(heading(page, 'Acme')).toBeVisible();
+    await expect(page).toHaveURL(`${webOrigin()}/organizations/${organization}`);
+  });
 
   test('keeps the note of one organization apart from another', async ({ page }) => {
     const account = await verifiedAccount();
@@ -302,6 +335,56 @@ test.describe('one workspace', () => {
       await expect(heading(page, 'Acme')).toBeFocused();
     });
   }
+
+  test('keeps the page, with the error above it, when a later read fails', async ({ page }) => {
+    const account = await verifiedAccount();
+    const organization = await insertedOrganization({ member: account, name: 'Acme' });
+    const id = await insertedWorkspace(organization, account, 'Design');
+    await openAs(page, account, `/workspaces/${id}`);
+    await expect(heading(page, 'Design')).toBeVisible();
+    // The workspace and the organization are two reads, and either of them can fail.
+    for (const url of [`**/api/workspaces/${id}`, `**/api/organizations/${organization}`]) {
+      await page.route(url, (route) => refuse(route, 429, 'RATE_LIMITED'));
+      await comeBackAndRead(page, url);
+      await expect(main(page).getByRole('alert')).toContainText('Too many attempts');
+      await expect(heading(page, 'Design')).toBeVisible();
+      await expect(main(page).getByText('Boards will be added here later.')).toBeVisible();
+      await page.unroute(url);
+      await button(page, 'Try again').click();
+      await expect(main(page).getByRole('alert')).toHaveCount(0);
+    }
+  });
+
+  test('shows nothing of the workspace or organization seen before', async ({ page }) => {
+    const account = await verifiedAccount();
+    const acme = await insertedOrganization({ member: account, name: 'Acme' });
+    const bravo = await insertedOrganization({ member: account, name: 'Bravo' });
+    const alpha = await insertedWorkspace(acme, account, 'Alpha');
+    const beta = await insertedWorkspace(acme, account, 'Beta');
+    await insertedWorkspace(bravo, account, 'Gamma');
+    // Only links from here on: a page load would empty the cache.
+    await openAs(page, account, `/workspaces/${alpha}`);
+    await expect(heading(page, 'Alpha')).toBeVisible();
+    await main(page).getByRole('link', { name: 'Acme' }).click();
+    const workspace = await holdAnswer(page, `**/api/workspaces/${beta}`, 'GET');
+    await link(page, 'Beta').click();
+    await workspace.arrived;
+    await expect(main(page).getByRole('status', { name: 'Loading' })).toBeVisible();
+    await expect(main(page)).not.toContainText('Alpha');
+    await workspace.release();
+    await expect(heading(page, 'Beta')).toBeVisible();
+
+    await main(page).getByRole('link', { name: 'Acme' }).click();
+    await expect(rows(page)).toHaveText(['AlphaOwner', 'BetaOwner']);
+    await main(page).getByRole('link', { name: 'Organizations' }).click();
+    const list = await holdAnswer(page, listUrl(bravo), 'GET');
+    await link(page, 'Bravo').click();
+    await list.arrived;
+    await expect(heading(page, 'Bravo')).toBeVisible();
+    await expect(rows(page)).toHaveCount(0);
+    await list.release();
+    await expect(rows(page)).toHaveText(['GammaOwner']);
+  });
 
   test('looks the same for every workspace the person may not know of', async ({ page }) => {
     const account = await verifiedAccount();

@@ -278,7 +278,7 @@ Reads that got no answer or a 5xx are repeated at most twice, a 4xx never. So a 
 | --- | --- | --- | --- |
 | `/sign-in`, `/register`, `/forgot-password` | the page | `/check-email` | `next`, or `/` |
 | `/check-email` | `/sign-in` | the page | `/` |
-| `/`, `/settings`, `/settings/google`, `/organizations/…` | `/sign-in?next=…`, or `/sign-in` after a sign-out | `/check-email` | the page |
+| `/`, `/settings`, `/settings/google`, `/organizations/…`, `/workspaces/…` | `/sign-in?next=…`, or `/sign-in` after a sign-out | `/check-email` | the page |
 | `/verify-email`, `/reset-password` | the page | the page | the page |
 
 `next` is the path and the query of the page that asked for the sign-in. `returnPath()` (`src/lib/session/return-path.ts`) follows it only when it is a path of this site and leaves a fragment out; never redirect to a value from the address without it. A registration does not keep `next`. A sign-out the person asked for does not write it, in this tab or in the others, so the next person at the same computer neither sees the last address nor lands on it; a session that ended by itself does. Another tab that reads `/me` before the message arrives writes it at first and drops it when the message comes: when the sign-out has its answer, or, when that is lost, when the tab that asked for it has found out that it had worked. Limits: a tab that comes back from the browser's page cache heard no message and keeps it. And a page that the browser loads after the sign-out, with the back button or with a reload before the page could check the session, writes its own address, because a new document does not know why nobody is signed in; the address was in the history of that tab already.
