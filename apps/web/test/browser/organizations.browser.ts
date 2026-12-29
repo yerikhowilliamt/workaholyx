@@ -1,6 +1,6 @@
 // Organizations: the list on the home page, creating, reading and changing one, and what an address
 // that must not open looks like. Nothing is stood in for, except where a test says so.
-import { expect, type Page, type Request, type Route, test } from '@playwright/test';
+import { expect, type Page, type Route, test } from '@playwright/test';
 import { expectAccessible } from './accessible';
 import { accountMenu, signOut } from './account-menu';
 import { clientAddress, verifiedAccount } from './accounts';
@@ -11,8 +11,10 @@ import {
   changes,
   comeBack,
   comeBackAndRead,
+  createEnded,
   heading,
   holdAnswer,
+  holdCreate,
   insertedOrganization,
   insertOrganizations,
   link,
@@ -50,42 +52,6 @@ async function leaveForm(page: Page): Promise<void> {
 async function backToForm(page: Page): Promise<void> {
   await link(page, 'New organization').first().click();
   await expect(name(page)).toBeVisible();
-}
-
-/** Holds the next create request, before the API has seen it, until `end` says how it ends. */
-async function holdCreate(page: Page) {
-  const arrived = Promise.withResolvers<undefined>();
-  const ending = Promise.withResolvers<(route: Route) => Promise<void>>();
-  let held = false;
-  await page.route(LIST, async (route) => {
-    if (held || route.request().method() !== 'POST') return route.fallback();
-    held = true;
-    arrived.resolve(undefined);
-    const end = await ending.promise;
-    await end(route);
-  });
-  return { arrived: arrived.promise, end: ending.resolve };
-}
-
-/**
- * Resolves when the page has had the answer of the next create request and has read the list again.
- * Call before that request is ended, and once a list on the screen has loaded: a first read still
- * under way is not asked for again. A read asked for before the answer does not count, because a
- * page reads the list when it opens too.
- */
-function createEnded(page: Page) {
-  const isList = (url: string) => new URL(url).pathname === '/api/organizations';
-  const later = new WeakSet<Request>();
-  let answered = false;
-  page.on('response', (response) => {
-    answered ||= response.request().method() === 'POST' && isList(response.url());
-  });
-  page.on('request', (request) => {
-    if (answered) later.add(request);
-  });
-  return page.waitForResponse(
-    (response) => response.request().method() === 'GET' && later.has(response.request()),
-  );
 }
 
 async function create(page: Page, organization: string): Promise<void> {
@@ -465,6 +431,31 @@ test.describe('reads again', () => {
       await page.unroute(url);
       await button(page, 'Try again').click();
       await expect(heading(page, 'Acme')).toBeFocused();
+    });
+  }
+
+  for (const [access, refusal] of [
+    ['DEACTIVATED', 'Access suspended'],
+    ['ENDED', 'Page not found'],
+  ] as const) {
+    test(`an organization refused again after the clock was set back: "${refusal}"`, async ({
+      page,
+    }) => {
+      const account = await verifiedAccount();
+      const id = await insertedOrganization({ member: account, name: 'Acme', role: 'MEMBER' });
+      await openAs(page, account, `/organizations/${id}`);
+      await expect(heading(page, 'Acme')).toBeVisible();
+      await setAccess(id, account, access);
+      await comeBack(page);
+      await expect(heading(page, refusal)).toBeVisible();
+      await setAccess(id, account, 'ACTIVE');
+      await link(page, 'Go to the start page').click();
+      await expect(link(page, 'Acme')).toBeVisible();
+      await setAccess(id, account, access);
+      // What the first visit read now lies in the future.
+      await page.clock.setSystemTime(Date.now() - 24 * 60 * 60 * 1000);
+      await link(page, 'Acme').click();
+      await expect(heading(page, refusal)).toBeVisible();
     });
   }
 

@@ -2,7 +2,14 @@
 // organizations written straight into the test database: other people's, many at once, and changes
 // made by somebody else.
 import { randomBytes } from 'node:crypto';
-import { type Browser, type BrowserContext, expect, type Page, type Route } from '@playwright/test';
+import {
+  type Browser,
+  type BrowserContext,
+  expect,
+  type Page,
+  type Request,
+  type Route,
+} from '@playwright/test';
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
 import { databaseUrl, runPrefix } from '../../../api/test/integration/global-setup';
 import {
@@ -66,6 +73,44 @@ export async function comeBackAndRead(page: Page, url: string): Promise<void> {
     await asked;
     await (await answer).finished();
   }
+}
+
+/**
+ * Holds the next create request to `url`, before the API has seen it, until `end` says how it ends.
+ */
+export async function holdCreate(page: Page, url = LIST) {
+  const arrived = Promise.withResolvers<undefined>();
+  const ending = Promise.withResolvers<(route: Route) => Promise<void>>();
+  let held = false;
+  await page.route(url, async (route) => {
+    if (held || route.request().method() !== 'POST') return route.fallback();
+    held = true;
+    arrived.resolve(undefined);
+    const end = await ending.promise;
+    await end(route);
+  });
+  return { arrived: arrived.promise, end: ending.resolve };
+}
+
+/**
+ * Resolves when the page has had the answer of the next create request and has read the list again.
+ * Call before that request is ended, and once a list on the screen has loaded: a first read still
+ * under way is not asked for again. A read asked for before the answer does not count, because a
+ * page reads the list when it opens too.
+ */
+export function createEnded(page: Page, list = '/api/organizations') {
+  const isList = (url: string) => new URL(url).pathname === list;
+  const later = new WeakSet<Request>();
+  let answered = false;
+  page.on('response', (response) => {
+    answered ||= response.request().method() === 'POST' && isList(response.url());
+  });
+  page.on('request', (request) => {
+    if (answered) later.add(request);
+  });
+  return page.waitForResponse(
+    (response) => response.request().method() === 'GET' && later.has(response.request()),
+  );
 }
 
 /** The requests the API received from the web app while `steps` ran, as `<method> <path>`. */

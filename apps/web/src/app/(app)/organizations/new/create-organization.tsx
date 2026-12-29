@@ -7,7 +7,7 @@ import {
   organizationSchema,
 } from '@workaholyx/contracts';
 import { useRouter } from 'next/navigation';
-import { useEffect, useRef, useState } from 'react';
+import { useRef } from 'react';
 import { FormError } from '../../../../components/form-error';
 import { Alert } from '../../../../components/ui/alert';
 import { Button } from '../../../../components/ui/button';
@@ -15,13 +15,11 @@ import { Field } from '../../../../components/ui/field';
 import { Input } from '../../../../components/ui/input';
 import { Textarea } from '../../../../components/ui/textarea';
 import { request } from '../../../../lib/api/client';
-import { ApiError, explain } from '../../../../lib/api/errors';
+import { explain } from '../../../../lib/api/errors';
 import { useForm } from '../../../../lib/forms/use-form';
-import { useChange } from '../../../../lib/session/change';
+import { useCreation } from '../../../../lib/session/creation';
 import { RequireSession } from '../../../../lib/session/require-session';
 import { OrganizationList, useOrganizations } from '../organization-list';
-
-const PATH = '/organizations/new';
 
 export const ORGANIZATION_MESSAGES = {
   name: 'Enter a name of at most 100 characters.',
@@ -29,20 +27,6 @@ export const ORGANIZATION_MESSAGES = {
 };
 
 const UNKNOWN = 'We could not find out whether the organization was created.';
-
-/** A request to create; `pending` until it has ended, with or without an answer. */
-interface Note {
-  readonly userId: string;
-  pending: boolean;
-}
-
-/**
- * The requests that are under way, or whose result was lost and that the person has not left yet.
- * Outside the component, because the page can be gone when the answer arrives, and what cuts a
- * request off (a sign-out, another tab) also builds the form again. Compared with the person on
- * the page: never shown to another account.
- */
-let unseen: readonly Note[] = [];
 
 export function CreateOrganization() {
   return (
@@ -52,45 +36,20 @@ export function CreateOrganization() {
 
 function CreateForm({ user }: { user: CurrentUser }) {
   const router = useRouter();
-  const change = useChange(user);
-  const [unsure, setUnsure] = useState(() => unseen.some((note) => note.userId === user.id));
+  const { unsure, change } = useCreation(user);
   const submit = useRef<HTMLButtonElement>(null);
-  useEffect(
-    () => () => {
-      // Not when the page is only built again. A request under way can still be lost.
-      if (window.location.pathname === PATH) return;
-      unseen = unseen.filter((note) => note.pending || note.userId !== user.id);
-    },
-    [user.id],
-  );
 
   const form = useForm(
     createOrganizationRequestSchema,
     ORGANIZATION_MESSAGES,
     async ({ name, description }) => {
-      // Noted before `/me` is read: the form can be opened again meanwhile.
-      const own: Note = { userId: user.id, pending: true };
-      unseen = [...unseen, own];
-      const forget = () => {
-        unseen = unseen.filter((note) => note !== own);
-      };
-      let sent = false;
-      const { id } = await change(() => {
-        sent = true;
-        return request('POST', '/organizations', {
+      const { id } = await change(() =>
+        request('POST', '/organizations', {
           // The API takes no null here.
           body: { name, description: description ?? undefined },
           schema: organizationSchema,
-        }).catch(explain({}, UNKNOWN));
-      }).catch((error: unknown) => {
-        own.pending = false;
-        const code = error instanceof ApiError ? error.code : null;
-        // Sent, and no code (also when cut off) or a 500: it can have been created.
-        if (!sent || (code !== null && code !== 'INTERNAL_ERROR')) forget();
-        else setUnsure(true);
-        throw error;
-      });
-      forget();
+        }).catch(explain({}, UNKNOWN)),
+      );
       // The person has gone to another page and stays there.
       if (submit.current === null) return;
       // Not kept in the history: the back button would offer to create it again.
