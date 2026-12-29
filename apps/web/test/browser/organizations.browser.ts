@@ -41,6 +41,45 @@ const MAY_EXIST = /the organization may exist already/;
 const numbered = (count: number) =>
   Array.from({ length: count }, (_, index) => `Organization ${String(index + 1)}`);
 
+/** Goes to the home page without a page load, which would forget what the form keeps. */
+async function leaveForm(page: Page): Promise<void> {
+  await main(page).getByRole('link', { name: 'Organizations' }).click();
+  await expect(heading(page, 'Welcome')).toBeVisible();
+}
+
+async function backToForm(page: Page): Promise<void> {
+  await link(page, 'New organization').first().click();
+  await expect(name(page)).toBeVisible();
+}
+
+/** Holds the next create request, before the API has seen it, until `end` says how it ends. */
+async function holdCreate(page: Page) {
+  const arrived = Promise.withResolvers<undefined>();
+  const ending = Promise.withResolvers<(route: Route) => Promise<void>>();
+  let held = false;
+  await page.route(LIST, async (route) => {
+    if (held || route.request().method() !== 'POST') return route.fallback();
+    held = true;
+    arrived.resolve(undefined);
+    const end = await ending.promise;
+    await end(route);
+  });
+  return { arrived: arrived.promise, end: ending.resolve };
+}
+
+/** The next read of the list, which follows a change that has ended. */
+const listRead = (page: Page) =>
+  page.waitForResponse(
+    (response) =>
+      response.request().method() === 'GET' &&
+      new URL(response.url()).pathname === '/api/organizations',
+  );
+
+async function create(page: Page, organization: string): Promise<void> {
+  await name(page).fill(organization);
+  await button(page, 'Create organization').click();
+}
+
 /** What another tab sends when it has changed the session. */
 async function hearFromAnotherTab(page: Page): Promise<void> {
   const other = await page.context().newPage();
@@ -717,6 +756,150 @@ test.describe('creating', () => {
     // Read again after the change, wherever the person is.
     await expect(rows(page)).toHaveText(['AcmeOwner']);
     await expect(page).toHaveURL(`${webOrigin()}/`);
+  });
+  test('warns a person who is back before the answer', async ({ page }) => {
+    await openAs(page, await verifiedAccount(), '/organizations/new');
+    const request = await holdCreate(page);
+    await create(page, 'Acme');
+    await request.arrived;
+    // Twice: a second visit does not end the note of a request under way either.
+    for (let visit = 0; visit < 2; visit += 1) {
+      await leaveForm(page);
+      await backToForm(page);
+      await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
+      await expect(main(page).getByText('You have no organizations.')).toBeVisible();
+    }
+  });
+
+  test('warns a person who is back before /me has answered', async ({ page }) => {
+    await openAs(page, await verifiedAccount(), '/organizations/new');
+    const me = await holdAnswer(page, ME, 'GET');
+    await create(page, 'Acme');
+    await me.arrived;
+    await leaveForm(page);
+    await backToForm(page);
+    await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
+    await me.release();
+    // Sent after all, and the list on this form is read again.
+    await expect(rows(page)).toHaveText(['AcmeOwner']);
+  });
+
+  for (const [what, end] of [
+    ['created', async (route: Route) => route.fulfill({ response: await route.fetch() })],
+    ['refused', (route: Route) => refuse(route, 429, 'RATE_LIMITED')],
+  ] as const) {
+    test(`drops the note once the answer is known: ${what}`, async ({ page }) => {
+      await openAs(page, await verifiedAccount(), '/organizations/new');
+      const request = await holdCreate(page);
+      await create(page, 'Acme');
+      await request.arrived;
+      await leaveForm(page);
+      await backToForm(page);
+      await expect(main(page).getByText('You have no organizations.')).toBeVisible();
+      const read = listRead(page);
+      request.end(end);
+      await read;
+      if (what === 'created') await expect(rows(page)).toHaveText(['AcmeOwner']);
+      // The open form keeps the warning, also when it renders again.
+      await button(page, 'Create organization').click();
+      await expect(name(page)).toHaveAccessibleDescription(/at most 100 characters/);
+      await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
+
+      await leaveForm(page);
+      await backToForm(page);
+      await expect(main(page).getByText(MAY_EXIST)).toHaveCount(0);
+    });
+  }
+
+  test('warns after another tab cut off a request that was left', async ({ page }) => {
+    await openAs(page, await verifiedAccount(), '/organizations/new');
+    const request = await holdCreate(page);
+    await create(page, 'Acme');
+    await request.arrived;
+    await leaveForm(page);
+    const me = page.waitForResponse(ME);
+    await hearFromAnotherTab(page);
+    await me;
+    await backToForm(page);
+    await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
+    // It has ended and the person has seen the warning.
+    await leaveForm(page);
+    await backToForm(page);
+    await expect(main(page).getByText(MAY_EXIST)).toHaveCount(0);
+  });
+
+  test("keeps the note through a sign-out and another account's visit", async ({
+    page,
+    context,
+  }) => {
+    const [a, b] = [await verifiedAccount('Person A'), await verifiedAccount('Person B')];
+    await openAs(page, a, '/organizations/new');
+    const request = await holdCreate(page);
+    await create(page, 'Acme of A');
+    await request.arrived;
+    await leaveForm(page);
+    await signOut(page);
+    await expect(page).toHaveURL(/\/sign-in/);
+
+    await sessionOf(context, b);
+    await hearFromAnotherTab(page);
+    await expect(accountMenu(page)).toHaveAccessibleName('Account menu, PB');
+    await backToForm(page);
+    await expect(main(page).getByText(MAY_EXIST)).toHaveCount(0);
+    await leaveForm(page);
+
+    await sessionOf(context, a);
+    await hearFromAnotherTab(page);
+    await expect(accountMenu(page)).toHaveAccessibleName('Account menu, PA');
+    await backToForm(page);
+    await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
+  });
+
+  test('keeps no note of a request that was never sent', async ({ page }) => {
+    await openAs(page, await verifiedAccount(), '/organizations/new');
+    const [arrived, left] = [
+      Promise.withResolvers<undefined>(),
+      Promise.withResolvers<undefined>(),
+    ];
+    await page.route(ME, async (route) => {
+      arrived.resolve(undefined);
+      await left.promise;
+      await route.abort();
+    });
+    await create(page, 'Acme');
+    await arrived.promise;
+    await leaveForm(page);
+    const failed = page.waitForEvent('requestfailed', (request) =>
+      request.url().endsWith('/api/me'),
+    );
+    left.resolve(undefined);
+    await failed;
+    await backToForm(page);
+    await expect(main(page).getByText(MAY_EXIST)).toHaveCount(0);
+  });
+
+  test('leaves no warning behind after two refused requests', async ({ page }) => {
+    await openAs(page, await verifiedAccount(), '/organizations/new');
+    const refused = (route: Route) => refuse(route, 429, 'RATE_LIMITED');
+    const first = await holdCreate(page);
+    await create(page, 'Acme');
+    await first.arrived;
+    await leaveForm(page);
+    await backToForm(page);
+    await expect(main(page).getByText('You have no organizations.')).toBeVisible();
+    const second = await holdCreate(page);
+    await create(page, 'Other');
+    await second.arrived;
+    // The first ends while the second is under way, the second after the person has left.
+    const firstEnded = listRead(page);
+    first.end(refused);
+    await firstEnded;
+    await leaveForm(page);
+    const secondEnded = listRead(page);
+    second.end(refused);
+    await secondEnded;
+    await backToForm(page);
+    await expect(main(page).getByText(MAY_EXIST)).toHaveCount(0);
   });
 });
 
