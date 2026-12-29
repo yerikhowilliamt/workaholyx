@@ -1,6 +1,7 @@
 'use client';
 
 import { UserX } from 'lucide-react';
+import { useLayoutEffect, useRef } from 'react';
 import { useAction } from '../lib/forms/use-form';
 import { Row } from './list';
 import { Chip } from './ui/alert';
@@ -27,7 +28,6 @@ export function MemberRow({
   facts: readonly string[];
   joinedAt: string;
   isDeactivated: boolean;
-  /** An action that takes the place of another one keeps its position, and with it the focus. */
   actions: readonly MemberAction[];
 }) {
   return (
@@ -46,8 +46,9 @@ export function MemberRow({
       )}
       {actions.length > 0 && (
         <div className="flex shrink-0 gap-2 max-md:mt-2 md:ml-auto">
-          {actions.map((action, position) => (
-            <ActionButton key={position} name={name} {...action} />
+          {/* By label: a button that comes to say something else is a new one. */}
+          {actions.map((action) => (
+            <ActionButton key={action.label} name={name} {...action} />
           ))}
         </div>
       )}
@@ -58,13 +59,25 @@ export function MemberRow({
 // In the time zone of the browser, and in the language of the page.
 export const MOMENT = new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle: 'short' });
 
-/** A small button of a row. `name` tells it apart from those of the other rows. */
+/**
+ * A small button of a row. `name` tells it apart from those of the other rows. When it leaves the
+ * page with the focus, its row takes it, so that another Enter presses nothing.
+ */
 export function ActionButton({ name, label, run }: MemberAction & { name: string }) {
   const { pending, run: start } = useAction(async (opener: HTMLElement) => {
     await run(opener);
   });
+  const button = useRef<HTMLButtonElement>(null);
+  // A layout effect ends while the button is still on the page, with the focus it had.
+  useLayoutEffect(() => {
+    const own = button.current;
+    return () => {
+      if (document.activeElement === own) own?.closest('li')?.focus();
+    };
+  }, []);
   return (
     <Button
+      ref={button}
       size="sm"
       variant="secondary"
       aria-label={`${label} ${name}`}

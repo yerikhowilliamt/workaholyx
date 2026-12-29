@@ -449,7 +449,7 @@ test.describe('the members', () => {
 
       await button(page, 'Reactivate Anna').click();
       await expect(row(page, 'Anna')).toContainText('Active');
-      await expect(button(page, 'Deactivate Anna')).toBeFocused();
+      await expect(row(page, 'Anna')).toBeFocused();
 
       await button(page, 'Remove Anna').click();
       await inDialog(page, 'Remove').click();
@@ -466,6 +466,81 @@ test.describe('the members', () => {
     await expect(main(page).getByRole('alert')).toHaveCount(0);
     await expect(memberRows(page)).toHaveCount(2);
   });
+
+  for (const how of ['after Cancel', 'after a read that failed', 'on coming back'] as const) {
+    test(`gives the focus to the row when a button says something else: ${how}`, async ({
+      page,
+    }) => {
+      const { owner, id, page: path, url, members } = await acme([{ name: 'Anna' }]);
+      await openAs(page, owner, path);
+      await expect(memberRows(page)).toHaveCount(2);
+      // Somebody else deactivates Anna while the focus is on the button that would do it.
+      const [anna] = members;
+      if (anna === undefined) throw new Error('No member.');
+      const requests = await received(async () => {
+        if (how === 'on coming back') {
+          await button(page, 'Deactivate Anna').focus();
+          await setAccess(id, anna, 'DEACTIVATED');
+          await comeBackAndRead(page, url);
+        } else {
+          await button(page, 'Deactivate Anna').click();
+          await setAccess(id, anna, 'DEACTIVATED');
+          if (how === 'after a read that failed') {
+            await page.route(url, (route) => refuse(route, 429, 'RATE_LIMITED'));
+          }
+          const read = how === 'after Cancel' ? await holdAnswer(page, url, 'GET') : undefined;
+          await inDialog(page, 'Deactivate').click();
+          await expect(dialog(page).getByRole('alert')).toHaveText('Anna is already deactivated.');
+          await inDialog(page, 'Cancel').click();
+          await expect(button(page, 'Deactivate Anna')).toBeFocused();
+          if (read !== undefined) await read.release();
+          else {
+            await page.unroute(url);
+            await comeBackAndRead(page, url);
+          }
+        }
+        await expect(button(page, 'Reactivate Anna')).toBeVisible();
+        await expect(row(page, 'Anna')).toBeFocused();
+        await page.keyboard.press('Enter');
+      });
+      expect(changes(requests).filter((request) => request.endsWith('/reactivate'))).toEqual([]);
+    });
+  }
+
+  test('says why with the focus on the row, where Safari leaves it', async ({ page }) => {
+    const {
+      owner,
+      id,
+      page: path,
+      url,
+      members,
+    } = await acme([{ name: 'Ben', status: 'DEACTIVATED' }]);
+    await openAs(page, owner, path);
+    await expect(memberRows(page)).toHaveCount(2);
+    if (members[0] !== undefined) await setAccess(id, members[0], 'ACTIVE');
+    const answer = await holdAnswer(page, `${url}/*/reactivate`, 'POST');
+    await button(page, 'Reactivate Ben').click();
+    await answer.arrived;
+    await row(page, 'Ben').focus();
+    await answer.release();
+    await expect(page.locator('[tabindex="-1"]:has(> [role="alert"])')).toBeFocused();
+  });
+
+  for (const height of [256, 200]) {
+    test(`leaves room for the buttons in a window ${String(height)}px high`, async ({ page }) => {
+      const name = 'W'.repeat(100);
+      const { owner, page: path } = await acme([{ name }]);
+      await openAs(page, owner, path);
+      await expect(memberRows(page)).toHaveCount(2);
+      await page.setViewportSize({ width: 320, height });
+      await button(page, `Deactivate ${name}`).click();
+      await settled(page);
+      // With the mouse: the title must leave the button a place inside the window.
+      await inDialog(page, 'Deactivate').click();
+      await expect(dialog(page)).toHaveCount(0);
+      await expect(row(page, name)).toContainText('Deactivated');
+    });
+  }
 
   test('keeps the focus in the list after a removal', async ({ page }) => {
     const { owner, id, page: path } = await acme([{ name: 'Anna' }, { name: 'Ben' }]);

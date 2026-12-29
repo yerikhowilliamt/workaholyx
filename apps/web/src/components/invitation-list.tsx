@@ -36,15 +36,13 @@ export function InvitationList({
   otherCommands: number;
 }) {
   const change = useChange(user);
-  const [notice, setNotice] = useState<{
-    tone: 'success' | 'danger';
-    text: string;
-    opener: HTMLElement;
-  }>();
+  const [notice, setNotice] = useState<{ tone: 'success' | 'danger'; text: string }>();
   const noticeRef = useRef<HTMLDivElement>(null);
-  // The row and its button can be gone, and the person can have moved on since the click.
+  const section = useRef<HTMLElement>(null);
+  // The person can have moved on since the click. Within the list they cannot have started another
+  // command, and the row with its button can be gone.
   useEffect(() => {
-    if (notice !== undefined && isLeftAt(notice.opener)) noticeRef.current?.focus();
+    if (notice !== undefined && isLeftAt(section.current)) noticeRef.current?.focus();
   }, [notice]);
   const [seen, setSeen] = useState(otherCommands);
   if (seen !== otherCommands) {
@@ -66,7 +64,7 @@ export function InvitationList({
     },
   );
 
-  const act = async (verb: 'resend' | 'cancel', invitation: Invitation, opener: HTMLElement) => {
+  const act = async (verb: 'resend' | 'cancel', invitation: Invitation) => {
     const { email, workspace } = invitation;
     // The routes of an organization answer 404 for an invitation of its workspaces.
     const scope =
@@ -102,14 +100,13 @@ export function InvitationList({
       });
       setNotice({
         tone: 'success',
-        opener,
         text:
           verb === 'resend'
             ? `A new link is on its way to ${email}. It works until ${MOMENT.format(new Date(answer.expiresAt))}, and the old link no longer works.`
             : `The invitation for ${email} is cancelled. Its link no longer works.`,
       });
     } catch (error) {
-      setNotice({ tone: 'danger', text: errorText(error), opener });
+      setNotice({ tone: 'danger', text: errorText(error) });
     }
   };
   // One command at a time for the whole list: a second one would replace what the first has to say,
@@ -118,7 +115,11 @@ export function InvitationList({
 
   return (
     // An address in a message can be longer than a phone is wide.
-    <section aria-labelledby="open-invitations" className="flex flex-col gap-4 wrap-anywhere">
+    <section
+      ref={section}
+      aria-labelledby="open-invitations"
+      className="flex flex-col gap-4 wrap-anywhere"
+    >
       <h2 id="open-invitations" className="text-title-lg">
         Open invitations
       </h2>
@@ -159,12 +160,12 @@ export function InvitationList({
                 <ActionButton
                   name={which}
                   label="Resend"
-                  run={(opener) => command.run('resend', invitation, opener)}
+                  run={() => command.run('resend', invitation)}
                 />
                 <ActionButton
                   name={which}
                   label="Cancel"
-                  run={(opener) => command.run('cancel', invitation, opener)}
+                  run={() => command.run('cancel', invitation)}
                 />
               </div>
             </Row>

@@ -1,0 +1,186 @@
+'use client';
+
+import type {
+  CurrentMembershipStatus,
+  CurrentUser,
+  ErrorCode,
+  MembershipStatus,
+  Role,
+} from '@workaholyx/contracts';
+import { useEffect, useRef, useState } from 'react';
+import { ROLE_NAMES } from '../app/(app)/organizations/organization-list';
+import { request } from '../lib/api/client';
+import { errorText, explain } from '../lib/api/errors';
+import type { Schema } from '../lib/api/parse';
+import { cacheKey } from '../lib/query/keys';
+import { useList } from '../lib/query/use-list';
+import { useChange } from '../lib/session/change';
+import { ConfirmDialog } from './confirm-dialog';
+import { isLeftAt, List } from './list';
+import { MemberRow } from './member-row';
+import { Alert } from './ui/alert';
+
+type Command = 'deactivate' | 'reactivate' | 'remove';
+
+/** The commands that take away access, which ask first. */
+const ACTIONS = { deactivate: 'Deactivate', remove: 'Remove' } as const;
+
+const DONE = { deactivate: 'deactivated', reactivate: 'reactivated', remove: 'removed' } as const;
+
+interface Member {
+  readonly id: string;
+  readonly userId: string;
+  readonly name: string;
+  readonly email?: string;
+  readonly role: Role;
+  readonly status: CurrentMembershipStatus;
+  readonly joinedAt: string;
+  readonly deactivatedAt: string | null;
+}
+
+/**
+ * The members of an organization or a workspace, with what an owner can do to another member.
+ * `refused` is called when the API refuses the list: read again what it belongs to.
+ */
+export function MemberList<Listed extends Schema & { _zod: { output: Member } }>({
+  user,
+  kind,
+  id,
+  schema,
+  answerSchema,
+  questions,
+  lastOwner,
+  refused,
+}: {
+  user: CurrentUser;
+  kind: 'organization' | 'workspace';
+  id: string;
+  schema: Listed;
+  answerSchema: Schema & {
+    _output: { status: MembershipStatus; deactivatedAt: string | null };
+  };
+  /** What follows from each command that asks first. */
+  questions: Record<keyof typeof ACTIONS, (member: Listed['_zod']['output']) => string>;
+  /** Why the last owner cannot be acted on. */
+  lastOwner: (name: string) => string;
+  refused: () => void;
+}) {
+  const change = useChange(user);
+  const [asked, setAsked] = useState<{
+    command: keyof typeof ACTIONS;
+    member: Listed['_zod']['output'];
+    opener: HTMLElement;
+  } | null>(null);
+  // `row` is where the command was: its button can be gone when the answer arrives.
+  const [problem, setProblem] = useState<{ error: unknown; row: Element | null }>();
+  const problemRef = useRef<HTMLDivElement>(null);
+  // The person can have moved on since the click.
+  useEffect(() => {
+    if (problem !== undefined && isLeftAt(problem.row)) problemRef.current?.focus();
+  }, [problem]);
+
+  const path = `/${kind}s/${id}/members` as const;
+  const list = useList(cacheKey({ user }, id, 'members'), path, schema, {
+    // The rows name people: each visit shows only what the API has just answered.
+    gcTime: 0,
+    refused: () => {
+      // They name a member too.
+      setAsked(null);
+      setProblem(undefined);
+      refused();
+    },
+  });
+
+  const send = (command: Command, member: Listed['_zod']['output']) =>
+    change(async () => {
+      const { name } = member;
+      const refusals: Partial<Record<ErrorCode, string>> = {
+        LAST_OWNER: lastOwner(name),
+        MEMBERSHIP_STATE_CONFLICT: `${name} is already ${command === 'reactivate' ? 'active' : 'deactivated'}.`,
+        NOT_FOUND: `${name} could not be found. They may have left or been removed in the meantime.`,
+      };
+      const { status, deactivatedAt } = await request('POST', `${path}/${member.id}/${command}`, {
+        schema: answerSchema,
+      }).catch(
+        explain(
+          refusals,
+          `We could not find out whether ${name} was ${DONE[command]}. Check the list before you try again.`,
+        ),
+      );
+      list.update((each) => {
+        if (each.id !== member.id) return each;
+        return status === 'ENDED' ? undefined : { ...each, status, deactivatedAt };
+      });
+    });
+
+  const ask = (command: keyof typeof ACTIONS, member: Listed['_zod']['output']) => ({
+    label: ACTIONS[command],
+    run: (opener: HTMLElement) => {
+      setProblem(undefined);
+      setAsked({ command, member, opener });
+    },
+  });
+  const reactivate = (member: Listed['_zod']['output']) => ({
+    label: 'Reactivate',
+    run: async (opener: HTMLElement) => {
+      setProblem(undefined);
+      const row = opener.closest('li');
+      // Above the list: the row itself can go away.
+      await send('reactivate', member).catch((error: unknown) => {
+        setProblem({ error, row });
+      });
+    },
+  });
+
+  return (
+    <>
+      {/* A command can be answered after the list was refused. */}
+      {problem !== undefined && list.items !== undefined && (
+        <div ref={problemRef} tabIndex={-1} className="outline-none">
+          <Alert tone="danger">{errorText(problem.error)}</Alert>
+        </div>
+      )}
+      <List label="Members" list={list} empty={null}>
+        {(member) => {
+          const isSelf = member.userId === user.id;
+          const isActive = member.status === 'ACTIVE';
+          return (
+            <MemberRow
+              key={member.id}
+              name={member.name}
+              {...(member.email !== undefined && { email: member.email })}
+              facts={[
+                ...(isSelf ? ['You'] : []),
+                ROLE_NAMES[member.role],
+                ...(isActive ? ['Active'] : []),
+              ]}
+              joinedAt={member.joinedAt}
+              isDeactivated={!isActive}
+              // The API refuses a command on oneself; the settings have the way to leave.
+              actions={
+                isSelf
+                  ? []
+                  : [
+                      isActive ? ask('deactivate', member) : reactivate(member),
+                      ask('remove', member),
+                    ]
+              }
+            />
+          );
+        }}
+      </List>
+      {asked !== null && (
+        <ConfirmDialog
+          title={`${ACTIONS[asked.command]} ${asked.member.name}?`}
+          description={questions[asked.command](asked.member)}
+          action={ACTIONS[asked.command]}
+          opener={asked.opener}
+          run={() => send(asked.command, asked.member)}
+          closed={() => {
+            setAsked(null);
+          }}
+        />
+      )}
+    </>
+  );
+}

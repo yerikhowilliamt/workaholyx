@@ -39,7 +39,6 @@ export function ConfirmDialog({
   const [open, setOpen] = useState(true);
   const [row] = useState(() => opener.closest('li'));
   const [beside] = useState(() => row?.nextElementSibling ?? row?.previousElementSibling);
-  const [name] = useState(() => nameOf(opener));
   const isDone = useRef(false);
   const problem = useRef<HTMLDivElement>(null);
   const {
@@ -58,10 +57,9 @@ export function ConfirmDialog({
   }, [failure]);
 
   const giveFocusBack = () => {
-    // Not to the button when the action is done, or when the button says something else now, for
-    // example because somebody else was faster: another Enter would press it.
-    const isSame = !isDone.current && nameOf(opener) === name;
-    const places = [isSame ? opener : null, row, beside, document.querySelector('h1')];
+    // Not to the button when the action is done: it is about to go. One that has come to say
+    // something else meanwhile, for example because somebody else was faster, is gone already.
+    const places = [isDone.current ? null : opener, row, beside, document.querySelector('h1')];
     const place = places.find((each) => each?.isConnected);
     if (place instanceof HTMLElement) place.focus();
   };
@@ -102,9 +100,4 @@ export function ConfirmDialog({
       </DialogContent>
     </Dialog>
   );
-}
-
-/** What a button is called; `<MemberRow>` names a person in the `aria-label`. */
-function nameOf(button: HTMLElement): string | null {
-  return button.getAttribute('aria-label') ?? button.textContent;
 }

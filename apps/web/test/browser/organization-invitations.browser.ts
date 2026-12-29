@@ -437,6 +437,44 @@ test.describe('commands that meet', () => {
     await expect(main(page).getByRole('alert')).toHaveText(HAS_ROLE(member));
   });
 
+  test('says why with the focus on the row, where Safari leaves it', async ({ page }) => {
+    const { path, url, scope } = await acme(page);
+    const address = newAddress();
+    const invitation = await invite(page.context(), scope, address);
+    await show(page, path);
+    await expect(rows(page)).toHaveCount(1);
+    await cancelInvitation(page.context(), scope, invitation);
+    const answer = await holdAnswer(page, `${url}/*/resend`, 'POST');
+    await button(page, `Resend ${address}, Member`).click();
+    await answer.arrived;
+    await row(page, address).focus();
+    await answer.release();
+    await expect(listMessage(page)).toHaveText(GONE(address));
+    await expect(listMessage(page)).toBeFocused();
+  });
+
+  test('says why after a click that was ignored', async ({ page }) => {
+    const { path, url, scope } = await acme(page);
+    const addresses = Array.from({ length: 14 }, newAddress);
+    const ids: string[] = [];
+    for (const address of addresses) ids.push(await invite(page.context(), scope, address));
+    await page.setViewportSize({ width: 390, height: 844 });
+    await show(page, path);
+    await expect(rows(page)).toHaveCount(14);
+    // The newest is last or first: whichever is at the top is resent, the one at the bottom clicked.
+    const first = (await rows(page).first().textContent()) ?? '';
+    const top = addresses.findIndex((address) => first.includes(address));
+    const bottom = addresses[top === 0 ? 13 : 0] ?? '';
+    await cancelInvitation(page.context(), scope, ids[top] ?? '');
+    const answer = await holdAnswer(page, `${url}/*/resend`, 'POST');
+    await button(page, `Resend ${addresses[top] ?? ''}, Member`).click();
+    await answer.arrived;
+    await button(page, `Cancel ${bottom}, Member`).click();
+    await answer.release();
+    await expect(listMessage(page)).toBeFocused();
+    await expect(listMessage(page)).toBeInViewport();
+  });
+
   test('leaves the focus where the person has gone since', async ({ page }) => {
     const { path, url, scope } = await acme(page);
     const address = newAddress();

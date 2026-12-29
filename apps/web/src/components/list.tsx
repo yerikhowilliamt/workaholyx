@@ -93,10 +93,13 @@ export function List<Item>({
   );
 }
 
-/** Whether the focus is where a click on `button` left it; the person can have moved on since. */
-export function isLeftAt(button: HTMLElement | null): boolean {
+/**
+ * Whether the focus is still in `place`, where a command was started, or nowhere; the person can
+ * have moved on since. A place is more than the button clicked: Safari gives the focus to its row.
+ */
+export function isLeftAt(place: Element | null): boolean {
   const { activeElement, body } = document;
-  return activeElement === body || activeElement === button;
+  return activeElement === body || (place?.contains(activeElement) ?? false);
 }
 
 /** One item of a `<List>`. With `href` the name is a link and the whole row its target. */

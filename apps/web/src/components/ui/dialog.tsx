@@ -99,8 +99,9 @@ export function DialogContent({
         {...props}
       >
         <DragHandle close={() => closeButton.current?.click()} />
-        {/* Beside the close button, which sits in the corner. */}
-        <Primitive.Title className="shrink-0 pt-6 pr-16 pb-3 pl-6 text-title-lg wrap-anywhere max-md:pt-4">
+        {/* Beside the close button, which sits in the corner. In a very low window a long title
+            would leave no room for what follows, so it is cut; screen readers still read all of it. */}
+        <Primitive.Title className="shrink-0 pt-6 pr-16 pb-3 pl-6 text-title-lg wrap-anywhere max-md:pt-4 [@media(height<320px)]:line-clamp-2">
           {title}
         </Primitive.Title>
         {/* Only this scrolls, so nothing passes under the close button. */}
