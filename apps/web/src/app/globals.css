@@ -57,6 +57,7 @@
   --ease-settle: cubic-bezier(0.16, 1, 0.3, 1);
 
   --gutter: 16px;
+  --bar: 56px;
 
   /* shadcn's names, for the copied components. */
   --background: var(--surface-canvas);
@@ -122,6 +123,7 @@
 @media (min-width: 48rem) {
   :root {
     --gutter: clamp(24px, 3vw, 56px);
+    --bar: 64px;
   }
 }
 
@@ -185,6 +187,7 @@
   --shadow-raised: var(--edge), var(--hairline);
 
   --spacing-gutter: var(--gutter);
+  --spacing-bar: var(--bar);
   /* The room Radix measured between the trigger and the edge of the window. */
   --spacing-menu-room: var(--radix-dropdown-menu-content-available-height);
   --font-sans: var(--font-figtree), ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
@@ -203,8 +206,6 @@
   --spacing-sheet: 88dvh;
   --spacing-dialog: 480px;
   --spacing-menu: 160px;
-  --spacing-dock: 760px;
-  --spacing-mark: 22px;
   --blur-scrim: 3px;
 
   --font-weight-*: initial;
@@ -290,14 +291,14 @@
 }
 
 @layer base {
-  /* The navigation capsule stays at the top: what takes the focus must not scroll under it. */
+  /* The navigation bar stays at the top: what takes the focus must not scroll under it. */
   html {
-    scroll-padding-top: 5rem;
+    scroll-padding-top: calc(var(--bar) + 1rem);
   }
 
-  /* The error of a sign-out hangs below the capsule: two lines of it on the narrowest screen. */
+  /* The error of a sign-out hangs below the bar: two lines of it on the narrowest screen. */
   html:has(header [role='alert']) {
-    scroll-padding-top: 8.5rem;
+    scroll-padding-top: calc(var(--bar) + 5rem);
   }
 
   * {

@@ -1,6 +1,15 @@
-// The navigation capsule, the account menu, the theme and the password on the settings page.
+// The navigation bar, the account menu, the theme and the password on the settings page.
 // Where the real API cannot give an answer on demand, the test writes or holds it and says so.
-import { type BrowserContext, expect, type Page, type Route, test } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import {
+  type BrowserContext,
+  expect,
+  type Locator,
+  type Page,
+  type Route,
+  test,
+} from '@playwright/test';
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
 import { accountMenu, expectSignOutError, openAccountMenu, signOut } from './account-menu';
 import {
@@ -125,50 +134,80 @@ async function holdAnswer(page: Page): Promise<{ status: Promise<number> }> {
   return { status: promise };
 }
 
-test('shows the capsule at desktop and phone width', async ({ page }) => {
-  // Dark, because the surfaces have the same white in the light theme.
-  await page.emulateMedia({ colorScheme: 'dark' });
+/** The view box and the path of the logo mark, as the design document draws them. */
+function designedMark(): { viewBox: string; path: string } {
+  const design = readFileSync(path.resolve(__dirname, '../../../../docs/design.md'), 'utf8');
+  const [, viewBox = '', drawn = ''] =
+    /view box `([\d ]+)`[\s\S]*?```text\s+(M[^\n]+)/.exec(design) ?? [];
+  expect(drawn).not.toBe('');
+  return { viewBox, path: drawn.trim() };
+}
+
+/** The mark that stands beside the name in `within`. */
+const markIn = (within: Locator) =>
+  within.getByText('Workaholyx', { exact: true }).locator('..').locator('svg');
+
+async function expectMark(within: Locator): Promise<void> {
+  const mark = markIn(within);
+  const { viewBox, path: drawn } = designedMark();
+  await expect(mark).toHaveAttribute('viewBox', viewBox);
+  await expect(mark).toHaveAttribute('aria-hidden', 'true');
+  await expect(mark.locator('path')).toHaveCount(1);
+  await expect(mark.locator('path')).toHaveAttribute('d', drawn);
+  const box = await mark.boundingBox();
+  const name = await within.getByText('Workaholyx', { exact: true }).boundingBox();
+  expect(box?.width).toBe(32);
+  expect(box?.height).toBeCloseTo((32 * 565) / 830, 0);
+  expect((name?.x ?? 0) - (box?.x ?? 0) - (box?.width ?? 0)).toBeCloseTo(10, 1);
+}
+
+test('shows the bar at desktop and phone width', async ({ page }) => {
   await openAs(page, await verifiedAccount(), '/');
-  const capsule = page.getByRole('banner').locator('> div');
-  for (const [width, box] of [
-    [1280, { x: 260, y: 14, width: 760, height: 48 }],
-    [780, { x: 16, y: 14, width: 748, height: 48 }],
-    [390, { x: 12, y: 12, width: 366, height: 48 }],
+  const bar = page.getByRole('banner');
+  const link = bar.getByRole('link');
+  // The gutter of design.md 4.4: clamp(24px, 3vw, 56px), and 16px on a phone.
+  for (const [width, height, gutter] of [
+    [1280, 64, 38.4],
+    [780, 64, 24],
+    [390, 56, 16],
   ] as const) {
     await page.setViewportSize({ width, height: 844 });
-    expect(await capsule.boundingBox()).toEqual(box);
+    expect(await bar.boundingBox()).toEqual({ x: 0, y: 0, width, height });
+    expect((await link.boundingBox())?.x).toBeCloseTo(gutter, 1);
+    const menu = await accountMenu(page).boundingBox();
+    expect((menu?.x ?? 0) + (menu?.width ?? 0)).toBeCloseTo(width - gutter, 1);
   }
   // No location, connection state or notifications: there is no data for them yet.
-  await expect(capsule).toHaveText('WorkaholyxTU');
-  await expect(capsule.getByRole('link')).toHaveCount(1);
-  await expect(capsule.getByRole('button')).toHaveCount(1);
-  await expectFingerSize(capsule.getByRole('link'));
+  await expect(bar).toHaveText('WorkaholyxTU');
+  await expect(bar.getByRole('link')).toHaveCount(1);
+  await expect(bar.getByRole('button')).toHaveCount(1);
+  await expectFingerSize(link);
   await expectFingerSize(accountMenu(page));
 
-  const look = (target: Element, [color, radius, shadow]: readonly string[]) => {
+  // Filled with the canvas, and nothing else: no ring, shadow or radius.
+  const look = (target: Element, color: string) => {
     const wanted = document.body.appendChild(document.createElement('i'));
-    wanted.style.backgroundColor = `var(${color ?? ''})`;
-    wanted.style.borderRadius = radius ?? '';
-    wanted.style.boxShadow = shadow ?? '';
+    wanted.style.backgroundColor = color;
     const read = (element: Element) => {
-      const { backgroundColor, borderRadius, boxShadow } = getComputedStyle(element);
-      return [
-        backgroundColor,
-        Number.parseFloat(borderRadius) > 999 || borderRadius,
-        // Tailwind puts empty shadows before the real one.
-        boxShadow.replaceAll('rgba(0, 0, 0, 0) 0px 0px 0px 0px, ', ''),
-      ];
+      const { backgroundColor, borderRadius, borderTopWidth, borderBottomWidth, boxShadow } =
+        getComputedStyle(element);
+      return [backgroundColor, borderRadius, borderTopWidth, borderBottomWidth, boxShadow];
     };
     const both = [read(target), read(wanted)];
     wanted.remove();
     return both;
   };
-  for (const [target, wanted] of [
-    [capsule, ['--surface-raised', '9999px', 'var(--hairline), var(--shadow-soft)']],
-    [capsule.locator('a > span').first(), ['--primary', '6px', 'none']],
-  ] as const) {
-    const [is, should] = await target.evaluate(look, wanted);
-    expect(is).toEqual(should);
+  for (const scheme of ['dark', 'light'] as const) {
+    await page.emulateMedia({ colorScheme: scheme });
+    await expect.poll(() => theme(page)).toBe(scheme);
+    for (const [target, color] of [
+      [bar, 'var(--surface-canvas)'],
+      // The row inside the header is not a second surface on it.
+      [bar.locator('> div'), 'transparent'],
+    ] as const) {
+      const [is, should] = await target.evaluate(look, color);
+      expect(is, scheme).toEqual(should);
+    }
   }
 
   // It stays at the top while the page scrolls.
@@ -176,20 +215,76 @@ test('shows the capsule at desktop and phone width', async ({ page }) => {
     main.append(Object.assign(document.createElement('div'), { style: 'height: 3000px' }));
     window.scrollTo(0, 1000);
   });
-  await expect.poll(async () => (await capsule.boundingBox())?.y).toBe(12);
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBe(1000);
+  expect((await bar.boundingBox())?.y).toBe(0);
 });
 
-for (const error of [false, true]) {
-  test(`never hides what has the focus under the capsule${error ? ' and its error' : ''}`, async ({
-    page,
-  }) => {
+test('draws the logo mark of the design beside the wordmark', async ({ page }) => {
+  await openAs(page, await verifiedAccount(), '/');
+  const link = page.getByRole('banner').getByRole('link', { name: 'Workaholyx', exact: true });
+  await expectMark(link);
+  for (const scheme of ['dark', 'light'] as const) {
+    await page.emulateMedia({ colorScheme: scheme });
+    await expect.poll(() => theme(page)).toBe(scheme);
+    const [fill, accent] = await markIn(link)
+      .locator('path')
+      .evaluate((drawn) => {
+        const wanted = document.body.appendChild(document.createElement('i'));
+        wanted.style.color = 'var(--primary)';
+        const both = [getComputedStyle(drawn).fill, getComputedStyle(wanted).color];
+        wanted.remove();
+        return both;
+      });
+    expect(fill, scheme).toBe(accent);
+  }
+});
+
+test('shows the logo mark beside the wordmark before the sign-in, without a link', async ({
+  page,
+}) => {
+  await page.goto(`${webOrigin()}/sign-in`);
+  await expect(heading(page, 'Sign in')).toBeVisible();
+  await expectMark(page.getByRole('main'));
+  await expect(page.getByRole('link', { name: 'Workaholyx' })).toHaveCount(0);
+});
+
+test('stands below the banner of an outdated version until the page scrolls', async ({ page }) => {
+  await openAs(page, await verifiedAccount(), '/');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route(LOGOUT, (route) => refuse(route, 409, 'CLIENT_OUTDATED'));
+  await signOut(page);
+  await expectSignOutError(page, /A new version is available/);
+  const reload = await button(page, 'Reload').boundingBox();
+  const bar = page.getByRole('banner');
+  expect((await bar.boundingBox())?.y).toBeGreaterThanOrEqual(
+    (reload?.y ?? 0) + (reload?.height ?? 0),
+  );
+  await page.getByRole('main').evaluate((main) => {
+    main.append(Object.assign(document.createElement('div'), { style: 'height: 3000px' }));
+    window.scrollTo(0, 1000);
+  });
+  await expect.poll(async () => (await bar.boundingBox())?.y).toBe(0);
+});
+
+for (const state of ['', ' and its error', ', its error and the banner above it'] as const) {
+  test(`never hides what has the focus under the bar${state}`, async ({ page }) => {
     await openAs(page, await verifiedAccount());
     // A desktop window at 400% zoom.
     await page.setViewportSize({ width: 320, height: 256 });
-    if (error) {
-      await page.route(LOGOUT, (route) => route.abort());
+    if (state !== '') {
+      const outdated = state.includes('banner');
+      await page.route(LOGOUT, (route) =>
+        outdated ? refuse(route, 409, 'CLIENT_OUTDATED') : route.abort(),
+      );
       await signOut(page);
-      await expectSignOutError(page, 'The server could not be reached. Check your connection.');
+      await expectSignOutError(
+        page,
+        outdated
+          ? /A new version is available/
+          : 'The server could not be reached. Check your connection.',
+      );
+      // Only the banner has this button.
+      if (outdated) await expect(button(page, 'Reload')).toBeVisible();
     }
     await button(page, 'Change password').focus();
     await page.evaluate(() => {
@@ -985,15 +1080,13 @@ test('never shows the account menu to a person who is not verified', async ({ pa
   expect(await login(page.context(), await registeredAccount())).toBe(200);
   await page.addInitScript(() => {
     new MutationObserver(() => {
-      if (document.querySelector('header')) sessionStorage.setItem('capsule', 'seen');
+      if (document.querySelector('header')) sessionStorage.setItem('bar', 'seen');
       if (document.querySelector('header button')) sessionStorage.setItem('menu', 'seen');
     }).observe(document, { childList: true, subtree: true });
   });
   await page.goto(`${webOrigin()}/settings`);
   await expect(page).toHaveURL(`${webOrigin()}/check-email`);
-  const seen = await page.evaluate(() =>
-    ['capsule', 'menu'].map((key) => sessionStorage.getItem(key)),
-  );
+  const seen = await page.evaluate(() => ['bar', 'menu'].map((key) => sessionStorage.getItem(key)));
   expect(seen).toEqual(['seen', null]);
 });
 
@@ -1008,15 +1101,15 @@ test('takes the initials of the first and the last word', () => {
   }
 });
 
-test('has one main area on every page, and the capsule behind the sign-in only', async ({
+test('has one main area on every page, and the navigation bar behind the sign-in only', async ({
   page,
 }) => {
-  const check = async (path: string, title: string, capsules: number) => {
+  const check = async (path: string, title: string, bars: number) => {
     await page.goto(`${webOrigin()}${path}`);
     await expect(heading(page, title), path).toBeVisible();
     await expect(page.locator('main'), path).toHaveCount(1);
     // By element: a header inside `main` has no banner role.
-    await expect(page.locator('header'), path).toHaveCount(capsules);
+    await expect(page.locator('header'), path).toHaveCount(bars);
   };
   for (const [path, title] of [
     ['/sign-in', 'Sign in'],

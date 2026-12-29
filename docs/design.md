@@ -1,11 +1,13 @@
 # Design System: Workaholyx
 
-**Version:** 2.0
+**Version:** 2.1
 **Date:** 2026-12-28
 **Status:** Agreed baseline for frontend implementation.
 **Inputs:** PRD v1.2 (FR-11, FR-16, FR-25–FR-28, FR-38–FR-40, NFR-05), System Design (D-10, D-23, §4.6).
 
-Version 2.0 replaces the visual identity and the board layout, decided by the project owner on 2026-12-28 after looking at a working study. The palette Obsidian & Platinum becomes Ivory & Ink: warm neutrals, with an accent that is ink in the light theme and ivory in the dark one (§1, §2.1–§2.4, §4.3). The state hues are unchanged; their dark tints are recomputed for the new card surface. The floating capsule becomes a navigation bar of full width with a logo mark, which reopens and closes DQ-01 (§6.6). The board header is centered, `display-lg` grows to 48px (§3.2), and the actions of the board move into a dock at the bottom of the screen (§6.6). Cards and columns get a little more room (§4.1, §5.3, §6.2). Three details of the study were rejected: its display typeface, whose license does not allow the font file in a public repository (§3.1); a "Completed" dial, because `Done` is not final while its dispute window is open (§2.4 rule 2); and a board overview, which the PRD does not specify. The dock also holds the search and the filters that FR-26 requires. The navigation bar, the logo mark and the dock are specified here before they are built: until then the pages show the capsule of version 1.6. Every contrast ratio was recomputed. Statements in the notes below that differ from this one are superseded.
+Version 2.1 puts the logo mark beside the wordmark everywhere, so also on the pages before the sign-in, decided by the project owner on 2026-12-28 (§6.6). Tokens, colors and every other rule are unchanged.
+
+Version 2.0 replaces the visual identity and the board layout, decided by the project owner on 2026-12-28 after looking at a working study. The palette Obsidian & Platinum becomes Ivory & Ink: warm neutrals, with an accent that is ink in the light theme and ivory in the dark one (§1, §2.1–§2.4, §4.3). The state hues are unchanged; their dark tints are recomputed for the new card surface. The floating capsule becomes a navigation bar of full width with a logo mark, which reopens and closes DQ-01 (§6.6). The board header is centered, `display-lg` grows to 48px (§3.2), and the actions of the board move into a dock at the bottom of the screen (§6.6). Cards and columns get a little more room (§4.1, §5.3, §6.2). Three details of the study were rejected: its display typeface, whose license does not allow the font file in a public repository (§3.1); a "Completed" dial, because `Done` is not final while its dispute window is open (§2.4 rule 2); and a board overview, which the PRD does not specify. The dock also holds the search and the filters that FR-26 requires. The board header, the dock, and the location, the connection pill and the notifications button of the navigation bar, are specified here before they are built. Every contrast ratio was recomputed. Statements in the notes below that differ from this one are superseded.
 
 Version 1.6 adds one rule to lists, decided by the project owner on 2026-12-28: a refusal (403 or 404) takes the rows away, while every other failed read leaves them (§6.11). Tokens, colors and every other rule are unchanged.
 
@@ -365,7 +367,7 @@ Avatars are monochrome initials (`text-primary` mixed 7% into `surface-card`, `e
   M0 0H67L268 425L235 496ZM230 0H297L416 252L534 0H601L450 323L564 565H439L468 503L416 394L367 499L398 565H269L383 323ZM762 0H830L598 494L564 423Z
   ```
 
-- The wordmark is the text "Workaholyx" in Figtree 600 at 17px with -0.02em tracking. It always stands beside the logo mark in the navigation bar.
+- The wordmark is the text "Workaholyx" in Figtree 600 at 17px with -0.02em tracking. It always stands beside the logo mark: in the navigation bar, and above the content of the pages before the sign-in, where the two are not a link.
 - **Board header.** Below the navigation bar, centered: the board name in `display-lg` (`display-md` on phones), and a meta line in `label` `text-secondary` (review mode, workspace timezone, card count, overdue count, cards due within 24h, all `tnum`). It holds no buttons and no avatars. Every other page keeps its heading at the left (§6.11).
 - **Board dock.** The actions of a board float in one dock, centered 24px above the bottom of the screen (12px on phones, and never inside the safe area of the device). It is `radius-full`, `surface-raised` at 90% over a 20px backdrop blur, `elevation-3`, padding x `3` and y `1.5`, with a gap of `1`. Its buttons are icon-only, 44×44px, with 20px icons:
   - **Search**, `search`: a Ghost button that opens a popover above the dock with one input for card titles (FR-26). Each result shows the title and its column, and choosing one opens the card. Without a match the popover says "No matching cards".

@@ -40,11 +40,7 @@ export function AccountMenu({
           </Button>
         </DropdownMenuTrigger>
       </Tooltip>
-      <DropdownMenuContent
-        align="end"
-        // Clear of the capsule the button sits in.
-        sideOffset={10}
-      >
+      <DropdownMenuContent align="end">
         <DropdownMenuItem asChild>
           <Link href="/settings">
             <Icon icon={Settings} />
