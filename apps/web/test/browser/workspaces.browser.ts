@@ -458,8 +458,15 @@ test.describe('the location', () => {
     await expect(items(page)).toHaveText(['Beta', 'All workspaces']);
     await items(page).filter({ hasText: 'Beta' }).click();
     await expect(heading(page, 'Beta')).toBeFocused();
+    // Back to one that was read before, whose name the bar knows at once.
     await switcher(page, 'Beta').click();
     await expect(items(page)).toHaveText(['Alpha', 'All workspaces']);
+    await items(page).filter({ hasText: 'Alpha' }).click();
+    await expect(page.getByRole('menu')).toHaveCount(0);
+    // A menu gives the focus back in a task of its own after it is gone.
+    await page.evaluate(() => new Promise((done) => setTimeout(done)));
+    await expect(heading(page, 'Alpha')).toBeFocused();
+    await switcher(page, 'Alpha').click();
     await items(page).filter({ hasText: 'All workspaces' }).click();
     await expect(heading(page, 'Acme')).toBeFocused();
     await expect(page).toHaveURL(`${webOrigin()}/organizations/${organization}`);
@@ -484,6 +491,53 @@ test.describe('the location', () => {
     await expect(page.getByRole('menu').getByRole('status', { name: 'Loading' })).toBeVisible();
     await answer.release();
     await expect(items(page)).toHaveText(['Beta', 'All workspaces']);
+  });
+
+  test('says when the workspaces cannot be read, also above rows read before', async ({ page }) => {
+    const account = await verifiedAccount();
+    const { organization, alpha } = await three(account);
+    await openAs(page, account, `/workspaces/${alpha}`);
+    const message = 'The server could not be reached. Check your connection.';
+    const failure = page.getByRole('menu').getByText(message);
+    // What a screen reader is told of, as it changes.
+    const told = location(page).locator('[aria-live="assertive"]');
+    const fail = () => page.route(listUrl(organization), (route) => route.abort());
+    await fail();
+    await switcher(page, 'Alpha').click();
+    await expect(failure).toBeVisible();
+    await expect(told).toHaveText(message);
+    await expect(items(page)).toHaveText(['All workspaces']);
+    await expectAccessible(page);
+    await page.keyboard.press('Escape');
+    // Not while the closing menu still fades: the click would close it again.
+    await expect(page.getByRole('menu')).toHaveCount(0);
+    await page.unroute(listUrl(organization));
+    await switcher(page, 'Alpha').click();
+    await expect(items(page)).toHaveText(['Beta', 'All workspaces']);
+    await expect(failure).toHaveCount(0);
+    await expect(told).toHaveText('');
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('menu')).toHaveCount(0);
+    await fail();
+    await switcher(page, 'Alpha').click();
+    await expect(failure).toBeVisible();
+    await expect(items(page)).toHaveText(['Beta', 'All workspaces']);
+  });
+
+  test('reads nothing of an address the page has turned down', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = '0199a000-0000-7000-8000-000000000000';
+    await openAs(page, account, `/workspaces/${id}`);
+    await expect(heading(page, 'Page not found')).toBeVisible();
+    const requests = await received(async () => {
+      await comeBack(page);
+      // The window getting the focus reads who is signed in: by its answer every read is sent.
+      const me = page.waitForResponse('**/api/me');
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await (await me).finished();
+    });
+    expect(requests).toContain('GET /me');
+    expect(requests).not.toContain(`GET /workspaces/${id}`);
   });
 
   test('keeps the way to the organization after more workspaces than one page', async ({

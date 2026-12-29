@@ -372,11 +372,37 @@ for (const state of ['', ' and its error'] as const) {
                 (document.querySelector('header')?.getBoundingClientRect().bottom ?? 0),
             ),
           )
-          .toBeGreaterThanOrEqual(0);
+          // With room for the focus ring, which stands outside its control.
+          .toBeGreaterThanOrEqual(4);
       }
     }
   });
 }
+
+test('scrolls only for a Tab that moves the focus within the page', async ({ page }) => {
+  const account = await verifiedAccount();
+  const organization = await insertedOrganization({ member: account, name: 'Acme' });
+  await openAs(page, account, `/organizations/${organization}/workspaces/new`);
+  await page.setViewportSize({ width: 390, height: 400 });
+  await page.evaluate(() => {
+    document.body.style.paddingBottom = '2000px';
+  });
+  // How far the page moves when this has the focus, out of sight, and the key comes up. The event is
+  // written here, so that the browser itself moves nothing.
+  const moved = (target: Locator, keys: { ctrlKey?: boolean; metaKey?: boolean } = {}) =>
+    target.evaluate((element, held) => {
+      (element as HTMLElement).focus({ preventScroll: true });
+      window.scrollTo(0, 600);
+      const before = window.scrollY;
+      document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Tab', ...held }));
+      return window.scrollY - before;
+    }, keys);
+  const field = page.getByLabel('Name', { exact: true });
+  expect(await moved(field, { ctrlKey: true })).toBe(0);
+  expect(await moved(field, { metaKey: true })).toBe(0);
+  expect(await moved(page.getByRole('banner').getByRole('link'))).toBe(0);
+  expect(await moved(field)).toBeLessThan(0);
+});
 
 test('shows the name and email without a control to change them', async ({ page }) => {
   const account = await verifiedAccount('Person A');

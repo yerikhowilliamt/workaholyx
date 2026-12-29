@@ -47,9 +47,12 @@ export function TopNavigation() {
 function useUncoveredFocus(bar: RefObject<HTMLElement | null>) {
   useEffect(() => {
     // When the key is up: the browser has done its own scrolling by then.
-    const uncover = ({ key }: KeyboardEvent) => {
+    const uncover = ({ key, ctrlKey, metaKey }: KeyboardEvent) => {
+      // With Ctrl or Cmd the key goes to another tab or window and moves no focus here. Not Alt:
+      // Option+Tab is how Safari reaches a link.
+      if (key !== 'Tab' || ctrlKey || metaKey) return;
       const focused = document.activeElement;
-      if (key !== 'Tab' || focused?.closest('main') == null || bar.current === null) return;
+      if (focused?.closest('main') == null || bar.current === null) return;
       const gap = focused.getBoundingClientRect().top - bar.current.getBoundingClientRect().bottom;
       // The focus ring stands 4px outside its control.
       if (gap < 4) window.scrollBy(0, gap - 16);

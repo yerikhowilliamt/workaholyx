@@ -12,6 +12,7 @@ import {
 import { ChevronDown } from 'lucide-react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
+import { useEffect, useState } from 'react';
 import { organizationKey } from '../app/(app)/organizations/organization-list';
 import { canOpen, useWorkspaces, workspaceKey } from '../app/(app)/workspaces/workspace-list';
 import { errorText } from '../lib/api/errors';
@@ -47,7 +48,9 @@ function Workspace({ user, id }: { user: CurrentUser; id: string }) {
     enabled: false,
   });
   // A string is a refusal.
-  return typeof data === 'object' ? <Switcher user={user} workspace={data} /> : null;
+  // A new one for each workspace: a button that stayed would take the focus back from the heading of
+  // the page, when the menu that led there has closed.
+  return typeof data === 'object' ? <Switcher key={id} user={user} workspace={data} /> : null;
 }
 
 function Switcher({ user, workspace }: { user: CurrentUser; workspace: WorkspaceDetail }) {
@@ -56,6 +59,9 @@ function Switcher({ user, workspace }: { user: CurrentUser; workspace: Workspace
     queryFn: readScope(`/organizations/${workspace.organizationId}`, organizationSchema),
     enabled: false,
   });
+  // Why the list of the open menu cannot be read. It is told here because a menu may hold nothing
+  // but its items, and without `role="alert"`, which `globals.css` takes for the sign-out error.
+  const [failure, setFailure] = useState('');
   if (typeof organization !== 'object') return null;
   return (
     <nav aria-label="Location" className="min-w-0 max-md:hidden">
@@ -68,12 +74,20 @@ function Switcher({ user, workspace }: { user: CurrentUser; workspace: Workspace
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="max-w-sm">
-          <Others user={user} organization={organization} current={workspace.id} />
+          <Others
+            user={user}
+            organization={organization}
+            current={workspace.id}
+            failed={setFailure}
+          />
           <DropdownMenuItem asChild>
             <Link href={`/organizations/${organization.id}`}>All workspaces</Link>
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+      <span aria-live="assertive" className="sr-only">
+        {failure}
+      </span>
     </nav>
   );
 }
@@ -83,26 +97,35 @@ function Others({
   user,
   organization,
   current,
+  failed,
 }: {
   user: CurrentUser;
   organization: Organization;
   current: string;
+  /** Told why the list cannot be read, and '' when that is over. */
+  failed: (why: string) => void;
 }) {
   const { items, error } = useWorkspaces(user, organization.id);
-  if (items === undefined) {
-    return error === null ? (
+  const why = error === null ? '' : errorText(error);
+  useEffect(() => {
+    failed(why);
+    return () => {
+      failed('');
+    };
+  }, [why, failed]);
+  if (items === undefined && error === null) {
+    return (
       <DropdownMenuItem disabled>
         <Spinner aria-label="Loading" />
       </DropdownMenuItem>
-    ) : (
-      <DropdownMenuLabel>{errorText(error)}</DropdownMenuLabel>
     );
   }
-  const others = items.filter(({ id }) => id !== current);
-  const openable = others.filter((workspace) => canOpen(organization, workspace));
-  if (openable.length === 0) return null;
+  const openable = (items ?? []).filter(
+    (workspace) => workspace.id !== current && canOpen(organization, workspace),
+  );
   return (
     <>
+      {why !== '' && <DropdownMenuLabel>{why}</DropdownMenuLabel>}
       {openable.map(({ id, name }) => (
         <DropdownMenuItem key={id} asChild>
           <Link href={`/workspaces/${id}`} className="wrap-anywhere">
@@ -110,7 +133,7 @@ function Others({
           </Link>
         </DropdownMenuItem>
       ))}
-      <DropdownMenuSeparator />
+      {openable.length > 0 && <DropdownMenuSeparator />}
     </>
   );
 }
