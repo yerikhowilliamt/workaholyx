@@ -93,6 +93,7 @@ for (const withClientId of [false, true]) {
       ['/organizations/new', 'New organization'],
       [`/organizations/${organization}`, 'Acme'],
       [`/organizations/${organization}/members`, 'Acme'],
+      [`/organizations/${organization}/invitations`, 'Acme'],
       [`/organizations/${organization}/settings`, 'Acme'],
       ['/organizations/no-such-id', 'Page not found'],
       ['/settings', 'Settings'],

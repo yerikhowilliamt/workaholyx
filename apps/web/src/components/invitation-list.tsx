@@ -1,0 +1,148 @@
+'use client';
+
+import { type CurrentUser, type Invitation, invitationSchema } from '@workaholyx/contracts';
+import { useEffect, useRef, useState } from 'react';
+import { ROLE_NAMES } from '../app/(app)/organizations/organization-list';
+import { request } from '../lib/api/client';
+import { errorText, explain } from '../lib/api/errors';
+import { cacheKey } from '../lib/query/keys';
+import { useList } from '../lib/query/use-list';
+import { useChange } from '../lib/session/change';
+import { hasRoleAlready, notKnownWhetherSent, TOO_MANY_INVITATIONS } from './invite-form';
+import { List, Row } from './list';
+import { ActionButton, MOMENT } from './member-row';
+import { Alert } from './ui/alert';
+
+/**
+ * The open invitations of an organization or a workspace, with resend and cancel. The list of an
+ * organization also holds those of its workspaces. `refused` is called when the API refuses the
+ * list: read again what it belongs to, and take away whatever else names an address.
+ */
+export function InvitationList({
+  user,
+  kind,
+  id,
+  refused,
+}: {
+  user: CurrentUser;
+  kind: 'organization' | 'workspace';
+  id: string;
+  refused: () => void;
+}) {
+  const change = useChange(user);
+  const [notice, setNotice] = useState<{ tone: 'success' | 'danger'; text: string }>();
+  const noticeRef = useRef<HTMLDivElement>(null);
+  // The row and its button can be gone.
+  useEffect(() => {
+    if (notice !== undefined) noticeRef.current?.focus();
+  }, [notice]);
+
+  const list = useList(
+    cacheKey({ user }, id, 'invitations'),
+    `/${kind}s/${id}/invitations`,
+    invitationSchema,
+    {
+      // The rows hold email addresses: each visit shows only what the API has just answered.
+      gcTime: 0,
+      refused: () => {
+        setNotice(undefined);
+        refused();
+      },
+    },
+  );
+
+  const act = async (verb: 'resend' | 'cancel', invitation: Invitation) => {
+    const { email, workspace } = invitation;
+    // The routes of an organization answer 404 for an invitation of its workspaces.
+    const scope =
+      workspace === null
+        ? (`/organizations/${id}` as const)
+        : (`/workspaces/${workspace.id}` as const);
+    setNotice(undefined);
+    try {
+      const answer = await change(async () => {
+        const changed = await request('POST', `${scope}/invitations/${invitation.id}/${verb}`, {
+          schema: invitationSchema,
+        }).catch(
+          explain(
+            {
+              NOT_FOUND: `The invitation for ${email} is no longer open. It was accepted, cancelled, replaced or has expired.`,
+              ...(verb === 'resend' && {
+                ALREADY_HAS_ROLE: hasRoleAlready(email, workspace?.name ?? 'this organization'),
+                RATE_LIMITED: TOO_MANY_INVITATIONS,
+              }),
+            },
+            verb === 'resend'
+              ? notKnownWhetherSent(email)
+              : `We could not find out whether the invitation for ${email} was cancelled. Check the list before you try again.`,
+          ),
+        );
+        // A resend answers with the invitation that replaces this one.
+        list.update((each) => {
+          if (each.id !== invitation.id) return each;
+          return verb === 'resend' ? changed : undefined;
+        });
+        return changed;
+      });
+      setNotice({
+        tone: 'success',
+        text:
+          verb === 'resend'
+            ? `A new link is on its way to ${email}. It works until ${MOMENT.format(new Date(answer.expiresAt))}, and the old link no longer works.`
+            : `The invitation for ${email} is cancelled. Its link no longer works.`,
+      });
+    } catch (error) {
+      setNotice({ tone: 'danger', text: errorText(error) });
+    }
+  };
+
+  return (
+    // An address in a message can be longer than a phone is wide.
+    <section aria-labelledby="open-invitations" className="flex flex-col gap-4 wrap-anywhere">
+      <h2 id="open-invitations" className="text-title-lg">
+        Open invitations
+      </h2>
+      {/* A command can be answered after the list was refused. */}
+      {notice !== undefined && list.items !== undefined && (
+        <div ref={noticeRef} tabIndex={-1} className="outline-none">
+          <Alert tone={notice.tone}>{notice.text}</Alert>
+        </div>
+      )}
+      <List
+        label="Invitations"
+        list={list}
+        empty={
+          <div className="flex flex-col gap-4">
+            <h3 className="text-display-md">No open invitations</h3>
+            <p className="text-body-lg text-muted-foreground">
+              Invitations that nobody has accepted yet show here.
+            </p>
+          </div>
+        }
+      >
+        {(invitation) => {
+          const { email, role, workspace, expiresAt } = invitation;
+          // One address can have several invitations: each button says which one it is for.
+          const which = [email, ROLE_NAMES[role], ...(workspace ? [workspace.name] : [])].join(
+            ', ',
+          );
+          return (
+            <Row key={invitation.id} name={email}>
+              <div className="min-w-0 text-label text-muted-foreground">
+                {workspace !== null && <p className="wrap-anywhere">Workspace: {workspace.name}</p>}
+                <p>
+                  {ROLE_NAMES[role]} · Expires{' '}
+                  <time dateTime={expiresAt}>{MOMENT.format(new Date(expiresAt))}</time>
+                </p>
+              </div>
+              <div className="flex shrink-0 gap-2 max-md:mt-2 md:ml-auto">
+                <ActionButton name={which} label="Resend" run={() => act('resend', invitation)} />
+                <ActionButton name={which} label="Cancel" run={() => act('cancel', invitation)} />
+              </div>
+            </Row>
+          );
+        }}
+      </List>
+    </section>
+  );
+}

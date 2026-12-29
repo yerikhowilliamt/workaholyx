@@ -1115,10 +1115,11 @@ for (const scheme of ['dark', 'light'] as const) {
 
     await expect(heading(page, longest)).toBeFocused();
     await check();
-    for (const section of ['Overview', 'Members', 'Settings'])
+    for (const section of ['Overview', 'Members', 'Invitations', 'Settings'])
       await expectFingerSize(link(page, section));
     await page.keyboard.press('Tab');
     await expect(link(page, 'Overview')).toBeFocused();
+    await page.keyboard.press('Tab');
     await page.keyboard.press('Tab');
     await page.keyboard.press('Tab');
     await page.keyboard.press('Enter');

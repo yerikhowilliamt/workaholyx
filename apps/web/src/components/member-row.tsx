@@ -56,9 +56,10 @@ export function MemberRow({
 }
 
 // In the time zone of the browser, and in the language of the page.
-const MOMENT = new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle: 'short' });
+export const MOMENT = new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle: 'short' });
 
-function ActionButton({ name, label, run }: MemberAction & { name: string }) {
+/** A small button of a row. `name` tells it apart from those of the other rows. */
+export function ActionButton({ name, label, run }: MemberAction & { name: string }) {
   const { pending, run: start } = useAction(async (opener: HTMLElement) => {
     await run(opener);
   });
@@ -68,7 +69,10 @@ function ActionButton({ name, label, run }: MemberAction & { name: string }) {
       variant="secondary"
       aria-label={`${label} ${name}`}
       loading={pending}
-      onClick={({ currentTarget }) => void start(currentTarget)}
+      onClick={({ currentTarget, detail }) => {
+        // The second click of a double click can land on a row that has moved up.
+        if (detail <= 1) void start(currentTarget);
+      }}
     >
       {label}
     </Button>

@@ -37,6 +37,15 @@ describe('errorText', () => {
       `Too many attempts. Try again in ${wait}.`,
     );
   });
+
+  it('keeps the wait after the text a route has for a rate limit', async () => {
+    const textOf = (retryAfter: number | null) =>
+      Promise.reject(new ApiError(429, { code: 'RATE_LIMITED', retryAfter }))
+        .catch(explain({ RATE_LIMITED: 'Too many of these.' }))
+        .catch(errorText);
+    expect(await textOf(120)).toBe('Too many of these. Try again in 2 minutes.');
+    expect(await textOf(null)).toBe('Too many of these.');
+  });
 });
 
 describe('explain', () => {

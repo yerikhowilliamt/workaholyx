@@ -26,6 +26,7 @@ import {
 } from '../../components/ui/dropdown-menu';
 import { Field } from '../../components/ui/field';
 import { Input } from '../../components/ui/input';
+import { Select } from '../../components/ui/select';
 import { Spinner } from '../../components/ui/spinner';
 import { Textarea } from '../../components/ui/textarea';
 import { Tooltip } from '../../components/ui/tooltip';
@@ -159,6 +160,14 @@ export function Showcase({ fail }: { fail: boolean }) {
         </Field>
         <Field label="Notes">
           {(control) => <Textarea {...control} disabled defaultValue="Closed" />}
+        </Field>
+        <Field label="Role">
+          {(control) => (
+            <Select {...control} defaultValue="MEMBER">
+              <option value="MEMBER">Member</option>
+              <option value="OWNER">Owner</option>
+            </Select>
+          )}
         </Field>
       </Section>
 

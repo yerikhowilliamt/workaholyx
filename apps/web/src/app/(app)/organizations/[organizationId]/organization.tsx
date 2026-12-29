@@ -122,7 +122,10 @@ function Read({ user, id, children }: { user: CurrentUser; id: string; children:
         items={[
           { href: `/organizations/${id}`, text: 'Overview' },
           ...(data.membership.role === 'OWNER'
-            ? [{ href: `/organizations/${id}/members`, text: 'Members' }]
+            ? [
+                { href: `/organizations/${id}/members`, text: 'Members' },
+                { href: `/organizations/${id}/invitations`, text: 'Invitations' },
+              ]
             : []),
           { href: `/organizations/${id}/settings`, text: 'Settings' },
         ]}

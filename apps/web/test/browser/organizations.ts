@@ -2,7 +2,8 @@
 // organizations written straight into the test database: other people's, many at once, and changes
 // made by somebody else.
 import { randomBytes } from 'node:crypto';
-import { expect, type Page, type Route } from '@playwright/test';
+import { type Browser, type BrowserContext, expect, type Page, type Route } from '@playwright/test';
+import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
 import { databaseUrl, runPrefix } from '../../../api/test/integration/global-setup';
 import {
   insertOrganization,
@@ -14,7 +15,7 @@ import {
 } from '../../../api/test/support/fixtures';
 import { openSchemaSession, type SchemaSession } from '../../../api/test/support/schema';
 import { accountMenu } from './account-menu';
-import type { Account } from './accounts';
+import { type Account, clientAddress } from './accounts';
 import { sessionOf } from './google-stand-in';
 import { recorded, webOrigin } from './stack';
 
@@ -218,25 +219,93 @@ export async function setName(organizationId: string, name: string): Promise<voi
   });
 }
 
-/** An active workspace of the organization with `owner` as its only owner. */
-export async function insertedWorkspace(organizationId: string, owner: Person): Promise<void> {
-  await inDatabase(async (client) => {
+/** An active workspace of the organization with `owner` as its only owner, and its ID. */
+export async function insertedWorkspace(
+  organizationId: string,
+  owner: Person,
+  name?: string,
+): Promise<string> {
+  return inDatabase(async (client) => {
     const user = await userId(client, owner);
     const { rows } = await client.query<{ id: string }>(
       'SELECT id FROM organization_memberships WHERE organization_id = $1 AND user_id = $2',
       [organizationId, user],
     );
+    const workspaceId = await insertWorkspace(client, {
+      organizationId,
+      status: 'ACTIVE',
+      activatedAt: new Date(),
+      ...(name !== undefined && { name }),
+    });
     await insertWorkspaceMembership(client, {
       organizationId,
-      workspaceId: await insertWorkspace(client, {
-        organizationId,
-        status: 'ACTIVE',
-        activatedAt: new Date(),
-      }),
+      workspaceId,
       userId: user,
       organizationMembershipId: rows[0]?.id,
       role: 'OWNER',
     });
+    return workspaceId;
+  });
+}
+
+/** A direct call to the API with the session of this browser. */
+function post(context: BrowserContext, path: string, data?: object) {
+  return context.request.post(`${webOrigin()}/api${path}`, {
+    headers: { [CLIENT_VERSION_HEADER]: String(CLIENT_VERSION), Origin: webOrigin() },
+    ...(data !== undefined && { data }),
+  });
+}
+
+/** The routes of an organization's or a workspace's invitations start with this. */
+export type InvitationScope = `/organizations/${string}` | `/workspaces/${string}`;
+
+/** Invites `email` as the person of this browser, and returns the invitation's ID. */
+export async function invite(
+  context: BrowserContext,
+  scope: InvitationScope,
+  email: string,
+  role: Role = 'MEMBER',
+): Promise<string> {
+  const response = await post(context, `${scope}/invitations`, { email, role });
+  expect(response.status()).toBe(201);
+  return ((await response.json()) as { data: { id: string } }).data.id;
+}
+
+/** What another owner does: cancels an invitation. */
+export async function cancelInvitation(
+  context: BrowserContext,
+  scope: InvitationScope,
+  id: string,
+): Promise<void> {
+  expect((await post(context, `${scope}/invitations/${id}/cancel`)).status()).toBe(200);
+}
+
+/** Uses an emailed token as `account`, in a browser of their own, and returns the status. */
+export async function accept(browser: Browser, account: Account, token: string): Promise<number> {
+  const context = await browser.newContext({
+    extraHTTPHeaders: { 'X-Forwarded-For': clientAddress() },
+  });
+  try {
+    await sessionOf(context, account);
+    return (await post(context, '/invitations/accept', { token })).status();
+  } finally {
+    await context.close();
+  }
+}
+
+/** Moves the expiry of the invitation to this address; a time in the past ends it. */
+export async function setInvitationExpiry(
+  organizationId: string,
+  email: string,
+  expiresAt: Date,
+): Promise<void> {
+  await inDatabase(async (client) => {
+    const { rowCount } = await client.query(
+      `UPDATE invitations SET created_at = $3::timestamptz - interval '7 days', expires_at = $3
+        WHERE organization_id = $1 AND email = $2 AND status = 'PENDING'`,
+      [organizationId, email, expiresAt],
+    );
+    expect(rowCount).toBe(1);
   });
 }
 

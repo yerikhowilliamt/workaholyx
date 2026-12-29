@@ -274,7 +274,7 @@ test('works by keyboard alone', async ({ page }) => {
     });
 
   const controls = await page
-    .locator('button:enabled, input:enabled, textarea:enabled, main a')
+    .locator('button:enabled, input:enabled, select:enabled, textarea:enabled, main a')
     .count();
   for (let step = 0; step < controls; step += 1) {
     await page.keyboard.press('Tab');
@@ -337,7 +337,9 @@ test.describe('on a phone', () => {
       }
     };
     await atLeast44(
-      page.locator('button:visible, input:visible, textarea:visible, main a:visible'),
+      page.locator(
+        'button:visible, input:visible, select:visible, textarea:visible, main a:visible',
+      ),
     );
     // The two largest sizes are one level smaller.
     expect(await style(page.getByText('Display extra large'), 'font-size')).toBe('48px');
