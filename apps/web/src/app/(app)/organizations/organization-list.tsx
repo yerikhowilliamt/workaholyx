@@ -15,6 +15,9 @@ import { type PagedList, useList } from '../../../lib/query/use-list';
 
 export const ROLE_NAMES: Record<Role, string> = { OWNER: 'Owner', MEMBER: 'Member' };
 
+export const organizationKey = (user: CurrentUser, id: string) =>
+  cacheKey({ user }, id, 'organization');
+
 export function useOrganizations(user: CurrentUser): PagedList<Organization> {
   return useList(
     cacheKey({ user }, 'account', 'organizations'),

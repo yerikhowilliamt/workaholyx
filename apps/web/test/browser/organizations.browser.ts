@@ -459,6 +459,29 @@ test.describe('reads again', () => {
     });
   }
 
+  test('does not show the failure of an earlier visit while it reads again', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme', role: 'MEMBER' });
+    const url = `${LIST}/${id}`;
+    await openAs(page, account, `/organizations/${id}`);
+    await expect(heading(page, 'Acme')).toBeVisible();
+    await setAccess(id, account, 'DEACTIVATED');
+    await comeBack(page);
+    await expect(heading(page, 'Access suspended')).toBeVisible();
+    await page.route(url, (route) => refuse(route, 429, 'RATE_LIMITED'));
+    await comeBackAndRead(page, url);
+    await setAccess(id, account, 'ACTIVE');
+    await page.unroute(url);
+    await link(page, 'Go to the start page').click();
+    const answer = await holdAnswer(page, url, 'GET');
+    await link(page, 'Acme').click();
+    await answer.arrived;
+    await expect(main(page).getByRole('status', { name: 'Loading' })).toBeVisible();
+    await expect(main(page).getByRole('alert')).toHaveCount(0);
+    await answer.release();
+    await expect(heading(page, 'Acme')).toBeFocused();
+  });
+
   test('keeps a suspended organization closed when a save is answered late', async ({ page }) => {
     const account = await verifiedAccount();
     const id = await insertedOrganization({ member: account, name: 'Acme' });

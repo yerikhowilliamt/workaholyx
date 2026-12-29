@@ -264,32 +264,56 @@ export async function setName(organizationId: string, name: string): Promise<voi
   });
 }
 
-/** An active workspace of the organization with `owner` as its only owner, and its ID. */
+/**
+ * A workspace of the organization, and its ID. With `owner`, who is in the organization, it is
+ * active; without one it is pending and has no member, as a new workspace is.
+ */
 export async function insertedWorkspace(
   organizationId: string,
-  owner: Person,
+  owner?: Person,
   name?: string,
 ): Promise<string> {
-  return inDatabase(async (client) => {
-    const user = await userId(client, owner);
+  const id = await inDatabase(async (client) => {
+    const workspaceId = await insertWorkspace(client, {
+      organizationId,
+      ...(owner !== undefined && { status: 'ACTIVE', activatedAt: new Date() }),
+      ...(name !== undefined && { name }),
+    });
+    // The API creates a workspace with a name for every card status, and the web expects them.
+    await client.query(
+      `INSERT INTO workspace_status_labels (workspace_id, status, display_name)
+       SELECT $1, s, initcap(s::text) FROM unnest(enum_range(NULL::card_status)) AS s`,
+      [workspaceId],
+    );
+    return workspaceId;
+  });
+  if (owner !== undefined) await addToWorkspace(organizationId, id, owner, 'OWNER');
+  return id;
+}
+
+/** Makes a person of the organization a member of one of its workspaces. */
+export async function addToWorkspace(
+  organizationId: string,
+  workspaceId: string,
+  member: Person,
+  role: Role = 'MEMBER',
+  status: 'ACTIVE' | 'DEACTIVATED' = 'ACTIVE',
+): Promise<void> {
+  await inDatabase(async (client) => {
+    const user = await userId(client, member);
     const { rows } = await client.query<{ id: string }>(
       'SELECT id FROM organization_memberships WHERE organization_id = $1 AND user_id = $2',
       [organizationId, user],
     );
-    const workspaceId = await insertWorkspace(client, {
-      organizationId,
-      status: 'ACTIVE',
-      activatedAt: new Date(),
-      ...(name !== undefined && { name }),
-    });
     await insertWorkspaceMembership(client, {
       organizationId,
       workspaceId,
       userId: user,
       organizationMembershipId: rows[0]?.id,
-      role: 'OWNER',
+      role,
+      status,
+      deactivatedAt: status === 'DEACTIVATED' ? new Date() : null,
     });
-    return workspaceId;
   });
 }
 

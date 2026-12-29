@@ -92,7 +92,7 @@ export function Scope<T extends Schema>({
         <PageHeading className="text-display-lg">Access suspended</PageHeading>
         <div>
           <p className="text-body-lg">
-            Your access to this {kind} is suspended. An owner of the {kind} can restore it.
+            Your access to this {kind} is suspended. An owner of the organization can restore it.
           </p>
           <TextLink href="/">Go to the start page</TextLink>
         </div>
@@ -122,17 +122,19 @@ export function ScopeHead({
 }: {
   up: { readonly href: string; readonly text: string };
   title: string;
-  children: ReactNode;
+  children?: ReactNode;
 }) {
   const pathname = usePathname();
   return (
     <div>
-      <TextLink href={up.href}>{up.text}</TextLink>
+      <TextLink href={up.href}>
+        <span className="min-w-0 wrap-anywhere">{up.text}</span>
+      </TextLink>
       {/* A new heading for every section: it takes the focus. */}
       <PageHeading key={pathname} className="text-display-lg wrap-anywhere">
         {title}
       </PageHeading>
-      <p className="text-label text-muted-foreground">{children}</p>
+      {children !== undefined && <p className="text-label text-muted-foreground">{children}</p>}
     </div>
   );
 }

@@ -3,7 +3,7 @@
 // error page are watched in design-system.browser.ts.
 import { type BrowserContext, expect, type Page, test } from '@playwright/test';
 import { type Account, clientAddress, registeredAccount, verifiedAccount } from './accounts';
-import { insertedOrganization } from './organizations';
+import { insertedOrganization, insertedWorkspace } from './organizations';
 import { googleButton, sessionOf, withGoogle } from './google-stand-in';
 import { googleWebOrigin, webOrigin } from './stack';
 
@@ -88,6 +88,7 @@ for (const withClientId of [false, true]) {
     await visitAs(await registeredAccount(), [['/check-email', 'Check your email']]);
     const verified = await verifiedAccount();
     const organization = await insertedOrganization({ member: verified, name: 'Acme' });
+    const workspace = await insertedWorkspace(organization, undefined, 'Design');
     await visitAs(verified, [
       ['/', 'Welcome'],
       ['/organizations/new', 'New organization'],
@@ -95,6 +96,9 @@ for (const withClientId of [false, true]) {
       [`/organizations/${organization}/members`, 'Acme'],
       [`/organizations/${organization}/invitations`, 'Acme'],
       [`/organizations/${organization}/settings`, 'Acme'],
+      [`/organizations/${organization}/workspaces/new`, 'New workspace'],
+      [`/workspaces/${workspace}`, 'Design'],
+      ['/workspaces/no-such-id', 'Page not found'],
       ['/organizations/no-such-id', 'Page not found'],
       ['/settings', 'Settings'],
       ['/settings/google', withClientId ? 'Link Google' : 'Page not found'],

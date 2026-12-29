@@ -1,0 +1,410 @@
+// Workspaces: the list on the organization page, creating one, its page, and what an address that
+// must not open looks like. Nothing is stood in for, except where a test says so.
+import { expect, type Page, type Route, test } from '@playwright/test';
+import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
+import { expectAccessible } from './accessible';
+import { accountMenu } from './account-menu';
+import { type Account, clientAddress, verifiedAccount } from './accounts';
+import { expectFingerSize } from './finger-size';
+import { sessionOf } from './google-stand-in';
+import {
+  addToWorkspace,
+  button,
+  changes,
+  comeBack,
+  createEnded,
+  heading,
+  holdCreate,
+  insertedOrganization,
+  insertedWorkspace,
+  insertMembers,
+  link,
+  main,
+  openAs,
+  received,
+  refuse,
+  setAccess,
+} from './organizations';
+import { webOrigin } from './stack';
+
+test.beforeEach(async ({ context }) => {
+  await context.setExtraHTTPHeaders({ 'X-Forwarded-For': clientAddress() });
+});
+
+const rows = (page: Page) => page.getByRole('list', { name: 'Workspaces' }).getByRole('listitem');
+const name = (page: Page) => page.getByLabel('Name', { exact: true });
+const description = (page: Page) => page.getByLabel('Description (optional)', { exact: true });
+const zone = (page: Page) => page.getByLabel('Time zone', { exact: true });
+const MAY_EXIST = /the workspace may exist already/;
+const NO_ROLE =
+  'You have no role in this workspace. You can see it as an owner of the organization.';
+const PENDING = /becomes active when its first owner accepts an invitation\. Whoever created it/;
+const listPath = (organization: string) => `/api/organizations/${organization}/workspaces`;
+const listUrl = (organization: string) => `**${listPath(organization)}`;
+const form = (organization: string) => `/organizations/${organization}/workspaces/new`;
+
+async function create(page: Page, workspace: string): Promise<void> {
+  await name(page).fill(workspace);
+  await button(page, 'Create workspace').click();
+}
+
+/** The zone the API stored for the workspace whose page is open. */
+async function storedZone(page: Page): Promise<string> {
+  await expect(page).toHaveURL(/\/workspaces\/[0-9a-f-]{36}$/);
+  const id = new URL(page.url()).pathname.split('/').at(-1) ?? '';
+  const response = await page.context().request.get(`${webOrigin()}/api/workspaces/${id}`, {
+    headers: { [CLIENT_VERSION_HEADER]: String(CLIENT_VERSION) },
+  });
+  return ((await response.json()) as { data: { timezone: string } }).data.timezone;
+}
+
+/** The API creates it, and the page hears nothing back. */
+const lost = async (route: Route) => {
+  await route.fetch();
+  await route.abort();
+};
+
+/** An organization of `account` with a workspace owner who is somebody else. */
+async function organizationWithOwner(account: Account, role: 'OWNER' | 'MEMBER' = 'OWNER') {
+  const organization = await insertedOrganization({ member: account, name: 'Acme', role });
+  const [other] = await insertMembers(organization, [{ name: 'Other Person' }]);
+  if (other === undefined) throw new Error('No member was inserted.');
+  return { organization, other };
+}
+
+test.describe('the list', () => {
+  test('shows an Owner every workspace, the pending ones marked', async ({ page }) => {
+    const account = await verifiedAccount();
+    const { organization, other } = await organizationWithOwner(account);
+    await insertedWorkspace(organization, other, 'Alpha');
+    await insertedWorkspace(organization, undefined, 'Beta');
+    const gamma = await insertedWorkspace(organization, other, 'Gamma');
+    await addToWorkspace(organization, gamma, account);
+    await openAs(page, account, `/organizations/${organization}`);
+    await expect(rows(page)).toHaveText(['Alpha', 'BetaPending', 'GammaMember']);
+    for (const each of ['Alpha', 'Beta', 'Gamma']) await expect(link(page, each)).toBeVisible();
+    await expect(link(page, 'New workspace')).toBeVisible();
+  });
+
+  test('shows a Member only their own, and no way to create one', async ({ page }) => {
+    const account = await verifiedAccount();
+    const { organization, other } = await organizationWithOwner(account, 'MEMBER');
+    await insertedWorkspace(organization, other, 'Alpha');
+    const gamma = await insertedWorkspace(organization, other, 'Gamma');
+    await openAs(page, account, `/organizations/${organization}`);
+    await expect(
+      main(page).getByText('You are not in any workspace of this organization.'),
+    ).toBeVisible();
+    await expect(link(page, 'New workspace')).toHaveCount(0);
+    await addToWorkspace(organization, gamma, account);
+    await comeBack(page);
+    await expect(rows(page)).toHaveText(['GammaMember']);
+    await expect(link(page, 'New workspace')).toHaveCount(0);
+  });
+
+  test('tells an Owner that there is none yet, with the way to create one', async ({ page }) => {
+    const account = await verifiedAccount();
+    const organization = await insertedOrganization({ member: account, name: 'Acme' });
+    await openAs(page, account, `/organizations/${organization}`);
+    await expect(main(page).getByRole('heading', { name: 'No workspaces yet' })).toBeVisible();
+    await expect(link(page, 'New workspace')).toHaveCount(1);
+  });
+
+  test('reads the organization again when the list is refused', async ({ page }) => {
+    const account = await verifiedAccount();
+    const { organization } = await organizationWithOwner(account, 'MEMBER');
+    await openAs(page, account, `/organizations/${organization}`);
+    await expect(main(page).getByText('You are not in any workspace')).toBeVisible();
+    // Settings reads no list, so only the list asks the API anew on the way back.
+    await main(page).getByRole('link', { name: 'Settings' }).click();
+    await setAccess(organization, account, 'DEACTIVATED');
+    await main(page).getByRole('link', { name: 'Overview' }).click();
+    await expect(heading(page, 'Access suspended')).toBeVisible();
+  });
+
+  for (const role of ['MEMBER', 'OWNER'] as const) {
+    test(`shows a deactivated role to an organization ${role}`, async ({ page }) => {
+      const account = await verifiedAccount();
+      const { organization, other } = await organizationWithOwner(account, role);
+      const id = await insertedWorkspace(organization, other, 'Alpha');
+      await addToWorkspace(organization, id, account, 'MEMBER', 'DEACTIVATED');
+      await openAs(page, account, `/organizations/${organization}`);
+      await expect(rows(page)).toHaveText(['AlphaMemberDeactivated']);
+      // Only an owner of the organization can still open it.
+      await expect(link(page, 'Alpha')).toHaveCount(role === 'OWNER' ? 1 : 0);
+      if (role === 'MEMBER') return;
+      await link(page, 'Alpha').click();
+      await expect(heading(page, 'Alpha')).toBeFocused();
+      await expect(main(page).getByText('Your role: Member (deactivated)')).toBeVisible();
+    });
+  }
+});
+
+test.describe('creating', () => {
+  test('creates a pending workspace that its creator does not own', async ({ page }) => {
+    const account = await verifiedAccount();
+    const organization = await insertedOrganization({ member: account, name: 'Acme' });
+    await openAs(page, account, `/organizations/${organization}`);
+    await link(page, 'New workspace').click();
+    await expect(heading(page, 'New workspace')).toBeFocused();
+    await description(page).fill('Makes everything.');
+    await create(page, 'Design');
+    await expect(heading(page, 'Design')).toBeFocused();
+    await expect(main(page).getByText(NO_ROLE)).toBeVisible();
+    await expect(main(page).getByText(PENDING)).toBeVisible();
+    await expect(main(page).getByText('Makes everything.')).toBeVisible();
+    await expect(main(page).getByText('Boards will be added here later.')).toBeVisible();
+    await main(page).getByRole('link', { name: 'Acme' }).click();
+    await expect(rows(page)).toHaveText(['DesignPending']);
+  });
+
+  test.describe('in Jakarta', () => {
+    test.use({ timezoneId: 'Asia/Jakarta' });
+
+    for (const [what, chosen] of [
+      ['the zone of the browser', null],
+      ['a zone the person chose', 'Europe/Berlin'],
+    ] as const) {
+      test(`stores ${what}`, async ({ page }) => {
+        const account = await verifiedAccount();
+        const organization = await insertedOrganization({ member: account, name: 'Acme' });
+        await openAs(page, account, form(organization));
+        await expect(zone(page)).toHaveValue('Asia/Jakarta');
+        if (chosen !== null) await zone(page).selectOption(chosen);
+        await create(page, 'Design');
+        expect(await storedZone(page)).toBe(chosen ?? 'Asia/Jakarta');
+      });
+    }
+  });
+
+  test('points at a refused name and sends nothing', async ({ page }) => {
+    const account = await verifiedAccount();
+    const organization = await insertedOrganization({ member: account, name: 'Acme' });
+    await openAs(page, account, form(organization));
+    const sent = await received(async () => {
+      await button(page, 'Create workspace').click();
+      await expect(name(page)).toBeFocused();
+      await expect(name(page)).toHaveAccessibleDescription(/at most 100 characters/);
+    });
+    expect(changes(sent)).toEqual([]);
+  });
+
+  test('tells a Member that only an owner can create one', async ({ page }) => {
+    const account = await verifiedAccount();
+    const { organization } = await organizationWithOwner(account, 'MEMBER');
+    await openAs(page, account, form(organization));
+    await expect(heading(page, 'New workspace')).toBeVisible();
+    await expect(
+      main(page).getByText('Only an owner of the organization can create a workspace.'),
+    ).toBeVisible();
+    await expect(button(page, 'Create workspace')).toHaveCount(0);
+  });
+
+  for (const [what, end, listed] of [
+    ['no answer', lost, ['DesignPending']],
+    ['a 500', (route: Route) => refuse(route, 500, 'INTERNAL_ERROR'), []],
+  ] as const) {
+    test(`says after ${what} that the workspace may exist, and lists them`, async ({ page }) => {
+      const account = await verifiedAccount();
+      const organization = await insertedOrganization({ member: account, name: 'Acme' });
+      await openAs(page, account, form(organization));
+      let posts = 0;
+      page.on('request', (request) => {
+        if (request.method() === 'POST') posts += 1;
+      });
+      const request = await holdCreate(page, listUrl(organization));
+      await create(page, 'Design');
+      await request.arrived;
+      request.end(end);
+      await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
+      if (listed.length === 0) {
+        await expect(main(page).getByText('There are no workspaces yet.')).toBeVisible();
+      } else await expect(rows(page)).toHaveText(listed);
+      await expect(name(page)).toHaveValue('Design');
+      expect(posts).toBe(1);
+    });
+  }
+
+  test('keeps the note of one organization apart from another', async ({ page }) => {
+    const account = await verifiedAccount();
+    const acme = await insertedOrganization({ member: account, name: 'Acme' });
+    await insertedOrganization({ member: account, name: 'Bravo' });
+    // To the form of another organization, without a page load, which would forget the note.
+    const toForm = async (organization: string) => {
+      await main(page).getByRole('link', { name: 'Organizations' }).click();
+      await link(page, organization).click();
+      await link(page, 'New workspace').first().click();
+      await expect(name(page)).toBeVisible();
+    };
+
+    await openAs(page, account, form(acme));
+    const request = await holdCreate(page, listUrl(acme));
+    await create(page, 'Design');
+    await request.arrived;
+    await main(page).getByRole('link', { name: 'Acme' }).click();
+    await expect(main(page).getByText('No workspaces yet')).toBeVisible();
+    const ended = createEnded(page, listPath(acme));
+    request.end((route) => refuse(route, 500, 'INTERNAL_ERROR'));
+    await ended;
+
+    await toForm('Bravo');
+    await expect(main(page).getByText(MAY_EXIST)).toHaveCount(0);
+    // Leaving this form says nothing about the other one.
+    await main(page).getByRole('link', { name: 'Bravo' }).click();
+    await toForm('Acme');
+    await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
+  });
+
+  test('keeps the note of a form whose address was written in capitals', async ({ page }) => {
+    const account = await verifiedAccount();
+    const organization = await insertedOrganization({ member: account, name: 'Acme' });
+    await openAs(page, account, form(organization.toUpperCase()));
+    const request = await holdCreate(page, listUrl(organization));
+    await create(page, 'Design');
+    await request.arrived;
+    await main(page).getByRole('link', { name: 'Acme' }).click();
+    await expect(link(page, 'New workspace')).toBeVisible();
+    // This link writes the ID as the API does.
+    await link(page, 'New workspace').click();
+    await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
+  });
+
+  test('sends no workspace for somebody else', async ({ page, context }) => {
+    const [a, b] = [await verifiedAccount('Person A'), await verifiedAccount('Person B')];
+    const organization = await insertedOrganization({ member: a, name: 'Acme' });
+    await openAs(page, a, form(organization));
+    await sessionOf(context, b);
+    const sent = await received(async () => {
+      await create(page, 'Design');
+      await expect(accountMenu(page)).toHaveAccessibleName('Account menu, PB');
+      await expect(heading(page, 'Page not found')).toBeVisible();
+    });
+    expect(changes(sent)).toEqual([]);
+  });
+});
+
+test.describe('one workspace', () => {
+  for (const [who, organizationRole, workspaceRole, line] of [
+    ['a Workspace Owner', 'MEMBER', 'OWNER', 'Your role: Owner'],
+    ['a Workspace Member', 'MEMBER', 'MEMBER', 'Your role: Member'],
+    ['an Organization Owner without a role in it', 'OWNER', null, NO_ROLE],
+  ] as const) {
+    test(`opens for ${who}`, async ({ page }) => {
+      const account = await verifiedAccount();
+      const { organization, other } = await organizationWithOwner(account, organizationRole);
+      const id = await insertedWorkspace(organization, other, 'Design');
+      if (workspaceRole !== null) await addToWorkspace(organization, id, account, workspaceRole);
+      await openAs(page, account, `/workspaces/${id}`);
+      await expect(heading(page, 'Design')).toBeVisible();
+      await expect(main(page).getByText(line, { exact: true })).toBeVisible();
+      await expect(main(page).getByText(PENDING)).toHaveCount(0);
+      await main(page).getByRole('link', { name: 'Acme' }).click();
+      await expect(heading(page, 'Acme')).toBeFocused();
+    });
+  }
+
+  test('looks the same for every workspace the person may not know of', async ({ page }) => {
+    const account = await verifiedAccount();
+    const { organization, other } = await organizationWithOwner(account, 'MEMBER');
+    // An owner of one workspace is nobody in another one.
+    await insertedWorkspace(organization, account, 'Mine');
+    const theirs = await insertedWorkspace(organization, other, 'Theirs');
+    const pending = await insertedWorkspace(organization, undefined, 'Pending');
+    const stranger = await verifiedAccount();
+    const foreign = await insertedWorkspace(
+      await insertedOrganization({ member: stranger, name: 'Foreign' }),
+      stranger,
+      'Elsewhere',
+    );
+    const unknown = '0190c1de-0000-7000-8000-000000000000';
+    const seen = new Set<string>();
+    await sessionOf(page.context(), account);
+    for (const id of [unknown, 'no-such-id', '..%2Fme', foreign, theirs, pending]) {
+      await page.goto(`${webOrigin()}/workspaces/${id}`);
+      await expect(heading(page, 'Page not found')).toBeVisible();
+      seen.add(await main(page).innerText());
+    }
+    expect([...seen]).toHaveLength(1);
+  });
+
+  for (const where of ['workspace', 'organization'] as const) {
+    test(`says that the access is suspended in the ${where}`, async ({ page }) => {
+      const account = await verifiedAccount();
+      const { organization, other } = await organizationWithOwner(account, 'MEMBER');
+      const id = await insertedWorkspace(organization, other, 'Design');
+      const status = where === 'workspace' ? 'DEACTIVATED' : 'ACTIVE';
+      await addToWorkspace(organization, id, account, 'MEMBER', status);
+      if (where === 'organization') await setAccess(organization, account, 'DEACTIVATED');
+      await openAs(page, account, `/workspaces/${id}`);
+      await expect(heading(page, 'Access suspended')).toBeVisible();
+      // Only an owner of the organization can lift either of the two.
+      await expect(main(page)).toContainText(
+        'Your access to this workspace is suspended. An owner of the organization can restore it.',
+      );
+      await expect(main(page)).not.toContainText('Design');
+      await expect(main(page)).not.toContainText('Acme');
+    });
+  }
+});
+
+for (const scheme of ['dark', 'light'] as const) {
+  test(`is accessible, by keyboard and on a phone: ${scheme}`, async ({ page }) => {
+    const account = await verifiedAccount();
+    await page.emulateMedia({ colorScheme: scheme });
+    const wide = { width: 1280, height: 800 };
+    const phone = { width: 390, height: 844 };
+    const check = async () => {
+      for (const size of [phone, wide]) {
+        await page.setViewportSize(size);
+        await expectAccessible(page);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(size.width);
+      }
+      await page.setViewportSize(phone);
+    };
+    const tabTo = async (target: ReturnType<typeof link>) => {
+      for (let steps = 0; steps < 12; steps += 1) {
+        await page.keyboard.press('Tab');
+        if (await target.evaluate((element) => element === document.activeElement)) return;
+      }
+      await expect(target).toBeFocused();
+    };
+    // The longest names, without a place to break.
+    const [organizationName, workspaceName] = ['O'.repeat(100), 'W'.repeat(100)];
+    const organization = await insertedOrganization({ member: account, name: organizationName });
+    const up = main(page).getByRole('link', { name: organizationName });
+
+    await openAs(page, account, `/organizations/${organization}`);
+    await expect(link(page, 'New workspace')).toBeVisible();
+    await check();
+    await expectFingerSize(link(page, 'New workspace'));
+    await tabTo(link(page, 'New workspace'));
+    await page.keyboard.press('Enter');
+
+    await expect(heading(page, 'New workspace')).toBeFocused();
+    await tabTo(name(page));
+    await page.keyboard.press('Enter');
+    await expect(name(page)).toHaveAttribute('aria-invalid', 'true');
+    await check();
+    for (const target of [
+      up,
+      name(page),
+      description(page),
+      zone(page),
+      button(page, 'Create workspace'),
+    ])
+      await expectFingerSize(target);
+    await page.keyboard.type(workspaceName);
+    await tabTo(button(page, 'Create workspace'));
+    await page.keyboard.press('Space');
+
+    await expect(heading(page, workspaceName)).toBeFocused();
+    await check();
+    await expectFingerSize(up);
+    await tabTo(up);
+    await page.keyboard.press('Enter');
+    await expect(rows(page)).toHaveText([`${workspaceName}Pending`]);
+    await check();
+    // The whole row is the target of its link.
+    await expectFingerSize(rows(page).first());
+  });
+}
