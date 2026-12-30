@@ -339,8 +339,10 @@ for (const [code, status, text] of [
     // Only the last result shows, whichever way it came.
     await submit(page, account, 'fake-wrong-password');
     await expect(alert(page)).toHaveText('The email address or the password is not correct.');
+    await googleButton(page).focus();
     await answer(page);
     await expect(alert(page)).toHaveText(text);
+    await expect(page.locator('[data-form-error]')).toBeFocused();
     await submit(page, account);
     await expect(page).toHaveURL(`${googleWebOrigin()}/`);
   });

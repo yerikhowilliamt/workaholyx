@@ -66,7 +66,8 @@ export function checked<T extends Schema>(schema: T, values: unknown): T['_outpu
  *
  * The inputs keep their own values and are found by `name`, so what a password manager fills in
  * counts. `errors` belongs at the fields and `error` above them, in an element with
- * `data-form-error` and `tabIndex={-1}`: the focus moves to the first of them.
+ * `data-form-error` and `tabIndex={-1}`: the focus moves to the first of them, unless the person
+ * has left the form while the answer was on its way.
  */
 export function useForm<T extends Schema>(
   schema: T,
