@@ -1182,6 +1182,45 @@ test.describe('the settings', () => {
     expect(changes(requests)).toEqual([]);
   });
 
+  test('sends nothing for spaces the API would take off', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme' });
+    await openAs(page, account, `/organizations/${id}/settings`);
+    await name(page).fill('  Acme ');
+    const requests = await received(async () => {
+      await button(page, 'Save changes').click();
+      await expect(main(page).getByRole('status')).toHaveText('There are no changes to save.');
+    });
+    expect(changes(requests)).toEqual([]);
+    await expect(name(page)).toHaveValue('Acme');
+  });
+
+  // Only another client can have stored such a name. It must not stop the save of another field.
+  test('checks only the fields the person has changed', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: '\t' });
+    await openAs(page, account, `/organizations/${id}/settings`);
+    await description(page).fill('Makes everything.');
+    await button(page, 'Save changes').click();
+    await expect(main(page).getByRole('status')).toHaveText('Your changes are saved.');
+  });
+
+  test('sends nothing for a name with a line break', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Ac\r\nme' });
+    await openAs(page, account, `/organizations/${id}/settings`);
+    await expect(name(page)).toHaveValue('Acme');
+    const requests = await received(async () => {
+      await button(page, 'Save changes').click();
+      await expect(main(page).getByRole('status')).toHaveText('There are no changes to save.');
+    });
+    expect(changes(requests)).toEqual([]);
+    // Untouched, so it follows what another owner writes.
+    await setName(id, 'New\nname');
+    await comeBack(page);
+    await expect(name(page)).toHaveValue('Newname');
+  });
+
   test('shows a Member text and no form', async ({ page }) => {
     const account = await verifiedAccount();
     const id = await insertedOrganization({

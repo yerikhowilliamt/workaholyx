@@ -64,6 +64,16 @@ export function useForm<T extends Schema>(
   messages: Messages,
   send: (values: T['_output']) => Promise<void>,
 ) {
+  return useRawForm(messages, async (values) => {
+    await send(checked(schema, values));
+  });
+}
+
+/** `useForm` without a check: `send` gets the values as they are and checks what it sends. */
+export function useRawForm(
+  messages: Messages,
+  send: (values: Record<string, FormDataEntryValue>) => Promise<void>,
+) {
   const ref = useRef<HTMLFormElement>(null);
   const { pending, failure, run } = useAction((action: () => Promise<void>) => action());
   useEffect(() => {
@@ -91,7 +101,7 @@ export function useForm<T extends Schema>(
         event.preventDefault();
         const values = Object.fromEntries(new FormData(event.currentTarget));
         void run(async () => {
-          await send(checked(schema, values));
+          await send(values);
         });
       },
     },
