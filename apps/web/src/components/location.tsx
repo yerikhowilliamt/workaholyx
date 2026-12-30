@@ -29,6 +29,8 @@ import {
 } from './ui/dropdown-menu';
 import { Spinner } from './ui/spinner';
 
+const MORE = 'More workspaces are listed under All workspaces.';
+
 /**
  * Where the person is, in the navigation bar (design.md 6.6): the workspace of the address, with a
  * menu of the others. It shows only what the page itself has read and was not refused, and sends
@@ -59,7 +61,7 @@ function Switcher({ user, workspace }: { user: CurrentUser; workspace: Workspace
     queryFn: readScope(`/organizations/${workspace.organizationId}`, organizationSchema),
     enabled: false,
   });
-  // Why the list of the open menu cannot be read. It is told here because a menu may hold nothing
+  // What is wrong with the list of the open menu, or missing from it. It is told here because a menu may hold nothing
   // but its items, and without `role="alert"`, which `globals.css` takes for the sign-out error.
   const [failure, setFailure] = useState('');
   if (typeof organization !== 'object') return null;
@@ -102,11 +104,12 @@ function Others({
   user: CurrentUser;
   organization: Organization;
   current: string;
-  /** Told why the list cannot be read, and '' when that is over. */
+  /** Told why the list is not all there, and '' when that is over. */
   failed: (why: string) => void;
 }) {
-  const { items, error } = useWorkspaces(user, organization.id);
-  const why = error === null ? '' : errorText(error);
+  const { items, error, hasMore } = useWorkspaces(user, organization.id);
+  // The menu holds the first page only, and says so.
+  const why = error !== null ? errorText(error) : hasMore ? MORE : '';
   useEffect(() => {
     failed(why);
     return () => {

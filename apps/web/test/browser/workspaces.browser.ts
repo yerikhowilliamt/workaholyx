@@ -515,7 +515,9 @@ test.describe('the location', () => {
     await switcher(page, 'Alpha').click();
     await expect(items(page)).toHaveText(['Beta', 'All workspaces']);
     await expect(failure).toHaveCount(0);
+    // Nothing is said to be missing from a list that is whole.
     await expect(told).toHaveText('');
+    await expect(page.getByRole('menu').getByText('More workspaces')).toHaveCount(0);
     await page.keyboard.press('Escape');
     await expect(page.getByRole('menu')).toHaveCount(0);
     await fail();
@@ -553,6 +555,10 @@ test.describe('the location', () => {
     await switcher(page, 'Alpha').click();
     await expect(items(page).last()).toHaveText('All workspaces');
     await expect(items(page)).toHaveCount(50);
+    const more = 'More workspaces are listed under All workspaces.';
+    await expect(page.getByRole('menu').getByText(more)).toBeVisible();
+    await expect(location(page).locator('[aria-live="assertive"]')).toHaveText(more);
+    await expectAccessible(page);
   });
 
   test('is left out on a phone', async ({ page }) => {
