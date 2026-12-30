@@ -84,6 +84,32 @@ test('keeps a word of a name whole beside the buttons of its row', async ({ page
   }
 });
 
+test('lays nothing over the rest of a row with a long name and both marks', async ({ page }) => {
+  const { wanda, workspace, organization, address } = await team();
+  const name = 'Christopher Alexander Montgomery-Fitzgerald';
+  const [person] = await insertMembers(organization, [{ name, status: 'DEACTIVATED' }]);
+  if (person === undefined) throw new Error('No member.');
+  await addToWorkspace(organization, workspace, person, 'MEMBER', 'DEACTIVATED');
+  await setReviewer(workspace, person, true);
+  await openAs(page, wanda, `${address}/members`);
+  await expect(row(page, name)).toContainText('Deactivated in the organization');
+  for (const width of [768, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    // The parts stand side by side: none meets the next one, and none spills out of its own box.
+    const clashes = await row(page, name).evaluate((element) => {
+      const parts = [...element.children] as HTMLElement[];
+      return parts.filter((part, index) => {
+        const next = parts[index + 1];
+        const meets =
+          next !== undefined &&
+          part.getBoundingClientRect().right > next.getBoundingClientRect().left + 0.5;
+        return meets || part.scrollWidth > part.clientWidth;
+      }).length;
+    });
+    expect(clashes).toBe(0);
+  }
+});
+
 test('reads the workspace again when the list is refused', async ({ page }) => {
   const { wanda, workspace, address } = await team();
   await openAs(page, wanda, address);
