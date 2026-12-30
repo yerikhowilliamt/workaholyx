@@ -111,7 +111,7 @@ export function DialogContent({
           className="flex flex-col gap-4 overflow-y-auto px-6 pt-1 pb-6"
         >
           {description === undefined ? null : (
-            <Primitive.Description className="text-body text-muted-foreground">
+            <Primitive.Description className="text-body wrap-anywhere text-muted-foreground">
               {description}
             </Primitive.Description>
           )}

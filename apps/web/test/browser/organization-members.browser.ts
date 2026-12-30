@@ -1,5 +1,6 @@
 // The members of an organization, and leaving it. Nothing is stood in for, except where a test
 // says so.
+import { randomBytes } from 'node:crypto';
 import { expect, type Page, test } from '@playwright/test';
 import { expectAccessible, settled } from './accessible';
 import { accountMenu } from './account-menu';
@@ -502,7 +503,7 @@ test.describe('the members', () => {
         await expect(button(page, 'Reactivate Anna')).toBeVisible();
         await expect(row(page, 'Anna')).toBeFocused();
         await page.keyboard.press('Enter');
-        // A request Enter had started would be on record by the end of this.
+        // Time for a request Enter had started to show; the focus above is what proves it cannot.
         await comeBackAndRead(page, url);
       });
       expect(changes(requests).filter((request) => request.endsWith('/reactivate'))).toEqual([]);
@@ -514,11 +515,35 @@ test.describe('the members', () => {
     const { owner, page: path } = await acme([{ name }]);
     await openAs(page, owner, path);
     await button(page, `Deactivate ${name}`).click();
-    await settled(page);
     const title = dialog(page).getByRole('heading');
-    expect(
-      await title.evaluate((element) => element.scrollHeight - element.clientHeight),
-    ).toBeLessThanOrEqual(0);
+    // A desktop, a phone and a phone on its side.
+    for (const size of [
+      { width: 1280, height: 800 },
+      { width: 390, height: 844 },
+      { width: 844, height: 390 },
+    ]) {
+      await page.setViewportSize(size);
+      await settled(page);
+      expect(
+        await title.evaluate((element) => element.scrollHeight - element.clientHeight),
+      ).toBeLessThanOrEqual(0);
+    }
+  });
+
+  test('breaks a long address inside the dialog on a phone', async ({ page }) => {
+    // Without a place to break, and new each time: an address is taken once.
+    const email = `${'w'.repeat(48)}${randomBytes(6).toString('hex')}@workaholyx.invalid`;
+    const { owner, page: path } = await acme([{ name: 'Anna', email }]);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await openAs(page, owner, path);
+    await button(page, 'Deactivate Anna').click();
+    await expect(dialog(page)).toContainText(email);
+    await settled(page);
+    // What scrolls in the dialog does not scroll to the side.
+    const beyond = await dialog(page)
+      .getByText(email)
+      .evaluate((text) => text.scrollWidth - text.clientWidth);
+    expect(beyond).toBeLessThanOrEqual(0);
   });
 
   test('does not scroll to the row that takes the focus', async ({ page }) => {
@@ -623,6 +648,7 @@ test.describe('the members', () => {
     [320, 200],
     [320, 420],
     [390, 320],
+    [1000, 200],
   ] as const) {
     test(`leaves room for the buttons in a window ${String(width)} by ${String(height)}px`, async ({
       page,

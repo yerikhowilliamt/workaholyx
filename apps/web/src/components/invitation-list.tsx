@@ -9,7 +9,12 @@ import { useAction } from '../lib/forms/use-form';
 import { cacheKey } from '../lib/query/keys';
 import { useList } from '../lib/query/use-list';
 import { useChange } from '../lib/session/change';
-import { hasRoleAlready, notKnownWhetherSent, TOO_MANY_INVITATIONS } from './invite-form';
+import {
+  hasRoleAlready,
+  needsOrganizationOwner,
+  notKnownWhetherSent,
+  TOO_MANY_INVITATIONS,
+} from './invite-form';
 import { isLeftAt, List, Row } from './list';
 import { ActionButton, MOMENT } from './member-row';
 import { Alert } from './ui/alert';
@@ -93,6 +98,7 @@ export function InvitationList({
               ...(verb === 'resend' && {
                 ALREADY_HAS_ROLE: hasRoleAlready(email, workspace?.name ?? 'this organization'),
                 RATE_LIMITED: TOO_MANY_INVITATIONS,
+                READMISSION_NOT_ALLOWED: needsOrganizationOwner(email),
               }),
             },
             verb === 'resend'
@@ -160,7 +166,10 @@ export function InvitationList({
           return (
             <Row key={invitation.id} name={email}>
               <div className="min-w-0 text-label text-muted-foreground">
-                {workspace !== null && <p className="wrap-anywhere">Workspace: {workspace.name}</p>}
+                {/* In a workspace every row is of this one. */}
+                {kind === 'organization' && workspace !== null && (
+                  <p className="wrap-anywhere">Workspace: {workspace.name}</p>
+                )}
                 <p>
                   {ROLE_NAMES[role]} · Expires{' '}
                   <time dateTime={expiresAt}>{MOMENT.format(new Date(expiresAt))}</time>

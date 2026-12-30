@@ -1,13 +1,14 @@
 'use client';
 
-import type {
-  CurrentMembershipStatus,
-  CurrentUser,
-  ErrorCode,
-  MembershipStatus,
-  Role,
+import {
+  type CurrentMembershipStatus,
+  type CurrentUser,
+  type ErrorCode,
+  type MembershipStatus,
+  type Role,
+  workspaceMemberSchema,
 } from '@workaholyx/contracts';
-import { useEffect, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { ROLE_NAMES } from '../app/(app)/organizations/organization-list';
 import { request } from '../lib/api/client';
 import { errorText, explain } from '../lib/api/errors';
@@ -27,6 +28,9 @@ const ACTIONS = { deactivate: 'Deactivate', remove: 'Remove' } as const;
 
 const DONE = { deactivate: 'deactivated', reactivate: 'reactivated', remove: 'removed' } as const;
 
+const notFound = (name: string) =>
+  `${name} could not be found. They may have left or been removed in the meantime.`;
+
 interface Member {
   readonly id: string;
   readonly userId: string;
@@ -36,10 +40,14 @@ interface Member {
   readonly status: CurrentMembershipStatus;
   readonly joinedAt: string;
   readonly deactivatedAt: string | null;
+  /** Of a workspace member: their episode in the organization. */
+  readonly organizationStatus?: CurrentMembershipStatus;
+  readonly reviewerEligible?: boolean;
 }
 
 /**
- * The members of an organization or a workspace, with what an owner can do to another member.
+ * The members of an organization or a workspace, with what an owner can do to another member, and
+ * with `canReview` choosing the reviewers of a workspace, oneself included.
  * `refused` is called when the API refuses the list: read again what it belongs to.
  */
 export function MemberList<Listed extends Schema & { _zod: { output: Member } }>({
@@ -50,6 +58,9 @@ export function MemberList<Listed extends Schema & { _zod: { output: Member } }>
   answerSchema,
   questions,
   lastOwner,
+  canManage = true,
+  canReview = false,
+  empty = null,
   refused,
 }: {
   user: CurrentUser;
@@ -63,6 +74,10 @@ export function MemberList<Listed extends Schema & { _zod: { output: Member } }>
   questions: Record<keyof typeof ACTIONS, (member: Listed['_zod']['output']) => string>;
   /** Why the last owner cannot be acted on. */
   lastOwner: (name: string) => string;
+  canManage?: boolean;
+  canReview?: boolean;
+  /** Shown when there is nobody, as in a pending workspace. */
+  empty?: ReactNode;
   refused: () => void;
 }) {
   const change = useChange(user);
@@ -97,7 +112,7 @@ export function MemberList<Listed extends Schema & { _zod: { output: Member } }>
       const refusals: Partial<Record<ErrorCode, string>> = {
         LAST_OWNER: lastOwner(name),
         MEMBERSHIP_STATE_CONFLICT: `${name} is already ${command === 'reactivate' ? 'active' : 'deactivated'}.`,
-        NOT_FOUND: `${name} could not be found. They may have left or been removed in the meantime.`,
+        NOT_FOUND: notFound(name),
       };
       const { status, deactivatedAt } = await request('POST', `${path}/${member.id}/${command}`, {
         schema: answerSchema,
@@ -120,17 +135,44 @@ export function MemberList<Listed extends Schema & { _zod: { output: Member } }>
       setAsked({ command, member, opener });
     },
   });
-  const reactivate = (member: Listed['_zod']['output']) => ({
-    label: 'Reactivate',
+  // What asks nothing first says why it failed above the list: the row itself can go away.
+  const at = (label: string, command: () => Promise<void>) => ({
+    label,
     run: async (opener: HTMLElement) => {
       setProblem(undefined);
       const row = opener.closest('li');
-      // Above the list: the row itself can go away.
-      await send('reactivate', member).catch((error: unknown) => {
+      await command().catch((error: unknown) => {
         setProblem({ error, row });
       });
     },
   });
+  const reactivate = (member: Listed['_zod']['output']) =>
+    at('Reactivate', () => send('reactivate', member));
+
+  const review = (member: Listed['_zod']['output']) => {
+    const { id: episode, name } = member;
+    const grant = member.reviewerEligible !== true;
+    return at(grant ? 'Make reviewer' : 'Revoke reviewer', () =>
+      change(async () => {
+        const verb = grant ? 'grant-reviewer' : 'revoke-reviewer';
+        const { reviewerEligible } = await request('POST', `${path}/${episode}/${verb}`, {
+          schema: workspaceMemberSchema,
+        }).catch(
+          explain(
+            {
+              MEMBERSHIP_STATE_CONFLICT: grant
+                ? `${name} is already a reviewer.`
+                : `${name} is not a reviewer any more.`,
+              MEMBERSHIP_DEACTIVATED: `${name} is deactivated, here or in the organization, and cannot become a reviewer now.`,
+              NOT_FOUND: notFound(name),
+            },
+            `We could not find out whether ${name} ${grant ? 'was made' : 'is still'} a reviewer. Check the list before you try again.`,
+          ),
+        );
+        list.update((each) => (each.id === episode ? { ...each, reviewerEligible } : each));
+      }),
+    );
+  };
 
   return (
     <>
@@ -140,10 +182,19 @@ export function MemberList<Listed extends Schema & { _zod: { output: Member } }>
           <Alert tone="danger">{errorText(problem.error)}</Alert>
         </div>
       )}
-      <List label="Members" list={list} empty={null}>
+      <List label="Members" list={list} empty={empty}>
         {(member) => {
           const isSelf = member.userId === user.id;
           const isActive = member.status === 'ACTIVE';
+          const isOutside = member.organizationStatus === 'DEACTIVATED';
+          // The API refuses a command on oneself; the settings have the way to leave.
+          const administer =
+            isSelf || !canManage
+              ? []
+              : [isActive ? ask('deactivate', member) : reactivate(member), ask('remove', member)];
+          // Reviewing is not offered to someone who cannot act; taking it away always is.
+          const mayReview =
+            canReview && (member.reviewerEligible === true || (isActive && !isOutside));
           return (
             <MemberRow
               key={member.id}
@@ -153,18 +204,12 @@ export function MemberList<Listed extends Schema & { _zod: { output: Member } }>
                 ...(isSelf ? ['You'] : []),
                 ROLE_NAMES[member.role],
                 ...(isActive ? ['Active'] : []),
+                ...(member.reviewerEligible === true ? ['Reviewer'] : []),
               ]}
               joinedAt={member.joinedAt}
               isDeactivated={!isActive}
-              // The API refuses a command on oneself; the settings have the way to leave.
-              actions={
-                isSelf
-                  ? []
-                  : [
-                      isActive ? ask('deactivate', member) : reactivate(member),
-                      ask('remove', member),
-                    ]
-              }
+              isDeactivatedInOrganization={isOutside}
+              actions={mayReview ? [review(member), ...administer] : administer}
             />
           );
         }}

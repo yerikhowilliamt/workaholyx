@@ -20,6 +20,7 @@ export function MemberRow({
   facts,
   joinedAt,
   isDeactivated,
+  isDeactivatedInOrganization = false,
   actions,
 }: {
   name: string;
@@ -28,6 +29,8 @@ export function MemberRow({
   facts: readonly string[];
   joinedAt: string;
   isDeactivated: boolean;
+  /** A workspace member whom the organization has deactivated. */
+  isDeactivatedInOrganization?: boolean;
   actions: readonly MemberAction[];
 }) {
   // One command of the row at a time, also after its button was replaced: an answer still under way
@@ -49,8 +52,13 @@ export function MemberRow({
           Deactivated
         </Chip>
       )}
+      {isDeactivatedInOrganization && (
+        <Chip tone="warning" icon={UserX}>
+          Deactivated in the organization
+        </Chip>
+      )}
       {actions.length > 0 && (
-        <div className="flex shrink-0 gap-2 max-md:mt-2 md:ml-auto">
+        <div className="flex flex-wrap gap-2 max-md:mt-2 md:ml-auto md:justify-end">
           {/* By label: a button that comes to say something else is a new one. */}
           {actions.map(({ label, run }) => (
             <ActionButton

@@ -248,6 +248,36 @@ export async function setAccess(
   });
 }
 
+/** Makes an account a member of an organization that exists. */
+export async function addToOrganization(
+  organizationId: string,
+  member: Person,
+  role: Role = 'MEMBER',
+): Promise<void> {
+  await inDatabase(async (client) => {
+    await insertOrganizationMembership(client, {
+      organizationId,
+      userId: await userId(client, member),
+      role,
+    });
+  });
+}
+
+/** What another owner of a workspace does: chooses a member as a reviewer, or no longer. */
+export async function setReviewer(
+  workspaceId: string,
+  member: Person,
+  eligible: boolean,
+): Promise<void> {
+  await inDatabase(async (client) => {
+    await client.query(
+      `UPDATE workspace_memberships SET reviewer_eligible = $3
+        WHERE workspace_id = $1 AND user_id = $2`,
+      [workspaceId, await userId(client, member), eligible],
+    );
+  });
+}
+
 /** What an owner of a workspace does to a member of it. */
 export async function deactivateInWorkspace(workspaceId: string, member: Person): Promise<void> {
   await inDatabase(async (client) => {

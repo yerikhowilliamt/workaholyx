@@ -28,6 +28,9 @@ export const TOO_MANY_INVITATIONS = 'Too many invitations in a short time.';
 export const hasRoleAlready = (email: string, where: string) =>
   `${email} is already a member or an owner of ${where}.`;
 
+export const needsOrganizationOwner = (email: string) =>
+  `${email} was removed from this organization. Only an owner of the organization can invite them again.`;
+
 export const notKnownWhetherSent = (email: string) =>
   `We could not find out whether the invitation to ${email} was sent. It may be on its way. Check the list before you try again.`;
 
@@ -36,17 +39,21 @@ export function InviteForm({
   user,
   kind,
   id,
+  ownersOnly = false,
   onCommand,
   otherCommands,
 }: {
   user: CurrentUser;
   kind: 'organization' | 'workspace';
   id: string;
+  /** A workspace without an owner yet takes no other role. */
+  ownersOnly?: boolean;
   onCommand: () => void;
   /** How many commands were started outside the form; each one makes its message old. */
   otherCommands: number;
 }) {
   const change = useChange(user);
+  const usual: Role = ownersOnly ? 'OWNER' : 'MEMBER';
   const [sent, setSent] = useState<{ tone: 'success' | 'info'; text: string }>();
   const submit = useRef<HTMLButtonElement>(null);
   const [isOld, setOld] = useState(false);
@@ -69,6 +76,7 @@ export function InviteForm({
           {
             ALREADY_HAS_ROLE: hasRoleAlready(body.email, `this ${kind}`),
             RATE_LIMITED: TOO_MANY_INVITATIONS,
+            READMISSION_NOT_ALLOWED: needsOrganizationOwner(body.email),
           },
           notKnownWhetherSent(body.email),
         ),
@@ -76,7 +84,7 @@ export function InviteForm({
     );
     // Not what the person has typed or chosen since they sent it.
     if (email.value === typed.email) email.value = '';
-    if (role.value === typed.role) role.value = 'MEMBER';
+    if (role.value === typed.role) role.value = usual;
     // 200 is the invitation that was there already, for which the API sends no email (FR-02).
     setSent(
       status === 201
@@ -109,13 +117,19 @@ export function InviteForm({
         {/* A field refused before anything is sent leaves this: it names its own address. */}
         {sent !== undefined && <Alert tone={sent.tone}>{sent.text}</Alert>}
         <FormError error={isOld ? undefined : form.error} />
+        {ownersOnly && (
+          <p className="text-muted-foreground">
+            This workspace becomes active when its first owner accepts. Until then you can invite
+            owners only.
+          </p>
+        )}
         <Field label="Email" error={form.errors.email}>
           {(control) => <Input name="email" type="email" autoComplete="off" {...control} />}
         </Field>
         <Field label="Role">
           {(control) => (
-            <Select name="role" defaultValue="MEMBER" {...control}>
-              <option value="MEMBER">Member</option>
+            <Select name="role" defaultValue={usual} {...control}>
+              {!ownersOnly && <option value="MEMBER">Member</option>}
               <option value="OWNER">Owner</option>
             </Select>
           )}
