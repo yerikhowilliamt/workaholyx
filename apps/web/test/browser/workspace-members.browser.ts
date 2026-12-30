@@ -218,6 +218,16 @@ test('lets only a Workspace Owner choose reviewers, themself included', async ({
   await expect(button(page, 'Leave workspace')).toHaveCount(0);
 });
 
+test('offers no reviewer control to an organization owner who is a member here', async ({
+  page,
+}) => {
+  const { olivia, organization, workspace, address } = await team();
+  await addToWorkspace(organization, workspace, olivia);
+  await openAs(page, olivia, `${address}/members`);
+  await expect(button(page, 'Deactivate Mia Member')).toBeVisible();
+  await expect(rows(page).getByRole('button', { name: /reviewer/ })).toHaveCount(0);
+});
+
 test('offers no review to a deactivated member, and takes it away', async ({ page }) => {
   const { wanda, mia, organization, workspace, address } = await team();
   const [anna] = await insertMembers(organization, [{ name: 'Anna' }]);
