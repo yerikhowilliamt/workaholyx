@@ -39,7 +39,7 @@ export function MemberRow({
     await run(opener);
   });
   return (
-    <Row name={name}>
+    <Row name={name} wholeName>
       <div className="min-w-0 text-label text-muted-foreground">
         {email !== undefined && <p className="wrap-anywhere">{email}</p>}
         <p>

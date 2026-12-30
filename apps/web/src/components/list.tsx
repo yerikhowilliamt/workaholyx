@@ -107,12 +107,15 @@ export function Row({
   name,
   href,
   meta,
+  wholeName = false,
   children,
 }: {
   name: string;
   href?: string | undefined;
   /** What a person should know about it besides its name, for example a role. */
   meta?: ReactNode;
+  /** Beside each other, what follows wraps before a word of the name does, up to half the row. */
+  wholeName?: boolean;
   /** Its chips, then its buttons. */
   children?: ReactNode;
 }) {
@@ -121,7 +124,9 @@ export function Row({
       tabIndex={-1}
       className="relative flex flex-col gap-1 border-border px-4 py-3 not-first:border-t first:rounded-t-md last:rounded-b-md has-[a]:hover:bg-accent md:flex-row md:items-center md:gap-3"
     >
-      <span className="min-w-0 text-title-sm wrap-anywhere">
+      <span
+        className={`min-w-0 text-title-sm wrap-anywhere ${wholeName ? 'md:max-w-1/2 md:shrink-0' : ''}`}
+      >
         {href === undefined ? (
           name
         ) : (

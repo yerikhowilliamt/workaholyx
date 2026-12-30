@@ -19,6 +19,7 @@ import {
   main,
   openAs,
   received,
+  refuse,
   setAccess,
   setReviewer,
 } from './organizations';
@@ -47,6 +48,53 @@ test('shows every reader the members, without their addresses', async ({ page })
     await expect(row(page, 'Mia Member')).toContainText('Member · Active · Joined');
     await expect(main(page)).not.toContainText('@');
   }
+});
+
+test('tells who can invite how a member becomes an owner', async ({ page }) => {
+  const { olivia, wanda, mia, address } = await team();
+  const how = main(page).getByText(
+    'A member becomes an owner by accepting an invitation as an owner.',
+  );
+  for (const [person, count] of [
+    [wanda, 1],
+    [olivia, 1],
+    [mia, 0],
+  ] as const) {
+    await openAs(page, person, `${address}/members`);
+    await expect(rows(page)).toHaveCount(2);
+    await expect(how).toHaveCount(count);
+  }
+});
+
+test('keeps a word of a name whole beside the buttons of its row', async ({ page }) => {
+  const { wanda, workspace, organization, address } = await team();
+  const [person] = await insertMembers(organization, [{ name: 'Bartholomew' }]);
+  if (person === undefined) throw new Error('No member.');
+  await addToWorkspace(organization, workspace, person);
+  await setReviewer(workspace, person, true);
+  await openAs(page, wanda, `${address}/members`);
+  const name = row(page, 'Bartholomew').getByText('Bartholomew', { exact: true });
+  for (const width of [768, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect(actions(page, 'Bartholomew')).toHaveCount(3);
+    const lines = await name.evaluate(
+      (element) => element.clientHeight / parseFloat(getComputedStyle(element).lineHeight),
+    );
+    expect(lines).toBeLessThan(1.5);
+  }
+});
+
+test('reads the workspace again when the list is refused', async ({ page }) => {
+  const { wanda, workspace, address } = await team();
+  await openAs(page, wanda, address);
+  await expect(link(page, 'Members')).toBeVisible();
+  await page.route(`**/api/workspaces/${workspace}/members`, (route) =>
+    refuse(route, 403, 'FORBIDDEN'),
+  );
+  // Opening a section reads only what the section shows.
+  const reread = page.waitForRequest(`**/api/workspaces/${workspace}`);
+  await link(page, 'Members').click();
+  await reread;
 });
 
 test('tells the two deactivations apart', async ({ page }) => {
@@ -128,6 +176,11 @@ test('lets only a Workspace Owner choose reviewers, themself included', async ({
   await openAs(page, olivia, `${address}/members`);
   await expect(rows(page)).toHaveCount(3);
   await expect(reviewing).toHaveCount(0);
+  // A deactivated role is none: nothing to leave.
+  await expect(link(page, 'Settings')).toHaveCount(0);
+  await openAs(page, olivia, `${address}/settings`);
+  await expect(main(page)).toContainText('You have no active role in this workspace.');
+  await expect(button(page, 'Leave workspace')).toHaveCount(0);
 });
 
 test('offers no review to a deactivated member, and takes it away', async ({ page }) => {
@@ -235,6 +288,8 @@ test('keeps the only owner in the workspace', async ({ page }) => {
   const { wanda, address } = await team();
   await openAs(page, wanda, `${address}/settings`);
   await button(page, 'Leave workspace').click();
+  // An owner of the workspace who is a member of the organization loses access.
+  await expect(dialog(page)).toContainText('You lose access to Design.');
   await inDialog(page, 'Leave workspace').click();
   await expect(dialog(page).getByRole('alert')).toHaveText(
     'You are the last active owner of this workspace. It needs another active owner first.',
@@ -291,6 +346,7 @@ for (const colorScheme of ['dark', 'light'] as const) {
     await expect(rows(page)).toHaveCount(3);
     for (const size of [
       { width: 1280, height: 800 },
+      { width: 768, height: 800 },
       { width: 390, height: 844 },
     ]) {
       await page.setViewportSize(size);

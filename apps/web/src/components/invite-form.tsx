@@ -6,7 +6,7 @@ import {
   invitationSchema,
   type Role,
 } from '@workaholyx/contracts';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { requestAnswer } from '../lib/api/client';
 import { explain } from '../lib/api/errors';
 import { useForm } from '../lib/forms/use-form';
@@ -57,6 +57,12 @@ export function InviteForm({
   const [sent, setSent] = useState<{ tone: 'success' | 'info'; text: string }>();
   const submit = useRef<HTMLButtonElement>(null);
   const [isOld, setOld] = useState(false);
+  // A select keeps its choice when its options change: once the workspace has its owner, the role
+  // starts at Member again. The element stays, and with it the focus and what was typed.
+  useEffect(() => {
+    const role = submit.current?.form?.elements.namedItem('role');
+    if (role instanceof HTMLSelectElement) role.value = usual;
+  }, [usual]);
 
   const form = useForm(createInvitationRequestSchema, MESSAGES, async (body) => {
     setSent(undefined);

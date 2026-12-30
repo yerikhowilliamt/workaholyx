@@ -10,12 +10,14 @@ import {
   addToOrganization,
   button,
   changes,
+  comeBack,
   insertedOrganization,
   insertedWorkspace,
   link,
   main,
   openAs,
   received,
+  refuse,
   setAccess,
 } from './organizations';
 import { team } from './workspace-team';
@@ -56,12 +58,47 @@ test('offers the Owner role only while the workspace is pending', async ({ page 
   await expect(rows(page)).toHaveCount(2);
   // In the workspace's own list no row names it.
   await expect(rows(page).first()).not.toContainText('Workspace:');
+  await link(page, 'Members').click();
+  await expect(main(page)).toContainText('No members yet');
 
   const active = await insertedWorkspace(organization, owner, 'Research');
   await openAs(page, owner, `/workspaces/${active}/invitations`);
   await expect(role(page).getByRole('option')).toHaveText(['Member', 'Owner']);
   await expect(role(page)).toHaveValue('MEMBER');
   await expect(main(page)).not.toContainText('invite owners only');
+});
+
+test('starts at Member again once the workspace has its owner', async ({ page, browser }) => {
+  const owner = await verifiedAccount('Olivia Owner');
+  const organization = await insertedOrganization({ member: owner, name: 'Acme' });
+  const pending = await insertedWorkspace(organization, undefined, 'Design');
+  const invitee = await verifiedAccount('Nora Next');
+  await openAs(page, owner, `/workspaces/${pending}/invitations`);
+  await sendTo(page, invitee.email);
+  await expect(sent(page, invitee.email, 'an owner')).toBeVisible();
+  const token = await emailedToken(invitee.email, '/accept-invitation');
+  expect(await accept(browser, invitee, token)).toBe(200);
+  // Typed and not sent, with the focus on the role, when the person comes back to the tab.
+  const next = newAddress();
+  await email(page).fill(next);
+  await role(page).focus();
+  await comeBack(page);
+  await expect(main(page)).not.toContainText('invite owners only');
+  await expect(role(page)).toHaveValue('MEMBER');
+  await expect(email(page)).toHaveValue(next);
+  await expect(role(page)).toBeFocused();
+});
+
+test('reads the workspace again when the list of invitations is refused', async ({ page }) => {
+  const { wanda, workspace, address } = await team();
+  await openAs(page, wanda, address);
+  await expect(link(page, 'Invitations')).toBeVisible();
+  await page.route(`**/api/workspaces/${workspace}/invitations`, (route) =>
+    refuse(route, 403, 'FORBIDDEN'),
+  );
+  const reread = page.waitForRequest(`**/api/workspaces/${workspace}`);
+  await link(page, 'Invitations').click();
+  await reread;
 });
 
 test('says who can invite a person who was removed', async ({ page }) => {
