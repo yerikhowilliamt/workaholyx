@@ -39,6 +39,15 @@ const inDialog = (page: Page, name: string) =>
 const message = (page: Page) => page.locator('[tabindex="-1"]:has(> [role="alert"])');
 const actions = (page: Page, name: string) => row(page, name).getByRole('button');
 
+/** The settings of a workspace as somebody reads them who cannot change them. */
+async function expectSettingsAsText(page: Page): Promise<void> {
+  await expect(main(page).getByRole('definition').filter({ hasText: 'Design' })).toBeVisible();
+  for (const role of ['textbox', 'combobox', 'switch'] as const) {
+    await expect(main(page).getByRole(role)).toHaveCount(0);
+  }
+  await expect(button(page, 'Save changes')).toHaveCount(0);
+}
+
 test('shows every reader the members, without their addresses', async ({ page }) => {
   const { olivia, wanda, mia, address } = await team();
   for (const reader of [mia, wanda, olivia]) {
@@ -202,10 +211,10 @@ test('lets only a Workspace Owner choose reviewers, themself included', async ({
   await openAs(page, olivia, `${address}/members`);
   await expect(rows(page)).toHaveCount(3);
   await expect(reviewing).toHaveCount(0);
-  // A deactivated role is none: nothing to leave.
-  await expect(link(page, 'Settings')).toHaveCount(0);
+  // A deactivated role is none: the settings are text, and there is nothing to leave.
+  await expect(link(page, 'Settings')).toBeVisible();
   await openAs(page, olivia, `${address}/settings`);
-  await expect(main(page)).toContainText('You have no active role in this workspace.');
+  await expectSettingsAsText(page);
   await expect(button(page, 'Leave workspace')).toHaveCount(0);
 });
 
@@ -306,8 +315,9 @@ test('leaves the workspace, and shows it nowhere', async ({ page }) => {
   }
   // Without a role there is nothing to leave.
   await openAs(page, olivia, `${address}/settings`);
-  await expect(main(page)).toContainText('You have no active role in this workspace.');
-  await expect(link(page, 'Settings')).toHaveCount(0);
+  await expectSettingsAsText(page);
+  await expect(link(page, 'Settings')).toBeVisible();
+  await expect(button(page, 'Leave workspace')).toHaveCount(0);
 });
 
 test('keeps the only owner in the workspace', async ({ page }) => {

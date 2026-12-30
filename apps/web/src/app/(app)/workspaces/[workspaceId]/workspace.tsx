@@ -76,7 +76,7 @@ export function WorkspacePage({ children }: { children: ReactNode }) {
                         ...(canManage
                           ? [{ href: `${base}/invitations`, text: 'Invitations' }]
                           : []),
-                        ...(isActive ? [{ href: `${base}/settings`, text: 'Settings' }] : []),
+                        { href: `${base}/settings`, text: 'Settings' },
                       ]}
                     />
                     {failure === false ? organizationFailure : failure}

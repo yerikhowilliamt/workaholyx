@@ -20,7 +20,9 @@ type Control = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
  *
  * Only the fields the person has changed are checked and sent. The others follow `source`, which
  * holds them whenever it is read again. `save` sends the body and returns the new `source`; give
- * `textsOf` and `source` a stable identity, or the fields follow at every render.
+ * `textsOf` and `source` a stable identity, or the fields follow at every render. A select must
+ * not take away an option it has offered: the browser would choose another one, as if the person
+ * had.
  */
 export function StoredForm<Source>({
   schema,
@@ -116,12 +118,21 @@ function shown(form: HTMLFormElement, texts: Texts): Texts {
 /**
  * Shows the stored value in every field that still holds the text of `start`; what the person has
  * typed stays. Returns the text each field starts from now.
+ *
+ * A select takes only a value it offers. The answer of a save can name one that is not rendered
+ * yet: the field then keeps its choice, which still counts as untouched, and takes the value the
+ * next time `source` is followed.
  */
 function follow(form: HTMLFormElement, start: Texts, stored: Texts): Texts {
   const next: Record<string, string> = { ...start };
   for (const [name, text] of Object.entries(stored)) {
     const field = fieldNamed(form, name);
-    if (field.value === start[name]) field.value = text;
+    const held = field.value;
+    if (held === start[name]) {
+      field.value = text;
+      // Left alone, the browser would choose the first option when the options change.
+      if (field.value !== text) field.value = held;
+    }
     if (field.value === text) next[name] = text;
   }
   return next;

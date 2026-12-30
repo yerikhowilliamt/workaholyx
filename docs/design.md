@@ -1,9 +1,11 @@
 # Design System: Workaholyx
 
-**Version:** 2.1
-**Date:** 2026-12-28
+**Version:** 2.2
+**Date:** 2026-12-30
 **Status:** Agreed baseline for frontend implementation.
 **Inputs:** PRD v1.2 (FR-11, FR-16, FR-25–FR-28, FR-38–FR-40, NFR-05), System Design (D-10, D-23, §4.6).
+
+Version 2.2 adds the switch, decided by the project owner on 2026-12-30 (§6.3). Tokens, colors and every other rule are unchanged.
 
 Version 2.1 puts the logo mark beside the wordmark everywhere, so also on the pages before the sign-in, decided by the project owner on 2026-12-28 (§6.6). Tokens, colors and every other rule are unchanged.
 
@@ -343,6 +345,7 @@ Avatars are monochrome initials (`text-primary` mixed 7% into `surface-card`, `e
 - Deadline inputs show the workspace timezone as a fixed suffix (FR-38).
 - **Textarea:** the states, radius and padding x of the other inputs, padding y `2`, at least four lines tall. A person can make it taller, never wider.
 - **Select:** the browser's own `<select>` with the height, states and radius of an input and a 16px `chevron-down` icon at its right end. The open list is the browser's.
+- **Switch:** for a setting that is saved at once, without a Save button. The label stands above and the explanation below, as for every field. The track is 44×24px, `radius-full`: on, `accent` with an `on-accent` thumb; off, `surface-card` with 1px `border-input` and a `text-secondary` thumb; disabled, `surface-column` with 1px `border-subtle` and a `text-disabled` thumb. The thumb is 16px. On phones the target is at least 44px tall. A disabled switch says why in its explanation.
 
 ### 6.4 State chips and banners
 

@@ -28,6 +28,7 @@ import { Field } from '../../components/ui/field';
 import { Input } from '../../components/ui/input';
 import { Select } from '../../components/ui/select';
 import { Spinner } from '../../components/ui/spinner';
+import { Switch } from '../../components/ui/switch';
 import { Textarea } from '../../components/ui/textarea';
 import { Tooltip } from '../../components/ui/tooltip';
 import { Wordmark } from '../../components/wordmark';
@@ -168,6 +169,15 @@ export function Showcase({ fail }: { fail: boolean }) {
               <option value="OWNER">Owner</option>
             </Select>
           )}
+        </Field>
+        <Field label="Required review" hint="Saved at once.">
+          {(control) => <Switch {...control} />}
+        </Field>
+        <Field label="Required review, on">
+          {(control) => <Switch {...control} defaultChecked />}
+        </Field>
+        <Field label="Required review, locked" hint="A card has been created.">
+          {(control) => <Switch {...control} defaultChecked disabled />}
         </Field>
       </Section>
 

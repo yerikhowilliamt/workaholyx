@@ -4,6 +4,7 @@ import {
   createWorkspaceRequestSchema,
   type CurrentUser,
   type Organization,
+  type Workspace,
   workspaceDetailSchema,
 } from '@workaholyx/contracts';
 import { useRouter } from 'next/navigation';
@@ -99,20 +100,42 @@ function Existing({ user, organization }: { user: CurrentUser; organization: Org
 }
 
 /** What a person can say about a workspace. */
-export function WorkspaceFields({ errors }: { errors: Partial<Readonly<Record<string, string>>> }) {
-  const [zone] = useState(() => startingTimeZone());
+export function WorkspaceFields({
+  errors,
+  stored,
+}: {
+  errors: Partial<Readonly<Record<string, string>>>;
+  /** What the fields start with, for a workspace that exists. */
+  stored?: Pick<Workspace, 'name' | 'description' | 'timezone'>;
+}) {
+  const [start] = useState(() => stored?.timezone ?? startingTimeZone());
+  const chosen = stored?.timezone ?? start;
+  // Only grows: a select that loses the chosen option chooses another one by itself.
+  const [zones, setZones] = useState(() => timeZones(start));
+  if (!zones.includes(chosen)) setZones([...zones, chosen].sort());
   return (
     <>
       <Field label="Name" error={errors.name}>
-        {(control) => <Input name="name" autoComplete="off" {...control} />}
+        {(control) => (
+          <Input name="name" autoComplete="off" defaultValue={stored?.name} {...control} />
+        )}
       </Field>
       <Field label="Description (optional)" error={errors.description}>
-        {(control) => <Textarea name="description" {...control} />}
-      </Field>
-      <Field label="Time zone" error={errors.timezone}>
         {(control) => (
-          <Select name="timezone" defaultValue={zone} {...control}>
-            {timeZones(zone).map((each) => (
+          <Textarea name="description" defaultValue={stored?.description ?? ''} {...control} />
+        )}
+      </Field>
+      <Field
+        label="Time zone"
+        error={errors.timezone}
+        hint={
+          stored &&
+          'Deadlines are shown in this time zone. If you change it, every deadline keeps its moment, and only the displayed time changes.'
+        }
+      >
+        {(control) => (
+          <Select name="timezone" defaultValue={start} {...control}>
+            {zones.map((each) => (
               <option key={each} value={each}>
                 {each}
               </option>

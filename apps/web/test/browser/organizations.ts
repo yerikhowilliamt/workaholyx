@@ -21,6 +21,7 @@ import {
   type Role,
 } from '../../../api/test/support/fixtures';
 import { openSchemaSession, type SchemaSession } from '../../../api/test/support/schema';
+import { uuidv7 } from '../../../api/src/common/ids/uuidv7';
 import { accountMenu } from './account-menu';
 import { type Account, clientAddress } from './accounts';
 import { sessionOf } from './google-stand-in';
@@ -364,6 +365,66 @@ function post(context: BrowserContext, path: string, data?: object) {
     headers: { [CLIENT_VERSION_HEADER]: String(CLIENT_VERSION), Origin: webOrigin() },
     ...(data !== undefined && { data }),
   });
+}
+
+/** What another owner of a workspace changes in its settings. */
+export async function setWorkspace(
+  workspaceId: string,
+  {
+    name,
+    timezone,
+    reviewRequired,
+  }: Partial<Record<'name' | 'timezone', string>> & {
+    reviewRequired?: boolean;
+  },
+): Promise<void> {
+  await inDatabase(async (client) => {
+    await client.query(
+      `UPDATE workspaces
+          SET name = coalesce($2, name), timezone = coalesce($3, timezone),
+              review_required = coalesce($4, review_required)
+        WHERE id = $1`,
+      [workspaceId, name ?? null, timezone ?? null, reviewRequired ?? null],
+    );
+  });
+}
+
+export async function setStatusName(
+  workspaceId: string,
+  status: string,
+  name: string,
+): Promise<void> {
+  await inDatabase(async (client) => {
+    await client.query(
+      `UPDATE workspace_status_labels SET display_name = $3
+        WHERE workspace_id = $1 AND status = $2`,
+      [workspaceId, status, name],
+    );
+  });
+}
+
+/** The first card of a workspace, with its board, made as the person of this browser. */
+export async function createCard(
+  context: BrowserContext,
+  workspaceId: string,
+  assignee: Person,
+  reviewer?: Person,
+): Promise<void> {
+  const [assigneeUserId, reviewerUserId] = await inDatabase(async (client) => [
+    await userId(client, assignee),
+    reviewer && (await userId(client, reviewer)),
+  ]);
+  const board = await post(context, `/workspaces/${workspaceId}/boards`, { name: 'Board' });
+  expect(board.status()).toBe(201);
+  const { id } = ((await board.json()) as { data: { id: string } }).data;
+  const card = await post(context, `/boards/${id}/cards`, {
+    operationId: uuidv7(),
+    title: 'First',
+    assigneeUserId,
+    ...(reviewerUserId !== undefined && { reviewerUserId }),
+  });
+  // A command with an operation ID answers 200.
+  expect(card.status()).toBe(200);
 }
 
 /** The routes of an organization's or a workspace's invitations start with this. */

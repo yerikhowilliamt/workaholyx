@@ -1195,7 +1195,8 @@ test.describe('the settings', () => {
     await expect(name(page)).toHaveValue('Acme');
   });
 
-  // Only another client can have stored such a name. It must not stop the save of another field.
+  // The API refuses such a name, so it is written to the database. A field nobody has changed is
+  // not checked, or it would stop the save of another one.
   test('checks only the fields the person has changed', async ({ page }) => {
     const account = await verifiedAccount();
     const id = await insertedOrganization({ member: account, name: '\t' });
