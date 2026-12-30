@@ -421,7 +421,7 @@ test.describe('one workspace', () => {
       if (where === 'organization') await setAccess(organization, account, 'DEACTIVATED');
       await openAs(page, account, `/workspaces/${id}`);
       await expect(heading(page, 'Access suspended')).toBeVisible();
-      // Only an owner of the organization can lift either of the two.
+      // An owner of the organization can lift either of the two, and the page is not told which it is.
       await expect(main(page)).toContainText(
         'Your access to this workspace is suspended. An owner of the organization can restore it.',
       );
