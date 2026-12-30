@@ -7,14 +7,16 @@
 import { ApiError } from './api/errors';
 
 /** The pages emailed links open. On any other page a token is dropped. */
-const PATHS = ['/verify-email', '/reset-password'] as const;
+const PATHS = ['/verify-email', '/reset-password', '/accept-invitation'] as const;
 export type EmailedLinkPath = (typeof PATHS)[number];
 
 export type EmailedLink =
-  // The token as the address held it: its form is not checked. `unsure`: a request with it was
-  // cut off, so it may have been used.
+  // The token as the address held it: its form is not checked. `unsure`: the result of a request
+  // with it is not known, so it may have been used.
   | { readonly status: 'ready'; readonly token: string; readonly unsure: boolean }
   | { readonly status: 'used' }
+  // Another link was opened in the tab, and the page is about to be loaded for it.
+  | { readonly status: 'replaced' }
   // Refused by the API, or no link was opened.
   | { readonly status: 'invalid' };
 
@@ -44,44 +46,68 @@ export function forgetLink(): void {
 }
 
 /**
- * Sends the request that uses the link up. Only a success and `TOKEN_INVALID` end the link; any
- * other failure is thrown and leaves the token for another attempt. The end of the generation
- * cuts the request off, whatever the API has done with it: the link is then `unsure`.
+ * Sends the request that uses the link up, and returns its answer. Only a success and
+ * `TOKEN_INVALID` end the link; `TOKEN_INVALID` returns undefined. Any other failure is thrown and
+ * leaves the token for another attempt. After one that does not say what the API has done the link
+ * is `unsure`: no answer, one we cannot read, a 500, or the end of the generation, which cuts the
+ * request off.
  */
-export async function spendLink(send: () => Promise<void>): Promise<void> {
+export async function spendLink<T>(send: () => Promise<T>): Promise<T | undefined> {
   const sent = opened;
   const settle = (link: EmailedLink) => {
-    // The person may have left the page, which has forgotten the link.
-    if (sent !== undefined && sent === opened) show({ path: sent.path, link });
+    // The person may have left the page, which has forgotten the link, or opened another one.
+    if (sent !== undefined && holds(sent)) show({ path: sent.path, link });
   };
+  let answer: T;
   try {
-    await send();
+    answer = await send();
   } catch (error) {
-    if (error instanceof ApiError && error.code === 'TOKEN_INVALID') {
+    const code = error instanceof ApiError ? error.code : null;
+    if (code === 'TOKEN_INVALID') {
       settle(INVALID);
-      return;
+      return undefined;
     }
-    if (error instanceof DOMException && error.name === 'AbortError') {
-      if (sent?.link.status === 'ready') settle({ ...sent.link, unsure: true });
+    if (sent?.link.status === 'ready' && (code === null || code === 'INTERNAL_ERROR')) {
+      settle({ ...sent.link, unsure: true });
     }
     throw error;
   }
   settle({ status: 'used' });
+  return answer;
 }
 
-function tokenInAddress(): string | null {
-  return new URLSearchParams(window.location.hash.slice(1)).get('token');
+/** Whether the page still holds the token of `sent`: its link is another object once it is unsure. */
+function holds({ path, link }: NonNullable<typeof opened>): boolean {
+  return (
+    opened?.path === path &&
+    opened.link.status === 'ready' &&
+    link.status === 'ready' &&
+    opened.link.token === link.token
+  );
+}
+
+function tokenIn({ hash }: { hash: string }): string | null {
+  return new URLSearchParams(hash.slice(1)).get('token');
 }
 
 /** Runs once per load, on every page, before the router reads the address. */
 export function takeEmailedToken(): void {
-  // Another link pasted into this tab changes the fragment only, which loads nothing.
-  window.addEventListener('hashchange', () => {
-    if (tokenInAddress() !== null) window.location.reload();
+  // Another link pasted into this tab changes the fragment only, which loads nothing. The event
+  // says which address it was: the router can have written the old one back before it arrives.
+  window.addEventListener('hashchange', ({ newURL }) => {
+    if (tokenIn(new URL(newURL)) === null) return;
+    // Until the load no click sends the first token, and nothing shows whose links the router would
+    // load ahead: the address holds the new one.
+    if (opened !== undefined) show({ path: opened.path, link: { status: 'replaced' } });
+    // Only when it is needed: a new address that the router did not write goes into its copy.
+    if (window.location.href !== newURL) {
+      window.history.replaceState(window.history.state, '', newURL);
+    }
+    window.location.reload();
   });
   // Leaving the app takes no component away, and the browser can keep the page for its back button.
   window.addEventListener('pagehide', forgetLink);
-  const token = tokenInAddress();
+  const token = tokenIn(window.location);
   if (token === null) return;
   const { pathname, search } = window.location;
   window.history.replaceState(window.history.state, '', pathname + search);

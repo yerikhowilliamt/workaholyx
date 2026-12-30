@@ -45,6 +45,8 @@ const SIGNED_OUT: readonly Visit[] = [
   [`/verify-email#token=${TOKEN}`, 'Verify your email'],
   ['/reset-password', 'This link does not work'],
   [`/reset-password#token=${TOKEN}`, 'Choose a new password'],
+  ['/accept-invitation', 'This link does not work'],
+  [`/accept-invitation#token=${TOKEN}`, 'Accept your invitation'],
   ['/no-such-page', 'Page not found'],
 ];
 
@@ -91,6 +93,7 @@ for (const withClientId of [false, true]) {
     const workspace = await insertedWorkspace(organization, undefined, 'Design');
     await visitAs(verified, [
       ['/', 'Welcome'],
+      [`/accept-invitation#token=${TOKEN}`, 'Accept your invitation'],
       ['/organizations/new', 'New organization'],
       [`/organizations/${organization}`, 'Acme'],
       [`/organizations/${organization}/members`, 'Acme'],

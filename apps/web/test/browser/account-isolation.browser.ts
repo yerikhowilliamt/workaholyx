@@ -98,8 +98,8 @@ test("drops account A's late answer after B signed in, from the page and the cac
   await cacheOfA.evaluate((cache) => {
     cache.setQueryData(['user-a', 'account'], 'data of A');
   });
-  // The home page's list of organizations, and the entry above.
-  await expect.poll(() => entries(cacheOfA)).toBe(2);
+  // The home page's lists of organizations and invitations, and the entry above.
+  await expect.poll(() => entries(cacheOfA)).toBe(3);
 
   // The API has answered for A, but the answer is held on its way to the page.
   const [arrived, released] = [
@@ -157,7 +157,7 @@ test("drops account A's late answer after B signed in, from the page and the cac
   const { data } = (await (await page.request.get(`${webOrigin()}/api/me`)).json()) as {
     data: { id: string };
   };
-  expect(owners).toEqual([data.id]);
+  expect(owners).toEqual([data.id, data.id]);
   // Another cache, because the page was built again for B; the one A leaves behind is emptied too.
   expect(await cacheOfA.evaluate((cache, other) => cache === other, cacheOfB)).toBe(false);
   expect(await entries(cacheOfA)).toBe(0);

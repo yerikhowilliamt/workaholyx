@@ -2,7 +2,7 @@
 // The links are read from the real emails; where the real API cannot give an answer on demand,
 // the test writes it and says so.
 import AxeBuilder from '@axe-core/playwright';
-import { expect, type Page, type Request, test } from '@playwright/test';
+import { type BrowserContext, expect, type Page, type Request, test } from '@playwright/test';
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
 import {
   type Account,
@@ -51,7 +51,7 @@ const INVALID = {
 /** What each page says when it does not know what became of a request. */
 const UNSURE = {
   '/verify-email':
-    'The answer to your request did not arrive, so the address may be verified already. Verify it again to be sure.',
+    'The answer to your request did not arrive, so the address may be verified already. Verify it again: either it is verified then, or this page says that the link does not work. In that case, Continue shows whether you still have to verify it.',
   '/reset-password':
     'The answer to your request did not arrive, so your new password may be saved already. Try to sign in with it first. If that does not work, open the link in the email again and save it once more. Anyone signed in on this browser has to sign out first.Sign in',
 } as const;
@@ -73,6 +73,25 @@ async function newLink(page: Page, path: string): Promise<string> {
   const { email } = await registeredAccount();
   if (path === '/reset-password') await post(page, '/auth/password-reset', { email });
   return emailedLink(email, path);
+}
+
+/** Signs somebody in on the page of another tab, which tells this one. */
+async function signInElsewhere(context: BrowserContext, { email, password }: Account) {
+  const tab = await context.newPage();
+  await context.clearCookies();
+  await tab.goto(`${webOrigin()}/sign-in`);
+  await tab.getByLabel('Email', { exact: true }).fill(email);
+  await tab.getByLabel('Password', { exact: true }).fill(password);
+  await button(tab, 'Sign in').click();
+  await expect(accountMenu(tab)).toBeVisible();
+}
+
+/** Uses the link of the page. */
+async function use(page: Page, path: string): Promise<void> {
+  if (path === '/reset-password') {
+    await page.getByLabel('New password', { exact: true }).fill('fake-password-new');
+  }
+  await button(page, path === '/reset-password' ? 'Save password' : 'Verify email').click();
 }
 
 /** Changes the page inside the app, without a load. */
@@ -240,7 +259,7 @@ for (const [path, title, action] of PAGES) {
     await expect(heading(page, NO_LINK)).toBeVisible();
   });
 
-  for (const cause of ['a 401', 'another tab', 'the page cache'] as const) {
+  for (const cause of ['a 401', 'another tab'] as const) {
     test(`says that it does not know the result after ${cause}: ${path}`, async ({
       page,
       context,
@@ -254,12 +273,6 @@ for (const [path, title, action] of PAGES) {
       const me = page.waitForResponse('**/api/me');
       await page.goto(link);
       expect((await me).status()).toBe(200);
-      const use = async () => {
-        if (path === '/reset-password') {
-          await page.getByLabel('New password', { exact: true }).fill('fake-password-new');
-        }
-        await button(page, action).click();
-      };
       // The real API has used the link; its answer is held back.
       const used = Promise.withResolvers<number>();
       const released = Promise.withResolvers<undefined>();
@@ -273,7 +286,7 @@ for (const [path, title, action] of PAGES) {
         },
         { times: 1 },
       );
-      await use();
+      await use(page, path);
       expect(await used.promise).toBe(204);
 
       const meAgain = page.waitForResponse('**/api/me');
@@ -282,19 +295,8 @@ for (const [path, title, action] of PAGES) {
         if (path === '/verify-email') await post(page, '/auth/logout', {});
         await page.evaluate(() => window.dispatchEvent(new Event('focus')));
         expect((await meAgain).status()).toBe(401);
-      } else if (cause === 'the page cache') {
-        await page.evaluate(() =>
-          window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })),
-        );
       } else {
-        const other = await verifiedAccount();
-        const tab = await context.newPage();
-        await context.clearCookies();
-        await tab.goto(`${webOrigin()}/sign-in`);
-        await tab.getByLabel('Email', { exact: true }).fill(other.email);
-        await tab.getByLabel('Password', { exact: true }).fill(other.password);
-        await button(tab, 'Sign in').click();
-        await expect(accountMenu(tab)).toBeVisible();
+        await signInElsewhere(context, await verifiedAccount());
       }
       await meAgain;
       const unsure = page.getByRole('main').getByRole('status');
@@ -306,23 +308,97 @@ for (const [path, title, action] of PAGES) {
       released.resolve(undefined);
       await expect(unsure).toHaveText(UNSURE[path]);
 
-      await use();
+      await use(page, path);
       await expect(heading(page, NO_LINK)).toBeFocused();
     });
   }
 
-  test(`can use the link after a request that was cut off: ${path}`, async ({ page }) => {
+  test(`says what another try means: ${path}`, async ({ page }) => {
+    await page.goto(await newLink(page, path));
+    const unsure = page.getByRole('main').getByRole('status');
+    // Refused for a reason of its own, so the link is as good as before.
+    await page.route(
+      '**/confirm',
+      (route) =>
+        route.fulfill({
+          status: 429,
+          json: {
+            data: null,
+            errors: [{ code: 'RATE_LIMITED', field: null, message: "the API's own text" }],
+            code: 'RATE_LIMITED',
+            status: 429,
+          },
+        }),
+      { times: 1 },
+    );
+    await use(page, path);
+    await expect(alert(page)).toHaveText('Too many attempts. Please try again later.');
+    await expect(unsure).toHaveCount(0);
+
+    // The real API uses the link, and its answer is lost.
+    await page.route(
+      '**/confirm',
+      async (route) => {
+        expect((await route.fetch()).status()).toBe(204);
+        await route.abort();
+      },
+      { times: 1 },
+    );
+    await use(page, path);
+    await expect(unsure).toHaveText(UNSURE[path]);
+    await use(page, path);
+    await expect(heading(page, NO_LINK)).toBeFocused();
+    await expect(page.getByRole('main').getByRole('paragraph')).toHaveText(INVALID[path][0]);
+  });
+
+  test(`has forgotten the token when the browser brings the page back: ${path}`, async ({
+    page,
+  }) => {
+    await page.goto(await newLink(page, path));
+    const held = Promise.withResolvers<undefined>();
+    await page.route('**/confirm', () => {
+      held.resolve(undefined);
+    });
+    await use(page, path);
+    await held.promise;
+    const me = page.waitForResponse('**/api/me');
+    // Playwright's browsers keep no page; these are the events of one that does, in their order.
+    await page.evaluate(() => {
+      for (const type of ['pagehide', 'pageshow']) {
+        window.dispatchEvent(new PageTransitionEvent(type, { persisted: true }));
+      }
+    });
+    await me;
+    await expect(heading(page, NO_LINK)).toBeVisible();
+    await expect(button(page, action)).toHaveCount(0);
+  });
+
+  test(`takes the second link when the router writes the old address back: ${path}`, async ({
+    page,
+  }) => {
+    const [first, second] = ['A', 'B'].map((letter) => letter.repeat(43)) as [string, string];
+    await page.goto(`${webOrigin()}${path}#token=${first}`);
+    await expect(button(page, action)).toBeVisible();
+    const loaded = page.waitForEvent('load');
+    // What the router does now and then between the change and its event.
+    await page.evaluate((token) => {
+      const { pathname } = location;
+      location.hash = `#token=${token}`;
+      history.replaceState(history.state, '', pathname);
+    }, second);
+    await loaded;
+    await expect(button(page, action)).toBeVisible();
+    const sent = page.waitForRequest('**/confirm');
+    await use(page, path);
+    expect((await sent).postData()).toContain(second);
+  });
+
+  test(`can use the link after a request that was cut off: ${path}`, async ({ page, context }) => {
     const link = await newLink(page, path);
     await signIn(page, await registeredAccount());
     const me = page.waitForResponse('**/api/me');
     await page.goto(link);
     await me;
-    const use = async () => {
-      if (path === '/reset-password') {
-        await page.getByLabel('New password', { exact: true }).fill('fake-password-new');
-      }
-      await button(page, action).click();
-    };
     // Held, so the API never gets it.
     const held = Promise.withResolvers<undefined>();
     await page.route(
@@ -332,20 +408,18 @@ for (const [path, title, action] of PAGES) {
       },
       { times: 1 },
     );
-    await use();
+    await use(page, path);
     await held.promise;
-    await page.evaluate(() =>
-      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })),
-    );
+    await signInElsewhere(context, await verifiedAccount());
     const unsure = page.getByRole('main').getByRole('status');
     await expect(unsure).toHaveText(UNSURE[path]);
 
     // Still true beside the failure of the next attempt.
     await page.route('**/confirm', (route) => route.abort(), { times: 1 });
-    await use();
+    await use(page, path);
     await expect(alert(page)).toHaveText('The server could not be reached. Check your connection.');
     await expect(unsure).toHaveText(UNSURE[path]);
-    await use();
+    await use(page, path);
     await expect(heading(page, title)).toBeHidden();
     await expect(heading(page, NO_LINK)).toHaveCount(0);
   });

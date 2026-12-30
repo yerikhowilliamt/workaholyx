@@ -237,6 +237,9 @@ test('can be tried again with the same link after a refused password and a failu
   await page.route(CONFIRM, (route) => route.abort(), { times: 1 });
   await button(page, 'Save password').click();
   await expect(alert(page)).toHaveText('The server could not be reached. Check your connection.');
+  await expect(page.locator(':focus')).toHaveText(/could not be reached/);
+  // Without an answer the password may be saved.
+  await expect(page.getByRole('main').getByRole('status')).toContainText('may be saved already');
   await expect(field(page, 'New password')).toHaveValue(NEW_PASSWORD);
 
   const released = Promise.withResolvers<undefined>();

@@ -51,8 +51,9 @@ export function EmailedLink({
   );
 
   let shown = { title: 'This link does not work', content: invalid };
-  if (link === null) shown = { title, content: <Spinner aria-label="Loading" /> };
-  else if (link.status === 'used') shown = used;
+  if (link === null || link.status === 'replaced') {
+    shown = { title, content: <Spinner aria-label="Loading" /> };
+  } else if (link.status === 'used') shown = used;
   else if (link.status === 'ready' && emailedTokenSchema.safeParse(link.token).success) {
     shown = {
       title,

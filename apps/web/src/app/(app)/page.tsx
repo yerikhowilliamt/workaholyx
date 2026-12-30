@@ -4,6 +4,7 @@ import type { CurrentUser } from '@workaholyx/contracts';
 import { PageHeading } from '../../components/page-heading';
 import { ButtonLink } from '../../components/ui/button';
 import { RequireSession } from '../../lib/session/require-session';
+import { MyInvitations } from './my-invitations';
 import { OrganizationList, useOrganizations } from './organizations/organization-list';
 
 export default function HomePage() {
@@ -14,6 +15,7 @@ export default function HomePage() {
         {(user) => (
           <>
             <p className="text-body-lg font-medium wrap-anywhere">{user.name}</p>
+            <MyInvitations user={user} />
             <Organizations user={user} />
           </>
         )}
