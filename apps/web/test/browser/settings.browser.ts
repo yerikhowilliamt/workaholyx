@@ -304,6 +304,29 @@ for (const state of ['', ' and its error', ', its error and the banner above it'
   });
 }
 
+for (const state of ['', ' and its error'] as const) {
+  test(`keeps its place when a control of the bar gets the focus${state}`, async ({ page }) => {
+    await openAs(page, await verifiedAccount());
+    if (state !== '') {
+      await page.route(LOGOUT, (route) => route.abort());
+      await signOut(page);
+      await expectSignOutError(page, 'The server could not be reached. Check your connection.');
+    }
+    await page.evaluate(() => {
+      document.body.style.paddingBottom = '2000px';
+      window.scrollTo(0, 600);
+    });
+    await accountMenu(page).focus();
+    await page.keyboard.press('Enter');
+    await expect(page.getByRole('menu')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(accountMenu(page)).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(accountMenu(page)).not.toBeFocused();
+    expect(await page.evaluate(() => window.scrollY)).toBe(600);
+  });
+}
+
 for (const width of [320, 390, 1280]) {
   test(`shows the label of the account menu beside the error of a sign-out, ${String(width)}px`, async ({
     page,

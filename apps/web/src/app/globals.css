@@ -291,14 +291,18 @@
 }
 
 @layer base {
-  /* The navigation bar stays at the top: what takes the focus must not scroll under it. */
-  html {
-    scroll-padding-top: calc(var(--bar) + 1rem);
+  /*
+   * The navigation bar stays at the top: what takes the focus must not scroll under it. A margin of
+   * the content, not a padding of the page: Chromium counts a control of the bar itself as hidden by
+   * the padding, and scrolls the page up to reveal it.
+   */
+  main * {
+    scroll-margin-top: calc(var(--bar) + 1rem);
   }
 
   /* The error of a sign-out hangs below the bar: two lines of it on the narrowest screen. */
-  html:has(header [role='alert']) {
-    scroll-padding-top: calc(var(--bar) + 5rem);
+  html:has(header [role='alert']) main * {
+    scroll-margin-top: calc(var(--bar) + 5rem);
   }
 
   * {
