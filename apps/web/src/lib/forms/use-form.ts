@@ -23,6 +23,15 @@ export function useAction<Args extends unknown[]>(action: (...args: Args) => Pro
   return { pending, failure, run };
 }
 
+/**
+ * Whether the focus is still in `place`, where a command was started, or nowhere; the person can
+ * have moved on since. A place is more than the button clicked: Safari gives the focus to its row.
+ */
+export function isLeftAt(place: Element | null): boolean {
+  const { activeElement, body } = document;
+  return activeElement === body || (place?.contains(activeElement) ?? false);
+}
+
 /** What to say at each field, by its name, when its value is refused. */
 type Messages = Readonly<Record<string, string>>;
 
@@ -75,9 +84,13 @@ export function useRawForm(
   send: (values: Record<string, FormDataEntryValue>) => Promise<void>,
 ) {
   const ref = useRef<HTMLFormElement>(null);
+  const submitted = useRef(false);
   const { pending, failure, run } = useAction((action: () => Promise<void>) => action());
   useEffect(() => {
     if (failure === undefined) return;
+    // A person who went on to another part of the page is not pulled back. An action started
+    // outside the form (Google's button) still has the focus there, so it is always moved.
+    if (submitted.current && !isLeftAt(ref.current)) return;
     ref.current?.querySelector<HTMLElement>('[data-form-error], [aria-invalid]')?.focus();
   }, [failure]);
 
@@ -86,7 +99,10 @@ export function useRawForm(
   return {
     pending,
     /** Another way to the same end: it shares `pending` and shows its failure as the form's. */
-    run,
+    run: (action: () => Promise<void>) => {
+      submitted.current = false;
+      return run(action);
+    },
     errors,
     error: failure === undefined || atFields ? undefined : errorText(failure),
     /** For a refusal that needs more than its text. */
@@ -100,6 +116,7 @@ export function useRawForm(
       onSubmit: (event: SubmitEvent<HTMLFormElement>) => {
         event.preventDefault();
         const values = Object.fromEntries(new FormData(event.currentTarget));
+        submitted.current = true;
         void run(async () => {
           await send(values);
         });

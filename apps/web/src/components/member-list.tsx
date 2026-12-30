@@ -13,11 +13,12 @@ import { ROLE_NAMES } from '../app/(app)/organizations/organization-list';
 import { request } from '../lib/api/client';
 import { errorText, explain } from '../lib/api/errors';
 import type { Schema } from '../lib/api/parse';
+import { isLeftAt } from '../lib/forms/use-form';
 import { cacheKey } from '../lib/query/keys';
 import { useList } from '../lib/query/use-list';
 import { useChange } from '../lib/session/change';
 import { ConfirmDialog } from './confirm-dialog';
-import { isLeftAt, List } from './list';
+import { List } from './list';
 import { MemberRow } from './member-row';
 import { Alert } from './ui/alert';
 

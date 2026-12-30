@@ -372,9 +372,10 @@ export async function setWorkspace(
   workspaceId: string,
   {
     name,
+    description,
     timezone,
     reviewRequired,
-  }: Partial<Record<'name' | 'timezone', string>> & {
+  }: Partial<Record<'name' | 'description' | 'timezone', string>> & {
     reviewRequired?: boolean;
   },
 ): Promise<void> {
@@ -382,9 +383,10 @@ export async function setWorkspace(
     await client.query(
       `UPDATE workspaces
           SET name = coalesce($2, name), timezone = coalesce($3, timezone),
-              review_required = coalesce($4, review_required)
+              review_required = coalesce($4, review_required),
+              description = coalesce($5, description)
         WHERE id = $1`,
-      [workspaceId, name ?? null, timezone ?? null, reviewRequired ?? null],
+      [workspaceId, name ?? null, timezone ?? null, reviewRequired ?? null, description ?? null],
     );
   });
 }

@@ -90,15 +90,34 @@ test('changes the name, the description and the time zone', async ({ page }) => 
 
 test('shows the settings as text to who cannot change them', async ({ page }) => {
   const { olivia, wanda, mia, organization, workspace, address } = await team();
-  await setWorkspace(workspace, { timezone: 'Europe/Berlin', reviewRequired: false });
+  await setWorkspace(workspace, {
+    description: 'Draws things.',
+    timezone: 'Europe/Berlin',
+    reviewRequired: true,
+  });
+  await setStatusName(workspace, 'DONE', 'Shipped');
   const pending = await insertedWorkspace(organization, undefined, 'Waiting');
-  const expectText = async (path: string, title: string) => {
+  // What differs from the other workspaces, so that no default can pass for a stored value.
+  const own = [
+    'Draws things.',
+    'Required: a card is done only after an eligible reviewer approves it.',
+    'Shipped',
+  ] as const;
+  const plain = ['No description.', 'Not required.', 'Done'] as const;
+  const expectText = async (
+    path: string,
+    title: string,
+    texts: readonly [string, string, string] = own,
+  ) => {
     await openAs(page, reader, path);
     await expect(heading(page, title)).toBeVisible();
     await link(page, 'Settings').click();
     await expect(main(page)).toContainText('Europe/Berlin');
-    await expect(review(page)).toContainText('Not required.');
     await expect(statuses(page).getByRole('definition')).toHaveCount(6);
+    const [about, policy, done] = texts;
+    await expect(main(page).getByText(about, { exact: true })).toBeVisible();
+    await expect(review(page)).toContainText(policy);
+    await expect(statuses(page).getByRole('definition').nth(4)).toHaveText(done);
     for (const role of ['textbox', 'combobox', 'switch'] as const) {
       await expect(main(page).getByRole(role)).toHaveCount(0);
     }
@@ -116,8 +135,8 @@ test('shows the settings as text to who cannot change them', async ({ page }) =>
   const second = await insertedWorkspace(organization, wanda, 'Build');
   await setWorkspace(second, { timezone: 'Europe/Berlin', reviewRequired: false });
   await addToWorkspace(organization, second, olivia, 'OWNER', 'DEACTIVATED');
-  await expectText(`/workspaces/${second}`, 'Build');
-  await expectText(`/workspaces/${pending}`, 'Waiting');
+  await expectText(`/workspaces/${second}`, 'Build', plain);
+  await expectText(`/workspaces/${pending}`, 'Waiting', plain);
 });
 
 test('says that deadlines keep their moment', async ({ page }) => {
@@ -186,6 +205,10 @@ test('takes a zone that only the answer of a save names', async ({ page }) => {
 
 test('keeps a zone that another owner has changed', async ({ page }) => {
   const { workspace } = await opened(page, { timezone: 'America/Future' });
+  // Also a name this browser does not know: the one before it stays offered.
+  await setWorkspace(workspace, { timezone: 'America/Elsewhere' });
+  await comeBack(page);
+  await expect(zone(page)).toHaveValue('America/Elsewhere');
   await setWorkspace(workspace, { timezone: 'Europe/Berlin' });
   await comeBack(page);
   await expect(zone(page)).toHaveValue('Europe/Berlin');
@@ -411,6 +434,85 @@ test('keeps what is typed in another section', async ({ page }) => {
   await toggle(page).click();
   await expect(toggle(page)).toBeChecked();
   await expect(description(page)).toHaveValue('Typed meanwhile');
+  await expect(status(page, 'Done')).toHaveValue('Shipped');
+});
+
+/** No later read of the workspace arrives, so that what an answer wrote stays on the page. */
+async function holdReads(page: Page, workspace: string): Promise<void> {
+  await page.route(api(workspace), async (route) => {
+    if (route.request().method() !== 'GET') await route.fallback();
+  });
+}
+
+test('keeps the switch when the answer of an earlier save comes late', async ({ page }) => {
+  const { workspace } = await opened(page, { reviewRequired: false });
+  const answer = await holdAnswer(page, api(workspace), 'PATCH');
+  await name(page).fill('Studio');
+  await saveOf(details(page)).click();
+  await answer.arrived;
+  await toggle(page).click();
+  await expect(toggle(page)).toBeChecked();
+  await holdReads(page, workspace);
+  await answer.release();
+  await said(details(page), SAVED);
+  await expect(toggle(page)).toBeChecked();
+});
+
+test('keeps the name when the answer of the switch comes late', async ({ page }) => {
+  const { workspace } = await opened(page, { reviewRequired: false });
+  const answer = await holdAnswer(page, api(workspace), 'PATCH');
+  await toggle(page).click();
+  await answer.arrived;
+  await name(page).fill('Studio');
+  await save(page, details(page));
+  await said(details(page), SAVED);
+  await expect(heading(page, 'Studio')).toBeVisible();
+  await holdReads(page, workspace);
+  await answer.release();
+  await expect(toggle(page)).toHaveAttribute('aria-busy', 'false');
+  await expect(heading(page, 'Studio')).toBeVisible();
+  await expect(name(page)).toHaveValue('Studio');
+});
+
+// The 500 is stood in for, after the test has moved the focus.
+test('shows a failed save where the person is, and pulls nobody back', async ({ page }) => {
+  const { workspace } = await opened(page);
+  const refusal = details(page).locator('[data-form-error]');
+  const fails = async (meanwhile: () => Promise<void>) => {
+    const released = Promise.withResolvers<undefined>();
+    await page.route(api(workspace), async (route) => {
+      if (route.request().method() !== 'PATCH') {
+        await route.fallback();
+        return;
+      }
+      await released.promise;
+      await refuse(route, 500, 'INTERNAL_ERROR');
+    });
+    await name(page).fill('Studio');
+    await saveOf(details(page)).click();
+    await expect(saveOf(details(page))).toHaveAttribute('aria-busy', 'true');
+    await meanwhile();
+    released.resolve(undefined);
+    await expect(refusal).toBeVisible();
+    await expect(saveOf(details(page))).not.toHaveAttribute('aria-busy');
+    await page.unroute(api(workspace));
+  };
+
+  await fails(() => Promise.resolve());
+  await expect(refusal).toBeFocused();
+  await fails(async () => {
+    await page.evaluate(() => {
+      (document.activeElement as HTMLElement).blur();
+    });
+  });
+  await expect(refusal).toBeFocused();
+  await fails(async () => {
+    await status(page, 'Done').focus();
+    await page.keyboard.press('ControlOrMeta+a');
+    await page.keyboard.type('Ship');
+  });
+  await expect(status(page, 'Done')).toBeFocused();
+  await page.keyboard.type('ped');
   await expect(status(page, 'Done')).toHaveValue('Shipped');
 });
 

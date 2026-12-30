@@ -92,9 +92,11 @@ function SettingsForm() {
             body,
             schema: workspaceDetailSchema,
           }).catch(explain({}, UNKNOWN));
+          // Only this form's fields: another section can have saved since this was sent.
+          const { name, description, timezone } = answer;
           // Not over a refusal that came meanwhile: the workspace would show again.
-          cache.setQueryData(workspaceKey(user, workspace.id), (read: unknown) =>
-            typeof read === 'object' ? answer : undefined,
+          cache.setQueryData<WorkspaceDetail | string>(workspaceKey(user, workspace.id), (read) =>
+            typeof read === 'object' ? { ...read, name, description, timezone } : undefined,
           );
           return answer;
         })

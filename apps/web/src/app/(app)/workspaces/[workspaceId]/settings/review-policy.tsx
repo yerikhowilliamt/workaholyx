@@ -3,13 +3,13 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   PAGE_LIMIT,
+  type WorkspaceDetail,
   workspaceDetailSchema,
   type WorkspaceMember,
   workspaceMemberSchema,
 } from '@workaholyx/contracts';
 import { useEffect, useRef } from 'react';
 import { FormError } from '../../../../../components/form-error';
-import { isLeftAt } from '../../../../../components/list';
 import { TextLink } from '../../../../../components/text-link';
 import { Alert } from '../../../../../components/ui/alert';
 import { Field } from '../../../../../components/ui/field';
@@ -17,7 +17,7 @@ import { Spinner } from '../../../../../components/ui/spinner';
 import { Switch } from '../../../../../components/ui/switch';
 import { request, requestPage } from '../../../../../lib/api/client';
 import { errorText, explain } from '../../../../../lib/api/errors';
-import { useAction } from '../../../../../lib/forms/use-form';
+import { isLeftAt, useAction } from '../../../../../lib/forms/use-form';
 import { cacheKey } from '../../../../../lib/query/keys';
 import { useChange } from '../../../../../lib/session/change';
 import { ReadFailure } from '../../../../../lib/session/require-session';
@@ -63,8 +63,15 @@ function ReviewSwitch() {
         body: { reviewRequired },
         schema: workspaceDetailSchema,
       }).catch(explain({ REVIEW_POLICY_LOCKED: `Nothing was changed. ${LOCKED}` }, UNKNOWN));
-      cache.setQueryData(workspaceKey(user, workspace.id), (read: unknown) =>
-        typeof read === 'object' ? answer : undefined,
+      // Only the policy: another section can have saved since this was sent.
+      cache.setQueryData<WorkspaceDetail | string>(workspaceKey(user, workspace.id), (read) =>
+        typeof read === 'object'
+          ? {
+              ...read,
+              reviewRequired: answer.reviewRequired,
+              reviewPolicyLocked: answer.reviewPolicyLocked,
+            }
+          : undefined,
       );
     });
   });

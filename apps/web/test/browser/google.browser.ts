@@ -331,6 +331,7 @@ for (const [code, status, text] of [
     for (const path of ['/register', '/sign-in']) {
       await open(page, path);
       await expect(googleButton(page)).toBeVisible();
+      await googleButton(page).focus();
       await answer(page);
       await expect(alert(page)).toHaveText(text);
       await expect(page.locator('[data-form-error]')).toBeFocused();

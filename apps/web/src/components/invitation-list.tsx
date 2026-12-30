@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ROLE_NAMES } from '../app/(app)/organizations/organization-list';
 import { request } from '../lib/api/client';
 import { errorText, explain } from '../lib/api/errors';
-import { useAction } from '../lib/forms/use-form';
+import { isLeftAt, useAction } from '../lib/forms/use-form';
 import { cacheKey } from '../lib/query/keys';
 import { useList } from '../lib/query/use-list';
 import { useChange } from '../lib/session/change';
@@ -15,7 +15,7 @@ import {
   notKnownWhetherSent,
   TOO_MANY_INVITATIONS,
 } from './invite-form';
-import { isLeftAt, List, Row } from './list';
+import { List, Row } from './list';
 import { ActionButton, MOMENT } from './member-row';
 import { Alert } from './ui/alert';
 

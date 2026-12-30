@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { type ReactNode, useLayoutEffect, useRef } from 'react';
-import { useAction } from '../lib/forms/use-form';
+import { isLeftAt, useAction } from '../lib/forms/use-form';
 import type { PagedList } from '../lib/query/use-list';
 import { ReadFailure } from '../lib/session/require-session';
 import { Button } from './ui/button';
@@ -91,15 +91,6 @@ export function List<Item>({
       )}
     </>
   );
-}
-
-/**
- * Whether the focus is still in `place`, where a command was started, or nowhere; the person can
- * have moved on since. A place is more than the button clicked: Safari gives the focus to its row.
- */
-export function isLeftAt(place: Element | null): boolean {
-  const { activeElement, body } = document;
-  return activeElement === body || (place?.contains(activeElement) ?? false);
 }
 
 /** One item of a `<List>`. With `href` the name is a link and the whole row its target. */

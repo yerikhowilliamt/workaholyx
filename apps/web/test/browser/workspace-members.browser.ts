@@ -402,6 +402,7 @@ for (const colorScheme of ['dark', 'light'] as const) {
     await page.keyboard.press('Escape');
     await expect(button(page, `Deactivate ${longest}`)).toBeFocused();
     await openAs(page, wanda, `${address}/settings`);
+    await expect(heading(page, 'Design')).toBeVisible();
     await expectAccessible(page);
   });
 }
