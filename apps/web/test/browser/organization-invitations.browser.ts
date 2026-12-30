@@ -453,6 +453,22 @@ test.describe('commands that meet', () => {
     await expect(listMessage(page)).toBeFocused();
   });
 
+  test('leaves the focus on another row when a command succeeds', async ({ page }) => {
+    const { path, url, scope } = await acme(page);
+    const [address, other] = [newAddress(), newAddress()];
+    await invite(page.context(), scope, address);
+    await invite(page.context(), scope, other);
+    await show(page, path);
+    await expect(rows(page)).toHaveCount(2);
+    const answer = await holdAnswer(page, `${url}/*/resend`, 'POST');
+    await button(page, `Resend ${address}, Member`).click();
+    await answer.arrived;
+    await button(page, `Resend ${other}, Member`).focus();
+    await answer.release();
+    await expect(listMessage(page)).toContainText(`A new link is on its way to ${address}.`);
+    await expect(button(page, `Resend ${other}, Member`)).toBeFocused();
+  });
+
   test('says why after a click that was ignored', async ({ page }) => {
     const { path, url, scope } = await acme(page);
     const addresses = Array.from({ length: 14 }, newAddress);

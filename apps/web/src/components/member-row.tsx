@@ -30,6 +30,11 @@ export function MemberRow({
   isDeactivated: boolean;
   actions: readonly MemberAction[];
 }) {
+  // One command of the row at a time, also after its button was replaced: an answer still under way
+  // could otherwise undo what the new button did.
+  const command = useAction(async (run: MemberAction['run'], opener: HTMLElement) => {
+    await run(opener);
+  });
   return (
     <Row name={name}>
       <div className="min-w-0 text-label text-muted-foreground">
@@ -47,8 +52,14 @@ export function MemberRow({
       {actions.length > 0 && (
         <div className="flex shrink-0 gap-2 max-md:mt-2 md:ml-auto">
           {/* By label: a button that comes to say something else is a new one. */}
-          {actions.map((action) => (
-            <ActionButton key={action.label} name={name} {...action} />
+          {actions.map(({ label, run }) => (
+            <ActionButton
+              key={label}
+              name={name}
+              label={label}
+              busy={command.pending}
+              run={(opener) => command.run(run, opener)}
+            />
           ))}
         </div>
       )}
@@ -63,7 +74,12 @@ export const MOMENT = new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', ti
  * A small button of a row. `name` tells it apart from those of the other rows. When it leaves the
  * page with the focus, its row takes it, so that another Enter presses nothing.
  */
-export function ActionButton({ name, label, run }: MemberAction & { name: string }) {
+export function ActionButton({
+  name,
+  label,
+  run,
+  busy = false,
+}: MemberAction & { name: string; busy?: boolean }) {
   const { pending, run: start } = useAction(async (opener: HTMLElement) => {
     await run(opener);
   });
@@ -72,7 +88,8 @@ export function ActionButton({ name, label, run }: MemberAction & { name: string
   useLayoutEffect(() => {
     const own = button.current;
     return () => {
-      if (document.activeElement === own) own?.closest('li')?.focus();
+      // Not by scrolling: the person can be reading elsewhere on the page.
+      if (document.activeElement === own) own?.closest('li')?.focus({ preventScroll: true });
     };
   }, []);
   return (
@@ -81,7 +98,7 @@ export function ActionButton({ name, label, run }: MemberAction & { name: string
       size="sm"
       variant="secondary"
       aria-label={`${label} ${name}`}
-      loading={pending}
+      loading={pending || busy}
       onClick={({ currentTarget, detail }) => {
         // The second click of a double click can land on a row that has moved up.
         if (detail <= 1) void start(currentTarget);

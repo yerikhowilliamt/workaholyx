@@ -36,13 +36,20 @@ export function InvitationList({
   otherCommands: number;
 }) {
   const change = useChange(user);
-  const [notice, setNotice] = useState<{ tone: 'success' | 'danger'; text: string }>();
+  const [notice, setNotice] = useState<{
+    tone: 'success' | 'danger';
+    text: string;
+    /** Where a command that succeeded was. */
+    row?: Element | null;
+  }>();
   const noticeRef = useRef<HTMLDivElement>(null);
   const section = useRef<HTMLElement>(null);
-  // The person can have moved on since the click. Within the list they cannot have started another
-  // command, and the row with its button can be gone.
+  // The person can have moved on since the click. A success takes the focus from its own row only.
+  // A failure takes it from anywhere in the list, where no other command can have started.
   useEffect(() => {
-    if (notice !== undefined && isLeftAt(section.current)) noticeRef.current?.focus();
+    if (notice === undefined) return;
+    const place = notice.tone === 'success' ? (notice.row ?? null) : section.current;
+    if (isLeftAt(place)) noticeRef.current?.focus();
   }, [notice]);
   const [seen, setSeen] = useState(otherCommands);
   if (seen !== otherCommands) {
@@ -64,8 +71,10 @@ export function InvitationList({
     },
   );
 
-  const act = async (verb: 'resend' | 'cancel', invitation: Invitation) => {
+  const act = async (verb: 'resend' | 'cancel', invitation: Invitation, opener: HTMLElement) => {
     const { email, workspace } = invitation;
+    // Now: the button, and with a cancel the row, can be gone when the answer arrives.
+    const row = opener.closest('li');
     // The routes of an organization answer 404 for an invitation of its workspaces.
     const scope =
       workspace === null
@@ -100,6 +109,7 @@ export function InvitationList({
       });
       setNotice({
         tone: 'success',
+        row,
         text:
           verb === 'resend'
             ? `A new link is on its way to ${email}. It works until ${MOMENT.format(new Date(answer.expiresAt))}, and the old link no longer works.`
@@ -160,12 +170,12 @@ export function InvitationList({
                 <ActionButton
                   name={which}
                   label="Resend"
-                  run={() => command.run('resend', invitation)}
+                  run={(opener) => command.run('resend', invitation, opener)}
                 />
                 <ActionButton
                   name={which}
                   label="Cancel"
-                  run={() => command.run('cancel', invitation)}
+                  run={(opener) => command.run('cancel', invitation, opener)}
                 />
               </div>
             </Row>

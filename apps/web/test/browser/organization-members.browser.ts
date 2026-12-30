@@ -502,10 +502,102 @@ test.describe('the members', () => {
         await expect(button(page, 'Reactivate Anna')).toBeVisible();
         await expect(row(page, 'Anna')).toBeFocused();
         await page.keyboard.press('Enter');
+        // A request Enter had started would be on record by the end of this.
+        await comeBackAndRead(page, url);
       });
       expect(changes(requests).filter((request) => request.endsWith('/reactivate'))).toEqual([]);
     });
   }
+
+  test('cuts no title in a window of a usual size', async ({ page }) => {
+    const name = 'W'.repeat(100);
+    const { owner, page: path } = await acme([{ name }]);
+    await openAs(page, owner, path);
+    await button(page, `Deactivate ${name}`).click();
+    await settled(page);
+    const title = dialog(page).getByRole('heading');
+    expect(
+      await title.evaluate((element) => element.scrollHeight - element.clientHeight),
+    ).toBeLessThanOrEqual(0);
+  });
+
+  test('does not scroll to the row that takes the focus', async ({ page }) => {
+    const many = Array.from({ length: 30 }, (_, index) => ({ name: `Person ${String(index)}` }));
+    const {
+      owner,
+      page: path,
+      url,
+    } = await acme([{ name: 'Anna', status: 'DEACTIVATED' }, ...many]);
+    await openAs(page, owner, path);
+    await expect(memberRows(page)).toHaveCount(32);
+    const answer = await holdAnswer(page, `${url}/*/reactivate`, 'POST');
+    await button(page, 'Reactivate Anna').click();
+    await answer.arrived;
+    await page.evaluate(() => {
+      window.scrollTo(0, document.body.scrollHeight);
+    });
+    const before = await page.evaluate(() => window.scrollY);
+    await answer.release();
+    await expect(row(page, 'Anna')).toBeFocused();
+    // The row above got lower by its chip at most.
+    expect(before - (await page.evaluate(() => window.scrollY))).toBeLessThan(100);
+  });
+
+  test('runs one command of a row at a time, also from a new button', async ({ page }) => {
+    const {
+      owner,
+      id,
+      page: path,
+      url,
+      members,
+    } = await acme([{ name: 'Ben', status: 'DEACTIVATED' }, { name: 'Cara' }]);
+    await openAs(page, owner, path);
+    await expect(memberRows(page)).toHaveCount(3);
+    // Held before the API sees it, while another owner reactivates Ben.
+    const held = Promise.withResolvers<undefined>();
+    await page.route(`${url}/*/reactivate`, async (route) => {
+      await held.promise;
+      await route.continue();
+    });
+    await button(page, 'Reactivate Ben').click();
+    const [ben] = members;
+    if (ben === undefined) throw new Error('No member.');
+    await setAccess(id, ben, 'ACTIVE');
+    await comeBackAndRead(page, url);
+    for (const action of ['Deactivate Ben', 'Remove Ben']) {
+      await expect(button(page, action)).toHaveAttribute('aria-busy', 'true');
+      // It stays clickable for a script, and does nothing.
+      await button(page, action).click({ force: true });
+      await expect(dialog(page)).toHaveCount(0);
+    }
+    // Another row is not held up.
+    await button(page, 'Deactivate Cara').click();
+    await inDialog(page, 'Cancel').click();
+    held.resolve(undefined);
+    await expect(main(page).getByText('Ben is already active.')).toBeVisible();
+    await button(page, 'Deactivate Ben').click();
+    await expect(dialog(page)).toHaveAccessibleName('Deactivate Ben?');
+  });
+
+  test('leaves the focus on another row when a row command is refused', async ({ page }) => {
+    const {
+      owner,
+      id,
+      page: path,
+      url,
+      members,
+    } = await acme([{ name: 'Ben', status: 'DEACTIVATED' }, { name: 'Cara' }]);
+    await openAs(page, owner, path);
+    await expect(memberRows(page)).toHaveCount(3);
+    if (members[0] !== undefined) await setAccess(id, members[0], 'ACTIVE');
+    const answer = await holdAnswer(page, `${url}/*/reactivate`, 'POST');
+    await button(page, 'Reactivate Ben').click();
+    await answer.arrived;
+    await button(page, 'Remove Cara').focus();
+    await answer.release();
+    await expect(main(page).getByText('Ben is already active.')).toBeVisible();
+    await expect(button(page, 'Remove Cara')).toBeFocused();
+  });
 
   test('says why with the focus on the row, where Safari leaves it', async ({ page }) => {
     const {
@@ -526,15 +618,30 @@ test.describe('the members', () => {
     await expect(page.locator('[tabindex="-1"]:has(> [role="alert"])')).toBeFocused();
   });
 
-  for (const height of [256, 200]) {
-    test(`leaves room for the buttons in a window ${String(height)}px high`, async ({ page }) => {
+  for (const [width, height] of [
+    [320, 256],
+    [320, 200],
+    [320, 420],
+    [390, 320],
+  ] as const) {
+    test(`leaves room for the buttons in a window ${String(width)} by ${String(height)}px`, async ({
+      page,
+    }) => {
       const name = 'W'.repeat(100);
       const { owner, page: path } = await acme([{ name }]);
       await openAs(page, owner, path);
       await expect(memberRows(page)).toHaveCount(2);
-      await page.setViewportSize({ width: 320, height });
+      await page.setViewportSize({ width, height });
       await button(page, `Deactivate ${name}`).click();
       await settled(page);
+      // Two lines and no more: a third one would show in a padding below them.
+      const shown = await dialog(page)
+        .getByRole('heading')
+        .evaluate((title) => {
+          const { lineHeight, paddingTop } = getComputedStyle(title);
+          return (title.clientHeight - parseFloat(paddingTop)) / parseFloat(lineHeight);
+        });
+      expect(shown).toBeLessThan(2.1);
       // With the mouse: the title must leave the button a place inside the window.
       await inDialog(page, 'Deactivate').click();
       await expect(dialog(page)).toHaveCount(0);
