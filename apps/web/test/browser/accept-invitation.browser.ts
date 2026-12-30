@@ -52,7 +52,7 @@ const NO_LINK = 'This link does not work';
 const NO_LINK_TEXT =
   'Open the link in the email again first. If this page comes back, look on your home page: you may have joined already. If not, ask the person who invited you for a new invitation.';
 const UNSURE =
-  'The answer to your request did not arrive, so you may have joined already. Accept again: either you join now, or this page says that the link does not work. In that case, look for the organization and its workspaces from your home page.';
+  'The answer to a request with this link did not arrive, so the invitation may have been accepted already. Trying again is safe: either it is accepted then, or this page says that the link does not work. In that case, look for the organization and its workspaces from the home page.';
 const SIGNED_OUT =
   'Sign in or create an account with the email address this invitation was sent to. Then open the link in the email again.';
 const MISMATCH =
@@ -238,6 +238,59 @@ test('sends nothing for somebody else, and the link stays good', async ({ page, 
   await acceptButton(page).click();
   await expect(heading(page, 'Acme')).toBeVisible();
 });
+
+// The account is checked between the click and the acceptance, and the link can go in between.
+for (const gone of ['another link', 'another page'] as const) {
+  test(`accepts nothing once the page holds the link no more: ${gone}`, async ({
+    page,
+    browser,
+  }) => {
+    const { scope, inviter } = await acme(browser);
+    const person = await verifiedAccount();
+    await invite(inviter, scope, person.email);
+    const sent = acceptances(page);
+    await openLinkAs(page, person, await emailedInvitation(person.email));
+    const check = await holdAnswer(page, '**/api/me', 'GET');
+    await acceptButton(page).click();
+    await check.arrived;
+    if (gone === 'another link') {
+      // The load for the second link takes longer than the check.
+      const document = Promise.withResolvers<undefined>();
+      const asked = Promise.withResolvers<undefined>();
+      await page.route(`${webOrigin()}${PATH}`, async (route) => {
+        asked.resolve(undefined);
+        await document.promise;
+        await route.continue();
+      });
+      await page.evaluate((token) => {
+        location.hash = `#token=${token}`;
+      }, UNKNOWN);
+      await asked.promise;
+      await check.release();
+      // The first page goes on until the load is answered. It takes no questions meanwhile, so its
+      // click is given time instead: the order of the events does not depend on it.
+      await page.waitForTimeout(1000);
+      expect(sent()).toBe(0);
+      document.resolve(undefined);
+      await expect(acceptButton(page)).toBeVisible();
+      await expect(unsure(page)).toHaveCount(0);
+      await expect(alert(page)).toHaveCount(0);
+    } else {
+      await page.evaluate(() => {
+        (window as unknown as { next: { router: { push(path: string): void } } }).next.router.push(
+          '/settings',
+        );
+      });
+      await expect(heading(page, 'Settings')).toBeVisible();
+      await check.release();
+      await anotherRound(page);
+      await expect(heading(page, 'Settings')).toBeVisible();
+    }
+    expect(sent()).toBe(0);
+    await open(page, '/');
+    await expect(rows(page)).toHaveCount(1);
+  });
+}
 
 test('leaves the person where they went', async ({ page, browser }) => {
   const { scope, inviter } = await acme(browser);
@@ -541,6 +594,11 @@ test.describe('the home page', () => {
     for (const [index, { expiresAt }] of data.entries()) {
       await expect(rows(page).nth(index).locator('time')).toHaveAttribute('datetime', expiresAt);
     }
+    // First, so that nobody creates an organization of their own by mistake.
+    await expect(main(page).locator('#my-invitations, #organizations')).toHaveText([
+      'Your invitations',
+      'Organizations',
+    ]);
     await expect(waiting(page)).toContainText(
       'To accept an invitation, open the link in the email it came with.',
     );

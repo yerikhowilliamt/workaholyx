@@ -164,6 +164,29 @@ describe('spendLink', () => {
     expect(link.linkOf('/verify-email')).toEqual({ status: 'ready', token: TOKEN, unsure });
   });
 
+  // An acceptance checks the account first, and the link can be gone when that is done.
+  test.each(['/verify-email', '/reset-password', '/accept-invitation'] as const)(
+    'sends nothing once the page holds the link no more: %s',
+    async (path) => {
+      const gone: ((link: Link) => unknown)[] = [
+        () => window.dispatchEvent(hashChange(`#token=${'B'.repeat(43)}`)),
+        (link) => {
+          link.forgetLink();
+        },
+        (link) => link.spendLink(() => Promise.resolve()),
+      ];
+      for (const end of gone) {
+        const link = await open(`${path}#token=${TOKEN}`);
+        await end(link);
+        const left = link.linkOf(path);
+        const send = jest.fn();
+        await expect(link.spendLink(send)).resolves.toBeUndefined();
+        expect(send).not.toHaveBeenCalled();
+        expect(link.linkOf(path)).toEqual(left);
+      }
+    },
+  );
+
   test('stays unsure after another failure, until the API answers', async () => {
     const { link, spent } = await failing(cutOff);
     await expect(spent).rejects.toThrow();

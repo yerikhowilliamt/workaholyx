@@ -1,8 +1,10 @@
 /**
  * The token of an emailed link, `/verify-email#token=…`: a secret that works once. It is taken out
  * of the address before the app starts, because the router copies the address it starts with, the
- * fragment included, and writes it back later. From then on it is in this module only: never in
- * storage, and not in a component, which a sign-in or sign-out in another tab builds again.
+ * fragment included, and writes it back later. From then on the app keeps it in this module only:
+ * never in storage, and not in a component, which a sign-in or sign-out in another tab builds
+ * again. The browser keeps the address it loaded in the page's performance entries, which no code
+ * can clear, until the next load.
  */
 import { ApiError } from './api/errors';
 
@@ -46,7 +48,9 @@ export function forgetLink(): void {
 }
 
 /**
- * Sends the request that uses the link up, and returns its answer. Only a success and
+ * Sends the request that uses the link up, and returns its answer. Sends nothing and returns
+ * undefined when the page holds the link no more: the account is checked between the click and this
+ * call, and the person can have left the page or opened another link. Only a success and
  * `TOKEN_INVALID` end the link; `TOKEN_INVALID` returns undefined. Any other failure is thrown and
  * leaves the token for another attempt. After one that does not say what the API has done the link
  * is `unsure`: no answer, one we cannot read, a 500, or the end of the generation, which cuts the
@@ -54,9 +58,10 @@ export function forgetLink(): void {
  */
 export async function spendLink<T>(send: () => Promise<T>): Promise<T | undefined> {
   const sent = opened;
+  if (sent?.link.status !== 'ready') return undefined;
   const settle = (link: EmailedLink) => {
     // The person may have left the page, which has forgotten the link, or opened another one.
-    if (sent !== undefined && holds(sent)) show({ path: sent.path, link });
+    if (holds(sent)) show({ path: sent.path, link });
   };
   let answer: T;
   try {
@@ -67,7 +72,7 @@ export async function spendLink<T>(send: () => Promise<T>): Promise<T | undefine
       settle(INVALID);
       return undefined;
     }
-    if (sent?.link.status === 'ready' && (code === null || code === 'INTERNAL_ERROR')) {
+    if (code === null || code === 'INTERNAL_ERROR') {
       settle({ ...sent.link, unsure: true });
     }
     throw error;

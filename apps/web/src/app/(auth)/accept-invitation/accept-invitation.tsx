@@ -35,7 +35,7 @@ export function AcceptInvitation() {
           <TextLink href="/">Go to the start page</TextLink>
         </>
       }
-      unsure="The answer to your request did not arrive, so you may have joined already. Accept again: either you join now, or this page says that the link does not work. In that case, look for the organization and its workspaces from your home page."
+      unsure="The answer to a request with this link did not arrive, so the invitation may have been accepted already. Trying again is safe: either it is accepted then, or this page says that the link does not work. In that case, look for the organization and its workspaces from the home page."
     >
       {(token) => <Invited token={token} />}
     </EmailedLink>
@@ -120,7 +120,7 @@ function Accept({ user, token }: { user: CurrentUser; token: string }) {
         ),
       ),
     );
-    // Refused, or the person has gone to another page and stays there.
+    // Refused or not sent, or the person has gone to another page and stays there.
     if (joined === undefined || window.location.pathname !== PATH) return;
     const { workspaceId, organizationId } = joined;
     // Not kept in the history: the back button would lead to a link that is used.
