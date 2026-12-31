@@ -61,8 +61,9 @@ function Switcher({ user, workspace }: { user: CurrentUser; workspace: Workspace
     queryFn: readScope(`/organizations/${workspace.organizationId}`, organizationSchema),
     enabled: false,
   });
-  // What is wrong with the list of the open menu, or missing from it. It is told here because a menu may hold nothing
-  // but its items, and without `role="alert"`, which `globals.css` takes for the sign-out error.
+  // What is wrong with the list of the open menu, or missing from it. It is told here because a
+  // menu may hold nothing but its items, and without `role="alert"`, which `globals.css` takes for
+  // the sign-out error.
   const [failure, setFailure] = useState('');
   if (typeof organization !== 'object') return null;
   return (
