@@ -304,6 +304,12 @@ for (const state of ['', ' and its error', ', its error and the banner above it'
   });
 }
 
+// Inside `<main>`: room after it would scroll the bar away, which sticks within the content.
+const lengthen = (page: Page) =>
+  page.getByRole('main').evaluate((main) => {
+    main.style.paddingBottom = '3000px';
+  });
+
 for (const state of ['', ' and its error'] as const) {
   test(`keeps its place when a control of the bar gets the focus${state}`, async ({ page }) => {
     await openAs(page, await verifiedAccount());
@@ -312,10 +318,11 @@ for (const state of ['', ' and its error'] as const) {
       await signOut(page);
       await expectSignOutError(page, 'The server could not be reached. Check your connection.');
     }
+    await lengthen(page);
     await page.evaluate(() => {
-      document.body.style.paddingBottom = '2000px';
       window.scrollTo(0, 600);
     });
+    expect((await page.getByRole('banner').boundingBox())?.y).toBe(0);
     await accountMenu(page).focus();
     await page.keyboard.press('Enter');
     await expect(page.getByRole('menu')).toBeVisible();
@@ -324,6 +331,75 @@ for (const state of ['', ' and its error'] as const) {
     await page.keyboard.press('Shift+Tab');
     await expect(accountMenu(page)).not.toBeFocused();
     expect(await page.evaluate(() => window.scrollY)).toBe(600);
+  });
+}
+
+for (const state of ['', ' and its error'] as const) {
+  // A desktop window, and the same at 400% zoom.
+  const windows = [
+    [1280, 800],
+    [320, 256],
+  ] as const;
+  // A long form, without any Tab: the guard of the bar would hide a missing rule of the style sheet.
+  const openLong = async (page: Page) => {
+    const account = await verifiedAccount();
+    const organization = await insertedOrganization({ member: account, name: 'Acme' });
+    await openAs(page, account, `/organizations/${organization}/workspaces/new`);
+    if (state !== '') {
+      await page.route(LOGOUT, (route) => route.abort());
+      await signOut(page);
+      await expectSignOutError(page, 'The server could not be reached. Check your connection.');
+    }
+    await lengthen(page);
+    return page.getByLabel('Name', { exact: true });
+  };
+  const barBottom = async (page: Page) => {
+    const bar = await page.getByRole('banner').boundingBox();
+    // A bar that has scrolled away would let everything pass.
+    expect(bar?.y).toBe(0);
+    return bar?.height ?? 0;
+  };
+
+  test(`keeps the field typed in out from under the bar${state}`, async ({ page }) => {
+    const field = await openLong(page);
+    for (const [width, height] of windows) {
+      await page.setViewportSize({ width, height });
+      await field.focus();
+      await page.evaluate(() => {
+        window.scrollTo(0, 1200);
+      });
+      await page.keyboard.type('A');
+      await expect
+        .poll(async () => ((await field.boundingBox())?.y ?? 0) - (await barBottom(page)))
+        .toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  test(`passes over nothing under the bar with Page Down${state}`, async ({ page }) => {
+    await openLong(page);
+    for (const [width, height] of windows) {
+      await page.setViewportSize({ width, height });
+      const before = await page.evaluate(() => {
+        (document.activeElement as HTMLElement).blur();
+        window.scrollTo(0, 600);
+        return window.scrollY;
+      });
+      await page.keyboard.press('PageDown');
+      // The browser scrolls smoothly: read until the page is still.
+      let last = before;
+      await expect
+        .poll(
+          async () => {
+            const now = await page.evaluate(() => window.scrollY);
+            const still = now > before && now === last;
+            last = now;
+            return still;
+          },
+          { intervals: [250] },
+        )
+        .toBe(true);
+      expect(last - before).toBeLessThanOrEqual(height - (await barBottom(page)));
+    }
   });
 }
 

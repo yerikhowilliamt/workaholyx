@@ -322,7 +322,7 @@ Each page starts with `<PageHeading>`, which takes the focus, and sets its own t
 
 **The location** (`src/components/location.tsx`) is the workspace of the address in the bar, with a menu of the others the person may open and "All workspaces"; phones do not have it. It sends nothing until the menu is opened: it listens to the reads of the page with `enabled: false`, and still gives each the same `readScope()` as the page, because a query reads with the options that were set last and a refusal has to take the place of the data there too. The menu holds the first page of that list, and says so when there are more. A menu holds only its items, so this, and why the list cannot be read, are also written to a hidden `aria-live` area beside it, for screen readers.
 
-**What Tab focuses is not left under the bar.** `scroll-margin-top` on the content of `<main>` (`globals.css`) is not enough: Firefox does not scroll a control that is partly visible, and no browser scrolls a filled text box whose caret is visible. So the bar scrolls such a control of `<main>` when the key is up.
+**What Tab focuses is not left under the bar.** `scroll-padding-top` (`globals.css`) is not enough: Firefox does not scroll a control that is partly visible, and no browser scrolls a filled text box whose caret is visible. So the bar scrolls such a control of `<main>` when the key is up.
 
 **A change whose answer is lost** may have been made. The same holds for a 500, and for an answer that arrives when the person has left the page. A page that sends a change says so instead of showing an empty form: see `unseen` in `src/app/(app)/settings/password-form.tsx`, which remembers only whose change it was and never shows it to another account.
 

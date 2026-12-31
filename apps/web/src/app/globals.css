@@ -292,17 +292,25 @@
 
 @layer base {
   /*
-   * The navigation bar stays at the top: what takes the focus must not scroll under it. A margin of
-   * the content, not a padding of the page: Chromium counts a control of the bar itself as hidden by
-   * the padding, and scrolls the page up to reveal it.
+   * The navigation bar stays at the top: what takes the focus or is typed in must not go under it.
+   * Only a padding of the page also counts for the caret and for Page Down.
    */
-  main * {
-    scroll-margin-top: calc(var(--bar) + 1rem);
+  html {
+    --under-bar: calc(var(--bar) + 1rem);
+    scroll-padding-top: var(--under-bar);
   }
 
   /* The error of a sign-out hangs below the bar: two lines of it on the narrowest screen. */
-  html:has(header [role='alert']) main * {
-    scroll-margin-top: calc(var(--bar) + 5rem);
+  html:has(header [role='alert']) {
+    --under-bar: calc(var(--bar) + 5rem);
+  }
+
+  /*
+   * A control of the bar is itself in that room, and Chromium would scroll the page up to reveal
+   * it: the margin says that it is in sight. Not a `<header>` of the content.
+   */
+  :not(main) > header * {
+    scroll-margin-top: calc(-1 * var(--under-bar));
   }
 
   * {
