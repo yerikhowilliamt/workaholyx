@@ -13,9 +13,9 @@ import { ApiLogger, createJsonLogger, StartupError } from '../../src/common/logg
 // milliseconds and never reaches the server, so the bound and the accepted socket together show
 // that the timeout ended the attempt.
 const LOWER_BOUND_MS = DATABASE_CONNECTION_TIMEOUT_MS - 100;
-// Counted from the accepted connection: before it, Prisma's first query loads its query compiler,
-// which takes seconds on a busy machine. A retry would take a second timeout.
-const UPPER_BOUND_MS = DATABASE_CONNECTION_TIMEOUT_MS + 2_000;
+// Counted from a timer of the same length, set when the connection is accepted: a stall of the
+// process delays both. A retry would take a second timeout.
+const LATE_BOUND_MS = 2_000;
 
 // Obviously fake credentials; none of these parts may appear in the error or the log.
 const FAKE_PARTS = ['fake-user', 'fake-password', 'fake_database', 'postgresql://'];
@@ -24,15 +24,19 @@ const FAKE_PARTS = ['fake-user', 'fake-password', 'fake_database', 'postgresql:/
 interface SilentServer {
   readonly port: number;
   readonly sockets: Socket[];
-  /** When the first connection was accepted (`performance.now()`). */
-  firstAcceptedAt: number | undefined;
+  /** When a timer of the connection timeout, set at the first connection, fired (`performance.now()`). */
+  firstTimeout: Promise<number> | undefined;
   close(): Promise<void>;
 }
 
 async function startSilentServer(): Promise<SilentServer> {
   const sockets: Socket[] = [];
   const server: Server = createServer((socket) => {
-    silentServer.firstAcceptedAt ??= performance.now();
+    silentServer.firstTimeout ??= new Promise((resolve) => {
+      setTimeout(() => {
+        resolve(performance.now());
+      }, DATABASE_CONNECTION_TIMEOUT_MS);
+    });
     sockets.push(socket);
     socket.on('error', () => undefined);
   });
@@ -40,7 +44,7 @@ async function startSilentServer(): Promise<SilentServer> {
   const silentServer: SilentServer = {
     port: (server.address() as AddressInfo).port,
     sockets,
-    firstAcceptedAt: undefined,
+    firstTimeout: undefined,
     close: async () => {
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve, reject) => {
@@ -97,13 +101,13 @@ it('fails to start with the timeout reason when the database never answers', asy
   expect(silent.sockets.length).toBeGreaterThanOrEqual(1);
   // From the start, not from the accepted connection: a stall can delay seeing that connection.
   expect(ended - started).toBeGreaterThanOrEqual(LOWER_BOUND_MS);
-  const elapsed = ended - (silent.firstAcceptedAt ?? started);
-  // `elapsed` and `sockets` are on both sides, so only the bound is asserted; a failure prints
+  const late = ended - ((await silent.firstTimeout) ?? started);
+  // `late` and `sockets` are on both sides, so only the bound is asserted; a failure prints
   // the socket count, which tells a second connection attempt from one slow attempt under load.
   const sockets = silent.sockets.length;
-  expect({ withinBound: elapsed <= UPPER_BOUND_MS, elapsed, sockets }).toEqual({
+  expect({ withinBound: late <= LATE_BOUND_MS, late, sockets }).toEqual({
     withinBound: true,
-    elapsed,
+    late,
     sockets,
   });
 

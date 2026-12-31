@@ -3,6 +3,7 @@
 // error page are watched in design-system.browser.ts.
 import { type BrowserContext, expect, type Page, test } from '@playwright/test';
 import { type Account, clientAddress, registeredAccount, verifiedAccount } from './accounts';
+import { insertedOrganization, insertedWorkspace } from './organizations';
 import { googleButton, sessionOf, withGoogle } from './google-stand-in';
 import { googleWebOrigin, webOrigin } from './stack';
 
@@ -44,6 +45,8 @@ const SIGNED_OUT: readonly Visit[] = [
   [`/verify-email#token=${TOKEN}`, 'Verify your email'],
   ['/reset-password', 'This link does not work'],
   [`/reset-password#token=${TOKEN}`, 'Choose a new password'],
+  ['/accept-invitation', 'This link does not work'],
+  [`/accept-invitation#token=${TOKEN}`, 'Accept your invitation'],
   ['/no-such-page', 'Page not found'],
 ];
 
@@ -85,8 +88,24 @@ for (const withClientId of [false, true]) {
 
     for (const each of SIGNED_OUT) await visit(each);
     await visitAs(await registeredAccount(), [['/check-email', 'Check your email']]);
-    await visitAs(await verifiedAccount(), [
+    const verified = await verifiedAccount();
+    const organization = await insertedOrganization({ member: verified, name: 'Acme' });
+    const workspace = await insertedWorkspace(organization, undefined, 'Design');
+    await visitAs(verified, [
       ['/', 'Welcome'],
+      [`/accept-invitation#token=${TOKEN}`, 'Accept your invitation'],
+      ['/organizations/new', 'New organization'],
+      [`/organizations/${organization}`, 'Acme'],
+      [`/organizations/${organization}/members`, 'Acme'],
+      [`/organizations/${organization}/invitations`, 'Acme'],
+      [`/organizations/${organization}/settings`, 'Acme'],
+      [`/organizations/${organization}/workspaces/new`, 'New workspace'],
+      [`/workspaces/${workspace}`, 'Design'],
+      [`/workspaces/${workspace}/members`, 'Design'],
+      [`/workspaces/${workspace}/invitations`, 'Design'],
+      [`/workspaces/${workspace}/settings`, 'Design'],
+      ['/workspaces/no-such-id', 'Page not found'],
+      ['/organizations/no-such-id', 'Page not found'],
       ['/settings', 'Settings'],
       ['/settings/google', withClientId ? 'Link Google' : 'Page not found'],
     ]);

@@ -91,11 +91,12 @@ export function explain(
 /** What a person reads about a failed request. The API's own `message` is never shown. */
 export function errorText(error: unknown): string {
   if (!(error instanceof ApiError)) return GENERIC;
-  if (error.text !== undefined) return error.text;
-  if (error.status === null) return 'The server could not be reached. Check your connection.';
+  // Before the text of the route, which cannot know how long to wait.
   if (error.code === 'RATE_LIMITED' && error.retryAfter !== null) {
     const minutes = Math.max(1, Math.ceil(error.retryAfter / 60));
-    return `Too many attempts. Try again in ${minutes === 1 ? '1 minute' : `${String(minutes)} minutes`}.`;
+    return `${error.text ?? 'Too many attempts.'} Try again in ${minutes === 1 ? '1 minute' : `${String(minutes)} minutes`}.`;
   }
+  if (error.text !== undefined) return error.text;
+  if (error.status === null) return 'The server could not be reached. Check your connection.';
   return (error.code && BY_CODE[error.code]) ?? BY_STATUS[error.status] ?? GENERIC;
 }

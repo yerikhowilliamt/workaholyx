@@ -1,4 +1,5 @@
 import { cva, type VariantProps } from 'class-variance-authority';
+import Link from 'next/link';
 import type { ComponentProps, ReactNode } from 'react';
 import { cn } from '../../lib/cn';
 import { Spinner } from './spinner';
@@ -45,6 +46,21 @@ type ButtonProps = ComponentProps<'button'> &
     /** Keeps the focus, ignores clicks and stops the form it would submit. */
     loading?: boolean;
   };
+
+/** A link that starts something and looks like the Primary button (design.md 6.1). */
+export function ButtonLink({ className, ...props }: ComponentProps<typeof Link>) {
+  return (
+    <Link
+      className={cn(
+        buttonVariants(),
+        // The states of the variant are those of a button: a link is never `enabled`.
+        'hover:bg-accent-hover active:bg-accent-hover motion-safe:active:scale-98',
+        className,
+      )}
+      {...props}
+    />
+  );
+}
 
 export function Button({
   className,

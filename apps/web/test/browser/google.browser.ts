@@ -1,7 +1,7 @@
 // Signing in and up with Google. Google and the API's answers to its tokens are stand-ins, see
 // google-stand-in.ts; the sessions that follow are real.
 import { type BrowserContext, expect, type Page, test } from '@playwright/test';
-import { accountMenu, signOut } from './account-menu';
+import { accountMenu, openAccountMenu, signOut } from './account-menu';
 import { type Account, clientAddress, registeredAccount, verifiedAccount } from './accounts';
 import { expectAccessible } from './accessible';
 import { expectFingerSize } from './finger-size';
@@ -298,6 +298,7 @@ test('asks before it loads the page again after a sign-out, and loses nothing be
   await signOut(page);
   await expect(button(page, 'Continue with Google')).toBeVisible();
   await submit(page, account, changed);
+  await (await openAccountMenu(page)).getByRole('menuitem', { name: 'Settings' }).click();
   await expect(page.getByText(/^The result of an earlier request was not shown/)).toBeVisible();
   expect(documents).toEqual([]);
   expect(google.asked).toEqual([]);
@@ -305,7 +306,7 @@ test('asks before it loads the page again after a sign-out, and loses nothing be
   await signOut(page);
   await button(page, 'Continue with Google').click();
   await expect(googleButton(page)).toBeVisible();
-  expect(documents).toEqual(['/sign-in?next=%2Fsettings']);
+  expect(documents).toEqual(['/sign-in']);
 });
 
 for (const [code, status, text] of [
@@ -330,6 +331,7 @@ for (const [code, status, text] of [
     for (const path of ['/register', '/sign-in']) {
       await open(page, path);
       await expect(googleButton(page)).toBeVisible();
+      await googleButton(page).focus();
       await answer(page);
       await expect(alert(page)).toHaveText(text);
       await expect(page.locator('[data-form-error]')).toBeFocused();
@@ -337,8 +339,10 @@ for (const [code, status, text] of [
     // Only the last result shows, whichever way it came.
     await submit(page, account, 'fake-wrong-password');
     await expect(alert(page)).toHaveText('The email address or the password is not correct.');
+    await googleButton(page).focus();
     await answer(page);
     await expect(alert(page)).toHaveText(text);
+    await expect(page.locator('[data-form-error]')).toBeFocused();
     await submit(page, account);
     await expect(page).toHaveURL(`${googleWebOrigin()}/`);
   });

@@ -13,6 +13,9 @@ async function open(path: string): Promise<Link> {
       get hash() {
         return address.hash;
       },
+      get href() {
+        return address.href;
+      },
       get pathname() {
         return address.pathname;
       },
@@ -36,6 +39,13 @@ async function open(path: string): Promise<Link> {
   return link;
 }
 
+/** Another link opened in this tab. The event arrives later than the address changes. */
+const hashChange = (fragment: string) => {
+  const newURL = new URL(fragment, address).href;
+  address = new URL(newURL);
+  return Object.assign(new Event('hashchange'), { newURL });
+};
+
 const shownAddress = () => address.pathname + address.search + address.hash;
 
 afterEach(() => {
@@ -56,7 +66,7 @@ test('takes the token out of the address and keeps it for its page only', async 
 test('drops the token of a page that asks for none', async () => {
   const link = await open(`/sign-in#token=${TOKEN}`);
   expect(shownAddress()).toBe('/sign-in');
-  for (const path of ['/verify-email', '/reset-password'] as const) {
+  for (const path of ['/verify-email', '/reset-password', '/accept-invitation'] as const) {
     expect(link.linkOf(path)).toEqual({ status: 'invalid' });
   }
 });
@@ -80,11 +90,21 @@ test.each([
 
 test('loads the page again for another link in the same tab, and only for a link', async () => {
   await open('/verify-email');
-  address.hash = '#section';
-  window.dispatchEvent(new Event('hashchange'));
+  window.dispatchEvent(hashChange('#section'));
   expect(reload).not.toHaveBeenCalled();
-  address.hash = `#token=${TOKEN}`;
-  window.dispatchEvent(new Event('hashchange'));
+  window.dispatchEvent(hashChange(`#token=${TOKEN}`));
+  expect(reload).toHaveBeenCalledTimes(1);
+});
+
+test('never keeps the first link, also when the router has written the old address back', async () => {
+  const link = await open(`/verify-email#token=${TOKEN}`);
+  const second = `#token=${'B'.repeat(43)}`;
+  const event = hashChange(second);
+  address = new URL('/verify-email', address);
+  window.dispatchEvent(event);
+  expect(link.linkOf('/verify-email')).toEqual({ status: 'replaced' });
+  // What the load then reads.
+  expect(shownAddress()).toBe(`/verify-email${second}`);
   expect(reload).toHaveBeenCalledTimes(1);
 });
 
@@ -96,11 +116,11 @@ describe('spendLink', () => {
     return { link, error, spent: link.spendLink(() => Promise.reject(error)) };
   };
 
-  test('ends the link with a success', async () => {
+  test('ends the link with a success, and returns the answer', async () => {
     const link = await open(`/verify-email#token=${TOKEN}`);
     const listener = jest.fn();
     link.subscribeToLink(listener);
-    await link.spendLink(() => Promise.resolve());
+    expect(await link.spendLink(() => Promise.resolve('joined'))).toBe('joined');
     expect(link.linkOf('/verify-email')).toEqual({ status: 'used' });
     expect(listener).toHaveBeenCalledTimes(1);
   });
@@ -109,7 +129,7 @@ describe('spendLink', () => {
     const { link, spent } = await failing(
       ({ ApiError }) => new ApiError(400, { code: 'TOKEN_INVALID' }),
     );
-    await spent;
+    await expect(spent).resolves.toBeUndefined();
     expect(link.linkOf('/verify-email')).toEqual({ status: 'invalid' });
   });
 
@@ -117,13 +137,25 @@ describe('spendLink', () => {
   const cutOff = () => new DOMException('Aborted', 'AbortError');
 
   test.each<[string, boolean, Parameters<typeof failing>[0]]>([
-    ['no answer', false, ({ ApiError }) => new ApiError(null)],
-    ['a 5xx', false, ({ ApiError }) => new ApiError(503)],
+    ['no answer', true, ({ ApiError }) => new ApiError(null)],
+    ['a 5xx without a code', true, ({ ApiError }) => new ApiError(503)],
+    ['a 500 of the API', true, ({ ApiError }) => new ApiError(500, { code: 'INTERNAL_ERROR' })],
+    ['a success we cannot read', true, ({ ApiError }) => new ApiError(200)],
     ['a limit', false, ({ ApiError }) => new ApiError(429, { code: 'RATE_LIMITED' })],
     [
       'a refused password',
       false,
       ({ ApiError }) => new ApiError(400, { code: 'VALIDATION_ERROR' }),
+    ],
+    [
+      'another account',
+      false,
+      ({ ApiError }) => new ApiError(403, { code: 'INVITATION_EMAIL_MISMATCH' }),
+    ],
+    [
+      'a deactivated membership',
+      false,
+      ({ ApiError }) => new ApiError(409, { code: 'MEMBERSHIP_DEACTIVATED' }),
     ],
     ['the end of the generation', true, cutOff],
   ])('keeps the token after %s; unsure: %p', async (_, unsure, failure) => {
@@ -132,14 +164,63 @@ describe('spendLink', () => {
     expect(link.linkOf('/verify-email')).toEqual({ status: 'ready', token: TOKEN, unsure });
   });
 
+  // An acceptance checks the account first, and the link can be gone when that is done.
+  test.each(['/verify-email', '/reset-password', '/accept-invitation'] as const)(
+    'sends nothing once the page holds the link no more: %s',
+    async (path) => {
+      const gone: ((link: Link) => unknown)[] = [
+        () => window.dispatchEvent(hashChange(`#token=${'B'.repeat(43)}`)),
+        (link) => {
+          link.forgetLink();
+        },
+        (link) => link.spendLink(() => Promise.resolve()),
+      ];
+      for (const end of gone) {
+        const link = await open(`${path}#token=${TOKEN}`);
+        await end(link);
+        const left = link.linkOf(path);
+        const send = jest.fn();
+        await expect(link.spendLink(send)).resolves.toBeUndefined();
+        expect(send).not.toHaveBeenCalled();
+        expect(link.linkOf(path)).toEqual(left);
+      }
+    },
+  );
+
   test('stays unsure after another failure, until the API answers', async () => {
     const { link, spent } = await failing(cutOff);
     await expect(spent).rejects.toThrow();
     const { ApiError } = await import('./api/errors');
-    await expect(link.spendLink(() => Promise.reject(new ApiError(null)))).rejects.toThrow();
+    const limit = new ApiError(429, { code: 'RATE_LIMITED' });
+    await expect(link.spendLink(() => Promise.reject(limit))).rejects.toThrow();
     expect(link.linkOf('/verify-email')).toMatchObject({ status: 'ready', unsure: true });
     await link.spendLink(() => Promise.resolve());
     expect(link.linkOf('/verify-email')).toEqual({ status: 'used' });
+  });
+
+  test('counts the result of a second request, whatever became of the first', async () => {
+    for (const lateFirst of [false, true]) {
+      const link = await open(`/verify-email#token=${TOKEN}`);
+      const [first, second] = [
+        Promise.withResolvers<undefined>(),
+        Promise.withResolvers<undefined>(),
+      ];
+      const spent = [first, second].map(({ promise }) => link.spendLink(() => promise));
+      const steps = [
+        () => {
+          first.reject(cutOff());
+        },
+        () => {
+          second.resolve(undefined);
+        },
+      ];
+      if (lateFirst) steps.reverse();
+      steps[0]?.();
+      await Promise.race(spent).catch(() => undefined);
+      steps[1]?.();
+      await Promise.allSettled(spent);
+      expect(link.linkOf('/verify-email')).toEqual({ status: 'used' });
+    }
   });
 
   test('brings nothing back when the person has left the page in the meantime', async () => {

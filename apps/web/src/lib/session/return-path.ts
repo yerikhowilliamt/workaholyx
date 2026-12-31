@@ -16,11 +16,15 @@ export function returnPath(next: string | null, origin: string): string {
   return url.pathname + url.search;
 }
 
-/** Where a person goes who opens a page that is not for them; null when it is. */
+/**
+ * Where a person goes who opens a page that is not for them; null when it is. After a sign-out the
+ * person asked for, the page is not named: the next person at this computer would see its address.
+ */
 export function destination(
   status: Audience,
   audience: Audience,
   { origin, pathname, search }: Pick<Location, 'origin' | 'pathname' | 'search'>,
+  signOutAsked = false,
 ): string | null {
   if (status === audience) return null;
   if (status === 'unverified') return '/check-email';
@@ -28,6 +32,6 @@ export function destination(
     if (audience === 'unverified') return '/';
     return returnPath(new URLSearchParams(search).get('next'), origin);
   }
-  if (audience === 'unverified') return '/sign-in';
+  if (audience === 'unverified' || signOutAsked) return '/sign-in';
   return `/sign-in?next=${encodeURIComponent(pathname + search)}`;
 }

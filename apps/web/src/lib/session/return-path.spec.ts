@@ -74,6 +74,18 @@ describe('destination', () => {
     }
   });
 
+  it('does not name the page after a sign-out the person asked for', () => {
+    const page = from('/settings', '?tab=1');
+    expect(destination('signed-out', 'verified', page, true)).toBe('/sign-in');
+    expect(destination('signed-out', 'verified', page, false)).toBe(
+      '/sign-in?next=%2Fsettings%3Ftab%3D1',
+    );
+    // It says how the last session ended, and nothing about the one that started since.
+    expect(destination('verified', 'signed-out', from('/sign-in', '?next=/settings'), true)).toBe(
+      '/settings',
+    );
+  });
+
   it('comes back to the page and its query after the sign-in', () => {
     const asked = from('/boards/1', '?card=2&next=/x');
     const signIn = destination('signed-out', 'verified', asked) ?? '';

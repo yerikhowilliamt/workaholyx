@@ -2,7 +2,7 @@
 
 import type { CurrentUser } from '@workaholyx/contracts';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { type ReactNode, useEffect } from 'react';
+import { type ReactNode, useEffect, useLayoutEffect, useRef } from 'react';
 import { Alert } from '../../components/ui/alert';
 import { Button } from '../../components/ui/button';
 import { Spinner } from '../../components/ui/spinner';
@@ -11,7 +11,7 @@ import { useAction } from '../forms/use-form';
 import { mustLeaveDocument, rememberClientId } from '../google';
 import { isGooglePage } from '../security-headers';
 import { type Audience, destination } from './return-path';
-import { refreshSession, useSession } from './session';
+import { refreshSession, signOutWasAsked, useSession } from './session';
 
 /**
  * Shows its children to the people a page is for and sends everyone else to their own page:
@@ -48,35 +48,69 @@ export function RequireSession({
   }, [reload]);
   useEffect(() => {
     if (status === 'loading' || status === 'unreachable') return;
-    const path = destination(status, audience, window.location);
+    const path = destination(status, audience, window.location, signOutWasAsked());
     if (path === null) return;
-    // Replaced, so that the back button does not lead to a page that only redirects.
-    if (mustLeaveDocument(new URL(path, window.location.origin).pathname)) {
-      window.location.replace(path);
-    } else router.replace(path);
+    redirect(path, router);
     // The query too: a `next` that names this same page changes nothing else.
   }, [status, audience, router, query]);
+  useEffect(() => {
+    // This tab found nobody signed in before the other tab's message said that it was a sign-out,
+    // so its address names the last page.
+    if (forAccount || status !== 'signed-out' || !signOutWasAsked()) return;
+    const { pathname: page, search } = window.location;
+    if (new URLSearchParams(search).has('next')) redirect(page, router);
+  }, [forAccount, status, router]);
 
-  if (session.status === 'unreachable') return <Unreachable error={session.error} />;
+  if (session.status === 'unreachable') {
+    return <ReadFailure error={session.error} again={refreshSession} />;
+  }
   if (status !== audience || reload) return <Spinner aria-label="Loading" />;
   if (typeof children !== 'function') return children;
   return 'user' in session ? children(session.user) : null;
 }
 
-function Unreachable({ error }: { error: unknown }) {
-  const retry = useAction(refreshSession);
+/** Replaces the page, so that the back button does not lead to one that only redirects. */
+export function redirect(path: string, router: ReturnType<typeof useRouter>): void {
+  if (mustLeaveDocument(new URL(path, window.location.origin).pathname)) {
+    window.location.replace(path);
+  } else router.replace(path);
+}
+
+/** Why something could not be read, and the way to read it again. */
+export function ReadFailure({
+  error,
+  again,
+  variant,
+}: {
+  error: unknown;
+  again: () => Promise<unknown>;
+  variant?: 'secondary';
+}) {
+  const retry = useAction(async () => {
+    await again();
+  });
+  const focused = useRef<Element>(null);
+  // Runs while the button is still in the page.
+  useLayoutEffect(
+    () => () => {
+      focused.current = document.activeElement;
+    },
+    [],
+  );
   useEffect(
     () => () => {
-      // The button is gone, and the page shows below its heading. Not when the focus was
-      // elsewhere, for example in the navigation.
-      if (document.activeElement === document.body) document.querySelector('h1')?.focus();
+      // The button is gone and took the focus with it, and the page shows below its heading. Not
+      // when the focus was elsewhere: the page would jump to its top.
+      if (focused.current?.isConnected === false && document.activeElement === document.body) {
+        document.querySelector('h1')?.focus();
+      }
     },
     [],
   );
   return (
     <>
       <Alert tone="danger">{errorText(error)}</Alert>
-      <Button loading={retry.pending} onClick={() => void retry.run()}>
+      <Button variant={variant} loading={retry.pending} onClick={() => void retry.run()}>
         Try again
       </Button>
     </>

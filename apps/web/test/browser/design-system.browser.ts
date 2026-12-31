@@ -101,6 +101,16 @@ test('shows every state', async ({ page }) => {
     'As your colleagues know you.',
   );
   await expect(page.getByLabel('Workspace')).toBeDisabled();
+  await expect(page.getByLabel('Description')).toBeEditable();
+  await expect(page.getByLabel('Reason')).toHaveAccessibleDescription('Enter a reason.');
+  await expect(page.getByLabel('Notes')).toBeDisabled();
+  for (const tone of ['success', 'warning', 'danger', 'info', 'case']) {
+    await expect(page.getByText(`${tone} chip`, { exact: true })).toBeVisible();
+  }
+  // A link in the look of the Primary button.
+  const link = page.getByRole('link', { name: 'A link that starts something' });
+  await page.mouse.move(0, 0);
+  await expect.poll(() => style(link, 'background-color')).toBe(flat);
 
   await button(page, 'Open menu').click();
   await expect(page.getByRole('menuitem', { name: 'Move' })).toHaveAttribute('data-disabled', '');
@@ -201,7 +211,7 @@ for (const scheme of ['dark', 'light'] as const) {
 
 // state-danger-tint of each theme (design.md 2.4).
 for (const [scheme, tint] of [
-  ['dark', 'rgb(55, 41, 46)'],
+  ['dark', 'rgb(55, 39, 38)'],
   ['light', 'rgb(244, 225, 224)'],
 ] as const) {
   test(`fills the destructive button: ${scheme}`, async ({ page }) => {
@@ -263,7 +273,9 @@ test('works by keyboard alone', async ({ page }) => {
       };
     });
 
-  const controls = await page.locator('button:enabled, input:enabled').count();
+  const controls = await page
+    .locator('button:enabled, input:enabled, select:enabled, textarea:enabled, main a')
+    .count();
   for (let step = 0; step < controls; step += 1) {
     await page.keyboard.press('Tab');
     // The ring fades in.
@@ -324,9 +336,13 @@ test.describe('on a phone', () => {
         expect(Math.round(box?.height ?? 0), await target.innerText()).toBeGreaterThanOrEqual(44);
       }
     };
-    await atLeast44(page.locator('button:visible, input:visible'));
+    await atLeast44(
+      page.locator(
+        'button:visible, input:visible, select:visible, textarea:visible, main a:visible',
+      ),
+    );
     // The two largest sizes are one level smaller.
-    expect(await style(page.getByText('Display extra large'), 'font-size')).toBe('40px');
+    expect(await style(page.getByText('Display extra large'), 'font-size')).toBe('48px');
     expect(await style(page.getByText('Display large', { exact: true }), 'font-size')).toBe('36px');
     expect(await style(page.getByLabel('Email'), 'font-size')).toBe('16px');
 
@@ -415,6 +431,7 @@ for (const scheme of ['dark', 'light'] as const) {
     await page.goto(`${webOrigin()}/no-such-page`, { waitUntil: 'networkidle' });
 
     const heading = page.getByRole('heading', { name: 'Page not found' });
+    await expect(heading).toBeFocused();
     expect(await style(heading, 'font-size')).toBe('36px');
     await expect(page.getByRole('link', { name: 'Go to the start page' })).toHaveAttribute(
       'href',
@@ -423,6 +440,50 @@ for (const scheme of ['dark', 'light'] as const) {
     expect(violations).toEqual([]);
     await expectNoAxeViolation(page);
   });
+}
+
+for (const [device, viewport] of [
+  ['desktop', { width: 1000, height: 200 }],
+  ['phone', { width: 390, height: 260 }],
+] as const) {
+  for (const [content, opener] of [
+    ['a control', 'Open dialog'],
+    ['text only', 'Open long dialog'],
+  ] as const) {
+    test(`keeps the title and Close above the content of a tall dialog: ${content}, ${device}`, async ({
+      page,
+    }) => {
+      await page.setViewportSize(viewport);
+      await open(page);
+      await button(page, opener).click();
+      await settled(page);
+      const dialog = page.getByRole('dialog');
+      const title = dialog.getByRole('heading');
+      const last = content === 'text only' ? dialog.locator('p').last() : button(page, 'Save');
+      await expect(last).not.toBeInViewport({ ratio: 1 });
+      const [titleBefore, closeBefore] = [
+        await title.boundingBox(),
+        await button(page, 'Close').boundingBox(),
+      ];
+      // By keyboard alone, from where the focus is after opening.
+      if (content === 'text only') await page.keyboard.press('End');
+      else for (const key of ['Tab', 'Tab']) await page.keyboard.press(key);
+      await expect(last).toBeInViewport({ ratio: 1 });
+      await settled(page);
+      expect(await title.boundingBox()).toEqual(titleBefore);
+      expect(await button(page, 'Close').boundingBox()).toEqual(closeBefore);
+      // What scrolls ends below Close.
+      const top = await last.evaluate((element) => {
+        let parent = element.parentElement;
+        while (parent !== null && getComputedStyle(parent).overflowY !== 'auto') {
+          parent = parent.parentElement;
+        }
+        return parent?.getBoundingClientRect().top ?? 0;
+      });
+      expect(top).toBeGreaterThanOrEqual((closeBefore?.y ?? 0) + (closeBefore?.height ?? 0));
+      await expectNoAxeViolation(page, '[role="dialog"]');
+    });
+  }
 }
 
 test.describe('in a low window', () => {

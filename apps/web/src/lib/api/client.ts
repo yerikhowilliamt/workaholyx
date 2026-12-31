@@ -3,16 +3,22 @@
  *
  *   const user = await request('GET', '/me', { schema: currentUserSchema });
  *   await request('POST', '/auth/logout');
+ *
+ * A list goes through `requestPage`, or through `useList` in a page.
  */
 import {
   CLIENT_VERSION,
   CLIENT_VERSION_HEADER,
   errorEnvelopeSchema,
+  paginatedEnvelopeSchema,
+  SUCCESS_CODE,
   successEnvelopeSchema,
 } from '@workaholyx/contracts';
 import { currentGeneration } from '../session/generation';
 import { ApiError } from './errors';
 import { parseAnswer, type Schema } from './parse';
+
+type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
 interface RequestOptions {
   /** Sent as JSON. */
@@ -46,20 +52,50 @@ const noData = errorEnvelopeSchema.shape.data;
  * never repeats a request.
  */
 export async function request<T extends Schema>(
-  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+  method: Method,
   path: `/${string}`,
   options: RequestOptions & { schema: T },
 ): Promise<T['_output']>;
 export async function request(
-  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+  method: Method,
   path: `/${string}`,
   options?: RequestOptions,
 ): Promise<void>;
 export async function request(
-  method: string,
+  method: Method,
   path: string,
-  { body, signal: ownSignal, schema }: RequestOptions & { schema?: Schema } = {},
+  { schema, ...options }: RequestOptions & { schema?: Schema } = {},
 ): Promise<unknown> {
+  const { data } = await send(method, path, options, successEnvelopeSchema(schema ?? noData));
+  return schema === undefined ? undefined : data;
+}
+
+/** As `request`, but returns the `status` beside the `data`, for a route where 200 and 201 differ. */
+export function requestAnswer<T extends Schema>(
+  method: Method,
+  path: `/${string}`,
+  { schema, ...options }: RequestOptions & { schema: T },
+) {
+  return send(method, path, options, successEnvelopeSchema(schema));
+}
+
+/**
+ * One page of a list, with the `meta` that says whether more follow. An answer whose `meta` is
+ * missing or contradicts itself is a failure: the list would look complete.
+ */
+export function requestPage<T extends Schema>(
+  path: `/${string}`,
+  { schema, ...options }: Pick<RequestOptions, 'signal'> & { schema: T },
+) {
+  return send('GET', path, options, paginatedEnvelopeSchema(schema));
+}
+
+async function send<T extends Schema>(
+  method: Method,
+  path: string,
+  { body: sent, signal: ownSignal }: RequestOptions,
+  envelope: T,
+): Promise<T['_output']> {
   // The API refuses the changes of an outdated client, so they are not sent.
   // shortcut: also stops the reconcile route, which the API still answers; let it through when
   // the web app sends operation IDs.
@@ -74,9 +110,9 @@ export async function request(
       method,
       headers: {
         [CLIENT_VERSION_HEADER]: String(CLIENT_VERSION),
-        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        ...(sent === undefined ? {} : { 'Content-Type': 'application/json' }),
       },
-      body: body === undefined ? null : JSON.stringify(body),
+      body: sent === undefined ? null : JSON.stringify(sent),
       signal,
     });
     text = await response.text();
@@ -90,10 +126,12 @@ export async function request(
   const { status } = response;
   const requestId = response.headers.get('X-Request-Id');
   if (response.ok) {
-    if (status === 204 && schema === undefined) return undefined;
-    const answer = parseAnswer(successEnvelopeSchema(schema ?? noData), json(text));
+    // A 204 has no body: it says what an envelope without data says.
+    const body =
+      status === 204 ? { data: null, errors: null, code: SUCCESS_CODE, status } : json(text);
+    const answer = parseAnswer(envelope, body);
     if (!answer.success) throw new ApiError(status, { requestId, cause: answer.error });
-    return schema === undefined ? undefined : answer.data.data;
+    return answer.data;
   }
 
   // Not always the API's envelope: a proxy that cannot reach the API answers in plain text.

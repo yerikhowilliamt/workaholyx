@@ -23,6 +23,15 @@ export function useAction<Args extends unknown[]>(action: (...args: Args) => Pro
   return { pending, failure, run };
 }
 
+/**
+ * Whether the focus is still in `place`, where a command was started, or nowhere; the person can
+ * have moved on since. A place is more than the button clicked: Safari gives the focus to its row.
+ */
+export function isLeftAt(place: Element | null): boolean {
+  const { activeElement, body } = document;
+  return activeElement === body || (place?.contains(activeElement) ?? false);
+}
+
 /** What to say at each field, by its name, when its value is refused. */
 type Messages = Readonly<Record<string, string>>;
 
@@ -57,17 +66,32 @@ export function checked<T extends Schema>(schema: T, values: unknown): T['_outpu
  *
  * The inputs keep their own values and are found by `name`, so what a password manager fills in
  * counts. `errors` belongs at the fields and `error` above them, in an element with
- * `data-form-error` and `tabIndex={-1}`: the focus moves to the first of them.
+ * `data-form-error` and `tabIndex={-1}`: the focus moves to the first of them, unless the person
+ * has left the form while the answer was on its way.
  */
 export function useForm<T extends Schema>(
   schema: T,
   messages: Messages,
   send: (values: T['_output']) => Promise<void>,
 ) {
+  return useRawForm(messages, async (values) => {
+    await send(checked(schema, values));
+  });
+}
+
+/** `useForm` without a check: `send` gets the values as they are and checks what it sends. */
+export function useRawForm(
+  messages: Messages,
+  send: (values: Record<string, FormDataEntryValue>) => Promise<void>,
+) {
   const ref = useRef<HTMLFormElement>(null);
+  const submitted = useRef(false);
   const { pending, failure, run } = useAction((action: () => Promise<void>) => action());
   useEffect(() => {
     if (failure === undefined) return;
+    // A person who went on to another part of the page is not pulled back. An action started
+    // outside the form (Google's button) still has the focus there, so it is always moved.
+    if (submitted.current && !isLeftAt(ref.current)) return;
     ref.current?.querySelector<HTMLElement>('[data-form-error], [aria-invalid]')?.focus();
   }, [failure]);
 
@@ -76,7 +100,10 @@ export function useForm<T extends Schema>(
   return {
     pending,
     /** Another way to the same end: it shares `pending` and shows its failure as the form's. */
-    run,
+    run: (action: () => Promise<void>) => {
+      submitted.current = false;
+      return run(action);
+    },
     errors,
     error: failure === undefined || atFields ? undefined : errorText(failure),
     /** For a refusal that needs more than its text. */
@@ -90,8 +117,9 @@ export function useForm<T extends Schema>(
       onSubmit: (event: SubmitEvent<HTMLFormElement>) => {
         event.preventDefault();
         const values = Object.fromEntries(new FormData(event.currentTarget));
+        submitted.current = true;
         void run(async () => {
-          await send(checked(schema, values));
+          await send(values);
         });
       },
     },

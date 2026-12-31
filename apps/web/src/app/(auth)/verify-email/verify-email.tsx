@@ -38,7 +38,7 @@ export function VerifyEmail() {
           {NEXT}
         </>
       }
-      unsure="The answer to your request did not arrive, so the address may be verified already. Verify it again to be sure."
+      unsure="The answer to your request did not arrive, so the address may be verified already. Verify it again: either it is verified then, or this page says that the link does not work. In that case, Continue shows whether you still have to verify it."
     >
       {(token) => <Verify token={token} />}
     </EmailedLink>

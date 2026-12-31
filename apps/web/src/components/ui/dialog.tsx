@@ -58,18 +58,31 @@ function DragHandle({ close }: { close: () => void }) {
 }
 
 /**
+ * Without a control the content cannot take the focus, and the keyboard then scrolls nothing: the
+ * focus stays on Close, outside of it.
+ */
+function focusableWithoutControl(content: HTMLDivElement | null) {
+  if (content?.querySelector('a[href], button, input, select, textarea') === null) {
+    content.tabIndex = 0;
+  }
+}
+
+/**
  * A centred dialog from 768px and a bottom sheet below it (design.md 6.5). `title` names it to
- * screen readers; `description` is optional.
+ * screen readers; `description` is optional. While `locked`, Close is disabled; whoever holds `open`
+ * also has to ignore `onOpenChange`, which Escape and the scrim still call.
  */
 export function DialogContent({
   title,
   description,
+  locked,
   children,
   className,
   ...props
 }: Omit<ComponentProps<typeof Primitive.Content>, 'title'> & {
   title: ReactNode;
   description?: ReactNode;
+  locked?: boolean;
 }) {
   const closeButton = useRef<HTMLButtonElement>(null);
   return (
@@ -86,12 +99,19 @@ export function DialogContent({
         {...props}
       >
         <DragHandle close={() => closeButton.current?.click()} />
-        {/* Only this scrolls, so the handle and the close button stay in view. */}
-        <div className="flex flex-col gap-4 overflow-y-auto p-6 max-md:pt-4">
-          {/* Beside the close button, which sits in the corner. */}
-          <Primitive.Title className="pr-12 text-title-lg">{title}</Primitive.Title>
+        {/* Beside the close button, which sits in the corner. In a very low window, or a narrow and
+            low one, a long title would leave no room for what follows, so it is cut; screen readers
+            still read all of it. The space below is a margin: in a padding a third line shows. */}
+        <Primitive.Title className="mb-3 shrink-0 pt-6 pr-16 pl-6 text-title-lg wrap-anywhere max-md:pt-4 [@media(height<320px)]:line-clamp-2 [@media(width<480px)_and_(height<440px)]:line-clamp-2">
+          {title}
+        </Primitive.Title>
+        {/* Only this scrolls, so nothing passes under the close button. */}
+        <div
+          ref={focusableWithoutControl}
+          className="flex flex-col gap-4 overflow-y-auto px-6 pt-1 pb-6"
+        >
           {description === undefined ? null : (
-            <Primitive.Description className="text-body text-muted-foreground">
+            <Primitive.Description className="text-body wrap-anywhere text-muted-foreground">
               {description}
             </Primitive.Description>
           )}
@@ -105,6 +125,7 @@ export function DialogContent({
               variant="ghost"
               size="icon"
               aria-label="Close"
+              disabled={locked}
               className="absolute top-5 right-3 max-md:top-12"
             >
               <Icon icon={X} />

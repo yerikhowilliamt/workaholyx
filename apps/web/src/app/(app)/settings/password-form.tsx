@@ -61,10 +61,14 @@ export function PasswordForm({ user: { id, hasPassword } }: { user: CurrentUser 
     if (!hasPassword && !(await isSamePerson(id))) return;
     const own: Save = { userId: id, pending: true };
     unseen = [...unseen, own];
-    /** The person sees this answer, which also settles the earlier saves that have ended. */
-    const seen = () => {
+    /**
+     * The person sees this answer, which also settles the earlier saves that have ended. A success
+     * settles those still under way too: the API lets none that started before it change the
+     * password after it.
+     */
+    const seen = (success: boolean) => {
       if (submit.current === null) return;
-      unseen = unseen.filter(({ userId, pending }) => userId !== id || pending);
+      unseen = unseen.filter(({ userId, pending }) => userId !== id || (pending && !success));
     };
     try {
       await request(hasPassword ? 'PUT' : 'POST', '/me/password', { body }).catch(explain(TEXTS));
@@ -73,15 +77,21 @@ export function PasswordForm({ user: { id, hasPassword } }: { user: CurrentUser 
       const code = error instanceof ApiError ? error.code : null;
       // A 500 can come after the password was saved.
       if (code === null || code === 'INTERNAL_ERROR') setUnsure(true);
-      // Refused before anything is looked at, so it says nothing about an earlier save.
-      else if (code === 'CLIENT_OUTDATED') unseen = unseen.filter((save) => save !== own);
-      else seen();
+      // Refused before anything is looked at, so it says nothing about an earlier save. A save
+      // that the 401 of another request cuts off has no code.
+      else if (
+        code === 'CLIENT_OUTDATED' ||
+        code === 'RATE_LIMITED' ||
+        code === 'UNAUTHENTICATED'
+      ) {
+        unseen = unseen.filter((save) => save !== own);
+      } else seen(false);
       if (code === 'PASSWORD_ALREADY_SET' || code === 'PASSWORD_NOT_SET') await refreshSession();
       throw error;
     }
     own.pending = false;
-    seen();
-    setUnsure(hasUnseen(id));
+    seen(true);
+    setUnsure(false);
     submit.current?.form?.reset();
     setSaved(hasPassword ? 'changed' : 'added');
     if (!hasPassword) await refreshSession();
@@ -101,7 +111,7 @@ export function PasswordForm({ user: { id, hasPassword } }: { user: CurrentUser 
       {unsure && (
         <Alert tone="warning">
           {hasPassword
-            ? 'The result of an earlier request was not shown, so your new password may be saved already. Enter it as your current password first. If it is refused, it was not saved. If you do not know your password, sign out and reset it by email.'
+            ? 'The result of an earlier request was not shown, so your new password may be saved already. Enter it as your current password first. If it is refused and you do not know your password, sign out and reset it by email.'
             : 'The result of an earlier request was not shown, so your password may be saved already. Save it again to make sure.'}
         </Alert>
       )}
