@@ -116,19 +116,21 @@ jobs:
           docker compose ps -a
           docker compose logs --no-color --tail 100 postgres minio minio-init mailpit redis
 
-  # The web app against the built API and worker, one job per browser, each with the whole time limit.
-  # The matrix names every project of apps/web/playwright.config.ts: one left out never runs here. No
-  # other job waits for it: the web app is not part of an image. Playwright's output is not uploaded,
-  # because it can hold session cookies and the repository is public.
+  # The web app against the built API and worker, two jobs per browser, each running one shard of the
+  # tests with the whole time limit. The matrix names every project of apps/web/playwright.config.ts:
+  # one left out never runs here. No other job waits for it: the web app is not part of an image.
+  # Playwright's output is not uploaded, because it can hold session cookies and the repository is
+  # public.
   browser:
     needs: checks
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
-      # A failure in one browser does not hide the result of the other.
+      # A failure in one job does not hide the results of the others.
       fail-fast: false
       matrix:
         browser: [chromium, firefox]
+        shard: [1, 2]
     env:
       DATABASE_URL: postgresql://workaholyx:workaholyx_dev_password_not_secret@127.0.0.1:55432/workaholyx
       S3_ENDPOINT: http://127.0.0.1:9000
@@ -171,7 +173,7 @@ jobs:
 
       # Builds the API and the web app itself, and migrates its own database.
       - name: Browser tests
-        run: pnpm test:browser --project=${{ matrix.browser }}
+        run: pnpm test:browser --project=${{ matrix.browser }} --shard=${{ matrix.shard }}/2
 
       - name: Service logs
         if: failure()
