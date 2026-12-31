@@ -148,6 +148,10 @@ async function startRecorder(
     upstream.on('error', () => res.destroy());
     req.pipe(upstream);
   });
+  // Next's rewrite proxy reuses a connection until the server closes it, whatever the Keep-Alive
+  // header announced, and answers 500 to a request sent as it closes. So an idle connection is
+  // never closed here; the teardown closes them all.
+  server.keepAliveTimeout = 0;
   server.listen(RECORDER_PORT, LOOPBACK);
   try {
     await once(server, 'listening');
