@@ -3,7 +3,14 @@
 import { type BrowserContext, expect, type Page } from '@playwright/test';
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
 import { databaseUrl, runPrefix } from '../../../api/test/integration/global-setup';
-import { insertCard, insertFinishedCard } from '../../../api/test/support/fixtures';
+import {
+  insertCard,
+  insertCardChange,
+  insertCardDeletionRequest,
+  insertDisputeCase,
+  insertFinishedCard,
+  type OutcomeKind,
+} from '../../../api/test/support/fixtures';
 import { openSchemaSession, type SchemaSession } from '../../../api/test/support/schema';
 import { uuidv7 } from '../../../api/src/common/ids/uuidv7';
 import { type Account, verifiedAccount } from './accounts';
@@ -61,7 +68,7 @@ export async function boardWithPeople({ reviewRequired = true } = {}) {
 /** From now, by the clock of this machine, which is also the server's. */
 export const inMinutes = (minutes: number) => new Date(Date.now() + minutes * 60_000);
 
-/** A card at the end of its column. It does not raise the board's revision. */
+/** A card at the end of its column, and its ID. It does not raise the board's revision. */
 export async function insertedCard(
   boardId: string,
   assignee: Pick<Person, 'email'>,
@@ -69,35 +76,147 @@ export async function insertedCard(
     title,
     status = 'TO_DO',
     dueAt = null,
-  }: { title: string; status?: Status; dueAt?: Date | null },
-): Promise<void> {
-  await inDatabase(async (client) => {
-    const { rows } = await client.query<{ user: string; workspace: string }>(
-      `SELECT u.id AS user, b.workspace_id AS workspace
-         FROM users u, boards b WHERE u.email = $1 AND b.id = $2`,
-      [assignee.email, boardId],
+    description = null,
+    priority = 'NORMAL',
+    reviewer,
+    completedAt,
+    outcome,
+    finalAt,
+  }: {
+    title: string;
+    status?: Status;
+    dueAt?: Date | null;
+    description?: string | null;
+    priority?: 'HIGH' | 'NORMAL' | 'LOW';
+    reviewer?: Pick<Person, 'email'>;
+    /** For a `DONE` card; by default it was completed now. */
+    completedAt?: Date;
+    /** For a finished card; by default `FINAL`. */
+    outcome?: OutcomeKind;
+    /** When the dispute window of that outcome closes; by default as the outcome has it. */
+    finalAt?: Date;
+  },
+): Promise<string> {
+  return inDatabase(async (client) => {
+    const userId = async ({ email }: Pick<Person, 'email'>) =>
+      (await client.query<{ id: string }>('SELECT id FROM users WHERE email = $1', [email])).rows[0]
+        ?.id;
+    const user = await userId(assignee);
+    const { rows } = await client.query<{ workspace: string }>(
+      'SELECT workspace_id AS workspace FROM boards WHERE id = $1',
+      [boardId],
     );
-    const ids = rows[0];
-    if (ids === undefined) throw new Error('The person or the board is not in the test database.');
+    const workspace = rows[0]?.workspace;
+    if (user === undefined || workspace === undefined) {
+      throw new Error('The person or the board is not in the test database.');
+    }
     const { cardId } =
       status === 'DONE' || status === 'CANCELLED'
         ? await insertFinishedCard(client, {
             boardId,
-            workspaceId: ids.workspace,
-            userId: ids.user,
+            workspaceId: workspace,
+            userId: user,
             status,
+            ...(outcome !== undefined && { outcome }),
           })
         : await insertCard(client, {
             boardId,
             status,
-            assigneeUserId: ids.user,
-            createdByUserId: ids.user,
+            assigneeUserId: user,
+            createdByUserId: user,
           });
-    await client.query('UPDATE cards SET title = $2, due_at = $3 WHERE id = $1', [
+    await client.query(
+      `UPDATE cards
+          SET title = $2, due_at = $3, description = $4, priority = $5, reviewer_user_id = $6,
+              effective_completed_at = coalesce($7, effective_completed_at)
+        WHERE id = $1`,
+      [
+        cardId,
+        title,
+        dueAt,
+        description,
+        priority,
+        reviewer === undefined ? null : await userId(reviewer),
+        completedAt ?? null,
+      ],
+    );
+    if (finalAt !== undefined) {
+      await client.query(
+        `UPDATE card_changes SET dispute_closes_at = $2
+          WHERE id = (SELECT outcome_change_id FROM cards WHERE id = $1)`,
+        [cardId, finalAt],
+      );
+    }
+    return cardId;
+  });
+}
+
+/** An open case on the card: `MANUAL` is a dispute by hand, the other a conflict of two changes. */
+export async function disputeCard(
+  cardId: string,
+  origin: 'MANUAL' | 'AUTOMATIC_CONFLICT',
+): Promise<void> {
+  await inDatabase(async (client) => {
+    await insertDisputeCase(client, { cardId, origin });
+  });
+}
+
+/** An active request to delete the card, which can run from `from` on. */
+export async function requestDeletion(
+  cardId: string,
+  from: Date,
+  status: 'PENDING' | 'PURGE_AUTHORIZED' = 'PENDING',
+): Promise<void> {
+  await inDatabase(async (client) => {
+    const changeId = await insertCardChange(client, {
+      cardId,
+      changeType: 'DELETION_REQUESTED',
+      disputeClosesAt: from,
+    });
+    await insertCardDeletionRequest(client, {
+      cardId,
+      changeId,
+      status,
+      ...(status === 'PURGE_AUTHORIZED' && { purgeAuthorizedAt: new Date() }),
+    });
+  });
+}
+
+/** What another person's change leaves in a card: a new title, and with `raise` a new version. */
+export async function retitleCard(cardId: string, title: string, raise: boolean): Promise<void> {
+  await inDatabase(async (client) => {
+    await client.query('UPDATE cards SET title = $2, version = version + $3 WHERE id = $1', [
       cardId,
       title,
-      dueAt,
+      raise ? 1 : 0,
     ]);
+  });
+}
+
+/** A card that asks for a revision, which only one in progress does. */
+export async function askRevision(cardId: string): Promise<void> {
+  await inDatabase(async (client) => {
+    await client.query(
+      `UPDATE cards SET status = 'IN_PROGRESS', revision_requested = true WHERE id = $1`,
+      [cardId],
+    );
+  });
+}
+
+/** Takes a card off the board, as cancelling it does. */
+export async function cancelCard(cardId: string): Promise<void> {
+  await inDatabase(async (client) => {
+    const changeId = await insertCardChange(client, {
+      cardId,
+      changeType: 'CANCELLED',
+      fromStatus: 'TO_DO',
+      toStatus: 'CANCELLED',
+      reason: 'Fixture',
+    });
+    await client.query(
+      `UPDATE cards SET status = 'CANCELLED', outcome_change_id = $2 WHERE id = $1`,
+      [cardId, changeId],
+    );
   });
 }
 

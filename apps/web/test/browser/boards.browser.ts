@@ -81,6 +81,19 @@ test.describe('the list of boards', () => {
     await expect(rows(page).last()).toContainText('Board 51');
   });
 
+  test('reads the list again after the clock of the device was set back', async ({ page }) => {
+    const { account, workspace } = await workspaceAs('an owner');
+    await insertedBoard(workspace, account, { name: 'First' });
+    await openAs(page, account, `/workspaces/${workspace}`);
+    await link(page, 'First').click();
+    await expect(heading(page, 'First')).toBeVisible();
+    await insertedBoard(workspace, account, { name: 'While away' });
+    // What was read before now lies in the future.
+    await page.clock.setSystemTime(new Date(Date.now() - 60 * 60_000));
+    await page.goBack();
+    await expect(rows(page)).toHaveCount(2);
+  });
+
   test('marks an archived board', async ({ page }) => {
     const { account, workspace } = await workspaceAs('an owner');
     await insertedBoard(workspace, account, { name: 'Open', description: 'Still in work' });

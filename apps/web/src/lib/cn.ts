@@ -28,6 +28,7 @@ const merge = extendTailwindMerge({
         'elevation-3',
         'elevation-sheet',
         'raised',
+        'selected',
       ],
       spacing: [
         'gutter',
@@ -40,6 +41,9 @@ const merge = extendTailwindMerge({
         'column',
         'column-min',
         'card-min',
+        'panel',
+        'panel-room',
+        'panel-top',
       ],
     },
   },

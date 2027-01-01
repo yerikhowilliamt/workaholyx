@@ -71,6 +71,7 @@
   --muted: var(--surface-column);
   --muted-foreground: var(--text-secondary);
   --avatar: color-mix(in srgb, var(--text-primary) 7%, var(--surface-card));
+  --card-selected: color-mix(in srgb, var(--primary) 7%, var(--surface-card));
   --accent: var(--surface-hover);
   --accent-foreground: var(--text-primary);
   --destructive: var(--state-danger);
@@ -154,6 +155,7 @@
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
   --color-avatar: var(--avatar);
+  --color-card-selected: var(--card-selected);
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-accent-hover: var(--accent-hover);
@@ -185,9 +187,12 @@
   --shadow-elevation-sheet: var(--hairline), var(--shadow-sheet);
   --shadow-elevation-3: var(--edge), var(--hairline), var(--shadow-float);
   --shadow-raised: var(--edge), var(--hairline);
+  --shadow-selected: 0 0 0 1px var(--primary), var(--shadow-lift);
 
   --spacing-gutter: var(--gutter);
   --spacing-bar: var(--bar);
+  /* The card detail starts below the bar (section 4.4). */
+  --spacing-panel-top: calc(var(--bar) + 12px);
   /* The room Radix measured between the trigger and the edge of the window. */
   --spacing-menu-room: var(--radix-dropdown-menu-content-available-height);
   --font-sans: var(--font-figtree), ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
@@ -213,6 +218,9 @@
   --spacing-column-min: 220px;
   /* The least height of a card beside other columns (section 6.2). */
   --spacing-card-min: 120px;
+  /* The card detail, and the room the board leaves it: its width and its inset (section 4.4). */
+  --spacing-panel: 480px;
+  --spacing-panel-room: 496px;
   --blur-scrim: 3px;
 
   --font-weight-*: initial;

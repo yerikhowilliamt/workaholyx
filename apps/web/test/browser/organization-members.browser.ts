@@ -812,6 +812,19 @@ test.describe('the members', () => {
     await expect(link(page, 'Overview')).toBeFocused();
   });
 
+  // The refusal is stood in for, as above.
+  test('does not pull the focus to a refused list once it is elsewhere', async ({ page }) => {
+    const { owner, page: path, url } = await acme([{ name: 'Anna' }]);
+    await openAs(page, owner, path);
+    await expect(memberRows(page)).toHaveCount(2);
+    await link(page, 'Overview').focus();
+    await page.route(url, (route) => refuse(route, 403, 'FORBIDDEN'));
+    await comeBackAndRead(page, url);
+    await expect(main(page).getByRole('alert')).toHaveText('You are not allowed to do this.');
+    await expect(memberRows(page)).toHaveCount(0);
+    await expect(link(page, 'Overview')).toBeFocused();
+  });
+
   // The API refuses only somebody it also refuses the organization, so the refusals are written.
   for (const [status, code, text] of [
     [403, 'FORBIDDEN', 'You are not allowed to do this.'],

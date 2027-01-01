@@ -9,36 +9,20 @@ import {
   workspaceDetailSchema,
 } from '@workaholyx/contracts';
 import { Archive } from 'lucide-react';
-import { createContext, type ReactNode, useContext } from 'react';
+import { usePathname } from 'next/navigation';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { ShownContext } from '../../../../../components/board/board-context';
+import { CardDetail } from '../../../../../components/board/card-detail';
 import { Columns } from '../../../../../components/board/columns';
 import { PageHeading } from '../../../../../components/page-heading';
 import { Scope, ScopeAddress } from '../../../../../components/scope';
 import { Alert } from '../../../../../components/ui/alert';
+import { Sheet } from '../../../../../components/ui/sheet';
+import { cn } from '../../../../../lib/cn';
 import { momentText, urgency } from '../../../../../lib/deadline';
 import { useServerNow } from '../../../../../lib/server-clock';
-import { boardKey, ownsBoards } from '../../../workspaces/board-list';
+import { boardHref, boardKey, ownsBoards } from '../../../workspaces/board-list';
 import { workspaceKey } from '../../../workspaces/workspace-list';
-
-/** One snapshot of the board: its columns are all that the API sends, the cancelled cards too. */
-interface Shown extends BoardSummary {
-  readonly user: CurrentUser;
-  /** An effective Workspace Owner. It decides what is offered; the API decides what is done. */
-  readonly isWorkspaceOwner: boolean;
-  /** The server's time, the same moment for every card. */
-  readonly now: Date;
-}
-
-const ShownContext = createContext<Shown | null>(null);
-
-/**
- * The board of the address and the person, for everything inside the board's layout. Nothing else
- * there reads `GET /boards/:id`: two reads could show two states of one board.
- */
-export function useBoard(): Shown {
-  const shown = useContext(ShownContext);
-  if (shown === null) throw new Error('useBoard() is for the pages of a board.');
-  return shown;
-}
 
 /** Reads the board, then its workspace, which alone says what the person's role in it is. */
 export function BoardPage({ children }: { children: ReactNode }) {
@@ -93,16 +77,21 @@ function ShownBoard({
   const now = useServerNow();
   // Cancelled cards show under a filter only (FR-26).
   const columns = summary.columns.filter(({ status }) => status !== 'CANCELLED');
+  const readOnly = summary.board.status === 'ARCHIVED';
+  const { cardId, linkOf, close, giveFocusBack } = useOpenCard(summary.board.id, columns);
+  // The last card stays in the panel while it slides away.
+  const [shownId, setShownId] = useState(cardId);
+  if (cardId !== null && cardId !== shownId) setShownId(cardId);
   return (
     // The app layout gives a page with this mark the whole width.
-    <div data-board className="flex flex-col gap-6">
+    <div data-board className={cn('flex flex-col gap-6', cardId !== null && 'xl:pr-panel-room')}>
       <header className="flex flex-col gap-2.5 text-center">
         <PageHeading className="text-display-lg wrap-anywhere">{summary.board.name}</PageHeading>
         <p className="text-label text-muted-foreground tabular-nums">
           {metaText(summary.workspace, columns, now)}
         </p>
       </header>
-      {summary.board.status === 'ARCHIVED' && (
+      {readOnly && (
         <Alert tone="info" icon={Archive} banner>
           Archived — read-only
         </Alert>
@@ -110,12 +99,85 @@ function ShownBoard({
       {failure !== false && (
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">{failure}</div>
       )}
-      <Columns columns={columns} timeZone={summary.workspace.timezone} now={now} />
+      <Columns
+        columns={columns}
+        timeZone={summary.workspace.timezone}
+        now={now}
+        selected={cardId}
+        linkOf={linkOf}
+        readOnly={readOnly}
+      />
       <ShownContext value={{ ...summary, user, isWorkspaceOwner: ownsBoards(workspace), now }}>
+        <Sheet open={cardId !== null} close={close} closed={giveFocusBack} closeLabel="Close card">
+          {shownId !== null && <CardDetail key={shownId} cardId={shownId} close={close} />}
+        </Sheet>
         {children}
       </ShownContext>
     </div>
   );
+}
+
+/**
+ * The card that is open is the one the address names, so Back, a reload and a sent link work. The
+ * address is changed in the browser: no page is asked for.
+ */
+function useOpenCard(boardId: string, columns: readonly BoardColumn[]) {
+  // Not `useParams()`: it keeps the segments of the page that was loaded.
+  const cardId = /\/cards\/([^/]+)\/?$/.exec(usePathname())?.[1] ?? null;
+  const last = useRef<{ id: string; status?: BoardColumn['status'] | undefined }>({ id: '' });
+  const leaving = useRef(false);
+  useEffect(() => {
+    if (cardId === null) return;
+    const status = columns.find(({ cards }) => cards.some(({ id }) => id === cardId))?.status;
+    // A card that has left the board keeps the column it was last seen in.
+    if (status !== undefined || last.current.id !== cardId) last.current = { id: cardId, status };
+  });
+  useEffect(() => {
+    leaving.current = false;
+  }, [cardId]);
+
+  // Whether this entry of the history was added here, with the board right before it.
+  const openedHere = () =>
+    (window.history.state as { openedHere?: boolean } | null)?.openedHere === true;
+
+  return {
+    cardId,
+    linkOf: (id: string) => {
+      const href = `${boardHref(boardId)}/cards/${id}`;
+      return {
+        href,
+        open: () => {
+          // One Back closes the panel, however many cards were looked at.
+          if (cardId === null) window.history.pushState({ openedHere: true }, '', href);
+          else window.history.replaceState({ openedHere: openedHere() }, '', href);
+        },
+      };
+    },
+    close: () => {
+      // A second press before the first has arrived would go back past the board.
+      if (leaving.current) return;
+      if (!openedHere()) {
+        // Opened by its address: going back could leave the app.
+        window.history.replaceState(null, '', boardHref(boardId));
+        return;
+      }
+      leaving.current = true;
+      window.history.back();
+    },
+    giveFocusBack: () => {
+      const { id, status } = last.current;
+      // The card, or else its column, or else, when that is not shown, the columns.
+      for (const selector of [
+        `[data-card-id="${CSS.escape(id)}"] a`,
+        `#column-${status ?? ''}`,
+        '[data-columns]',
+      ]) {
+        const target = document.querySelector<HTMLElement>(selector);
+        target?.focus();
+        if (document.activeElement === target) return;
+      }
+    },
+  };
 }
 
 /** For example "Review on · GMT+7 · 12 cards · 1 overdue", counted from the cards on the screen. */

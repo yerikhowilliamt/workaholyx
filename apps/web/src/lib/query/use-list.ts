@@ -50,6 +50,9 @@ export function useList<T extends Schema>(
         }
         throw failure;
       }),
+    // By default only old rows are read again when a list opens, and their age is told by the
+    // device's clock: after it was set back they would count as new for as long as it went back.
+    refetchOnMount: 'always',
     initialPageParam: null as string | null,
     getNextPageParam: nextCursor,
     ...(gcTime !== undefined && { gcTime }),

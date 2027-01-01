@@ -495,10 +495,16 @@ test.describe('the layout', () => {
         (element.lastElementChild?.getBoundingClientRect().bottom ?? 0),
     );
     expect(below).toBeCloseTo(18);
+    // The columns stand beside each other from 768px.
+    await page.setViewportSize({ width: 768, height: 800 });
+    await expect(columns(page).getByRole('region')).toHaveCount(5);
+    expect(await height('Without')).toBe(120);
     // On a phone a card is as high as what it holds.
-    await page.setViewportSize({ width: 390, height: 800 });
-    await expect(columns(page).getByRole('region')).toHaveCount(1);
-    expect(await height('Without')).toBeLessThan(120);
+    for (const width of [767, 390]) {
+      await page.setViewportSize({ width, height: 800 });
+      await expect(columns(page).getByRole('region')).toHaveCount(1);
+      expect(await height('Without')).toBeLessThan(120);
+    }
   });
 
   test('switches the column on a phone', async ({ page }) => {

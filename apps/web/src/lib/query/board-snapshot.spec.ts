@@ -27,6 +27,20 @@ describe('newerSnapshot', () => {
     expect(newerSnapshot(shown, answer)).toEqual(answer);
   });
 
+  it('keeps what is shown when an older version of the same card arrives', () => {
+    const shown = { id: 'card-a', version: 2, title: 'New' };
+    expect(newerSnapshot(shown, { id: 'card-a', version: 1, title: 'Old' })).toBe(shown);
+  });
+
+  it.each([
+    ['a newer version of a card', { id: 'card-a', version: 3, title: 'New' }],
+    ['another state at the same version', { id: 'card-a', version: 2, title: 'New' }],
+    ['another card at a lower version', { id: 'card-b', version: 1, title: 'New' }],
+    ['a refusal of a card', 'NOT_FOUND'],
+  ])('takes %s', (_name, answer) => {
+    expect(newerSnapshot({ id: 'card-a', version: 2, title: 'Old' }, answer)).toEqual(answer);
+  });
+
   it('keeps the parts that did not change, as the library does', () => {
     const shown = snapshot(1, 'Same');
     const answer = snapshot(2, 'Same');

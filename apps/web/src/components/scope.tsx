@@ -57,6 +57,40 @@ export function readScope<T extends Schema>(path: `/${string}`, schema: T) {
 }
 
 /**
+ * The read behind `<Scope>`, for a part of a page that says "loading", "gone" and "failed" in its
+ * own way. `refusal` is set only by an answer to this visit: one from an earlier visit says nothing
+ * about now. `data` is never a refusal. `again` reads everything on the page that failed, not this
+ * read alone: a page shows one failure at a time, and the next one would only take its place.
+ */
+export function useScopeRead<T extends Schema>(
+  queryKey: readonly string[],
+  path: `/${string}`,
+  schema: T,
+) {
+  const cache = useQueryClient();
+  const [earlier] = useState(() => cache.getQueryState(queryKey)?.dataUpdatedAt ?? 0);
+  const { data, dataUpdatedAt, error, isFetchedAfterMount } = useQuery({
+    queryKey,
+    // A clock set back puts what was read before in the future: it would count as fresh, no read
+    // would be sent, and the page would wait for the answer of this visit for ever.
+    refetchOnMount: 'always',
+    // A refusal takes the place of what was read before. As an error it would stand beside it, and
+    // the next read without an answer would bring the content back.
+    queryFn: readScope(path, schema),
+  });
+  const isRefusal = data === 'FORBIDDEN' || data === 'NOT_FOUND';
+  return {
+    data: isRefusal ? undefined : data,
+    // A read that fails is no answer: `isFetchedAfterMount` counts it too.
+    refusal: isRefusal && dataUpdatedAt !== earlier ? data : undefined,
+    error,
+    isFetchedAfterMount,
+    again: () =>
+      cache.refetchQueries({ type: 'active', predicate: ({ state }) => state.status === 'error' }),
+  };
+}
+
+/**
  * Reads one organization or workspace and shows `children` only when the read is not refused.
  * Otherwise: loading, the 404 page (the API answers so for an unknown ID and for one of others, so
  * nobody learns from an address that it exists), that the access is suspended, or why it could not
@@ -75,28 +109,9 @@ export function Scope<T extends Schema>({
   schema: T;
   children: (data: T['_output'], failure: ReactNode) => ReactNode;
 }) {
-  const cache = useQueryClient();
-  const [earlier] = useState(() => cache.getQueryState(queryKey)?.dataUpdatedAt ?? 0);
-  const { data, dataUpdatedAt, error, isFetchedAfterMount } = useQuery({
-    queryKey,
-    // A clock set back puts what was read before in the future: it would count as fresh, no read
-    // would be sent, and the page would wait for the answer of this visit for ever.
-    refetchOnMount: 'always',
-    // A refusal takes the place of what was read before. As an error it would stand beside it, and
-    // the next read without an answer would bring the content back.
-    queryFn: readScope(path, schema),
-  });
-
-  // Everything on the page that failed, not this read alone: a page shows one failure of its scopes
-  // at a time, and the next one would only take its place.
-  const again = () =>
-    cache.refetchQueries({ type: 'active', predicate: ({ state }) => state.status === 'error' });
-
-  // A refusal of an earlier visit says nothing about now, so each visit waits for its own answer. A
-  // read that fails is none: `isFetchedAfterMount` counts it too.
-  const isAnswered = dataUpdatedAt !== earlier;
-  if (data === 'NOT_FOUND' && isAnswered) notFound();
-  if (data === 'FORBIDDEN' && isAnswered) {
+  const { data, refusal, error, isFetchedAfterMount, again } = useScopeRead(queryKey, path, schema);
+  if (refusal === 'NOT_FOUND') notFound();
+  if (refusal === 'FORBIDDEN') {
     return (
       <>
         <PageHeading className="text-display-lg">Access suspended</PageHeading>
@@ -109,7 +124,7 @@ export function Scope<T extends Schema>({
       </>
     );
   }
-  if (data === undefined || typeof data === 'string') {
+  if (data === undefined) {
     if (error === null || !isFetchedAfterMount) return <Spinner aria-label="Loading" />;
     return (
       <>

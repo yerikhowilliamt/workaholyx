@@ -10,7 +10,7 @@ import {
   type LucideIcon,
   ScanEye,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { cn } from '../../lib/cn';
 import { Icon } from '../icon';
 import { BoardCard } from './board-card';
@@ -19,7 +19,7 @@ import { ColumnSwitcher } from './column-switcher';
 type Status = BoardColumn['status'];
 
 // By the status, not by the name a workspace gave it (design.md §5.3).
-const ICONS: Record<Status, LucideIcon> = {
+export const STATUS_ICONS: Record<Status, LucideIcon> = {
   TO_DO: CircleDashed,
   IN_PROGRESS: CircleDot,
   AWAITING_REVIEW: CirclePause,
@@ -32,17 +32,38 @@ const ICONS: Record<Status, LucideIcon> = {
  * The columns of a board (design.md §4.4): one at a time on a phone, side by side with a sideways
  * scroll from 768px, and all of them in sight from 1280px. Every column is in the page at every
  * width and the style sheet hides the others, so nothing jumps when the page opens.
+ *
+ * With a `selected` card, whose detail stands beside the board from 1280px, the columns keep their
+ * width and scroll, the card stays in view, and a phone shows its column.
  */
 export function Columns({
   columns,
   timeZone,
   now,
+  selected,
+  linkOf,
+  readOnly,
 }: {
   columns: readonly BoardColumn[];
   timeZone: string;
   now: Date;
+  selected: string | null;
+  linkOf: (id: string) => { readonly href: string; readonly open: () => void };
+  readOnly: boolean;
 }) {
   const [chosen, setChosen] = useState<Status>();
+  const [followed, setFollowed] = useState<string | null>(null);
+  if (selected !== followed) {
+    setFollowed(selected);
+    const held = columns.find(({ cards }) => cards.some(({ id }) => id === selected));
+    if (held !== undefined) setChosen(held.status);
+  }
+  useEffect(() => {
+    if (selected === null) return;
+    document
+      .querySelector(`[data-card-id="${CSS.escape(selected)}"]`)
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [selected]);
   // A change of the review policy can take the chosen column away.
   const current = (columns.find(({ status }) => status === chosen) ?? columns[0])?.status;
   return (
@@ -51,7 +72,9 @@ export function Columns({
       <div
         role="region"
         aria-label="Columns"
-        // The cards hold nothing that takes the focus, and the arrow keys have to scroll.
+        data-columns
+        // A column without a card holds nothing that takes the focus, and the arrow keys have to
+        // scroll.
         tabIndex={0}
         className="-mx-gutter flex snap-x snap-mandatory scroll-px-gutter gap-5 overflow-x-auto px-gutter py-1"
       >
@@ -62,6 +85,9 @@ export function Columns({
             isCurrent={column.status === current}
             timeZone={timeZone}
             now={now}
+            selected={selected}
+            linkOf={linkOf}
+            readOnly={readOnly}
           />
         ))}
       </div>
@@ -74,12 +100,18 @@ function Column({
   isCurrent,
   timeZone,
   now,
+  selected,
+  linkOf,
+  readOnly,
 }: {
   column: BoardColumn;
   /** The one a phone shows. */
   isCurrent: boolean;
   timeZone: string;
   now: Date;
+  selected: string | null;
+  linkOf: (id: string) => { readonly href: string; readonly open: () => void };
+  readOnly: boolean;
 }) {
   const heading = `column-${status}`;
   return (
@@ -87,13 +119,15 @@ function Column({
       aria-labelledby={heading}
       className={cn(
         'flex min-w-0 flex-1 snap-start flex-col gap-3.5 md:max-xl:w-column md:max-xl:flex-none xl:min-w-column-min',
+        selected !== null && 'md:w-column md:flex-none',
         !isCurrent && 'max-md:hidden',
       )}
     >
       {/* On a phone the switcher shows the same, so this is for screen readers only. */}
       <div className="flex items-center gap-2 max-md:sr-only">
-        <Icon icon={ICONS[status]} className="shrink-0 text-muted-foreground" />
-        <h2 id={heading} className="min-w-0 text-title-sm wrap-anywhere">
+        <Icon icon={STATUS_ICONS[status]} className="shrink-0 text-muted-foreground" />
+        {/* It takes the focus when the card that was open has left the board. */}
+        <h2 id={heading} tabIndex={-1} className="min-w-0 text-title-sm wrap-anywhere">
           {label}
         </h2>
         <span className="ml-auto text-label text-tertiary tabular-nums">{cards.length}</span>
@@ -106,7 +140,14 @@ function Column({
         <ul className="flex flex-col gap-3">
           {cards.map((card) => (
             <li key={card.id}>
-              <BoardCard card={card} timeZone={timeZone} now={now} />
+              <BoardCard
+                card={card}
+                timeZone={timeZone}
+                now={now}
+                link={linkOf(card.id)}
+                selected={card.id === selected}
+                readOnly={readOnly}
+              />
             </li>
           ))}
         </ul>

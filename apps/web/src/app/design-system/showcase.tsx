@@ -2,9 +2,10 @@
 
 import type { BoardCard as CardSummary } from '@workaholyx/contracts';
 import { CircleDot, Ellipsis, Plus, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { BoardCard } from '../../components/board/board-card';
+import { Banners, Fields, Panel, Status } from '../../components/board/card-detail';
 import { Icon } from '../../components/icon';
 import { Alert, Chip } from '../../components/ui/alert';
 import { Button, ButtonLink } from '../../components/ui/button';
@@ -29,6 +30,7 @@ import {
 import { Field } from '../../components/ui/field';
 import { Input } from '../../components/ui/input';
 import { Select } from '../../components/ui/select';
+import { Sheet } from '../../components/ui/sheet';
 import { Spinner } from '../../components/ui/spinner';
 import { Switch } from '../../components/ui/switch';
 import { Textarea } from '../../components/ui/textarea';
@@ -55,7 +57,8 @@ const TYPE = [
 ] as const;
 
 // A fixed moment, 10:00 in the zone of the samples, so that their deadlines and countdowns stay.
-const NOW = new Date('2027-03-10T03:00:00.000Z');
+const NOW_ISO = '2027-03-10T03:00:00.000Z';
+const NOW = new Date(NOW_ISO);
 const ZONE = 'Asia/Jakarta';
 const IN_SIX_DAYS = '2027-03-16T08:00:00.000Z';
 const TODAY_17 = '2027-03-10T10:00:00.000Z';
@@ -150,6 +153,59 @@ const CARDS: CardSummary[] = [
   sample('Answer the bank', { priority: 'LOW', dueAt: YESTERDAY, revisionRequested: true }),
   sample('Order new chairs', { status: 'CANCELLED', dueAt: YESTERDAY }),
 ];
+
+/** One card for each state of the panel that cannot stand beside the others. */
+const PANEL = {
+  ...sample('Every state of one card', {
+    ...done('OPEN', IN_SIX_DAYS),
+    revisionRequested: true,
+    openCase: { caseId: 'sample', origin: 'AUTOMATIC_CONFLICT' },
+    heldRoles: ['REVIEWER', 'ASSIGNEE'],
+    deletion: { state: 'PENDING', earliestDeletionAt: YESTERDAY },
+    reviewer: GRACE,
+  }),
+  description: 'Check every line against the bank.\n\nSend what differs to the auditors.',
+  effectiveCompletedAt: YESTERDAY,
+};
+const PANEL_STATES: CardSummary[] = [
+  sample('Review', { openCase: { caseId: 'sample', origin: 'MANUAL' } }),
+  sample('Deleting', { deletion: { state: 'PENDING', earliestDeletionAt: IN_SIX_DAYS } }),
+  sample('Being deleted', { deletion: { state: 'PURGE_AUTHORIZED', earliestDeletionAt: NOW_ISO } }),
+];
+
+function PanelSample() {
+  const [open, setOpen] = useState(false);
+  const opener = useRef<HTMLButtonElement>(null);
+  const shown = { statusName: 'Done', timeZone: ZONE, now: NOW };
+  return (
+    <>
+      <Button
+        ref={opener}
+        variant="secondary"
+        onClick={() => {
+          setOpen(true);
+        }}
+      >
+        Open card panel
+      </Button>
+      <Sheet
+        open={open}
+        close={() => {
+          setOpen(false);
+        }}
+        closed={() => opener.current?.focus()}
+        closeLabel="Close card"
+      >
+        <Panel title={PANEL.title} top={<Status card={PANEL} name={shown.statusName} />}>
+          <Fields card={PANEL} {...shown} />
+          {PANEL_STATES.map((card) => (
+            <Banners key={card.id} card={card} {...shown} />
+          ))}
+        </Panel>
+      </Sheet>
+    </>
+  );
+}
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -290,7 +346,13 @@ export function Showcase({ fail }: { fail: boolean }) {
       <Section title="Cards">
         <div className="grid items-start gap-3 sm:grid-cols-2">
           {CARDS.map((card) => (
-            <BoardCard key={card.id} card={card} timeZone={ZONE} now={NOW} />
+            <BoardCard
+              key={card.id}
+              card={card}
+              timeZone={ZONE}
+              now={NOW}
+              selected={card.title === 'Send the payroll file'}
+            />
           ))}
         </div>
       </Section>
@@ -371,6 +433,8 @@ export function Showcase({ fail }: { fail: boolean }) {
               ))}
             </DialogContent>
           </Dialog>
+
+          <PanelSample />
 
           <Button variant="secondary" onClick={() => toast.success('Invitation accepted')}>
             Success toast

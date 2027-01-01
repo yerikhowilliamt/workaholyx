@@ -87,8 +87,8 @@ async function populated() {
   const organization = await insertedOrganization({ member: verified, name: 'Acme' });
   const workspace = await insertedWorkspace(organization, verified, 'Design');
   const board = await insertedBoard(workspace, verified, { name: 'Q1 close' });
-  await insertedCard(board, verified, { title: 'First', dueAt: inMinutes(-60) });
-  return { verified, organization, workspace, board };
+  const card = await insertedCard(board, verified, { title: 'First', dueAt: inMinutes(-60) });
+  return { verified, organization, workspace, board, card };
 }
 
 // More than one test for each client ID: all the pages in one do not fit the time limit of a test.
@@ -127,12 +127,13 @@ for (const withClientId of [false, true]) {
     context,
   }) => {
     const visit = await visitor(page, context, withClientId);
-    const { verified, workspace, board } = await populated();
+    const { verified, workspace, board, card } = await populated();
     await sessionOf(context, verified);
     const pages: readonly Visit[] = [
       [`/workspaces/${workspace}`, 'Design'],
       [`/workspaces/${workspace}/boards/new`, 'New board'],
       [`/boards/${board}`, 'Q1 close'],
+      [`/boards/${board}/cards/${card}`, 'Q1 close'],
       [`/boards/${board}/settings`, 'Board settings'],
       [`/workspaces/${workspace}/members`, 'Design'],
       [`/workspaces/${workspace}/invitations`, 'Design'],

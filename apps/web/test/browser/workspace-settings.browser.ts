@@ -516,6 +516,30 @@ test('shows a failed save where the person is, and pulls nobody back', async ({ 
   await expect(status(page, 'Done')).toHaveValue('Shipped');
 });
 
+// The 500 is stood in for, after the test has moved the focus.
+test('pulls nobody back when the switch is refused late', async ({ page }) => {
+  const { workspace } = await opened(page);
+  const released = Promise.withResolvers<undefined>();
+  await page.route(api(workspace), async (route) => {
+    if (route.request().method() !== 'PATCH') {
+      await route.fallback();
+      return;
+    }
+    await released.promise;
+    await refuse(route, 500, 'INTERNAL_ERROR');
+  });
+  await toggle(page).click();
+  await expect(toggle(page)).toHaveAttribute('aria-busy', 'true');
+  await status(page, 'Done').focus();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.type('Ship');
+  released.resolve(undefined);
+  await expect(review(page).locator('[data-form-error]')).toBeVisible();
+  await expect(status(page, 'Done')).toBeFocused();
+  await page.keyboard.type('ped');
+  await expect(status(page, 'Done')).toHaveValue('Shipped');
+});
+
 // The 500 is stood in for.
 test('says that it may be saved, when the answer does not tell', async ({ page }) => {
   const { workspace } = await opened(page, { reviewRequired: false });

@@ -1,5 +1,6 @@
 import type { BoardCard as Card } from '@workaholyx/contracts';
 import { Calendar, CalendarClock, CalendarX, CircleSlash, CornerUpLeft } from 'lucide-react';
+import Link from 'next/link';
 import { cn } from '../../lib/cn';
 import { momentText, urgency } from '../../lib/deadline';
 import { Avatar } from '../avatar';
@@ -13,13 +14,13 @@ const DEADLINES = {
   overdue: { icon: CalendarX, color: 'text-state-danger' },
 } as const;
 
-function Deadline({
+export function Deadline({
   card,
   dueAt,
   timeZone,
   now,
 }: {
-  card: Card;
+  card: Pick<Card, 'dueAt' | 'status'>;
   dueAt: string;
   timeZone: string;
   now: Date;
@@ -56,16 +57,64 @@ function Person({ role, name }: { role: 'Assignee' | 'Reviewer'; name: string })
 
 /**
  * A card as its column shows it (design.md §6.2). `timeZone` is the workspace's and `now` the
- * moment that deadlines and countdowns are read against.
+ * moment that deadlines and countdowns are read against. With `link`, the whole card opens it.
  */
-export function BoardCard({ card, timeZone, now }: { card: Card; timeZone: string; now: Date }) {
+export function BoardCard({
+  card,
+  timeZone,
+  now,
+  link,
+  selected = false,
+  readOnly = false,
+}: {
+  card: Card;
+  timeZone: string;
+  now: Date;
+  link?: { readonly href: string; readonly open: () => void };
+  /** The card whose detail is open. */
+  selected?: boolean;
+  /** On an archived board a card does not lift under the pointer. */
+  readOnly?: boolean;
+}) {
   return (
     <article
-      // The hidden text is absolutely placed: without this it escapes a column that scrolls
-      // sideways, and the page scrolls with it.
-      className="relative flex flex-col gap-4 rounded-card bg-card p-4.5 shadow-elevation-1 md:min-h-card-min"
+      data-card-id={card.id}
+      // `relative`: the hidden text is absolutely placed, and without this it escapes a column that
+      // scrolls sideways, and the page scrolls with it.
+      className={cn(
+        'relative flex flex-col gap-4 rounded-card bg-card p-4.5 shadow-elevation-1 md:min-h-card-min',
+        link !== undefined &&
+          'motion-fast transition active:scale-98 has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-ring',
+        link !== undefined &&
+          !readOnly &&
+          'hover:-translate-y-0.5 hover:shadow-elevation-2 motion-reduce:hover:translate-none',
+        selected && 'bg-card-selected shadow-selected hover:shadow-selected',
+      )}
     >
-      <h3 className="line-clamp-3 text-title-card wrap-anywhere">{card.title}</h3>
+      <h3 className="line-clamp-3 text-title-card wrap-anywhere">
+        {link === undefined ? (
+          card.title
+        ) : (
+          <Link
+            href={link.href}
+            // A board of two hundred cards must not ask for two hundred pages.
+            prefetch={false}
+            // The address changes without a request to the web server (the board stays when nothing
+            // answers there). A click with a modifier key still opens a new tab.
+            onNavigate={(event) => {
+              event.preventDefault();
+              link.open();
+            }}
+            aria-current={selected ? 'true' : undefined}
+            className={cn(
+              'after:absolute after:inset-0 after:rounded-card focus-visible:outline-none',
+              readOnly && 'after:cursor-default',
+            )}
+          >
+            {card.title}
+          </Link>
+        )}
+      </h3>
       <StateIndicator card={card} timeZone={timeZone} now={now} />
       <div className="mt-auto flex flex-wrap items-center gap-x-2.5 gap-y-2 text-caption tabular-nums">
         <PriorityGlyph priority={card.priority} />

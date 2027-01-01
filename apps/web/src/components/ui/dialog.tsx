@@ -20,7 +20,7 @@ const DRAG_TO_CLOSE_PX = 120;
  * Keyboard and screen reader users close with Escape or the close button, so it is hidden from
  * them.
  */
-function DragHandle({ close }: { close: () => void }) {
+export function DragHandle({ close }: { close: () => void }) {
   const start = useRef<number | null>(null);
   const move = (event: PointerEvent<HTMLDivElement>, end: boolean) => {
     const sheet = event.currentTarget.parentElement;
