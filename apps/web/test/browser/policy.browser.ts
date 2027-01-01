@@ -2,7 +2,7 @@
 // axe here: it adds styles of its own, which the policy refuses. `/design-system` and the app's
 // error page are watched in design-system.browser.ts.
 import { type BrowserContext, expect, type Page, test } from '@playwright/test';
-import { type Account, clientAddress, registeredAccount, verifiedAccount } from './accounts';
+import { clientAddress, registeredAccount, verifiedAccount } from './accounts';
 import { insertedBoard, insertedOrganization, insertedWorkspace } from './organizations';
 import { googleButton, sessionOf, withGoogle } from './google-stand-in';
 import { googleWebOrigin, webOrigin } from './stack';
@@ -50,49 +50,64 @@ const SIGNED_OUT: readonly Visit[] = [
   ['/no-such-page', 'Page not found'],
 ];
 
+/** Returns a visit of one page in `context`, which fails when the page breaks its policy. */
+async function visitor(page: Page, context: BrowserContext, withClientId: boolean) {
+  const origin = withClientId ? googleWebOrigin() : webOrigin();
+  await withGoogle(context);
+  await answerStart(context);
+  const violations = await watch(page);
+
+  return async ([path, title]: Visit) => {
+    await page.goto(`${origin}${path}`, { waitUntil: 'networkidle' });
+    await expect(page.getByRole('heading', { name: title, level: 1 }), path).toBeVisible();
+    if (withClientId && path === '/settings/google') {
+      await page.getByRole('button', { name: 'Continue', exact: true }).click();
+    }
+    if (withClientId && ['/sign-in', '/register', '/settings/google'].includes(path)) {
+      await expect(googleButton(page)).toBeVisible();
+      await expect(page.frameLocator('iframe').getByRole('heading')).toBeVisible();
+    }
+    // One violation of ours comes last: it shows that the page is watched, and an earlier one
+    // of the page itself would stand before it.
+    await page.evaluate(() => {
+      document.body.insertAdjacentHTML('beforeend', '<style>p { color: red }</style>');
+    });
+    const { pathname } = new URL(page.url());
+    await expect.poll(() => violations, path).toEqual([`${pathname} style-src-elem`]);
+    violations.length = 0;
+    // Loaded anew also where only the fragment differs.
+    await page.goto('about:blank');
+  };
+}
+
+/** A verified account with an organization, a workspace and a board to open. */
+async function populated() {
+  const verified = await verifiedAccount();
+  const organization = await insertedOrganization({ member: verified, name: 'Acme' });
+  const workspace = await insertedWorkspace(organization, verified, 'Design');
+  const board = await insertedBoard(workspace, verified, { name: 'Q1 close' });
+  return { verified, organization, workspace, board };
+}
+
+// More than one test for each client ID: all the pages in one do not fit the time limit of a test.
 for (const withClientId of [false, true]) {
-  test(`no page breaks its policy: ${withClientId ? 'with' : 'without'} a client ID`, async ({
+  const client = `${withClientId ? 'with' : 'without'} a client ID`;
+
+  test(`no page breaks its policy signed out, ${client}`, async ({ page, context }) => {
+    const visit = await visitor(page, context, withClientId);
+    for (const each of SIGNED_OUT) await visit(each);
+  });
+
+  test(`no page breaks its policy signed in, organization pages, ${client}`, async ({
     page,
     context,
   }) => {
-    const origin = withClientId ? googleWebOrigin() : webOrigin();
-    await withGoogle(context);
-    await answerStart(context);
-    const violations = await watch(page);
-
-    const visit = async ([path, title]: Visit) => {
-      await page.goto(`${origin}${path}`, { waitUntil: 'networkidle' });
-      await expect(page.getByRole('heading', { name: title, level: 1 }), path).toBeVisible();
-      if (withClientId && path === '/settings/google') {
-        await page.getByRole('button', { name: 'Continue', exact: true }).click();
-      }
-      if (withClientId && ['/sign-in', '/register', '/settings/google'].includes(path)) {
-        await expect(googleButton(page)).toBeVisible();
-        await expect(page.frameLocator('iframe').getByRole('heading')).toBeVisible();
-      }
-      // One violation of ours comes last: it shows that the page is watched, and an earlier one
-      // of the page itself would stand before it.
-      await page.evaluate(() => {
-        document.body.insertAdjacentHTML('beforeend', '<style>p { color: red }</style>');
-      });
-      const { pathname } = new URL(page.url());
-      await expect.poll(() => violations, path).toEqual([`${pathname} style-src-elem`]);
-      violations.length = 0;
-      // Loaded anew also where only the fragment differs.
-      await page.goto('about:blank');
-    };
-    const visitAs = async (account: Account, visits: readonly Visit[]) => {
-      await sessionOf(context, account);
-      for (const each of visits) await visit(each);
-    };
-
-    for (const each of SIGNED_OUT) await visit(each);
-    await visitAs(await registeredAccount(), [['/check-email', 'Check your email']]);
-    const verified = await verifiedAccount();
-    const organization = await insertedOrganization({ member: verified, name: 'Acme' });
-    const workspace = await insertedWorkspace(organization, verified, 'Design');
-    const board = await insertedBoard(workspace, verified, { name: 'Q1 close' });
-    await visitAs(verified, [
+    const visit = await visitor(page, context, withClientId);
+    await sessionOf(context, await registeredAccount());
+    await visit(['/check-email', 'Check your email']);
+    const { verified, organization } = await populated();
+    await sessionOf(context, verified);
+    const pages: readonly Visit[] = [
       ['/', 'Welcome'],
       [`/accept-invitation#token=${TOKEN}`, 'Accept your invitation'],
       ['/organizations/new', 'New organization'],
@@ -101,6 +116,18 @@ for (const withClientId of [false, true]) {
       [`/organizations/${organization}/invitations`, 'Acme'],
       [`/organizations/${organization}/settings`, 'Acme'],
       [`/organizations/${organization}/workspaces/new`, 'New workspace'],
+    ];
+    for (const each of pages) await visit(each);
+  });
+
+  test(`no page breaks its policy signed in, workspace pages, ${client}`, async ({
+    page,
+    context,
+  }) => {
+    const visit = await visitor(page, context, withClientId);
+    const { verified, workspace, board } = await populated();
+    await sessionOf(context, verified);
+    const pages: readonly Visit[] = [
       [`/workspaces/${workspace}`, 'Design'],
       [`/workspaces/${workspace}/boards/new`, 'New board'],
       [`/boards/${board}/settings`, 'Board settings'],
@@ -111,6 +138,7 @@ for (const withClientId of [false, true]) {
       ['/organizations/no-such-id', 'Page not found'],
       ['/settings', 'Settings'],
       ['/settings/google', withClientId ? 'Link Google' : 'Page not found'],
-    ]);
+    ];
+    for (const each of pages) await visit(each);
   });
 }
