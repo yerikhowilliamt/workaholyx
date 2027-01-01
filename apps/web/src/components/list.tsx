@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { type ReactNode, useLayoutEffect, useRef } from 'react';
+import { cn } from '../lib/cn';
 import { isLeftAt, useAction } from '../lib/forms/use-form';
 import type { PagedList } from '../lib/query/use-list';
 import { ReadFailure } from '../lib/session/require-session';
@@ -129,7 +130,11 @@ export function Row({
   return (
     <li
       tabIndex={-1}
-      className="relative flex flex-col gap-1 border-border px-4 py-3 not-first:border-t first:rounded-t-md last:rounded-b-md has-[a]:hover:bg-accent md:flex-row md:items-center md:gap-3"
+      className={cn(
+        'relative flex flex-col gap-1 border-border px-4 py-3 not-first:border-t first:rounded-t-md last:rounded-b-md md:flex-row md:items-center md:gap-3',
+        // Only a row that opens something lights up (design.md 6.11), whatever else it holds.
+        href !== undefined && 'hover:bg-accent',
+      )}
     >
       {description === undefined ? (
         title

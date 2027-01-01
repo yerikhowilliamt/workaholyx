@@ -16,6 +16,7 @@ import { Input } from '../../../../../../components/ui/input';
 import { Textarea } from '../../../../../../components/ui/textarea';
 import { request } from '../../../../../../lib/api/client';
 import { explain } from '../../../../../../lib/api/errors';
+import { cn } from '../../../../../../lib/cn';
 import { useForm } from '../../../../../../lib/forms/use-form';
 import { useCreation } from '../../../../../../lib/session/creation';
 import { BoardList, GHOST_LINK, useBoards } from '../../../board-list';
@@ -68,7 +69,19 @@ function CreateForm({ user, workspaceId }: { user: CurrentUser; workspaceId: str
           <Button ref={submit} type="submit" loading={form.pending}>
             Create board
           </Button>
-          <ButtonLink href={`/workspaces/${workspaceId}`} className={GHOST_LINK}>
+          {/* Off while the request is under way: leaving would not take it back. Not removed,
+              so the focus that is on it stays. */}
+          <ButtonLink
+            href={`/workspaces/${workspaceId}`}
+            aria-disabled={form.pending || undefined}
+            onClick={(event) => {
+              if (form.pending) event.preventDefault();
+            }}
+            className={cn(
+              GHOST_LINK,
+              'aria-disabled:text-disabled aria-disabled:hover:bg-transparent',
+            )}
+          >
             Cancel
           </ButtonLink>
         </div>

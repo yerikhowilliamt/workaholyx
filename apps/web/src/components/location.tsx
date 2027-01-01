@@ -1,6 +1,6 @@
 'use client';
 
-import { useQuery } from '@tanstack/react-query';
+import { noop, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   type Board,
   boardSummarySchema,
@@ -90,6 +90,22 @@ function Trail({
     queryFn: readScope(`/organizations/${workspace.organizationId}`, organizationSchema),
     enabled: false,
   });
+  // A board's page reads no organization, so its refusal is the page's to tell: the workspace is
+  // read again. And the organization once more, or an old refusal would hide the location for good.
+  const cache = useQueryClient();
+  const isRefused = board !== undefined && typeof organization === 'string';
+  useEffect(() => {
+    if (!isRefused) return;
+    void cache.invalidateQueries({ queryKey: workspaceKey(user, workspace.id), exact: true });
+    void cache
+      .query({
+        queryKey: organizationKey(user, workspace.organizationId),
+        queryFn: readScope(`/organizations/${workspace.organizationId}`, organizationSchema),
+        staleTime: 0,
+      })
+      // The read that failed is told to nobody: the location stays hidden.
+      .catch(noop);
+  }, [isRefused, cache, user, workspace.id, workspace.organizationId]);
   // The pages of a workspace read the organization too. Those of a board do not, and the menu then
   // reads it when it is opened.
   if (typeof organization === 'string' || (board === undefined && organization === undefined)) {
@@ -142,11 +158,13 @@ function Part({
       {/* Not modal: it would take the focus back from the heading of the page it led to. */}
       <DropdownMenu modal={false}>
         <DropdownMenuTrigger asChild>
-          <Button variant="ghost" className="max-w-full min-w-0 shrink">
+          {/* An equal share each, and no more than its name needs: a long one cannot cut a short
+              one off. */}
+          <Button variant="ghost" className="max-w-max min-w-0 flex-1">
             <span className={cn('truncate', isLast && 'font-semibold text-foreground')}>
               {name}
             </span>
-            <Icon icon={ChevronDown} />
+            <Icon icon={ChevronDown} className="shrink-0" />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="max-w-sm">
@@ -258,8 +276,9 @@ function Others({
       {why !== '' && <DropdownMenuLabel>{why}</DropdownMenuLabel>}
       {others.map(({ id, name, status }) => (
         <DropdownMenuItem key={id} asChild>
-          <Link href={hrefOf(id)} className="wrap-anywhere">
-            {name}
+          <Link href={hrefOf(id)}>
+            {/* Only the name breaks: a chip that did would be unreadable. */}
+            <span className="min-w-0 wrap-anywhere">{name}</span>
             {status === 'ARCHIVED' && (
               <Chip tone="info" icon={Archive}>
                 Archived

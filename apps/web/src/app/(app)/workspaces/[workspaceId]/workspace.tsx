@@ -12,6 +12,7 @@ import { createContext, type ReactNode, useContext } from 'react';
 import { Scope, ScopeAddress, ScopeHead } from '../../../../components/scope';
 import { Sections } from '../../../../components/sections';
 import { organizationKey, ROLE_NAMES } from '../../organizations/organization-list';
+import { ownsBoards } from '../board-list';
 import { workspaceKey } from '../workspace-list';
 
 interface Shown {
@@ -59,8 +60,7 @@ export function WorkspacePage({ children }: { children: ReactNode }) {
             >
               {(organization, organizationFailure) => {
                 // The organization could be read, so the person is active in it.
-                const isActive = workspace.membership?.status === 'ACTIVE';
-                const isWorkspaceOwner = isActive && workspace.membership?.role === 'OWNER';
+                const isWorkspaceOwner = ownsBoards(workspace);
                 const canManage = isWorkspaceOwner || organization.membership.role === 'OWNER';
                 const base = `/workspaces/${id}`;
                 return (

@@ -26,7 +26,7 @@ export const boardKey = (user: CurrentUser, id: string) => cacheKey({ user }, id
 // shortcut: a board has no page of its own yet; point this at it when it does.
 export const boardHref = (id: string) => `/boards/${id}/settings`;
 
-/** Only an effective Workspace Owner changes a board: a deactivated role does not count. */
+/** An effective Workspace Owner: a deactivated role does not count. The rule is written here only. */
 export const ownsBoards = ({ membership }: WorkspaceDetail): boolean =>
   membership?.status === 'ACTIVE' && membership.role === 'OWNER';
 

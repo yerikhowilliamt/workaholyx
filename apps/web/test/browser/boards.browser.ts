@@ -4,12 +4,15 @@ import { expect, type Page, type Route, test } from '@playwright/test';
 import { expectAccessible } from './accessible';
 import { accountMenu } from './account-menu';
 import { clientAddress, verifiedAccount } from './accounts';
+import { expectFingerSize } from './finger-size';
 import { sessionOf } from './google-stand-in';
 import {
   addToWorkspace,
   archiveBoard,
   boardsOf,
   button,
+  comeBack,
+  deactivateInWorkspace,
   heading,
   holdAnswer,
   holdCreate,
@@ -19,9 +22,11 @@ import {
   insertMembers,
   link,
   main,
+  open,
   openAs,
   received,
   refuse,
+  setAccess,
 } from './organizations';
 import { webOrigin } from './stack';
 
@@ -39,6 +44,7 @@ const items = (page: Page) => page.getByRole('menu').getByRole('menuitem');
 const settingsOf = (page: Page, board: string) => link(page, `Settings of ${board}`);
 const MAY_EXIST = /the board may exist already/;
 const READ_ONLY = 'Archived — read-only';
+const CLEAR = 'rgba(0, 0, 0, 0)';
 
 type Who = 'an owner' | 'a member' | 'an organization owner without a role';
 
@@ -107,6 +113,38 @@ test.describe('the list of boards', () => {
     });
   }
 
+  test('lights up only a row that opens something', async ({ page }) => {
+    const { account, workspace } = await workspaceAs('an owner');
+    await insertedBoard(workspace, account, { name: 'Q1 close', description: 'January to March' });
+    await openAs(page, account, `/workspaces/${workspace}`);
+    const row = rows(page).first();
+    await row.getByText('January to March').hover();
+    await expect(row).toHaveCSS('background-color', CLEAR);
+    await settingsOf(page, 'Q1 close').hover();
+    await expect(settingsOf(page, 'Q1 close')).not.toHaveCSS('background-color', CLEAR);
+    await expect(row).toHaveCSS('background-color', CLEAR);
+    // A row that is a link still does.
+    await link(page, 'Acme').click();
+    const other = page.getByRole('listitem').filter({ hasText: 'Design' });
+    await other.hover();
+    await expect(other).not.toHaveCSS('background-color', CLEAR);
+  });
+
+  test('gives a deactivated workspace owner no control', async ({ page }) => {
+    const { account, owner, organization, workspace } = await workspaceAs(
+      'an organization owner without a role',
+    );
+    await addToWorkspace(organization, workspace, account, 'OWNER', 'DEACTIVATED');
+    const id = await insertedBoard(workspace, { email: owner.email }, { name: 'Q1 close' });
+    await openAs(page, account, `/workspaces/${workspace}`);
+    await expect(rows(page)).toContainText(['Q1 close']);
+    await expect(link(page, 'New board')).toHaveCount(0);
+    await expect(settingsOf(page, 'Q1 close')).toHaveCount(0);
+    await open(page, `/boards/${id}/settings`);
+    await expect(main(page).locator('dd')).toHaveText(['Q1 close', 'No description.']);
+    await expect(button(page, 'Save changes')).toHaveCount(0);
+  });
+
   test('says why a pending workspace has no boards', async ({ page }) => {
     const account = await verifiedAccount();
     const organization = await insertedOrganization({ member: account, name: 'Acme' });
@@ -149,6 +187,28 @@ test.describe('a new board', () => {
     await expect(heading(page, 'Design')).toBeFocused();
     await expect(page).toHaveURL(`${webOrigin()}/workspaces/${workspace}`);
     expect(await boardsOf(workspace)).toEqual([]);
+  });
+
+  test('keeps Cancel off while the board is being created', async ({ page }) => {
+    const { account, workspace } = await workspaceAs('an owner');
+    await openAs(page, account, `/workspaces/${workspace}/boards/new`);
+    const request = await holdCreate(page, `**/api/workspaces/${workspace}/boards`);
+    await name(page).fill('Q1 close');
+    await button(page, 'Create board').click();
+    await request.arrived;
+    const cancel = link(page, 'Cancel');
+    await expect(cancel).toHaveAttribute('aria-disabled', 'true');
+    await cancel.focus();
+    await page.keyboard.press('Enter');
+    // Playwright counts `aria-disabled` as disabled, and would wait.
+    await cancel.click({ force: true });
+    await expect(cancel).toBeFocused();
+    // The form would not be there to say this if either had led away.
+    request.end((route) => refuse(route, 500, 'INTERNAL_ERROR'));
+    await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
+    await expect(cancel).not.toHaveAttribute('aria-disabled');
+    await cancel.click();
+    await expect(heading(page, 'Design')).toBeFocused();
   });
 
   const lost = async (route: Route) => {
@@ -311,6 +371,75 @@ test.describe('the location on a board', () => {
     await expect(page.getByRole('banner')).not.toContainText('Design');
   });
 
+  test('tells that access to the organization is gone, and brings the location back with it', async ({
+    page,
+  }) => {
+    const { account, owner, organization, workspace } = await workspaceAs('a member');
+    const id = await insertedBoard(workspace, { email: owner.email }, { name: 'Q1 close' });
+    await openAs(page, account, `/boards/${id}/settings`);
+    await expect(switcher(page, 'Design')).toBeVisible();
+    await setAccess(organization, account, 'DEACTIVATED');
+    await switcher(page, 'Design').press('Enter');
+    await expect(heading(page, 'Access suspended')).toBeFocused();
+    await expect(location(page)).toHaveCount(0);
+    await setAccess(organization, account, 'ACTIVE');
+    await comeBack(page);
+    await expect(heading(page, 'Board settings')).toBeVisible();
+    await expect(switcher(page, 'Design')).toBeVisible();
+  });
+
+  test('tells that access is gone when the list of boards is refused', async ({ page }) => {
+    const { account, owner, workspace } = await workspaceAs('a member');
+    const id = await insertedBoard(workspace, { email: owner.email }, { name: 'Q1 close' });
+    await openAs(page, account, `/boards/${id}/settings`);
+    await expect(switcher(page, 'Q1 close')).toBeVisible();
+    await deactivateInWorkspace(workspace, account);
+    await switcher(page, 'Q1 close').click();
+    await expect(heading(page, 'Access suspended')).toBeFocused();
+  });
+
+  test('says that the board menu holds the first page only', async ({ page }) => {
+    const { account, workspace } = await workspaceAs('an owner');
+    const id = await insertedBoard(workspace, account, { name: 'Board 1' });
+    for (let number = 2; number <= 51; number += 1) {
+      await insertedBoard(workspace, account, { name: `Board ${String(number)}` });
+    }
+    await openAs(page, account, `/boards/${id}/settings`);
+    await switcher(page, 'Board 1').click();
+    await expect(
+      page.getByRole('menu').getByText('More boards are listed under All boards.'),
+    ).toBeVisible();
+  });
+
+  test('keeps the chip of a long board whole in the menu', async ({ page }) => {
+    const { account, workspace } = await workspaceAs('an owner');
+    const id = await insertedBoard(workspace, account, { name: 'Q1 close' });
+    const long = await insertedBoard(workspace, account, { name: 'Q'.repeat(100) });
+    await archiveBoard(long, account);
+    await openAs(page, account, `/boards/${id}/settings`);
+    await switcher(page, 'Q1 close').click();
+    const chip = page.getByRole('menu').getByText('Archived', { exact: true });
+    await expect(chip).toBeVisible();
+    // One line of a caption and the chip's padding.
+    expect((await chip.boundingBox())?.height).toBeLessThan(30);
+  });
+
+  test('cuts a long name in the bar, not the short one beside it', async ({ page }) => {
+    const { account, organization } = await workspaceAs('an owner');
+    const long = 'W'.repeat(100);
+    const workspace = await insertedWorkspace(organization, account, long);
+    const id = await insertedBoard(workspace, account, { name: 'Q1 close' });
+    await page.setViewportSize({ width: 768, height: 800 });
+    await openAs(page, account, `/boards/${id}/settings`);
+    const short = switcher(page, 'Q1 close').locator('span');
+    await expect(short).toBeVisible();
+    expect(await short.evaluate((span) => span.scrollWidth - span.clientWidth)).toBe(0);
+    // The arrows of the menus keep their size.
+    for (const part of [long, 'Q1 close']) {
+      await expect(switcher(page, part).locator('svg')).toHaveCSS('width', '16px');
+    }
+  });
+
   test('never shows the board of the person before', async ({ page, context }) => {
     const { account, workspace } = await workspaceAs('an owner');
     const id = await insertedBoard(workspace, account, { name: 'Secret plan' });
@@ -334,3 +463,72 @@ test.describe('the location on a board', () => {
     await expect(page.getByRole('banner')).not.toContainText('Secret plan');
   });
 });
+
+for (const scheme of ['dark', 'light'] as const) {
+  test(`is accessible, by keyboard and on a phone: ${scheme}`, async ({ page }) => {
+    const { account, workspace } = await workspaceAs('an owner');
+    await page.emulateMedia({ colorScheme: scheme });
+    const wide = { width: 1280, height: 800 };
+    const phone = { width: 390, height: 844 };
+    const check = async () => {
+      for (const size of [phone, wide]) {
+        await page.setViewportSize(size);
+        await expectAccessible(page);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(size.width);
+      }
+      await page.setViewportSize(phone);
+    };
+    const tabTo = async (target: ReturnType<typeof link>) => {
+      for (let steps = 0; steps < 20; steps += 1) {
+        await page.keyboard.press('Tab');
+        if (await target.evaluate((element) => element === document.activeElement)) return;
+      }
+      await expect(target).toBeFocused();
+    };
+    // The longest texts, without a place to break.
+    const [boardName, longText] = ['B'.repeat(100), 'd'.repeat(1000)];
+    const old = await insertedBoard(workspace, account, { name: 'Old', description: longText });
+    await archiveBoard(old, account);
+
+    await openAs(page, account, `/workspaces/${workspace}`);
+    await expect(rows(page)).toHaveCount(1);
+    await check();
+    await expectFingerSize(link(page, 'New board'));
+    await expectFingerSize(settingsOf(page, 'Old'));
+    await tabTo(link(page, 'New board'));
+    await page.keyboard.press('Enter');
+
+    await expect(heading(page, 'New board')).toBeFocused();
+    await tabTo(name(page));
+    await page.keyboard.press('Enter');
+    await expect(name(page)).toHaveAttribute('aria-invalid', 'true');
+    await check();
+    for (const target of [
+      name(page),
+      description(page),
+      button(page, 'Create board'),
+      link(page, 'Cancel'),
+    ])
+      await expectFingerSize(target);
+    await page.keyboard.type(boardName);
+    await tabTo(button(page, 'Create board'));
+    await page.keyboard.press('Space');
+
+    await expect(heading(page, 'Design')).toBeFocused();
+    await expect(rows(page)).toHaveCount(2);
+    await check();
+    await tabTo(settingsOf(page, boardName));
+    await page.keyboard.press('Enter');
+
+    await expect(heading(page, 'Board settings')).toBeFocused();
+    await check();
+    for (const target of [name(page), description(page), button(page, 'Save changes')])
+      await expectFingerSize(target);
+    await tabTo(button(page, 'Save changes'));
+
+    // An archived board is text.
+    await open(page, `/boards/${old}/settings`);
+    await expect(main(page).getByText(READ_ONLY)).toBeVisible();
+    await check();
+  });
+}
