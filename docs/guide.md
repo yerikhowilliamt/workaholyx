@@ -396,6 +396,7 @@ The integration and e2e projects read the root `.env` (the database, S3, `PUBLIC
 - **Google.** `test/browser/google-stand-in.ts`: `withGoogle(context)` replaces Google's script, frame and popup, and stops every other request that leaves this machine; the test opens `googleWebOrigin()` and writes the API's answers to a token. No test calls Google.
 - **When a test fails,** `apps/web/test-results/stack/` holds the output of that run's API, worker and web apps (`API.log`, `worker.log`, `web-app.log`, `web-app-plain.log`, `web-app-google.log`). CI prints the first two; the next run overwrites them.
 - **Rules.** No retry and no fixed waiting time: a test waits for something it can see. Sign-ins and other steps under test go through the page; only the preparation calls the API directly. Traces, screenshots and videos stay off, because they hold session cookies.
+- **Mutants.** `node apps/web/test/mutants.mts <list.mjs> [<base commit>]` breaks one rule at a time, in a copy outside the repository, and expects the test named for the rule to fail. The comment at its top shows an entry. It exits 1 unless every rule is proven; with a base commit it also names the changed conditions that no entry touches. It needs the Compose services and no other browser test run, and takes about half a minute for each rule that a browser test guards.
 
 ### Test helpers for identity, jobs and email
 
