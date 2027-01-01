@@ -1,0 +1,90 @@
+import type { BoardCard as Card } from '@workaholyx/contracts';
+import { Calendar, CalendarClock, CalendarX, CircleSlash, CornerUpLeft } from 'lucide-react';
+import { cn } from '../../lib/cn';
+import { momentText, urgency } from '../../lib/deadline';
+import { Avatar } from '../avatar';
+import { Icon } from '../icon';
+import { PriorityGlyph } from './priority-glyph';
+import { StateIndicator } from './state-indicator';
+
+const DEADLINES = {
+  none: { icon: Calendar, color: 'text-tertiary' },
+  'due-soon': { icon: CalendarClock, color: 'text-state-warning' },
+  overdue: { icon: CalendarX, color: 'text-state-danger' },
+} as const;
+
+function Deadline({
+  card,
+  dueAt,
+  timeZone,
+  now,
+}: {
+  card: Card;
+  dueAt: string;
+  timeZone: string;
+  now: Date;
+}) {
+  const state = urgency(card, now);
+  const { icon, color } = DEADLINES[state ?? 'none'];
+  const text = momentText(dueAt, timeZone, now);
+  // The zone stays quiet beside a warning (design.md §3.4).
+  const zone = text.lastIndexOf(' ');
+  return (
+    <span className={cn('flex items-center gap-1', color)}>
+      <Icon icon={icon} className="shrink-0" />
+      <span>
+        {/* Only the icon and the colour show it, so it is also said in words. */}
+        {state === 'due-soon' && <span className="sr-only">Due soon: </span>}
+        {text.slice(0, zone)} <span className="text-tertiary">{text.slice(zone + 1)}</span>
+        {state === 'overdue' && ' · Overdue'}
+      </span>
+    </span>
+  );
+}
+
+/** The avatar is decorative, so the role and the name stand beside it for a screen reader. */
+function Person({ role, name }: { role: 'Assignee' | 'Reviewer'; name: string }) {
+  return (
+    <span className={cn('flex', role === 'Reviewer' && '-ml-0.5')}>
+      <span className="sr-only">
+        {role}: {name}
+      </span>
+      <Avatar name={name} small />
+    </span>
+  );
+}
+
+/**
+ * A card as its column shows it (design.md §6.2). `timeZone` is the workspace's and `now` the
+ * moment that deadlines and countdowns are read against.
+ */
+export function BoardCard({ card, timeZone, now }: { card: Card; timeZone: string; now: Date }) {
+  return (
+    <article className="flex flex-col gap-4 rounded-card bg-card p-4.5 shadow-elevation-1">
+      <h3 className="line-clamp-3 text-title-card wrap-anywhere">{card.title}</h3>
+      <StateIndicator card={card} timeZone={timeZone} now={now} />
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2 text-caption tabular-nums">
+        <PriorityGlyph priority={card.priority} />
+        {card.dueAt !== null && (
+          <Deadline card={card} dueAt={card.dueAt} timeZone={timeZone} now={now} />
+        )}
+        {card.revisionRequested && (
+          <span className="flex items-center gap-1 text-muted-foreground">
+            <Icon icon={CornerUpLeft} className="shrink-0" />
+            Revision requested
+          </span>
+        )}
+        {card.status === 'CANCELLED' && (
+          <span className="flex items-center gap-1 text-tertiary">
+            <Icon icon={CircleSlash} className="shrink-0" />
+            Cancelled
+          </span>
+        )}
+        <span className="ml-auto flex">
+          <Person role="Assignee" name={card.assignee.name} />
+          {card.reviewer !== null && <Person role="Reviewer" name={card.reviewer.name} />}
+        </span>
+      </div>
+    </article>
+  );
+}

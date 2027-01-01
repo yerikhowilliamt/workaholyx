@@ -1,3 +1,5 @@
+import { cn } from '../lib/cn';
+
 /** The first letters of the first and the last word of a name. */
 export function initials(name: string): string {
   const words = name.trim().split(/\s+/);
@@ -8,12 +10,21 @@ export function initials(name: string): string {
   return letters.join('').toUpperCase();
 }
 
-/** Decorative: the control around it names itself, with these letters in the name (WCAG 2.5.3). */
-export function Avatar({ name }: { name: string }) {
+/**
+ * Decorative: what is around it names the person. A control names itself with these letters in the
+ * name (WCAG 2.5.3). `small` is the avatar of a card, ringed so that two can overlap.
+ */
+export function Avatar({ name, small = false }: { name: string; small?: boolean }) {
   return (
     <span
       aria-hidden="true"
-      className="flex size-7 items-center justify-center rounded-full bg-avatar text-caption font-medium text-muted-foreground shadow-raised"
+      className={cn(
+        'flex items-center justify-center rounded-full bg-avatar text-muted-foreground shadow-raised',
+        // An outline one pixel out: a ring would be drawn over the avatar's own hairline.
+        small
+          ? 'size-avatar-sm text-overline outline-2 outline-offset-1 outline-card'
+          : 'size-7 text-caption font-medium',
+      )}
     >
       {initials(name)}
     </span>

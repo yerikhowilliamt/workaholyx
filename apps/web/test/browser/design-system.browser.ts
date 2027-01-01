@@ -167,6 +167,138 @@ test('logs no violation while the menu, dialog, tooltip and toasts open', async 
   expect(problems.filter((text) => !expected.test(text))).toEqual([]);
 });
 
+const cards = (page: Page) =>
+  page.locator('section', { has: page.getByRole('heading', { name: 'Cards', exact: true }) });
+const card = (page: Page, title: string | RegExp) =>
+  cards(page)
+    .getByRole('article')
+    .filter({ has: page.getByRole('heading', { name: title }) });
+
+test('shows what a card is about', async ({ page }) => {
+  await open(page);
+  const reviewed = card(page, 'Reconcile the supplier invoices');
+  await expect(reviewed.getByRole('heading')).toHaveText('Reconcile the supplier invoices');
+  await expect(reviewed.getByRole('img', { name: 'Priority: High' })).toBeVisible();
+  await expect(reviewed.getByText('16 Mar, 15:00 GMT+7')).toBeVisible();
+  await expect(reviewed).toContainText('Assignee: Ada Lovelace');
+  await expect(reviewed).toContainText('Reviewer: Grace Hopper');
+  expect(await style(reviewed, 'border-top-left-radius')).toBe('14px');
+  expect(await style(reviewed, 'padding-top')).toBe('18px');
+  expect(await style(reviewed, 'row-gap')).toBe('16px');
+  // Two small avatars, the second over the first by 2px.
+  const assignee = await reviewed.getByText('AL', { exact: true }).boundingBox();
+  const reviewer = await reviewed.getByText('GH', { exact: true }).boundingBox();
+  expect(assignee).toMatchObject({ width: 22, height: 22 });
+  expect((reviewer?.x ?? 0) - (assignee?.x ?? 0)).toBe(20);
+
+  const unreviewed = card(page, 'Send the payroll file');
+  await expect(unreviewed.getByRole('img', { name: 'Priority: Normal' })).toBeVisible();
+  await expect(unreviewed).toContainText('Assignee: Ada Lovelace');
+  await expect(unreviewed).not.toContainText('Reviewer:');
+  await expect(
+    card(page, 'Answer the bank').getByRole('img', { name: 'Priority: Low' }),
+  ).toBeVisible();
+});
+
+test('keeps a long title and a long word inside the card', async ({ page }) => {
+  await open(page);
+  const long = card(page, /^Intercompany/);
+  const title = await long.getByRole('heading').evaluate((element) => ({
+    height: element.clientHeight,
+    full: element.scrollHeight,
+    width: element.clientWidth,
+    needed: element.scrollWidth,
+  }));
+  // Three lines of 21px, with more text below them.
+  expect(title.height).toBe(63);
+  expect(title.full).toBeGreaterThan(title.height);
+  expect(title.needed).toBeLessThanOrEqual(title.width);
+  const section = await cards(page).boundingBox();
+  const box = await long.boundingBox();
+  expect((box?.x ?? 0) + (box?.width ?? 0)).toBeLessThanOrEqual(
+    (section?.x ?? 0) + (section?.width ?? 0),
+  );
+});
+
+test('shows the two most important states', async ({ page }) => {
+  await open(page);
+  const states = (title: string) => card(page, title).getByRole('listitem');
+  await expect(states('Every state at once')).toHaveText([
+    'Conflict — awaiting owner',
+    'On hold — assignee and reviewer unavailable',
+  ]);
+  await expect(states('Waiting for a new assignee')).toHaveText([
+    'On hold — assignee unavailable',
+    'Deleting in 6d',
+  ]);
+  await expect(states('Goes away this afternoon')).toHaveText([
+    'Deleting at 10 Mar, 17:00 GMT+7',
+    'Final in 6d',
+  ]);
+});
+
+test('names every state beside its icon', async ({ page }) => {
+  await open(page);
+  for (const [title, text, icon] of [
+    ['Every state at once', 'Conflict — awaiting owner', 'git-compare'],
+    ['Every state at once', 'On hold — assignee and reviewer unavailable', 'circle-pause'],
+    ['Challenged by hand', 'Under review by owner', 'scale'],
+    ['Challenged by hand', 'On hold — reviewer unavailable', 'circle-pause'],
+    ['Waiting for a new assignee', 'Deleting in 6d', 'trash-2'],
+    ['Goes away this afternoon', 'Final in 6d', 'clock'],
+    ['Cleanup under way', 'Being deleted', 'trash-2'],
+    ['Cleanup under way', 'Final at 10 Mar, 17:00 GMT+7', 'clock'],
+  ] as const) {
+    const chip = card(page, title).getByRole('listitem').filter({ hasText: text });
+    await expect(chip).toHaveText(text);
+    await expect(chip.locator(`svg.lucide-${icon}`)).toBeVisible();
+  }
+  for (const [title, text, icon, colour] of [
+    ['Reconcile the supplier invoices', '16 Mar, 15:00 GMT+7', 'calendar', 'tertiary'],
+    ['Send the payroll file', 'Due soon: 11 Mar, 10:00 GMT+7', 'calendar-clock', 'state-warning'],
+    ['Answer the bank', '9 Mar, 17:00 GMT+7 · Overdue', 'calendar-x', 'state-danger'],
+    ['Answer the bank', 'Revision requested', 'corner-up-left', 'muted-foreground'],
+    ['Order new chairs', 'Cancelled', 'circle-slash', 'tertiary'],
+  ] as const) {
+    const part = card(page, title)
+      .locator(`span:has(> svg.lucide-${icon})`)
+      .filter({ hasText: text });
+    await expect(part).toHaveText(text);
+    await expect(part).toHaveClass(new RegExp(`(^| )text-${colour}( |$)`));
+  }
+});
+
+test('shows no chip for a settled outcome', async ({ page }) => {
+  await open(page);
+  for (const title of ['Window just closed', 'Replaced by a later change', 'Closed last month']) {
+    await expect(card(page, title)).toBeVisible();
+    await expect(card(page, title).getByRole('listitem')).toHaveCount(0);
+  }
+  // Done and cancelled cards past their date say nothing about it, and nothing is green.
+  for (const title of ['Closed last month', 'Order new chairs']) {
+    await expect(card(page, title)).toContainText('9 Mar, 17:00 GMT+7');
+    await expect(card(page, title)).not.toContainText('Overdue');
+  }
+  await expect(cards(page).locator('[class*="state-success"]')).toHaveCount(0);
+});
+
+test.describe('in a browser of another zone', () => {
+  test.use({ timezoneId: 'America/New_York' });
+
+  test('shows a deadline in the zone of the workspace', async ({ page }) => {
+    await open(page);
+    expect(await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone)).toBe(
+      'America/New_York',
+    );
+    await expect(card(page, 'Reconcile the supplier invoices')).toContainText(
+      '16 Mar, 15:00 GMT+7',
+    );
+    await expect(card(page, 'Goes away this afternoon')).toContainText(
+      'Deleting at 10 Mar, 17:00 GMT+7',
+    );
+  });
+});
+
 for (const scheme of ['dark', 'light'] as const) {
   test(`sets the theme before the body exists: ${scheme} system`, async ({ page }) => {
     await page.emulateMedia({ colorScheme: scheme });
