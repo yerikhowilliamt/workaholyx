@@ -419,6 +419,8 @@ test.describe('the time', () => {
     await page.clock.setSystemTime(inMinutes(slept));
     await comeBack(page);
     await expect(card(page, 'First')).toContainText('· Overdue');
+    // Other reads are still being answered: one that the end of the test cuts off fails the next test.
+    await page.unrouteAll({ behavior: 'wait' });
   });
 
   test('turns overdue while the page is open', async ({ page }) => {
