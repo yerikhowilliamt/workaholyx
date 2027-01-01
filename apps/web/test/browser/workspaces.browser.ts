@@ -156,7 +156,9 @@ test.describe('creating', () => {
     await expect(main(page).getByText(NO_ROLE)).toBeVisible();
     await expect(main(page).getByText(PENDING)).toBeVisible();
     await expect(main(page).getByText('Makes everything.')).toBeVisible();
-    await expect(main(page).getByText('Boards will be added here later.')).toBeVisible();
+    await expect(
+      main(page).getByText('Boards can be created once the workspace is active.'),
+    ).toBeVisible();
     await main(page).getByRole('link', { name: 'Acme' }).click();
     await expect(rows(page)).toHaveText(['DesignPending']);
   });
@@ -349,7 +351,7 @@ test.describe('one workspace', () => {
       await comeBackAndRead(page, url);
       await expect(main(page).getByRole('alert')).toContainText('Too many attempts');
       await expect(heading(page, 'Design')).toBeVisible();
-      await expect(main(page).getByText('Boards will be added here later.')).toBeVisible();
+      await expect(main(page).getByRole('heading', { name: 'No boards yet' })).toBeVisible();
       await page.unroute(url);
       await button(page, 'Try again').click();
       await expect(main(page).getByRole('alert')).toHaveCount(0);
@@ -455,12 +457,12 @@ test.describe('the location', () => {
     await openAs(page, account, `/workspaces/${alpha}`);
     await switcher(page, 'Alpha').click();
     // Neither the one on the page nor the one the person may not open.
-    await expect(items(page)).toHaveText(['Beta', 'All workspaces']);
+    await expect(items(page)).toHaveText(['All workspaces', 'Beta']);
     await items(page).filter({ hasText: 'Beta' }).click();
     await expect(heading(page, 'Beta')).toBeFocused();
     // Back to one that was read before, whose name the bar knows at once.
     await switcher(page, 'Beta').click();
-    await expect(items(page)).toHaveText(['Alpha', 'All workspaces']);
+    await expect(items(page)).toHaveText(['All workspaces', 'Alpha']);
     await items(page).filter({ hasText: 'Alpha' }).click();
     await expect(page.getByRole('menu')).toHaveCount(0);
     // A menu gives the focus back in a task of its own after it is gone.
@@ -487,10 +489,10 @@ test.describe('the location', () => {
     await switcher(page, 'Alpha').click();
     await answer.arrived;
     // The way to the organization does not wait for the list.
-    await expect(items(page).last()).toHaveText('All workspaces');
+    await expect(items(page).first()).toHaveText('All workspaces');
     await expect(page.getByRole('menu').getByRole('status', { name: 'Loading' })).toBeVisible();
     await answer.release();
-    await expect(items(page)).toHaveText(['Beta', 'All workspaces']);
+    await expect(items(page)).toHaveText(['All workspaces', 'Beta']);
   });
 
   test('says when the workspaces cannot be read, also above rows read before', async ({ page }) => {
@@ -511,9 +513,11 @@ test.describe('the location', () => {
     await page.keyboard.press('Escape');
     // Not while the closing menu still fades: the click would close it again.
     await expect(page.getByRole('menu')).toHaveCount(0);
+    // Else the next failure would not be announced.
+    await expect(told).toHaveText('');
     await page.unroute(listUrl(organization));
     await switcher(page, 'Alpha').click();
-    await expect(items(page)).toHaveText(['Beta', 'All workspaces']);
+    await expect(items(page)).toHaveText(['All workspaces', 'Beta']);
     await expect(failure).toHaveCount(0);
     // Nothing is said to be missing from a list that is whole.
     await expect(told).toHaveText('');
@@ -523,7 +527,43 @@ test.describe('the location', () => {
     await fail();
     await switcher(page, 'Alpha').click();
     await expect(failure).toBeVisible();
-    await expect(items(page)).toHaveText(['Beta', 'All workspaces']);
+    await expect(items(page)).toHaveText(['All workspaces', 'Beta']);
+  });
+
+  /** Opens the menu by keyboard while its list, never read before, is held back. */
+  async function openedByKeyboard(page: Page, names: readonly string[]) {
+    const account = await verifiedAccount();
+    const organization = await insertedOrganization({ member: account, name: 'Acme' });
+    const id = await insertedWorkspace(organization, account, 'Alpha');
+    for (const each of names) await insertedWorkspace(organization, undefined, each);
+    await openAs(page, account, `/workspaces/${id}`);
+    const answer = await holdAnswer(page, listUrl(organization), 'GET');
+    await switcher(page, 'Alpha').focus();
+    await page.keyboard.press('Enter');
+    await answer.arrived;
+    const all = items(page).filter({ hasText: 'All workspaces' });
+    await expect(all).toBeFocused();
+    await answer.release();
+    await expect(items(page)).toHaveCount(names.length + 1);
+    return { organization, all };
+  }
+
+  test('starts on an item in view when opened by keyboard before the list is read', async ({
+    page,
+  }) => {
+    const names = Array.from({ length: 40 }, (_, number) => `Workspace ${String(number)}`);
+    const { all } = await openedByKeyboard(page, names);
+    await expect(all).toBeFocused();
+    await expect(all).toBeInViewport({ ratio: 1 });
+    await page.keyboard.press('ArrowDown');
+    await expect(items(page).nth(1)).toBeFocused();
+  });
+
+  test('opens what was chosen when Enter comes with the list', async ({ page }) => {
+    const { organization } = await openedByKeyboard(page, ['Beta', 'Delta']);
+    await page.keyboard.press('Enter');
+    await expect(heading(page, 'Acme')).toBeFocused();
+    await expect(page).toHaveURL(`${webOrigin()}/organizations/${organization}`);
   });
 
   test('reads nothing of an address the page has turned down', async ({ page }) => {
@@ -553,7 +593,7 @@ test.describe('the location', () => {
     }
     await openAs(page, account, `/workspaces/${first}`);
     await switcher(page, 'Alpha').click();
-    await expect(items(page).last()).toHaveText('All workspaces');
+    await expect(items(page).first()).toHaveText('All workspaces');
     await expect(items(page)).toHaveCount(50);
     const more = 'More workspaces are listed under All workspaces.';
     await expect(page.getByRole('menu').getByText(more)).toBeVisible();

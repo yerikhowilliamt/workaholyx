@@ -13,6 +13,7 @@ import {
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
 import { databaseUrl, runPrefix } from '../../../api/test/integration/global-setup';
 import {
+  insertBoard,
   insertOrganization,
   insertOrganizationMembership,
   insertUser,
@@ -356,6 +357,46 @@ export async function addToWorkspace(
       status,
       deactivatedAt: status === 'DEACTIVATED' ? new Date() : null,
     });
+  });
+}
+
+/** A board of the workspace, as `creator` would have made it, and its ID. */
+export async function insertedBoard(
+  workspaceId: string,
+  creator: Pick<Account, 'email'>,
+  { name, description = null }: { name: string; description?: string | null },
+): Promise<string> {
+  return inDatabase(async (client) =>
+    insertBoard(client, {
+      workspaceId,
+      createdByUserId: await userId(client, creator),
+      name,
+      description,
+    }),
+  );
+}
+
+/** What another owner does: archives a board, for which the web has no control yet. */
+export async function archiveBoard(boardId: string, by: Pick<Account, 'email'>): Promise<void> {
+  await inDatabase(async (client) => {
+    await client.query(
+      `UPDATE boards SET status = 'ARCHIVED', archived_at = now(), archived_by_user_id = $2
+        WHERE id = $1`,
+      [boardId, await userId(client, by)],
+    );
+  });
+}
+
+/** The boards the API has stored for the workspace, the oldest first. */
+export async function boardsOf(
+  workspaceId: string,
+): Promise<{ name: string; description: string | null }[]> {
+  return inDatabase(async (client) => {
+    const { rows } = await client.query<{ name: string; description: string | null }>(
+      'SELECT name, description FROM boards WHERE workspace_id = $1 ORDER BY id',
+      [workspaceId],
+    );
+    return rows;
   });
 }
 

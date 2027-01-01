@@ -2,22 +2,26 @@
 
 import { useQuery } from '@tanstack/react-query';
 import {
+  type Board,
+  boardSummarySchema,
   type CurrentUser,
   idParamSchema,
-  type Organization,
   organizationSchema,
   type WorkspaceDetail,
   workspaceDetailSchema,
 } from '@workaholyx/contracts';
-import { ChevronDown } from 'lucide-react';
+import { Archive, ChevronDown, ChevronRight } from 'lucide-react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
-import { useEffect, useState } from 'react';
+import { type ReactNode, useEffect, useState } from 'react';
 import { organizationKey } from '../app/(app)/organizations/organization-list';
+import { boardHref, boardKey, useBoards } from '../app/(app)/workspaces/board-list';
 import { canOpen, useWorkspaces, workspaceKey } from '../app/(app)/workspaces/workspace-list';
 import { errorText } from '../lib/api/errors';
+import { cn } from '../lib/cn';
 import { Icon } from './icon';
 import { readScope } from './scope';
+import { Chip } from './ui/alert';
 import { Button } from './ui/button';
 import {
   DropdownMenu,
@@ -29,88 +33,208 @@ import {
 } from './ui/dropdown-menu';
 import { Spinner } from './ui/spinner';
 
-const MORE = 'More workspaces are listed under All workspaces.';
+const MORE_WORKSPACES = 'More workspaces are listed under All workspaces.';
+const MORE_BOARDS = 'More boards are listed under All boards.';
 
 /**
- * Where the person is, in the navigation bar (design.md 6.6): the workspace of the address, with a
- * menu of the others. It shows only what the page itself has read and was not refused, and sends
- * nothing until the menu is opened.
+ * Where the person is, in the navigation bar (design.md 6.6): the workspace of the address and, on
+ * a board's address, the board, each with a menu of the others. It shows only what the page itself
+ * has read and was not refused, and sends nothing until a menu is opened.
  */
 export function Location({ user }: { user: CurrentUser }) {
-  const id = idParamSchema.safeParse(useParams<{ workspaceId?: string }>().workspaceId);
-  return id.success ? <Workspace user={user} id={id.data} /> : null;
+  const params = useParams<{ workspaceId?: string; boardId?: string }>();
+  const board = idParamSchema.safeParse(params.boardId);
+  const workspace = idParamSchema.safeParse(params.workspaceId);
+  if (board.success) return <OfBoard user={user} id={board.data} />;
+  return workspace.success ? <OfWorkspace user={user} id={workspace.data} /> : null;
 }
 
-function Workspace({ user, id }: { user: CurrentUser; id: string }) {
+function OfBoard({ user, id }: { user: CurrentUser; id: string }) {
   // `enabled: false` only listens. The page's own function still has to be given: the query takes
   // its options from whoever set them last, and reads again with them after a change.
+  const { data } = useQuery({
+    queryKey: boardKey(user, id),
+    queryFn: readScope(`/boards/${id}`, boardSummarySchema),
+    enabled: false,
+  });
+  // A string is a refusal.
+  return typeof data === 'object' ? (
+    <OfWorkspace user={user} id={data.board.workspaceId} board={data.board} />
+  ) : null;
+}
+
+function OfWorkspace({ user, id, board }: { user: CurrentUser; id: string; board?: Board }) {
   const { data } = useQuery({
     queryKey: workspaceKey(user, id),
     queryFn: readScope(`/workspaces/${id}`, workspaceDetailSchema),
     enabled: false,
   });
-  // A string is a refusal.
-  // A new one for each workspace: a button that stayed would take the focus back from the heading of
+  // A new one for each place: a button that stayed would take the focus back from the heading of
   // the page, when the menu that led there has closed.
-  return typeof data === 'object' ? <Switcher key={id} user={user} workspace={data} /> : null;
+  return typeof data === 'object' ? (
+    <Trail key={board?.id ?? id} user={user} workspace={data} board={board} />
+  ) : null;
 }
 
-function Switcher({ user, workspace }: { user: CurrentUser; workspace: WorkspaceDetail }) {
+function Trail({
+  user,
+  workspace,
+  board,
+}: {
+  user: CurrentUser;
+  workspace: WorkspaceDetail;
+  board: Board | undefined;
+}) {
   const { data: organization } = useQuery({
     queryKey: organizationKey(user, workspace.organizationId),
     queryFn: readScope(`/organizations/${workspace.organizationId}`, organizationSchema),
     enabled: false,
   });
-  // What is wrong with the list of the open menu, or missing from it. It is told here because a
-  // menu may hold nothing but its items, and without `role="alert"`, which `globals.css` takes for
-  // the sign-out error.
-  const [failure, setFailure] = useState('');
-  if (typeof organization !== 'object') return null;
+  // The pages of a workspace read the organization too. Those of a board do not, and the menu then
+  // reads it when it is opened.
+  if (typeof organization === 'string' || (board === undefined && organization === undefined)) {
+    return null;
+  }
   return (
-    <nav aria-label="Location" className="min-w-0 max-md:hidden">
+    <nav aria-label="Location" className="flex min-w-0 items-center gap-1 max-md:hidden">
+      <Part
+        name={workspace.name}
+        isLast={board === undefined}
+        all={{ href: `/organizations/${workspace.organizationId}`, text: 'All workspaces' }}
+      >
+        {(failed) => <Workspaces user={user} workspace={workspace} failed={failed} />}
+      </Part>
+      {board && (
+        <>
+          <Icon icon={ChevronRight} className="shrink-0 text-muted-foreground" />
+          <Part
+            name={board.name}
+            isLast
+            all={{ href: `/workspaces/${workspace.id}`, text: 'All boards' }}
+          >
+            {(failed) => <Boards user={user} board={board} failed={failed} />}
+          </Part>
+        </>
+      )}
+    </nav>
+  );
+}
+
+/** One part of the trail: its name, with a menu that leads to the others of its kind. */
+function Part({
+  name,
+  isLast,
+  all,
+  children,
+}: {
+  name: string;
+  isLast: boolean;
+  /** The first item of the menu. It is there before the list is, so the focus has no need to move. */
+  all: { readonly href: `/${string}`; readonly text: string };
+  /** The others; `failed` is told why they are not all there, and '' when that is over. */
+  children: (failed: (why: string) => void) => ReactNode;
+}) {
+  // It is told here because a menu may hold nothing but its items, and without `role="alert"`,
+  // which `globals.css` takes for the sign-out error.
+  const [failure, setFailure] = useState('');
+  return (
+    <>
       {/* Not modal: it would take the focus back from the heading of the page it led to. */}
       <DropdownMenu modal={false}>
         <DropdownMenuTrigger asChild>
-          <Button variant="ghost" className="max-w-full">
-            <span className="truncate font-semibold">{workspace.name}</span>
+          <Button variant="ghost" className="max-w-full min-w-0 shrink">
+            <span className={cn('truncate', isLast && 'font-semibold text-foreground')}>
+              {name}
+            </span>
             <Icon icon={ChevronDown} />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="max-w-sm">
-          <Others
-            user={user}
-            organization={organization}
-            current={workspace.id}
-            failed={setFailure}
-          />
           <DropdownMenuItem asChild>
-            <Link href={`/organizations/${organization.id}`}>All workspaces</Link>
+            <Link href={all.href}>{all.text}</Link>
           </DropdownMenuItem>
+          {children(setFailure)}
         </DropdownMenuContent>
       </DropdownMenu>
       <span aria-live="assertive" className="sr-only">
         {failure}
       </span>
-    </nav>
+    </>
   );
 }
 
-/** Mounted with the open menu, so the list is read when it is asked for. */
-function Others({
+/** Mounted with the open menu, as `Boards` is, so the list is read when it is asked for. */
+function Workspaces({
   user,
-  organization,
-  current,
+  workspace,
   failed,
 }: {
   user: CurrentUser;
-  organization: Organization;
-  current: string;
-  /** Told why the list is not all there, and '' when that is over. */
+  workspace: WorkspaceDetail;
   failed: (why: string) => void;
 }) {
-  const { items, error, hasMore } = useWorkspaces(user, organization.id);
+  const { items, error, hasMore } = useWorkspaces(user, workspace.organizationId);
+  const organization = useQuery({
+    queryKey: organizationKey(user, workspace.organizationId),
+    queryFn: readScope(`/organizations/${workspace.organizationId}`, organizationSchema),
+    // What the page has read is enough.
+    refetchOnMount: false,
+  });
+  const { data } = organization;
+  const isRead = typeof data === 'object';
+  return (
+    <Others
+      items={isRead ? items?.filter((each) => canOpen(data, each)) : undefined}
+      // A failed later read of the organization is the page's to tell.
+      error={error ?? (isRead ? null : organization.error)}
+      more={hasMore ? MORE_WORKSPACES : ''}
+      current={workspace.id}
+      hrefOf={(id) => `/workspaces/${id}`}
+      failed={failed}
+    />
+  );
+}
+
+function Boards({
+  user,
+  board,
+  failed,
+}: {
+  user: CurrentUser;
+  board: Board;
+  failed: (why: string) => void;
+}) {
+  const { items, error, hasMore } = useBoards(user, board.workspaceId);
+  return (
+    <Others
+      items={items}
+      error={error}
+      more={hasMore ? MORE_BOARDS : ''}
+      current={board.id}
+      hrefOf={boardHref}
+      failed={failed}
+    />
+  );
+}
+
+function Others({
+  items,
+  error,
+  more,
+  current,
+  hrefOf,
+  failed,
+}: {
+  items: readonly { id: string; name: string; status?: string }[] | undefined;
+  error: Error | null;
+  /** Says that the menu does not hold the whole list; '' when it does. */
+  more: string;
+  current: string;
+  hrefOf: (id: string) => string;
+  failed: (why: string) => void;
+}) {
   // The menu holds the first page only, and says so.
-  const why = error !== null ? errorText(error) : hasMore ? MORE : '';
+  const why = error !== null ? errorText(error) : more;
   useEffect(() => {
     failed(why);
     return () => {
@@ -119,25 +243,31 @@ function Others({
   }, [why, failed]);
   if (items === undefined && error === null) {
     return (
-      <DropdownMenuItem disabled>
-        <Spinner aria-label="Loading" />
-      </DropdownMenuItem>
+      <>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem disabled>
+          <Spinner aria-label="Loading" />
+        </DropdownMenuItem>
+      </>
     );
   }
-  const openable = (items ?? []).filter(
-    (workspace) => workspace.id !== current && canOpen(organization, workspace),
-  );
+  const others = (items ?? []).filter((each) => each.id !== current);
   return (
     <>
+      {(why !== '' || others.length > 0) && <DropdownMenuSeparator />}
       {why !== '' && <DropdownMenuLabel>{why}</DropdownMenuLabel>}
-      {openable.map(({ id, name }) => (
+      {others.map(({ id, name, status }) => (
         <DropdownMenuItem key={id} asChild>
-          <Link href={`/workspaces/${id}`} className="wrap-anywhere">
+          <Link href={hrefOf(id)} className="wrap-anywhere">
             {name}
+            {status === 'ARCHIVED' && (
+              <Chip tone="info" icon={Archive}>
+                Archived
+              </Chip>
+            )}
           </Link>
         </DropdownMenuItem>
       ))}
-      {openable.length > 0 && <DropdownMenuSeparator />}
     </>
   );
 }

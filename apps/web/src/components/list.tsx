@@ -96,12 +96,15 @@ export function List<Item>({
 /** One item of a `<List>`. With `href` the name is a link and the whole row its target. */
 export function Row({
   name,
+  description,
   href,
   meta,
   wholeName = false,
   children,
 }: {
   name: string;
+  /** A line under the name; null for a thing that can have one and has none. */
+  description?: string | null;
   href?: string | undefined;
   /** What a person should know about it besides its name, for example a role. */
   meta?: ReactNode;
@@ -110,22 +113,36 @@ export function Row({
   /** Its chips, then its buttons. */
   children?: ReactNode;
 }) {
+  const title = (
+    <span
+      className={`min-w-0 text-title-sm wrap-anywhere ${wholeName ? 'md:min-w-auto md:max-w-1/2 md:wrap-break-word' : ''}`}
+    >
+      {href === undefined ? (
+        name
+      ) : (
+        <Link href={href} className="after:absolute after:inset-0">
+          {name}
+        </Link>
+      )}
+    </span>
+  );
   return (
     <li
       tabIndex={-1}
       className="relative flex flex-col gap-1 border-border px-4 py-3 not-first:border-t first:rounded-t-md last:rounded-b-md has-[a]:hover:bg-accent md:flex-row md:items-center md:gap-3"
     >
-      <span
-        className={`min-w-0 text-title-sm wrap-anywhere ${wholeName ? 'md:min-w-auto md:max-w-1/2 md:wrap-break-word' : ''}`}
-      >
-        {href === undefined ? (
-          name
-        ) : (
-          <Link href={href} className="after:absolute after:inset-0">
-            {name}
-          </Link>
-        )}
-      </span>
+      {description === undefined ? (
+        title
+      ) : (
+        <div className="min-w-0 flex-1">
+          {title}
+          {description !== null && (
+            <p className="line-clamp-2 text-label font-normal wrap-anywhere text-muted-foreground">
+              {description}
+            </p>
+          )}
+        </div>
+      )}
       {meta !== undefined && (
         <span className="shrink-0 text-label text-muted-foreground">{meta}</span>
       )}

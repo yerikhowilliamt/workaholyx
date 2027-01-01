@@ -3,7 +3,7 @@
 // error page are watched in design-system.browser.ts.
 import { type BrowserContext, expect, type Page, test } from '@playwright/test';
 import { type Account, clientAddress, registeredAccount, verifiedAccount } from './accounts';
-import { insertedOrganization, insertedWorkspace } from './organizations';
+import { insertedBoard, insertedOrganization, insertedWorkspace } from './organizations';
 import { googleButton, sessionOf, withGoogle } from './google-stand-in';
 import { googleWebOrigin, webOrigin } from './stack';
 
@@ -90,7 +90,8 @@ for (const withClientId of [false, true]) {
     await visitAs(await registeredAccount(), [['/check-email', 'Check your email']]);
     const verified = await verifiedAccount();
     const organization = await insertedOrganization({ member: verified, name: 'Acme' });
-    const workspace = await insertedWorkspace(organization, undefined, 'Design');
+    const workspace = await insertedWorkspace(organization, verified, 'Design');
+    const board = await insertedBoard(workspace, verified, { name: 'Q1 close' });
     await visitAs(verified, [
       ['/', 'Welcome'],
       [`/accept-invitation#token=${TOKEN}`, 'Accept your invitation'],
@@ -101,6 +102,8 @@ for (const withClientId of [false, true]) {
       [`/organizations/${organization}/settings`, 'Acme'],
       [`/organizations/${organization}/workspaces/new`, 'New workspace'],
       [`/workspaces/${workspace}`, 'Design'],
+      [`/workspaces/${workspace}/boards/new`, 'New board'],
+      [`/boards/${board}/settings`, 'Board settings'],
       [`/workspaces/${workspace}/members`, 'Design'],
       [`/workspaces/${workspace}/invitations`, 'Design'],
       [`/workspaces/${workspace}/settings`, 'Design'],

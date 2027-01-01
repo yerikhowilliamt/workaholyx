@@ -7,6 +7,7 @@ import {
   type WorkspaceDetail,
   workspaceDetailSchema,
 } from '@workaholyx/contracts';
+import { useSelectedLayoutSegment } from 'next/navigation';
 import { createContext, type ReactNode, useContext } from 'react';
 import { Scope, ScopeAddress, ScopeHead } from '../../../../components/scope';
 import { Sections } from '../../../../components/sections';
@@ -38,6 +39,8 @@ export function useWorkspace(): Shown {
  * can read a workspace in which they have no role.
  */
 export function WorkspacePage({ children }: { children: ReactNode }) {
+  // The form for a new board is no section of the workspace: it has a heading of its own.
+  const isCreating = useSelectedLayoutSegment() === 'boards';
   return (
     <ScopeAddress param="workspaceId">
       {(user, id) => (
@@ -62,23 +65,32 @@ export function WorkspacePage({ children }: { children: ReactNode }) {
                 const base = `/workspaces/${id}`;
                 return (
                   <>
-                    <ScopeHead
-                      up={{ href: `/organizations/${organization.id}`, text: organization.name }}
-                      title={workspace.name}
-                    >
-                      <Role membership={workspace.membership} />
-                    </ScopeHead>
-                    <Sections
-                      label="Workspace"
-                      items={[
-                        { href: base, text: 'Overview' },
-                        { href: `${base}/members`, text: 'Members' },
-                        ...(canManage
-                          ? [{ href: `${base}/invitations`, text: 'Invitations' }]
-                          : []),
-                        { href: `${base}/settings`, text: 'Settings' },
-                      ]}
-                    />
+                    {isCreating ? (
+                      <ScopeHead up={{ href: base, text: workspace.name }} title="New board" />
+                    ) : (
+                      <>
+                        <ScopeHead
+                          up={{
+                            href: `/organizations/${organization.id}`,
+                            text: organization.name,
+                          }}
+                          title={workspace.name}
+                        >
+                          <Role membership={workspace.membership} />
+                        </ScopeHead>
+                        <Sections
+                          label="Workspace"
+                          items={[
+                            { href: base, text: 'Overview' },
+                            { href: `${base}/members`, text: 'Members' },
+                            ...(canManage
+                              ? [{ href: `${base}/invitations`, text: 'Invitations' }]
+                              : []),
+                            { href: `${base}/settings`, text: 'Settings' },
+                          ]}
+                        />
+                      </>
+                    )}
                     {failure === false ? organizationFailure : failure}
                     <ShownContext
                       value={{ user, organization, workspace, isWorkspaceOwner, canManage }}

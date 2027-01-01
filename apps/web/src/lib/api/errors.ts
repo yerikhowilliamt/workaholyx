@@ -39,7 +39,7 @@ export class ApiError extends Error {
 
 const GENERIC = 'Something went wrong. Please try again.';
 
-// The codes of the account routes. A code without a text gets the text of its status.
+// A code without a text here gets the text of its status.
 const BY_CODE: Partial<Record<ErrorCode, string>> = {
   UNAUTHENTICATED: 'You are signed out. Please sign in again.',
   INVALID_CREDENTIALS: 'The email address or the password is not correct.',
@@ -52,6 +52,7 @@ const BY_CODE: Partial<Record<ErrorCode, string>> = {
   PASSWORD_NOT_SET: 'Your account has no password yet.',
   GOOGLE_ALREADY_LINKED: 'Your account is already linked to a Google account.',
   GOOGLE_ACCOUNT_IN_USE: 'This Google account is linked to another account.',
+  BOARD_ARCHIVED: 'This board is archived, so it can no longer be changed.',
   CLIENT_OUTDATED: 'A new version is available. Reload the page to continue.',
 };
 
