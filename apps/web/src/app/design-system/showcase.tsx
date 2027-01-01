@@ -1,8 +1,10 @@
 'use client';
 
+import type { BoardCard as CardSummary } from '@workaholyx/contracts';
 import { CircleDot, Ellipsis, Plus, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
+import { BoardCard } from '../../components/board/board-card';
 import { Icon } from '../../components/icon';
 import { Alert, Chip } from '../../components/ui/alert';
 import { Button, ButtonLink } from '../../components/ui/button';
@@ -51,6 +53,103 @@ const TYPE = [
   ['text-caption', 'Caption 12:00'],
   ['text-overline uppercase', 'Overline'],
 ] as const;
+
+// A fixed moment, 10:00 in the zone of the samples, so that their deadlines and countdowns stay.
+const NOW = new Date('2027-03-10T03:00:00.000Z');
+const ZONE = 'Asia/Jakarta';
+const IN_SIX_DAYS = '2027-03-16T08:00:00.000Z';
+const TODAY_17 = '2027-03-10T10:00:00.000Z';
+const YESTERDAY = '2027-03-09T10:00:00.000Z';
+
+const ADA = { id: 'ada', name: 'Ada Lovelace' };
+const GRACE = { id: 'grace', name: 'Grace Hopper' };
+
+function sample(title: string, state: Partial<CardSummary> = {}): CardSummary {
+  return {
+    id: title,
+    title,
+    status: 'IN_PROGRESS',
+    priority: 'NORMAL',
+    dueAt: IN_SIX_DAYS,
+    columnPosition: 0,
+    revisionRequested: false,
+    version: 1,
+    contextRef: 'sample',
+    createdAt: YESTERDAY,
+    assignee: ADA,
+    reviewer: null,
+    heldRoles: [],
+    openCase: null,
+    outcome: null,
+    deletion: null,
+    ...state,
+  };
+}
+
+function done(
+  finality: NonNullable<CardSummary['outcome']>['finality'],
+  finalAt: string,
+): Partial<CardSummary> {
+  return { status: 'DONE', outcome: { changeId: 'sample', finality, finalAt } };
+}
+
+const CARDS: CardSummary[] = [
+  sample('Reconcile the supplier invoices', { priority: 'HIGH', reviewer: GRACE }),
+  sample(
+    `${'Intercompany'.repeat(8)} balances: agree them with every team that sends its numbers late, write down each difference and file the notes with the auditors before the review`,
+  ),
+  sample('Every state at once', {
+    ...done('OPEN', IN_SIX_DAYS),
+    openCase: { caseId: 'sample', origin: 'AUTOMATIC_CONFLICT' },
+    heldRoles: ['REVIEWER', 'ASSIGNEE'],
+    deletion: { state: 'PENDING', earliestDeletionAt: IN_SIX_DAYS },
+    reviewer: GRACE,
+  }),
+  sample('Challenged by hand', {
+    openCase: { caseId: 'sample', origin: 'MANUAL' },
+    heldRoles: ['REVIEWER'],
+    reviewer: GRACE,
+  }),
+  sample('Waiting for a new assignee', {
+    heldRoles: ['ASSIGNEE'],
+    deletion: { state: 'PENDING', earliestDeletionAt: IN_SIX_DAYS },
+  }),
+  sample('Goes away this afternoon', {
+    ...done('OPEN', IN_SIX_DAYS),
+    deletion: { state: 'PENDING', earliestDeletionAt: TODAY_17 },
+  }),
+  sample('Cleanup under way', {
+    ...done('OPEN', TODAY_17),
+    deletion: { state: 'PURGE_AUTHORIZED', earliestDeletionAt: IN_SIX_DAYS },
+  }),
+  sample('Past its deletion day', {
+    deletion: { state: 'PENDING', earliestDeletionAt: YESTERDAY },
+  }),
+  sample('Held by a case', {
+    openCase: { caseId: 'sample', origin: 'MANUAL' },
+    deletion: { state: 'PENDING', earliestDeletionAt: YESTERDAY },
+  }),
+  sample('Challenged before its deletion day', {
+    openCase: { caseId: 'sample', origin: 'MANUAL' },
+    deletion: { state: 'PENDING', earliestDeletionAt: IN_SIX_DAYS },
+  }),
+  // A case holds only a deletion that is still pending.
+  sample('Authorized beside a case', {
+    openCase: { caseId: 'sample', origin: 'MANUAL' },
+    deletion: { state: 'PURGE_AUTHORIZED', earliestDeletionAt: YESTERDAY },
+  }),
+  sample('Under dispute', {
+    ...done('UNDER_CASE', IN_SIX_DAYS),
+    openCase: { caseId: 'sample', origin: 'MANUAL' },
+  }),
+  sample('Window just closed', done('OPEN', NOW.toISOString())),
+  // A settled outcome keeps no countdown, whatever its window says.
+  sample('Replaced by a later change', done('SUPERSEDED', IN_SIX_DAYS)),
+  sample('Closed last month', { ...done('FINAL', YESTERDAY), dueAt: YESTERDAY }),
+  sample('Send the payroll file', { dueAt: '2027-03-11T03:00:00.000Z' }),
+  sample('Answer the bank', { priority: 'LOW', dueAt: YESTERDAY, revisionRequested: true }),
+  sample('Order new chairs', { status: 'CANCELLED', dueAt: YESTERDAY }),
+];
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -186,6 +285,14 @@ export function Showcase({ fail }: { fail: boolean }) {
           <h3 className="text-title-card">Close the October books</h3>
           <p className="text-caption text-muted-foreground">Due 12 Oct 2026, 17:00 WIB</p>
         </Card>
+      </Section>
+
+      <Section title="Cards">
+        <div className="grid items-start gap-3 sm:grid-cols-2">
+          {CARDS.map((card) => (
+            <BoardCard key={card.id} card={card} timeZone={ZONE} now={NOW} />
+          ))}
+        </div>
       </Section>
 
       <Section title="Banners">

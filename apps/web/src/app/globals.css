@@ -206,6 +206,8 @@
   --spacing-sheet: 88dvh;
   --spacing-dialog: 480px;
   --spacing-menu: 160px;
+  /* The avatar of a card (section 6.2); 22px is not a step of the scale. */
+  --spacing-avatar-sm: 22px;
   --blur-scrim: 3px;
 
   --font-weight-*: initial;
