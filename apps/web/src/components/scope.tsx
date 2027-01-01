@@ -77,7 +77,7 @@ export function Scope<T extends Schema>({
 }) {
   const cache = useQueryClient();
   const [earlier] = useState(() => cache.getQueryState(queryKey)?.dataUpdatedAt ?? 0);
-  const { data, dataUpdatedAt, error, isFetchedAfterMount, refetch } = useQuery({
+  const { data, dataUpdatedAt, error, isFetchedAfterMount } = useQuery({
     queryKey,
     // A clock set back puts what was read before in the future: it would count as fresh, no read
     // would be sent, and the page would wait for the answer of this visit for ever.
@@ -86,6 +86,11 @@ export function Scope<T extends Schema>({
     // the next read without an answer would bring the content back.
     queryFn: readScope(path, schema),
   });
+
+  // Everything on the page that failed, not this read alone: a page shows one failure of its scopes
+  // at a time, and the next one would only take its place.
+  const again = () =>
+    cache.refetchQueries({ type: 'active', predicate: ({ state }) => state.status === 'error' });
 
   // A refusal of an earlier visit says nothing about now, so each visit waits for its own answer. A
   // read that fails is none: `isFetchedAfterMount` counts it too.
@@ -109,13 +114,13 @@ export function Scope<T extends Schema>({
     return (
       <>
         <PageHeading className="text-display-lg">{TITLES[kind]}</PageHeading>
-        <ReadFailure error={error} again={refetch} />
+        <ReadFailure error={error} again={again} />
       </>
     );
   }
   return children(
     data,
-    error !== null && <ReadFailure error={error} again={refetch} variant="secondary" />,
+    error !== null && <ReadFailure error={error} again={again} variant="secondary" />,
   );
 }
 

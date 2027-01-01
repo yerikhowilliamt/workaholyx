@@ -63,11 +63,11 @@ export function BoardCard({ card, timeZone, now }: { card: Card; timeZone: strin
     <article
       // The hidden text is absolutely placed: without this it escapes a column that scrolls
       // sideways, and the page scrolls with it.
-      className="relative flex flex-col gap-4 rounded-card bg-card p-4.5 shadow-elevation-1"
+      className="relative flex flex-col gap-4 rounded-card bg-card p-4.5 shadow-elevation-1 md:min-h-card-min"
     >
       <h3 className="line-clamp-3 text-title-card wrap-anywhere">{card.title}</h3>
       <StateIndicator card={card} timeZone={timeZone} now={now} />
-      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2 text-caption tabular-nums">
+      <div className="mt-auto flex flex-wrap items-center gap-x-2.5 gap-y-2 text-caption tabular-nums">
         <PriorityGlyph priority={card.priority} />
         {card.dueAt !== null && (
           <Deadline card={card} dueAt={card.dueAt} timeZone={timeZone} now={now} />

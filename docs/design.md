@@ -1,9 +1,11 @@
 # Design System: Workaholyx
 
-**Version:** 2.2
-**Date:** 2026-12-30
+**Version:** 2.2.1
+**Date:** 2027-01-01
 **Status:** Agreed baseline for frontend implementation.
 **Inputs:** PRD v1.2 (FR-11, FR-16, FR-25–FR-28, FR-38–FR-40, NFR-05), System Design (D-10, D-23, §4.6).
+
+Version 2.2.1 gives a card on the board a minimum height from 768px, decided by the project owner on 2027-01-01 (§6.2). Tokens, colors and every other rule are unchanged.
 
 Version 2.2 adds the switch, decided by the project owner on 2026-12-30 (§6.3). Tokens, colors and every other rule are unchanged.
 
@@ -316,6 +318,7 @@ All values reference the tokens above. The focus ring is identical everywhere: *
 
 - `surface-card`, `radius-card` (14px), padding `4.5`, gap `4` between its rows, `elevation-1`. No border: the `hairline` ring outlines it.
 - Content order: title (`title-card`, max 3 lines) → state chips (§5.1, max 2) → meta row: priority glyph, deadline (`caption`, `tnum`), assignee and reviewer avatars (22px, `radius-full`, overlapping by 2px with a 3px ring in the card color). The meta row wraps when the column is narrow.
+- From 768px a card is at least 120px high, with its meta row at the bottom; a longer title or an overdue deadline makes it taller.
 
 | State | Treatment |
 |---|---|

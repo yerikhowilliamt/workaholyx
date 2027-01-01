@@ -12,6 +12,7 @@ import {
   boardsOf,
   button,
   comeBack,
+  comeBackAndRead,
   deactivateInWorkspace,
   heading,
   holdAnswer,
@@ -150,6 +151,16 @@ test.describe('the list of boards', () => {
     expect(color).not.toBe(CLEAR);
     await expect(settings).not.toHaveCSS('background-color', CLEAR);
     await expect(settings).not.toHaveCSS('background-color', color);
+  });
+
+  test('lights up no row that opens nothing', async ({ page }) => {
+    const { account, workspace } = await workspaceAs('an owner');
+    await openAs(page, account, `/workspaces/${workspace}/members`);
+    const row = page.getByRole('list', { name: 'Members' }).getByRole('listitem');
+    await expect(row).toContainText(account.name);
+    await row.hover();
+    await settled(page);
+    await expect(row).toHaveCSS('background-color', CLEAR);
   });
 
   test('gives a deactivated workspace owner no control', async ({ page }) => {
@@ -322,6 +333,21 @@ test.describe('the settings of a board', () => {
       await expect(main(page).getByText(READ_ONLY)).toHaveCount(archived ? 1 : 0);
     });
   }
+
+  test('reads again with one "Try again" all that failed', async ({ page }) => {
+    const { account, workspace, id } = await board();
+    await openAs(page, account, `/boards/${id}/settings`);
+    await expect(heading(page, 'Board settings')).toBeVisible();
+    const urls = [`**/api/boards/${id}`, `**/api/workspaces/${workspace}`];
+    for (const url of urls) await page.route(url, (route) => refuse(route, 429, 'RATE_LIMITED'));
+    for (const url of urls) await comeBackAndRead(page, url);
+    for (const url of urls) await page.unroute(url);
+    const reads = await received(async () => {
+      await button(page, 'Try again').click();
+      await expect(main(page).getByRole('alert')).toHaveCount(0);
+    });
+    expect(reads.sort()).toEqual([`GET /boards/${id}`, `GET /workspaces/${workspace}`]);
+  });
 
   test('says that the board was archived meanwhile', async ({ page }) => {
     const { account, id } = await board();

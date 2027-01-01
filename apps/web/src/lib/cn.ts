@@ -39,6 +39,7 @@ const merge = extendTailwindMerge({
         'avatar-sm',
         'column',
         'column-min',
+        'card-min',
       ],
     },
   },

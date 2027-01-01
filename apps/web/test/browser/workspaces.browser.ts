@@ -358,6 +358,26 @@ test.describe('one workspace', () => {
     }
   });
 
+  test('reads again with one "Try again" all that failed, and nothing else', async ({ page }) => {
+    const account = await verifiedAccount();
+    const organization = await insertedOrganization({ member: account, name: 'Acme' });
+    const id = await insertedWorkspace(organization, account, 'Design');
+    await openAs(page, account, `/workspaces/${id}`);
+    // The list of boards, which is read too and does not fail.
+    await expect(main(page).getByRole('heading', { name: 'No boards yet' })).toBeVisible();
+    const urls = [`**/api/workspaces/${id}`, `**/api/organizations/${organization}`];
+    for (const url of urls) await page.route(url, (route) => refuse(route, 429, 'RATE_LIMITED'));
+    for (const url of urls) await comeBackAndRead(page, url);
+    // The list is read with them each time: that has to be over before the reads are counted.
+    await comeBackAndRead(page, `**/api/workspaces/${id}/boards`);
+    for (const url of urls) await page.unroute(url);
+    const reads = await received(async () => {
+      await button(page, 'Try again').click();
+      await expect(main(page).getByRole('alert')).toHaveCount(0);
+    });
+    expect(reads.sort()).toEqual([`GET /organizations/${organization}`, `GET /workspaces/${id}`]);
+  });
+
   test('shows nothing of the workspace or organization seen before', async ({ page }) => {
     const account = await verifiedAccount();
     const acme = await insertedOrganization({ member: account, name: 'Acme' });

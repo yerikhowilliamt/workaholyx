@@ -23,7 +23,7 @@ export function TopNavigation() {
   const bar = useRef<HTMLElement>(null);
   useUncoveredFocus(bar);
   return (
-    <header ref={bar} className="sticky top-0 z-40 bg-background">
+    <header ref={bar} data-bar className="sticky top-0 z-40 bg-background">
       <div className="flex h-bar items-center justify-between gap-3 px-gutter">
         <div className="flex min-w-0 items-center gap-3">
           <Link href="/" className="flex min-h-11 shrink-0 items-center rounded-sm">

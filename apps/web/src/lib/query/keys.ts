@@ -24,8 +24,11 @@ export function createQueryClient(): QueryClient {
       // instead of showing its error.
       queries: {
         networkMode: 'always',
-        // `always` would switch it off.
-        refetchOnReconnect: true,
+        // By default only old data is read again, and its age is told by the clock of the device:
+        // one set back would stop these reads for as long as it went back. `networkMode: 'always'`
+        // also turns the default of the second off. A read under way is not sent twice.
+        refetchOnWindowFocus: 'always',
+        refetchOnReconnect: 'always',
         retry: (failures, error) => failures < 2 && isPassing(error),
         // Here and not at one read: a query takes its options from whoever set them last, so a
         // second reader of the same key would switch the rule off.

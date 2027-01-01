@@ -525,6 +525,31 @@ test.describe('reads again', () => {
     await expect(description(page)).toHaveValue('Not saved yet');
   });
 
+  test('with one "Try again", all of the page that failed', async ({ page }) => {
+    const account = await verifiedAccount();
+    const id = await insertedOrganization({ member: account, name: 'Acme' });
+    await openAs(page, account, '/');
+    await expect(link(page, 'Acme')).toBeVisible();
+    // The list of the page before failed as well, and nobody sees it any more.
+    await page.route(LIST, (route) => refuse(route, 429, 'RATE_LIMITED'));
+    await comeBackAndRead(page, LIST);
+    await link(page, 'Acme').click();
+    await expect(heading(page, 'Acme')).toBeVisible();
+    const urls = [`${LIST}/${id}`, `${LIST}/${id}/workspaces`];
+    for (const url of urls) await page.route(url, (route) => refuse(route, 429, 'RATE_LIMITED'));
+    for (const url of urls) await comeBackAndRead(page, url);
+    for (const url of [LIST, ...urls]) await page.unroute(url);
+    const reads = await received(async () => {
+      // The one above the page; the list of workspaces has its own.
+      await button(page, 'Try again').first().click();
+      await expect(main(page).getByRole('alert')).toHaveCount(0);
+    });
+    expect(reads.sort()).toEqual([
+      `GET /organizations/${id}`,
+      `GET /organizations/${id}/workspaces`,
+    ]);
+  });
+
   test('after a change that was refused', async ({ page }) => {
     const account = await verifiedAccount();
     const id = await insertedOrganization({ member: account, name: 'Acme' });

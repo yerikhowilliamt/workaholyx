@@ -17,6 +17,8 @@ import {
 import { expectFingerSize } from './finger-size';
 import { sessionOf } from './google-stand-in';
 import {
+  addToOrganization,
+  addToWorkspace,
   archiveBoard,
   button,
   comeBack,
@@ -31,6 +33,7 @@ import {
   main,
   open,
   openAs,
+  received,
   refuse,
   setAccess,
   setStatusName,
@@ -245,6 +248,41 @@ test.describe('reading again', () => {
     }
   });
 
+  test('reads the board again after the clock of the device was set back', async ({
+    page,
+    context,
+  }) => {
+    const { owner, board, address } = await boardWithPeople();
+    await openAs(page, owner, address);
+    await expect(heading(page, 'Q1 close')).toBeVisible();
+    await insertedCard(board, owner, { title: 'While away' });
+    // What was read before now lies in the future.
+    await page.clock.setSystemTime(inMinutes(-60));
+    await comeBack(page);
+    await expect(card(page, 'While away')).toBeVisible();
+    await context.setOffline(true);
+    await insertedCard(board, owner, { title: 'While offline' });
+    // Further back, because the board was read by the clock of before.
+    await page.clock.setSystemTime(inMinutes(-120));
+    await context.setOffline(false);
+    await expect(card(page, 'While offline')).toBeVisible();
+  });
+
+  test('reads again with one "Try again" all that failed', async ({ page }) => {
+    const { owner, workspace, board, address } = await boardWithPeople();
+    await openAs(page, owner, address);
+    await expect(heading(page, 'Q1 close')).toBeVisible();
+    const urls = [boardUrl(board), `**/api/workspaces/${workspace}`];
+    for (const url of urls) await page.route(url, (route) => refuse(route, 429, 'RATE_LIMITED'));
+    for (const url of urls) await comeBackAndRead(page, url);
+    for (const url of urls) await page.unroute(url);
+    const reads = await received(async () => {
+      await button(page, 'Try again').click();
+      await expect(main(page).getByRole('alert')).toHaveCount(0);
+    });
+    expect(reads.sort()).toEqual([`GET /boards/${board}`, `GET /workspaces/${workspace}`]);
+  });
+
   test('takes the cards away after a refusal', async ({ page }) => {
     const { owner, organization, board, address } = await boardWithPeople();
     await insertedCard(board, owner, { title: 'First' });
@@ -273,6 +311,22 @@ test.describe('reading again', () => {
 });
 
 test.describe('who may see it', () => {
+  for (const [who, role] of [
+    ['a member', 'MEMBER'],
+    ['an organization owner without a role', 'OWNER'],
+  ] as const) {
+    test(`shows the board to ${who}`, async ({ page }) => {
+      const { owner, organization, workspace, board, address } = await boardWithPeople();
+      await insertedCard(board, owner, { title: 'First' });
+      const person = await verifiedAccount();
+      await addToOrganization(organization, person, role);
+      if (role === 'MEMBER') await addToWorkspace(organization, workspace, person);
+      await openAs(page, person, address);
+      await expect(heading(page, 'Q1 close')).toBeFocused();
+      await expect(card(page, 'First')).toBeVisible();
+    });
+  }
+
   test('gives the same page for every board that is not there for the person', async ({ page }) => {
     const { board } = await boardWithPeople();
     const person = await verifiedAccount();
@@ -335,6 +389,38 @@ test.describe('the time', () => {
     });
   }
 
+  test.describe('in New York', () => {
+    test.use({ timezoneId: 'America/New_York' });
+
+    test('shows a deadline in the zone of the workspace, not in the one of the browser', async ({
+      page,
+    }) => {
+      const { owner, board, address } = await boardWithPeople();
+      await insertedCard(board, owner, { title: 'First', dueAt: new Date('2099-03-05T20:30:00Z') });
+      await openAs(page, owner, address);
+      await expect(card(page, 'First')).toContainText('6 Mar 2099, 03:30 GMT+7');
+    });
+  });
+
+  test('catches up with the first answer after the device has slept', async ({ page }) => {
+    const { owner, board, address } = await boardWithPeople();
+    await insertedCard(board, owner, { title: 'First', dueAt: inMinutes(20) });
+    await page.clock.install();
+    await openAs(page, owner, address);
+    await expect(card(page, 'First')).toContainText('Due soon:');
+    const slept = 8 * 60;
+    // The server's clock has gone on too; the real one of the test has not.
+    await page.route('**/api/**', async (route) => {
+      const response = await route.fetch();
+      const date = inMinutes(slept).toUTCString();
+      await route.fulfill({ response, headers: { ...response.headers(), date } });
+    });
+    // Without the timers that were due meanwhile, as a device wakes up.
+    await page.clock.setSystemTime(inMinutes(slept));
+    await comeBack(page);
+    await expect(card(page, 'First')).toContainText('· Overdue');
+  });
+
   test('turns overdue while the page is open', async ({ page }) => {
     const { owner, board, address } = await boardWithPeople();
     await insertedCard(board, owner, { title: 'First', dueAt: inMinutes(20) });
@@ -361,16 +447,22 @@ test.describe('the layout', () => {
     await expect(columns(page).getByRole('region')).toHaveCount(1);
     expect((await column(page, 'To Do').boundingBox())?.width).toBe(390 - 2 * 16);
     expect(await sizes(page)).toEqual({ shown: 390, whole: 390, page: 390 });
+    await page.setViewportSize({ width: 767, height: 800 });
+    await expect(columns(page).getByRole('region')).toHaveCount(1);
+    await expect(switcher(page)).toHaveCount(5);
+    expect(await sizes(page)).toEqual({ shown: 767, whole: 767, page: 767 });
 
-    await page.setViewportSize({ width: 1024, height: 800 });
-    await expect(columns(page).getByRole('region')).toHaveCount(5);
-    await expect(switcher(page)).toHaveCount(0);
-    expect((await column(page, 'To Do').boundingBox())?.width).toBeCloseTo(288);
-    await expect(columns(page)).toHaveCSS('scroll-snap-type', /^x/);
-    await expect(column(page, 'Done')).toHaveCSS('scroll-snap-align', /^start/);
-    const medium = await sizes(page);
-    expect(medium.whole).toBeGreaterThan(medium.shown);
-    expect(medium.page).toBe(1024);
+    for (const width of [768, 1024, 1279]) {
+      await page.setViewportSize({ width, height: 800 });
+      await expect(columns(page).getByRole('region')).toHaveCount(5);
+      await expect(switcher(page)).toHaveCount(0);
+      expect((await column(page, 'To Do').boundingBox())?.width).toBeCloseTo(288);
+      await expect(columns(page)).toHaveCSS('scroll-snap-type', /^x/);
+      await expect(column(page, 'Done')).toHaveCSS('scroll-snap-align', /^start/);
+      const medium = await sizes(page);
+      expect(medium.whole).toBeGreaterThan(medium.shown);
+      expect(medium.page).toBe(width);
+    }
 
     await page.setViewportSize({ width: 1280, height: 800 });
     // As wide as the page is beside a scrollbar of 15px, which a headless browser does not show.
@@ -382,6 +474,29 @@ test.describe('the layout', () => {
       await expect(column(page, name)).toBeInViewport({ ratio: 0.1 });
       expect((await column(page, name).boundingBox())?.width).toBeGreaterThanOrEqual(220);
     }
+  });
+
+  test('gives every card the same least height beside other columns', async ({ page }) => {
+    const { owner, board, address } = await boardWithPeople();
+    await insertedCard(board, owner, { title: 'Without' });
+    await insertedCard(board, owner, { title: 'With', dueAt: inMinutes(3 * 24 * 60) });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await openAs(page, owner, address);
+    const height = async (title: string) => (await card(page, title).boundingBox())?.height;
+    await expect(card(page, 'With')).toBeVisible();
+    expect(await height('Without')).toBe(120);
+    expect(await height('With')).toBe(120);
+    // The line with the people is at the bottom, above the padding of 18px.
+    const below = await card(page, 'Without').evaluate(
+      (element) =>
+        element.getBoundingClientRect().bottom -
+        (element.lastElementChild?.getBoundingClientRect().bottom ?? 0),
+    );
+    expect(below).toBeCloseTo(18);
+    // On a phone a card is as high as what it holds.
+    await page.setViewportSize({ width: 390, height: 800 });
+    await expect(columns(page).getByRole('region')).toHaveCount(1);
+    expect(await height('Without')).toBeLessThan(120);
   });
 
   test('switches the column on a phone', async ({ page }) => {
@@ -459,6 +574,26 @@ test.describe('the layout', () => {
       await expect(control).toBeFocused({ timeout: 200 });
     }).toPass({ intervals: [0] });
     await expect.poll(gap).toBeGreaterThanOrEqual(0);
+  });
+
+  test('keeps the rules of the bar from every other header', async ({ page }) => {
+    const { owner, address } = await boardWithPeople();
+    await openAs(page, owner, address);
+    await expect(heading(page, 'Q1 close')).toBeVisible();
+    const room = () =>
+      page.evaluate(() => getComputedStyle(document.documentElement).scrollPaddingTop);
+    const before = await room();
+    // Outside <main>, where a dialog or a sheet stands.
+    await page.evaluate(() => {
+      const control = Object.assign(document.createElement('button'), { textContent: 'Inserted' });
+      const error = document.createElement('p');
+      error.setAttribute('role', 'alert');
+      const header = document.createElement('header');
+      header.append(control, error);
+      document.body.append(header);
+    });
+    await expect(button(page, 'Inserted')).toHaveCSS('scroll-margin-top', '0px');
+    expect(await room()).toBe(before);
   });
 
   for (const scheme of ['dark', 'light'] as const) {
