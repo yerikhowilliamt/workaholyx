@@ -122,6 +122,26 @@ const CARDS: CardSummary[] = [
     ...done('OPEN', TODAY_17),
     deletion: { state: 'PURGE_AUTHORIZED', earliestDeletionAt: IN_SIX_DAYS },
   }),
+  sample('Past its deletion day', {
+    deletion: { state: 'PENDING', earliestDeletionAt: YESTERDAY },
+  }),
+  sample('Held by a case', {
+    openCase: { caseId: 'sample', origin: 'MANUAL' },
+    deletion: { state: 'PENDING', earliestDeletionAt: YESTERDAY },
+  }),
+  sample('Challenged before its deletion day', {
+    openCase: { caseId: 'sample', origin: 'MANUAL' },
+    deletion: { state: 'PENDING', earliestDeletionAt: IN_SIX_DAYS },
+  }),
+  // A case holds only a deletion that is still pending.
+  sample('Authorized beside a case', {
+    openCase: { caseId: 'sample', origin: 'MANUAL' },
+    deletion: { state: 'PURGE_AUTHORIZED', earliestDeletionAt: YESTERDAY },
+  }),
+  sample('Under dispute', {
+    ...done('UNDER_CASE', IN_SIX_DAYS),
+    openCase: { caseId: 'sample', origin: 'MANUAL' },
+  }),
   sample('Window just closed', done('OPEN', NOW.toISOString())),
   // A settled outcome keeps no countdown, whatever its window says.
   sample('Replaced by a later change', done('SUPERSEDED', IN_SIX_DAYS)),

@@ -26,13 +26,12 @@ function states(card: BoardCard, timeZone: string, now: Date): State[] {
   }
   if (deletion !== null) {
     // Once authorized the cleanup cannot be stopped, so there is nothing left to count.
-    const left =
-      deletion.state === 'PENDING' ? timeLeft(deletion.earliestDeletionAt, timeZone, now) : null;
-    list.push({
-      tone: 'danger',
-      icon: Trash2,
-      text: left === null ? 'Being deleted' : `Deleting ${left}`,
-    });
+    const pending = deletion.state === 'PENDING';
+    const left = pending ? timeLeft(deletion.earliestDeletionAt, timeZone, now) : null;
+    let text = left === null ? 'Being deleted' : `Deleting ${left}`;
+    // An open case holds a pending deletion past its time (FR-33).
+    if (pending && left === null && openCase !== null) text = 'Deletion on hold';
+    list.push({ tone: 'danger', icon: Trash2, text });
   }
   // Only an open change becomes final by itself: a disputed or settled one must not say it will.
   if (outcome?.finality === 'OPEN' && outcome.finalAt !== null) {
@@ -55,7 +54,7 @@ export function StateIndicator({
   const shown = states(card, timeZone, now).slice(0, 2);
   if (shown.length === 0) return null;
   return (
-    <ul className="flex flex-wrap gap-1.5">
+    <ul className="flex flex-wrap gap-1.5 tabular-nums">
       {shown.map(({ text, ...chip }) => (
         <li key={text} className="flex">
           <Chip {...chip}>{text}</Chip>

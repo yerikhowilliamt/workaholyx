@@ -185,11 +185,18 @@ test('shows what a card is about', async ({ page }) => {
   expect(await style(reviewed, 'border-top-left-radius')).toBe('14px');
   expect(await style(reviewed, 'padding-top')).toBe('18px');
   expect(await style(reviewed, 'row-gap')).toBe('16px');
-  // Two small avatars, the second over the first by 2px.
-  const assignee = await reviewed.getByText('AL', { exact: true }).boundingBox();
-  const reviewer = await reviewed.getByText('GH', { exact: true }).boundingBox();
+  // Two small avatars side by side, 4px apart, so that neither hides the other's initials.
+  const first = reviewed.getByText('AL', { exact: true });
+  const second = reviewed.getByText('GH', { exact: true });
+  const assignee = await first.boundingBox();
+  const reviewer = await second.boundingBox();
   expect(assignee).toMatchObject({ width: 22, height: 22 });
-  expect((reviewer?.x ?? 0) - (assignee?.x ?? 0)).toBe(20);
+  expect((reviewer?.x ?? 0) - ((assignee?.x ?? 0) + (assignee?.width ?? 0))).toBe(4);
+  // No ring in the card's colour, which only an overlap needs.
+  expect(await style(second, 'outline-style')).toBe('none');
+  // Initials set tight, so that two wide letters stay inside their circle.
+  expect(await style(first, 'letter-spacing')).toMatch(/^(normal|0px)$/);
+  expect(await style(first, 'font-weight')).toBe('500');
 
   const unreviewed = card(page, 'Send the payroll file');
   await expect(unreviewed.getByRole('img', { name: 'Priority: Normal' })).toBeVisible();
@@ -220,6 +227,24 @@ test('keeps a long title and a long word inside the card', async ({ page }) => {
   );
 });
 
+test('keeps its hidden text inside a row that scrolls sideways', async ({ page }) => {
+  await open(page);
+  // As a board on a narrow desktop (design.md 4.4): the row of cards scrolls, not the page.
+  const beyond = await cards(page)
+    .getByRole('article')
+    .first()
+    .evaluate((article) => {
+      const row = article.parentElement;
+      if (row === null) throw new Error('A card stands in a row.');
+      Object.assign(row.style, { display: 'flex', overflowX: 'auto' });
+      for (const each of row.querySelectorAll('article')) each.style.minWidth = '220px';
+      const root = document.documentElement;
+      return { row: row.scrollWidth - row.clientWidth, page: root.scrollWidth - root.clientWidth };
+    });
+  expect(beyond.row).toBeGreaterThan(0);
+  expect(beyond.page).toBe(0);
+});
+
 test('shows the two most important states', async ({ page }) => {
   await open(page);
   const states = (title: string) => card(page, title).getByRole('listitem');
@@ -235,6 +260,17 @@ test('shows the two most important states', async ({ page }) => {
     'Deleting at 10 Mar, 17:00 GMT+7',
     'Final in 6d',
   ]);
+  // A pending deletion past its time, and a disputed card, which must not say it becomes final.
+  await expect(states('Past its deletion day')).toHaveText(['Being deleted']);
+  await expect(states('Under dispute')).toHaveText(['Under review by owner']);
+  // A case holds a deletion only once it is pending past its time; until then the days count.
+  for (const [title, deletion] of [
+    ['Held by a case', 'Deletion on hold'],
+    ['Challenged before its deletion day', 'Deleting in 6d'],
+    ['Authorized beside a case', 'Being deleted'],
+  ] as const) {
+    await expect(states(title)).toHaveText(['Under review by owner', deletion]);
+  }
 });
 
 test('names every state beside its icon', async ({ page }) => {
@@ -247,11 +283,14 @@ test('names every state beside its icon', async ({ page }) => {
     ['Waiting for a new assignee', 'Deleting in 6d', 'trash-2'],
     ['Goes away this afternoon', 'Final in 6d', 'clock'],
     ['Cleanup under way', 'Being deleted', 'trash-2'],
+    ['Held by a case', 'Deletion on hold', 'trash-2'],
     ['Cleanup under way', 'Final at 10 Mar, 17:00 GMT+7', 'clock'],
   ] as const) {
     const chip = card(page, title).getByRole('listitem').filter({ hasText: text });
     await expect(chip).toHaveText(text);
     await expect(chip.locator(`svg.lucide-${icon}`)).toBeVisible();
+    // A countdown must not shift as its digits change (design.md 3.3).
+    expect(await style(chip, 'font-variant-numeric')).toBe('tabular-nums');
   }
   for (const [title, text, icon, colour] of [
     ['Reconcile the supplier invoices', '16 Mar, 15:00 GMT+7', 'calendar', 'tertiary'],
@@ -265,6 +304,10 @@ test('names every state beside its icon', async ({ page }) => {
       .filter({ hasText: text });
     await expect(part).toHaveText(text);
     await expect(part).toHaveClass(new RegExp(`(^| )text-${colour}( |$)`));
+    // The zone stays quiet, also beside a warning.
+    if (text.includes('GMT+7')) {
+      await expect(part.getByText('GMT+7', { exact: true })).toHaveClass('text-tertiary');
+    }
   }
 });
 

@@ -27,7 +27,7 @@ function Deadline({
   const state = urgency(card, now);
   const { icon, color } = DEADLINES[state ?? 'none'];
   const text = momentText(dueAt, timeZone, now);
-  // The zone stays quiet beside a warning (design.md §3.4).
+  // The zone stays quiet beside a warning (design.md §3.3).
   const zone = text.lastIndexOf(' ');
   return (
     <span className={cn('flex items-center gap-1', color)}>
@@ -45,7 +45,7 @@ function Deadline({
 /** The avatar is decorative, so the role and the name stand beside it for a screen reader. */
 function Person({ role, name }: { role: 'Assignee' | 'Reviewer'; name: string }) {
   return (
-    <span className={cn('flex', role === 'Reviewer' && '-ml-0.5')}>
+    <span className="flex">
       <span className="sr-only">
         {role}: {name}
       </span>
@@ -60,7 +60,11 @@ function Person({ role, name }: { role: 'Assignee' | 'Reviewer'; name: string })
  */
 export function BoardCard({ card, timeZone, now }: { card: Card; timeZone: string; now: Date }) {
   return (
-    <article className="flex flex-col gap-4 rounded-card bg-card p-4.5 shadow-elevation-1">
+    <article
+      // The hidden text is absolutely placed: without this it escapes a column that scrolls
+      // sideways, and the page scrolls with it.
+      className="relative flex flex-col gap-4 rounded-card bg-card p-4.5 shadow-elevation-1"
+    >
       <h3 className="line-clamp-3 text-title-card wrap-anywhere">{card.title}</h3>
       <StateIndicator card={card} timeZone={timeZone} now={now} />
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2 text-caption tabular-nums">
@@ -80,7 +84,8 @@ export function BoardCard({ card, timeZone, now }: { card: Card; timeZone: strin
             Cancelled
           </span>
         )}
-        <span className="ml-auto flex">
+        {/* Side by side: overlapped, the second would hide the initials of the first. */}
+        <span className="ml-auto flex gap-1">
           <Person role="Assignee" name={card.assignee.name} />
           {card.reviewer !== null && <Person role="Reviewer" name={card.reviewer.name} />}
         </span>
