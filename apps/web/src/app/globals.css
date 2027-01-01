@@ -208,6 +208,9 @@
   --spacing-menu: 160px;
   /* The avatar of a card (section 6.2); 22px is not a step of the scale. */
   --spacing-avatar-sm: 22px;
+  /* A column of a board beside others, and the narrowest one when all are in sight (section 4.4). */
+  --spacing-column: 288px;
+  --spacing-column-min: 220px;
   --blur-scrim: 3px;
 
   --font-weight-*: initial;
@@ -303,15 +306,15 @@
   }
 
   /* The error of a sign-out hangs below the bar: two lines of it on the narrowest screen. */
-  html:has(header [role='alert']) {
+  html:has(header:not(main *) [role='alert']) {
     --under-bar: calc(var(--bar) + 5rem);
   }
 
   /*
    * A control of the bar is itself in that room, and Chromium would scroll the page up to reveal
-   * it: the margin says that it is in sight. Not a `<header>` of the content.
+   * it: the margin says that it is in sight. The bar is the one `<header>` outside `<main>`.
    */
-  :not(main) > header * {
+  header:not(main *) * {
     scroll-margin-top: calc(-1 * var(--under-bar));
   }
 

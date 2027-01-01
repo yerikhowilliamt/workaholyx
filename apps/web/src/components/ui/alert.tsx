@@ -55,11 +55,14 @@ const TONES = {
  */
 export function Alert({
   tone,
+  icon = TONES[tone].icon,
   banner = false,
   action,
   children,
 }: {
   tone: keyof typeof TONES;
+  /** For a state with an icon of its own (design.md 5.1). */
+  icon?: LucideIcon;
   banner?: boolean;
   action?: ReactNode;
   children: ReactNode;
@@ -74,7 +77,7 @@ export function Alert({
         banner ? ['border-b', style.banner] : ['rounded-sm ring-1 ring-inset', style.inset],
       )}
     >
-      <Icon icon={style.icon} className={cn('shrink-0', style.text)} />
+      <Icon icon={icon} className={cn('shrink-0', style.text)} />
       <div className="min-w-0 flex-1">{children}</div>
       {action}
     </div>

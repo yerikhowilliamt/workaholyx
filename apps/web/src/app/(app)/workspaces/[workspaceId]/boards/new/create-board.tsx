@@ -19,7 +19,7 @@ import { explain } from '../../../../../../lib/api/errors';
 import { cn } from '../../../../../../lib/cn';
 import { useForm } from '../../../../../../lib/forms/use-form';
 import { useCreation } from '../../../../../../lib/session/creation';
-import { BoardList, GHOST_LINK, useBoards } from '../../../board-list';
+import { boardHref, BoardList, GHOST_LINK, useBoards } from '../../../board-list';
 import { useWorkspace } from '../../workspace';
 
 export const BOARD_MESSAGES = {
@@ -41,7 +41,7 @@ function CreateForm({ user, workspaceId }: { user: CurrentUser; workspaceId: str
   const submit = useRef<HTMLButtonElement>(null);
 
   const form = useForm(createBoardRequestSchema, BOARD_MESSAGES, async ({ name, description }) => {
-    await change(() =>
+    const board = await change(() =>
       request('POST', `/workspaces/${workspaceId}/boards`, {
         // The API takes no null here.
         body: { name, description: description ?? undefined },
@@ -51,7 +51,7 @@ function CreateForm({ user, workspaceId }: { user: CurrentUser; workspaceId: str
     // The person has gone to another page and stays there.
     if (submit.current === null) return;
     // Not kept in the history: the back button would offer to create it again.
-    router.replace(`/workspaces/${workspaceId}`);
+    router.replace(boardHref(board.id));
   });
 
   return (

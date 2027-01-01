@@ -10,6 +10,7 @@ import {
   updateBoardRequestSchema,
   workspaceDetailSchema,
 } from '@workaholyx/contracts';
+import { Archive } from 'lucide-react';
 import { Scope, ScopeAddress, ScopeHead } from '../../../../../components/scope';
 import { StoredForm } from '../../../../../components/stored-form';
 import { Alert } from '../../../../../components/ui/alert';
@@ -50,7 +51,11 @@ export function BoardSettings() {
                     title="Board settings"
                   />
                   {failure === false ? workspaceFailure : failure}
-                  {board.status === 'ARCHIVED' && <Alert tone="info">Archived — read-only</Alert>}
+                  {board.status === 'ARCHIVED' && (
+                    <Alert tone="info" icon={Archive} banner>
+                      Archived — read-only
+                    </Alert>
+                  )}
                   {board.status === 'ACTIVE' && ownsBoards(workspace) ? (
                     <SettingsForm user={user} board={board} />
                   ) : (

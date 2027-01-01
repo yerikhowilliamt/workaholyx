@@ -2,6 +2,7 @@
 import { QueryClient } from '@tanstack/react-query';
 import { ApiError } from '../api/errors';
 import type { SignedIn } from '../session/session';
+import { newerSnapshot } from './board-snapshot';
 
 /**
  * The key of a cache entry: the user, the scope the data belongs to (for example `account`), then
@@ -26,6 +27,9 @@ export function createQueryClient(): QueryClient {
         // `always` would switch it off.
         refetchOnReconnect: true,
         retry: (failures, error) => failures < 2 && isPassing(error),
+        // Here and not at one read: a query takes its options from whoever set them last, so a
+        // second reader of the same key would switch the rule off.
+        structuralSharing: newerSnapshot,
       },
       mutations: { networkMode: 'always', retry: false },
     },

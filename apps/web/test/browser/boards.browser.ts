@@ -1,7 +1,7 @@
 // Boards of a workspace: the list on its page, creating one, its settings, and the bar on a
 // board's address. Nothing is stood in for, except where a test says so.
 import { expect, type Page, type Route, test } from '@playwright/test';
-import { expectAccessible } from './accessible';
+import { expectAccessible, settled } from './accessible';
 import { accountMenu } from './account-menu';
 import { clientAddress, verifiedAccount } from './accounts';
 import { expectFingerSize } from './finger-size';
@@ -113,21 +113,43 @@ test.describe('the list of boards', () => {
     });
   }
 
-  test('lights up only a row that opens something', async ({ page }) => {
+  test('opens the board from its row, and its settings from the link', async ({ page }) => {
+    const { account, workspace } = await workspaceAs('an owner');
+    const id = await insertedBoard(workspace, account, {
+      name: 'Q1 close',
+      description: 'January to March',
+    });
+    await openAs(page, account, `/workspaces/${workspace}`);
+    await expect(settingsOf(page, 'Q1 close')).toBeVisible();
+    // By its place, as a person clicks: `click()` would wait for what covers it to go.
+    const settings = await settingsOf(page, 'Q1 close').boundingBox();
+    await page.mouse.click((settings?.x ?? 0) + 10, (settings?.y ?? 0) + 10);
+    await expect(page).toHaveURL(`${webOrigin()}/boards/${id}/settings`);
+    await expect(heading(page, 'Board settings')).toBeFocused();
+    await page.goBack();
+    // Anywhere on the row, not only on the name.
+    const text = await rows(page).getByText('January to March').boundingBox();
+    await page.mouse.click((text?.x ?? 0) + 5, (text?.y ?? 0) + 5);
+    await expect(page).toHaveURL(`${webOrigin()}/boards/${id}`);
+    await expect(heading(page, 'Q1 close')).toBeFocused();
+  });
+
+  test('lights up a row, and its settings apart from it', async ({ page }) => {
     const { account, workspace } = await workspaceAs('an owner');
     await insertedBoard(workspace, account, { name: 'Q1 close', description: 'January to March' });
     await openAs(page, account, `/workspaces/${workspace}`);
     const row = rows(page).first();
-    await row.getByText('January to March').hover();
+    const settings = settingsOf(page, 'Q1 close');
     await expect(row).toHaveCSS('background-color', CLEAR);
-    await settingsOf(page, 'Q1 close').hover();
-    await expect(settingsOf(page, 'Q1 close')).not.toHaveCSS('background-color', CLEAR);
-    await expect(row).toHaveCSS('background-color', CLEAR);
-    // A row that is a link still does.
-    await link(page, 'Acme').click();
-    const other = page.getByRole('listitem').filter({ hasText: 'Design' });
-    await other.hover();
-    await expect(other).not.toHaveCSS('background-color', CLEAR);
+    await row.hover();
+    await expect(row).not.toHaveCSS('background-color', CLEAR);
+    await expect(settings).toHaveCSS('background-color', CLEAR);
+    await settings.hover();
+    await settled(page);
+    const color = await row.evaluate((element) => getComputedStyle(element).backgroundColor);
+    expect(color).not.toBe(CLEAR);
+    await expect(settings).not.toHaveCSS('background-color', CLEAR);
+    await expect(settings).not.toHaveCSS('background-color', color);
   });
 
   test('gives a deactivated workspace owner no control', async ({ page }) => {
@@ -169,14 +191,27 @@ test.describe('a new board', () => {
     await name(page).fill('Q1 close');
     await description(page).fill('January to March');
     await button(page, 'Create board').click();
-    await expect(heading(page, 'Design')).toBeFocused();
-    await expect(rows(page)).toHaveText(['Q1 closeJanuary to MarchSettings']);
+    await expect(heading(page, 'Q1 close')).toBeFocused();
+    await expect(page).toHaveURL(/\/boards\/[0-9a-f-]{36}$/);
     expect(await boardsOf(workspace)).toEqual([
       { name: 'Q1 close', description: 'January to March' },
     ]);
     // The form is not kept in the history.
     await page.goBack();
-    await expect(heading(page, 'New board')).toHaveCount(0);
+    await expect(heading(page, 'Design')).toBeVisible();
+    await expect(rows(page)).toHaveText(['Q1 closeJanuary to MarchSettings']);
+  });
+
+  test('opens the new board of a workspace with more than one page of them', async ({ page }) => {
+    const { account, workspace } = await workspaceAs('an owner');
+    for (let number = 1; number <= 51; number += 1) {
+      await insertedBoard(workspace, account, { name: `Board ${String(number)}` });
+    }
+    await openAs(page, account, `/workspaces/${workspace}/boards/new`);
+    await name(page).fill('Q1 close');
+    await button(page, 'Create board').click();
+    await expect(heading(page, 'Q1 close')).toBeFocused();
+    await expect(switcher(page, 'Q1 close')).toBeVisible();
   });
 
   test('leaves the form with Cancel, and makes no board', async ({ page }) => {
@@ -325,8 +360,8 @@ test.describe('the location on a board', () => {
     await expect(items(page)).toHaveText(['All boards', 'Vendors', 'Year endArchived']);
     await expectAccessible(page);
     await items(page).filter({ hasText: 'Vendors' }).click();
-    await expect(page).toHaveURL(`${webOrigin()}/boards/${other}/settings`);
-    await expect(heading(page, 'Board settings')).toBeFocused();
+    await expect(page).toHaveURL(`${webOrigin()}/boards/${other}`);
+    await expect(heading(page, 'Vendors')).toBeFocused();
 
     await switcher(page, 'Design').click();
     await expect(items(page)).toHaveText(['All workspaces', 'Beta']);
@@ -514,7 +549,8 @@ for (const scheme of ['dark', 'light'] as const) {
     await tabTo(button(page, 'Create board'));
     await page.keyboard.press('Space');
 
-    await expect(heading(page, 'Design')).toBeFocused();
+    await expect(heading(page, boardName)).toBeFocused();
+    await open(page, `/workspaces/${workspace}`);
     await expect(rows(page)).toHaveCount(2);
     await check();
     await tabTo(settingsOf(page, boardName));

@@ -19,7 +19,7 @@ export function Avatar({ name, small = false }: { name: string; small?: boolean 
     <span
       aria-hidden="true"
       className={cn(
-        'flex items-center justify-center rounded-full bg-avatar text-muted-foreground shadow-raised',
+        'flex items-center justify-center rounded-full bg-avatar whitespace-nowrap text-muted-foreground shadow-raised',
         small
           ? 'size-avatar-sm text-overline font-medium tracking-normal'
           : 'size-7 text-caption font-medium',

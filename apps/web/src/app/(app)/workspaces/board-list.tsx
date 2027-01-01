@@ -23,8 +23,7 @@ export const GHOST_LINK =
 
 export const boardKey = (user: CurrentUser, id: string) => cacheKey({ user }, id, 'board');
 
-// shortcut: a board has no page of its own yet; point this at it when it does.
-export const boardHref = (id: string) => `/boards/${id}/settings`;
+export const boardHref = (id: string) => `/boards/${id}`;
 
 /** An effective Workspace Owner: a deactivated role does not count. The rule is written here only. */
 export const ownsBoards = ({ membership }: WorkspaceDetail): boolean =>
@@ -57,7 +56,7 @@ export function BoardList({
   return (
     <List label="Boards" list={list} empty={empty}>
       {({ id, name, description, status }) => (
-        <Row key={id} name={name} description={description}>
+        <Row key={id} name={name} description={description} href={boardHref(id)}>
           {status === 'ARCHIVED' && (
             <Chip tone="info" icon={Archive}>
               Archived
@@ -65,9 +64,13 @@ export function BoardList({
           )}
           {isOwner && (
             <ButtonLink
-              href={boardHref(id)}
+              href={`${boardHref(id)}/settings`}
               aria-label={`Settings of ${name}`}
-              className={cn(GHOST_LINK, 'h-8 self-start px-3 text-label md:self-auto')}
+              // Above the link of the row, which covers all of it, and in sight on the hover of both.
+              className={cn(
+                GHOST_LINK,
+                'relative h-8 self-start px-3 text-label hover:bg-foreground/9 active:bg-foreground/9 md:self-auto',
+              )}
             >
               Settings
             </ButtonLink>

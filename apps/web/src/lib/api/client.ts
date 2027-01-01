@@ -14,6 +14,7 @@ import {
   SUCCESS_CODE,
   successEnvelopeSchema,
 } from '@workaholyx/contracts';
+import { observeServerDate } from '../server-clock';
 import { currentGeneration } from '../session/generation';
 import { ApiError } from './errors';
 import { parseAnswer, type Schema } from './parse';
@@ -115,6 +116,7 @@ async function send<T extends Schema>(
       body: sent === undefined ? null : JSON.stringify(sent),
       signal,
     });
+    observeServerDate(response.headers.get('Date'));
     text = await response.text();
   } catch (cause) {
     signal.throwIfAborted();

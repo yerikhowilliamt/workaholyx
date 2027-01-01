@@ -39,7 +39,8 @@ const MORE_BOARDS = 'More boards are listed under All boards.';
 /**
  * Where the person is, in the navigation bar (design.md 6.6): the workspace of the address and, on
  * a board's address, the board, each with a menu of the others. It shows only what the page itself
- * has read and was not refused, and sends nothing until a menu is opened.
+ * has read and was not refused. It sends nothing until a menu is opened, with one exception: once
+ * the organization of a board was refused, it reads the workspace and the organization again.
  */
 export function Location({ user }: { user: CurrentUser }) {
   const params = useParams<{ workspaceId?: string; boardId?: string }>();

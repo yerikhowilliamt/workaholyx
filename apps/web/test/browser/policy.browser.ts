@@ -3,6 +3,7 @@
 // error page are watched in design-system.browser.ts.
 import { type BrowserContext, expect, type Page, test } from '@playwright/test';
 import { clientAddress, registeredAccount, verifiedAccount } from './accounts';
+import { inMinutes, insertedCard } from './boards';
 import { insertedBoard, insertedOrganization, insertedWorkspace } from './organizations';
 import { googleButton, sessionOf, withGoogle } from './google-stand-in';
 import { googleWebOrigin, webOrigin } from './stack';
@@ -80,12 +81,13 @@ async function visitor(page: Page, context: BrowserContext, withClientId: boolea
   };
 }
 
-/** A verified account with an organization, a workspace and a board to open. */
+/** A verified account with an organization, a workspace and a board with a card to open. */
 async function populated() {
   const verified = await verifiedAccount();
   const organization = await insertedOrganization({ member: verified, name: 'Acme' });
   const workspace = await insertedWorkspace(organization, verified, 'Design');
   const board = await insertedBoard(workspace, verified, { name: 'Q1 close' });
+  await insertedCard(board, verified, { title: 'First', dueAt: inMinutes(-60) });
   return { verified, organization, workspace, board };
 }
 
@@ -130,6 +132,7 @@ for (const withClientId of [false, true]) {
     const pages: readonly Visit[] = [
       [`/workspaces/${workspace}`, 'Design'],
       [`/workspaces/${workspace}/boards/new`, 'New board'],
+      [`/boards/${board}`, 'Q1 close'],
       [`/boards/${board}/settings`, 'Board settings'],
       [`/workspaces/${workspace}/members`, 'Design'],
       [`/workspaces/${workspace}/invitations`, 'Design'],
