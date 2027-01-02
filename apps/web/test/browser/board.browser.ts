@@ -547,7 +547,8 @@ test.describe('the layout', () => {
     const room = () =>
       page.evaluate(() => getComputedStyle(document.documentElement).scrollPaddingTop);
     const before = await room();
-    // The header holds no control and no error yet, so the test puts them there.
+    // The header holds no error, and its one control is the dock's search, which has its own
+    // place: the test puts a control and an error of its own right after the heading.
     await heading(page, 'Q1 close').evaluate((element) => {
       const control = Object.assign(document.createElement('button'), { textContent: 'Inserted' });
       const error = document.createElement('p');

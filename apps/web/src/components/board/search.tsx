@@ -3,7 +3,7 @@
 
 import { Search as SearchIcon } from 'lucide-react';
 import Link from 'next/link';
-import { useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { cn } from '../../lib/cn';
 import { Icon } from '../icon';
 import { Button } from '../ui/button';
@@ -30,17 +30,24 @@ function isInHeader(): boolean {
   return dock !== null && getComputedStyle(dock).position === 'static';
 }
 
+/** A title is matched by the words it shows, however its accents and spaces were put in. */
+const plain = (text: string) => text.normalize('NFC').replace(/\s+/g, ' ').toLowerCase();
+
 export function Search({ linkOf }: { linkOf: LinkOf }) {
   const [open, setOpen] = useState(false);
   const chosen = useRef(false);
   // In the header there is no room above the button.
   const below = useSyncExternalStore(onResize, isInHeader, () => false);
+  useEffect(() => {
+    // Moved into the header of a scrolled board, the button and its search would be out of sight.
+    if (open) document.querySelector('[data-search]')?.scrollIntoView({ block: 'nearest' });
+  }, [open, below]);
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <Tooltip label="Search cards">
         <PopoverTrigger asChild>
           <Button
-            variant="ghost"
+            variant={open ? 'secondary' : 'ghost'}
             size="icon"
             aria-label="Search cards"
             // Where the focus goes when the card that was open is not on the board.
@@ -54,6 +61,8 @@ export function Search({ linkOf }: { linkOf: LinkOf }) {
       <PopoverContent
         aria-label="Search cards"
         side={below ? 'bottom' : 'top'}
+        // 12px from the dock; the floating one has 6px of its own around the button.
+        sideOffset={below ? 12 : 18}
         // The input stays by the button, so that it does not move while results arrive. It is first
         // for the keyboard also where the results stand above it.
         className={cn('flex w-popover', below ? 'flex-col' : 'flex-col-reverse')}
@@ -84,13 +93,13 @@ function Found({ linkOf, below, choose }: { linkOf: LinkOf; below: boolean; choo
   // Every card of the snapshot, cancelled ones too, and never only those on the screen.
   const { columns } = useBoard();
   const [typed, setTyped] = useState('');
-  const term = typed.trim().toLowerCase();
+  const term = plain(typed).trim();
   const found =
     term === ''
       ? []
       : columns.flatMap(({ label, cards }) =>
           cards
-            .filter(({ title }) => title.toLowerCase().includes(term))
+            .filter(({ title }) => plain(title).includes(term))
             .map((card) => ({ ...card, column: label })),
         );
   const none = term !== '' && found.length === 0;

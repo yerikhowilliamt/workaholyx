@@ -109,7 +109,7 @@ function ShownBoard({
             </p>
           </div>
           {/* Before the columns for the keyboard, wherever it stands. */}
-          <Dock linkOf={linkOf} />
+          <Dock linkOf={linkOf} beside={cardId !== null} />
         </header>
         {readOnly && (
           <Alert tone="info" icon={Archive} banner>
@@ -196,6 +196,8 @@ function useOpenCard(boardId: string, columns: readonly BoardColumn[]) {
       window.history.back();
     },
     giveFocusBack: () => {
+      // Not taken from where the person has gone while the panel slid away.
+      if (document.activeElement !== document.body) return;
       const { id, status } = last.current;
       // The card, or else its column, or else, when that is not shown, the search.
       for (const selector of [

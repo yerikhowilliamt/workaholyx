@@ -220,7 +220,7 @@
   --spacing-dialog: 480px;
   --spacing-menu: 160px;
   /* The search of a board, and never wider than a narrow screen leaves it. */
-  --spacing-popover: min(320px, 100vw - 16px);
+  --spacing-popover: min(420px, 100vw - 16px);
   /* The avatar of a card (section 6.2); 22px is not a step of the scale. */
   --spacing-avatar-sm: 22px;
   /* A column of a board beside others, and the narrowest one when all are in sight (section 4.4). */
