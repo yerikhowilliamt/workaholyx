@@ -58,23 +58,40 @@ export async function comeBack(page: Page): Promise<void> {
 
 /** Comes back to the tab, and waits until the page has dealt with what it then read at `url`. */
 export async function comeBackAndRead(page: Page, url: string): Promise<void> {
+  const sent: Request[] = [];
+  const over = new Set<Request>();
+  const note = (request: Request) => sent.push(request);
+  const end = (request: Request) => over.add(request);
+  page.on('request', note);
+  page.on('requestfinished', end);
+  page.on('requestfailed', end);
   // The page sends no second request while it still deals with the first answer, so the second round
   // starts only after that.
   for (let round = 0; round < 2; round += 1) {
-    let isAsked = false;
-    const answer = page.waitForResponse(url);
-    const asked = page.waitForRequest(url).then(() => {
-      isAsked = true;
+    sent.length = 0;
+    let read: Request | undefined;
+    const asked = page.waitForRequest(url).then((request) => {
+      read = request;
     });
     await expect
       .poll(async () => {
-        if (!isAsked) await comeBack(page);
-        return isAsked;
+        if (read === undefined) await comeBack(page);
+        return read !== undefined;
       })
       .toBe(true);
     await asked;
-    await (await answer).finished();
+    // Not the answer's finished(): it never settles for a read the page gave up after its headers,
+    // which it does when it asks again in its place. That later read is the one to wait for.
+    await expect
+      .poll(() => {
+        const reads = sent.filter((request) => request.url() === read?.url());
+        return reads.every((request) => over.has(request)) && reads.at(-1)?.failure() === null;
+      })
+      .toBe(true);
   }
+  page.off('request', note);
+  page.off('requestfinished', end);
+  page.off('requestfailed', end);
 }
 
 /**

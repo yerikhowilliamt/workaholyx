@@ -795,3 +795,33 @@ for (const scheme of ['dark', 'light'] as const) {
     await expectFingerSize(rows(page).first());
   });
 }
+
+// A refused list reads the workspace again, and gives up the read of it that is under way. Here the
+// refusal comes when the page has that read's headers and not yet its body, so the answer the helper
+// saw first never finishes.
+test('waits for the read that the page asks in place of one it gave up', async ({ page }) => {
+  const account = await verifiedAccount();
+  const organization = await insertedOrganization({ member: account, name: 'Acme' });
+  const id = await insertedWorkspace(organization, account, 'Design');
+  await openAs(page, account, `/workspaces/${id}`);
+  await expect(main(page).getByRole('heading', { name: 'No boards yet' })).toBeVisible();
+  const path = `/api/workspaces/${id}`;
+  await page.evaluate((slow) => {
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    const read = Response.prototype.text;
+    Response.prototype.text = async function (this: Response) {
+      if (new URL(this.url).pathname === slow) await new Promise((done) => setTimeout(done, 500));
+      return read.call(this);
+    };
+  }, path);
+  const seen = Promise.withResolvers<undefined>();
+  page.on('response', (response) => {
+    if (new URL(response.url()).pathname === path) seen.resolve(undefined);
+  });
+  await page.route(`**${path}/boards`, async (route) => {
+    await seen.promise;
+    await refuse(route, 403, 'FORBIDDEN');
+  });
+  await comeBackAndRead(page, `**${path}`);
+  await expect(page.getByRole('region', { name: 'Boards' }).getByRole('alert')).toBeVisible();
+});
