@@ -23,7 +23,6 @@ import {
 } from '../../../api/test/support/fixtures';
 import { openSchemaSession, type SchemaSession } from '../../../api/test/support/schema';
 import { uuidv7 } from '../../../api/src/common/ids/uuidv7';
-import { accountMenu } from './account-menu';
 import { type Account, clientAddress } from './accounts';
 import { sessionOf } from './google-stand-in';
 import { recorded, webOrigin } from './stack';
@@ -43,7 +42,8 @@ export async function open(page: Page, path: string): Promise<void> {
 export async function openAs(page: Page, account: Account, path: string): Promise<void> {
   await sessionOf(page.context(), account);
   await open(page, path);
-  await expect(accountMenu(page)).toBeVisible();
+  // Not by role: a modal panel that the address opens hides the menu from roles, and can be first.
+  await expect(page.locator('[aria-label^="Account menu, "]')).toBeVisible();
 }
 
 /** The person comes back to the tab: it is hidden, then visible again. */

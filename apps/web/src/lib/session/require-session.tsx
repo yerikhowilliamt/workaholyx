@@ -81,13 +81,13 @@ export function ReadFailure({
   error,
   again,
   variant,
-  inPanel = false,
+  text,
 }: {
   error: unknown;
   again: () => Promise<unknown>;
   variant?: 'secondary';
-  /** The panel gives the focus to its own heading, and the page behind it must not move. */
-  inPanel?: boolean;
+  /** Said in the place of the error's own words. */
+  text?: string | undefined;
 }) {
   const retry = useAction(async () => {
     await again();
@@ -96,7 +96,10 @@ export function ReadFailure({
   // Runs while the button is still in the page.
   useLayoutEffect(
     () => () => {
-      focused.current = document.activeElement;
+      const active = document.activeElement;
+      // A panel looks after its own focus. A failure of the page behind it that ends in the same
+      // moment would otherwise move that page, and the focus out of the panel.
+      focused.current = active?.closest('[role="dialog"]') ? null : active;
     },
     [],
   );
@@ -104,16 +107,15 @@ export function ReadFailure({
     () => () => {
       // The button is gone and took the focus with it, and the page shows below its heading. Not
       // when the focus was elsewhere: the page would jump to its top.
-      if (inPanel) return;
       if (focused.current?.isConnected === false && document.activeElement === document.body) {
         document.querySelector('h1')?.focus();
       }
     },
-    [inPanel],
+    [],
   );
   return (
     <>
-      <Alert tone="danger">{errorText(error)}</Alert>
+      <Alert tone="danger">{text ?? errorText(error)}</Alert>
       <Button variant={variant} loading={retry.pending} onClick={() => void retry.run()}>
         Try again
       </Button>

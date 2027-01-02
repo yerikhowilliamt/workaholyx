@@ -6,6 +6,7 @@ import { useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { BoardCard } from '../../components/board/board-card';
 import { Banners, Fields, Panel, Status } from '../../components/board/card-detail';
+import { type Change, HistoryEntry } from '../../components/board/history-entry';
 import { Icon } from '../../components/icon';
 import { Alert, Chip } from '../../components/ui/alert';
 import { Button, ButtonLink } from '../../components/ui/button';
@@ -173,6 +174,61 @@ const PANEL_STATES: CardSummary[] = [
   sample('Being deleted', { deletion: { state: 'PURGE_AUTHORIZED', earliestDeletionAt: NOW_ISO } }),
 ];
 
+const REVISION = {
+  failed: false,
+  reason: <p className="whitespace-pre-wrap">The total of March does not match the bank.</p>,
+};
+const LABELS = {
+  TO_DO: 'To Do',
+  IN_PROGRESS: 'In Progress',
+  AWAITING_REVIEW: 'Awaiting Review',
+  IN_REVIEW: 'In Review',
+  DONE: 'Done',
+  CANCELLED: 'Cancelled',
+};
+function change(id: string, more: Partial<Change>): Change {
+  return {
+    id,
+    sequence: 1,
+    changeType: 'CREATED',
+    actor: ADA,
+    fromStatus: null,
+    toStatus: null,
+    workSummary: null,
+    reason: null,
+    fields: [],
+    assignments: [],
+    comment: null,
+    attachment: null,
+    persistedAt: YESTERDAY,
+    disputeClosesAt: null,
+    finality: 'OPEN',
+    ...more,
+  };
+}
+const CHANGES: Change[] = [
+  change('submitted', {
+    changeType: 'SUBMITTED',
+    fromStatus: 'IN_PROGRESS',
+    toStatus: 'AWAITING_REVIEW',
+    workSummary: 'Every line is matched.\nTwo differ by a rounding.',
+    disputeClosesAt: IN_SIX_DAYS,
+  }),
+  change('edited', {
+    changeType: 'METADATA_EDITED',
+    actor: GRACE,
+    fields: [
+      { field: 'DESCRIPTION', before: null, after: 'Check every line. '.repeat(20) },
+      { field: 'DUE_AT', before: null, after: TODAY_17 },
+    ],
+  }),
+  change('replaced', {
+    changeType: 'ASSIGNMENT_REPLACED',
+    actor: GRACE,
+    assignments: [{ role: 'ASSIGNEE', previous: GRACE, next: ADA, reason: 'MEMBER_LEFT' }],
+  }),
+];
+
 function PanelSample() {
   const [open, setOpen] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
@@ -197,10 +253,15 @@ function PanelSample() {
         closeLabel="Close card"
       >
         <Panel title={PANEL.title} top={<Status card={PANEL} name={shown.statusName} />}>
-          <Fields card={PANEL} {...shown} />
+          <Fields card={PANEL} {...shown} revision={REVISION} />
           {PANEL_STATES.map((card) => (
             <Banners key={card.id} card={card} {...shown} />
           ))}
+          <ol aria-label="History" className="flex flex-col gap-4">
+            {CHANGES.map((change) => (
+              <HistoryEntry key={change.id} change={change} {...shown} labels={LABELS} />
+            ))}
+          </ol>
         </Panel>
       </Sheet>
     </>

@@ -61,7 +61,7 @@ export function DragHandle({ close }: { close: () => void }) {
  * Without a control the content cannot take the focus, and the keyboard then scrolls nothing: the
  * focus stays on Close, outside of it.
  */
-export function focusableWithoutControl(content: HTMLDivElement | null) {
+function focusableWithoutControl(content: HTMLDivElement | null) {
   if (content?.querySelector('a[href], button, input, select, textarea') === null) {
     content.tabIndex = 0;
   }

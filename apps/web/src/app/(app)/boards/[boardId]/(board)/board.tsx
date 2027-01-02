@@ -107,7 +107,15 @@ function ShownBoard({
         linkOf={linkOf}
         readOnly={readOnly}
       />
-      <ShownContext value={{ ...summary, user, isWorkspaceOwner: ownsBoards(workspace), now }}>
+      <ShownContext
+        value={{
+          ...summary,
+          user,
+          isWorkspaceOwner: ownsBoards(workspace),
+          labels: workspace.labels,
+          now,
+        }}
+      >
         <Sheet open={cardId !== null} close={close} closed={giveFocusBack} closeLabel="Close card">
           {shownId !== null && <CardDetail key={shownId} cardId={shownId} close={close} />}
         </Sheet>

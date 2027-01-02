@@ -14,16 +14,15 @@ import { Avatar } from '../avatar';
 import { Icon } from '../icon';
 import { useScopeRead } from '../scope';
 import { Alert } from '../ui/alert';
-import { focusableWithoutControl } from '../ui/dialog';
 import { SheetTitle } from '../ui/sheet';
 import { Spinner } from '../ui/spinner';
 import { Deadline } from './board-card';
 import { useBoard } from './board-context';
+import { History, revisionOf, useFocusAfterFailure, useHistory } from './card-history';
 import { STATUS_ICONS } from './columns';
+import { PRIORITIES } from './history-entry';
 import { PriorityGlyph } from './priority-glyph';
 import { type CardState, cardStates } from './state-indicator';
-
-const PRIORITIES = { HIGH: 'High', NORMAL: 'Normal', LOW: 'Low' } as const;
 
 /** What a state means for the person, under its name. */
 const EXPLAINED: Record<Exclude<CardState['kind'], 'hold' | 'not-final'>, string> = {
@@ -68,6 +67,13 @@ function ReadCard({ cardId, close }: Props) {
   useEffect(() => {
     if (isGone) void cache.invalidateQueries({ queryKey: boardKey(user, board.id), exact: true });
   }, [isGone, cache, user, board.id]);
+  const history = useHistory(
+    cardId,
+    !isGone && card?.revisionRequested === true,
+    // What may not be read any more: the card says what is there now.
+    () =>
+      void cache.invalidateQueries({ queryKey: cacheKey({ user }, cardId, 'card'), exact: true }),
+  );
   // Until the answer is there, the card as the board shows it names the panel.
   const known = columns.flatMap((column) => column.cards).find(({ id }) => id === cardId);
 
@@ -89,16 +95,21 @@ function ReadCard({ cardId, close }: Props) {
     >
       {card === undefined ? (
         failed ? (
-          <ReadFailure error={error} again={again} inPanel />
+          <ReadFailure error={error} again={again} />
         ) : (
           <Spinner aria-label="Loading" />
         )
       ) : (
         <>
-          {error !== null && (
-            <ReadFailure error={error} again={again} variant="secondary" inPanel />
-          )}
-          <Fields card={card} statusName={statusName} timeZone={workspace.timezone} now={now} />
+          {error !== null && <ReadFailure error={error} again={again} variant="secondary" />}
+          <Fields
+            card={card}
+            statusName={statusName}
+            timeZone={workspace.timezone}
+            now={now}
+            revision={revisionOf(history)}
+          />
+          <History history={history} />
         </>
       )}
     </Panel>
@@ -124,23 +135,14 @@ export function Panel({
   useEffect(() => {
     heading.current?.focus();
   }, []);
-  const wasFailed = useRef(false);
-  useEffect(() => {
-    const isOver = wasFailed.current && !failed;
-    wasFailed.current = failed;
-    // "Try again" has left the page with the focus.
-    const lost: (Element | null | undefined)[] = [
-      document.body,
-      heading.current?.closest('[role="dialog"]'),
-    ];
-    if (isOver && lost.includes(document.activeElement)) heading.current?.focus();
-  }, [failed]);
+  useFocusAfterFailure(failed, heading);
   return (
     <>
       {/* As high as the close button, which stands over its end. */}
       <div className="flex min-h-11 shrink-0 items-center gap-2 pr-16 pl-6 max-md:pl-5">{top}</div>
+      {/* Always, whatever it holds when it opens: a "Try again" that is there can leave. */}
       <div
-        ref={focusableWithoutControl}
+        tabIndex={0}
         className="flex min-h-0 flex-col gap-4.5 overflow-y-auto px-6 pt-3 pb-6 max-md:px-5"
       >
         <SheetTitle
@@ -202,10 +204,20 @@ interface Shown {
   readonly statusName: string;
   readonly timeZone: string;
   readonly now: Date;
+  /** What is known about the last request for a revision. It is read outside: nothing here reads. */
+  readonly revision?: { readonly failed: boolean; readonly reason: ReactNode };
 }
 
 /** Every state of the card with what it means, the most important first (design.md §5.1). */
-export function Banners({ card, statusName, timeZone, now }: Shown & { card: BannerCard }) {
+export function Banners({
+  card,
+  statusName,
+  timeZone,
+  now,
+  revision,
+}: Shown & { card: BannerCard }) {
+  const row = useRef<HTMLDivElement>(null);
+  useFocusAfterFailure(revision?.failed === true, row);
   return (
     <>
       {cardStates(card, timeZone, now).map((state) => {
@@ -218,10 +230,17 @@ export function Banners({ card, statusName, timeZone, now }: Shown & { card: Ban
         );
       })}
       {card.revisionRequested && (
-        <p className="flex items-center gap-3 rounded-sm bg-foreground/5 px-3 py-2">
-          <Icon icon={CornerUpLeft} className="shrink-0 text-muted-foreground" />
-          Revision requested
-        </p>
+        <div
+          ref={row}
+          tabIndex={-1}
+          className="flex gap-3 rounded-sm bg-foreground/5 px-3 py-2 outline-none"
+        >
+          <Icon icon={CornerUpLeft} className="mt-1 shrink-0 text-muted-foreground" />
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <p>Revision requested</p>
+            {revision?.reason}
+          </div>
+        </div>
       )}
     </>
   );
@@ -232,6 +251,7 @@ export function Fields({
   statusName,
   timeZone,
   now,
+  revision,
 }: Shown & {
   card: BannerCard &
     Pick<Card, 'status' | 'priority' | 'dueAt' | 'effectiveCompletedAt' | 'description'>;
@@ -239,7 +259,13 @@ export function Fields({
   const { dueAt, effectiveCompletedAt: completedAt, description } = card;
   return (
     <>
-      <Banners card={card} statusName={statusName} timeZone={timeZone} now={now} />
+      <Banners
+        card={card}
+        statusName={statusName}
+        timeZone={timeZone}
+        now={now}
+        {...(revision !== undefined && { revision })}
+      />
       <dl className="flex flex-col gap-0.5">
         <Row name="Assignee">
           <Avatar name={card.assignee.name} small />
@@ -297,12 +323,13 @@ function bannerText(card: BannerCard, state: CardState, status: string): [string
 
 function holdText({ heldRoles, assignee, reviewer }: BannerCard, status: string): [string, string] {
   const held = [
-    heldRoles.includes('ASSIGNEE') && { name: assignee.name, role: 'a new assignee' },
-    heldRoles.includes('REVIEWER') &&
-      reviewer !== null && { name: reviewer.name, role: 'a new reviewer' },
+    heldRoles.includes('ASSIGNEE') && { ...assignee, role: 'a new assignee' },
+    heldRoles.includes('REVIEWER') && reviewer !== null && { ...reviewer, role: 'a new reviewer' },
   ].filter((one) => one !== false);
+  // One person in both roles is named once. By ID: two people can have one name.
+  const people = new Map(held.map(({ id, name }) => [id, name]));
   return [
-    `On hold. ${held.map(({ name }) => name).join(' and ')} can no longer work on this card.`,
+    `On hold. ${[...people.values()].join(' and ')} can no longer work on this card.`,
     `No step is possible until a workspace owner chooses ${held.map(({ role }) => role).join(' and ')}. The status stays ${status}.`,
   ];
 }

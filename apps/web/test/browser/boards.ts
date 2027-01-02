@@ -4,8 +4,13 @@ import { type BrowserContext, expect, type Page } from '@playwright/test';
 import { CLIENT_VERSION, CLIENT_VERSION_HEADER } from '@workaholyx/contracts';
 import { databaseUrl, runPrefix } from '../../../api/test/integration/global-setup';
 import {
+  type CardChangeOverrides,
+  type CardField,
   insertCard,
+  insertCardAssignmentChange,
   insertCardChange,
+  insertCardFieldChange,
+  type ReplacementReason,
   insertCardDeletionRequest,
   insertDisputeCase,
   insertFinishedCard,
@@ -148,6 +153,76 @@ export async function insertedCard(
       );
     }
     return cardId;
+  });
+}
+
+export interface Change {
+  type: NonNullable<CardChangeOverrides['changeType']>;
+  from?: Status;
+  to?: Status;
+  /** The work summary. */
+  summary?: string;
+  reason?: string;
+  at?: Date;
+  /** By default a week after `at`. */
+  closesAt?: Date;
+  finality?: NonNullable<CardChangeOverrides['finality']>;
+  /** Before and after as they are stored: a value, or null for none. */
+  fields?: [CardField, string | null, string | null][];
+  replaced?: {
+    role: 'ASSIGNEE' | 'REVIEWER';
+    previous: Pick<Person, 'email'>;
+    next: Pick<Person, 'email'>;
+    why: ReplacementReason;
+  }[];
+}
+
+/** Writes changes at the end of a card's history, oldest first. They change nothing of the card. */
+export async function cardHistory(
+  cardId: string,
+  actor: Pick<Person, 'email'>,
+  changes: readonly Change[],
+): Promise<void> {
+  await inDatabase(async (client) => {
+    const userId = async ({ email }: Pick<Person, 'email'>) => {
+      const { rows } = await client.query<{ id: string }>('SELECT id FROM users WHERE email = $1', [
+        email,
+      ]);
+      if (rows[0] === undefined) throw new Error('The person is not in the test database.');
+      return rows[0].id;
+    };
+    const actorUserId = await userId(actor);
+    for (const { type, from, to, summary, reason, at, closesAt, finality, ...rows } of changes) {
+      const changeId = await insertCardChange(client, {
+        cardId,
+        actorUserId,
+        changeType: type,
+        fromStatus: from ?? null,
+        toStatus: to ?? null,
+        workSummary: summary ?? null,
+        reason: reason ?? null,
+        ...(at !== undefined && { persistedAt: at }),
+        ...(closesAt !== undefined && { disputeClosesAt: closesAt }),
+        ...(finality !== undefined && { finality }),
+      });
+      for (const [field, before, after] of rows.fields ?? []) {
+        await insertCardFieldChange(client, {
+          changeId,
+          field,
+          beforeValue: JSON.stringify(before),
+          afterValue: JSON.stringify(after),
+        });
+      }
+      for (const { role, previous, next, why } of rows.replaced ?? []) {
+        await insertCardAssignmentChange(client, {
+          changeId,
+          role,
+          previousUserId: await userId(previous),
+          newUserId: await userId(next),
+          reason: why,
+        });
+      }
+    }
   });
 }
 

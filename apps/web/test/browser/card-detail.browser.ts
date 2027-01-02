@@ -28,6 +28,7 @@ import {
   comeBackAndRead,
   deactivateInWorkspace,
   heading,
+  holdAnswer,
   insertedBoard,
   insertMembers,
   link,
@@ -63,6 +64,54 @@ const tick = (page: Page) => page.evaluate(() => new Promise((done) => setTimeou
 
 const hasFocusInside = (page: Page) =>
   page.evaluate(() => document.activeElement?.closest('[role="dialog"]') != null);
+
+/** From the title: Tab to Close and back, after which the keyboard scrolls the text of the panel. */
+async function expectKeyboardScrolls(page: Page): Promise<void> {
+  // "Show history" is the one control inside the text, so Tab passes it on the way to Close.
+  for (const name of ['Show history', 'Close card']) {
+    await page.keyboard.press('Tab');
+    await expect(button(page, name)).toBeFocused();
+  }
+  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Shift+Tab');
+  const body = title(page).locator('..');
+  await expect(body).toBeFocused();
+  const scrolledTo = () => body.evaluate((element) => element.scrollTop);
+  // Reaching the button has scrolled to it.
+  await page.keyboard.press('Home');
+  await expect.poll(scrolledTo).toBe(0);
+  await page.keyboard.press('PageDown');
+  await expect.poll(scrolledTo).toBeGreaterThan(0);
+}
+
+/**
+ * Keeps back what the page would do in a next task without a delay, which is how the query library
+ * hands on an answer. `letGo` then does all of it in one step.
+ */
+async function holdResults(page: Page) {
+  const held = await page.evaluateHandle(() => {
+    const real = window.setTimeout.bind(window);
+    const waiting: TimerHandler[] = [];
+    window.setTimeout = ((run: TimerHandler, ms?: number) =>
+      ms ? real(run, ms) : waiting.push(run)) as typeof window.setTimeout;
+    return {
+      waiting,
+      letGo: () => {
+        for (let run = waiting.shift(); run !== undefined; run = waiting.shift()) {
+          (run as () => void)();
+        }
+        window.setTimeout = real;
+      },
+    };
+  });
+  return {
+    count: () => held.evaluate(({ waiting }) => waiting.length),
+    letGo: () =>
+      held.evaluate(({ letGo }) => {
+        letGo();
+      }),
+  };
+}
 
 async function box(target: Locator) {
   const found = await target.boundingBox();
@@ -251,7 +300,10 @@ test.describe('what it shows', () => {
       '10 Mar 2026, 11:02 GMT+7',
       /High$/,
     ]);
-    await expect(panel(page).getByRole('heading', { level: 3 })).toHaveText('Description');
+    await expect(panel(page).getByRole('heading', { level: 3 })).toHaveText([
+      'Description',
+      'History',
+    ]);
     const text = panel(page).getByText('First line');
     await expect(text).toBeVisible();
     // Not `toHaveText()`, which takes a line break for a space.
@@ -315,6 +367,26 @@ test.describe('what it shows', () => {
     );
   });
 
+  test('names once a person who holds both roles', async ({ page }) => {
+    const { owner, colleague, organization, workspace, board, address } = await boardWithPeople();
+    const [namesake] = await insertMembers(organization, [{ name: colleague.name }]);
+    if (namesake === undefined) throw new Error('No member was inserted.');
+    await addToWorkspace(organization, workspace, namesake);
+    const one = await insertedCard(board, colleague, { title: 'One', reviewer: colleague });
+    const two = await insertedCard(board, colleague, { title: 'Two', reviewer: namesake });
+    await deactivateInWorkspace(workspace, colleague);
+    await deactivateInWorkspace(workspace, namesake);
+    const text = (who: string) =>
+      `On hold. ${who} can no longer work on this card.No step is possible until a workspace owner chooses a new assignee and a new reviewer. The status stays To Do.`;
+    await openAs(page, owner, `${address}/cards/${one}`);
+    await expect(panel(page).getByRole('status')).toHaveText(text('Carl Colleague'));
+    // Two people with one name are two.
+    await open(page, `${address}/cards/${two}`);
+    await expect(panel(page).getByRole('status')).toHaveText(
+      text('Carl Colleague and Carl Colleague'),
+    );
+  });
+
   test('names a case by how it began', async ({ page }) => {
     const { owner, board, address, id, cardAddress } = await oneCard();
     const conflicted = await insertedCard(board, owner, { title: 'Two changes' });
@@ -324,8 +396,9 @@ test.describe('what it shows', () => {
     await expect(panel(page).getByRole('status')).toHaveText(
       'Under review by ownerA workspace owner is deciding a dispute. Nobody can change this card until then.',
     );
-    // Nothing to do here: closing is all.
-    await expect(panel(page).getByRole('button')).toHaveCount(1);
+    // Nothing to do here: closing and reading the history are all.
+    await expect(panel(page).getByRole('button')).toHaveCount(2);
+    await expect(button(page, 'Show history')).toBeVisible();
     await expect(panel(page).getByRole('link')).toHaveCount(0);
     await open(page, `${address}/cards/${conflicted}`);
     await expect(panel(page).getByRole('status')).toContainText('Conflict — awaiting owner');
@@ -444,6 +517,9 @@ test.describe('what it shows', () => {
     const old = await context.request.get(`${webOrigin()}/api/cards/${id}`);
     await open(page, cardAddress);
     await expect(title(page)).toHaveText(TITLE);
+    // The board gives the title before the card has been read, and a read under way would be the
+    // one used after coming back: the card's own rows say that it has ended.
+    await expect(names(page).first()).toBeVisible();
     await retitleCard(id, 'Newer', true);
     await comeBack(page);
     await expect(title(page)).toHaveText('Newer');
@@ -562,13 +638,7 @@ test.describe('the panel', () => {
       await openAs(page, owner, address);
       await cardLink(page, TITLE).click();
       await expect(names(page).first()).toBeVisible();
-      await page.keyboard.press('Tab');
-      await expect(button(page, 'Close card')).toBeFocused();
-      await page.keyboard.press('Shift+Tab');
-      const body = title(page).locator('..');
-      await expect(body).toBeFocused();
-      await page.keyboard.press('PageDown');
-      await expect.poll(() => body.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+      await expectKeyboardScrolls(page);
     });
   }
 
@@ -683,6 +753,71 @@ test.describe('the panel', () => {
       await tryAgain();
     });
   }
+
+  for (const width of [1024, 1280]) {
+    test(`keeps the panel when the board recovers with the card: ${String(width)}px`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width, height: 600 });
+      const { owner, board, address } = await boardWithPeople();
+      let last = '';
+      for (let n = 1; n <= 12; n += 1) {
+        last = await insertedCard(board, owner, { title: `Card ${String(n)}` });
+      }
+      await openAs(page, owner, address);
+      await cardLink(page, 'Card 12').click();
+      await expect(names(page).first()).toBeVisible();
+      const height = () => page.evaluate(() => window.scrollY);
+      const before = await height();
+      expect(before).toBeGreaterThan(0);
+      // Behind a modal panel the button of the board is hidden from roles.
+      const buttons = page.getByRole('button', { name: 'Try again', includeHidden: true });
+      for (const url of [boardUrl(board), cardUrl(last)]) {
+        await page.route(url, (route) => refuse(route, 500, 'INTERNAL'));
+      }
+      await comeBack(page);
+      await expect(buttons).toHaveCount(2);
+      await page.unroute(boardUrl(board));
+      await page.unroute(cardUrl(last));
+      const held = [
+        await holdAnswer(page, boardUrl(board), 'GET'),
+        await holdAnswer(page, cardUrl(last), 'GET'),
+      ];
+      // The one in the panel reads both again.
+      await panel(page).getByRole('button', { name: 'Try again' }).click();
+      await Promise.all(held.map(({ arrived }) => arrived));
+      const results = await holdResults(page);
+      await Promise.all(held.map(({ release }) => release()));
+      await expect.poll(results.count).toBeGreaterThanOrEqual(2);
+      await results.letGo();
+      await expect(buttons).toHaveCount(0);
+      await expect(title(page)).toBeFocused();
+      expect(await height()).toBe(before);
+    });
+  }
+
+  test('scrolls a card by keyboard that opens with a failed read in it', async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 600 });
+    const { owner, address, id } = await oneCard({
+      description: 'A long line of text. '.repeat(300),
+    });
+    await openAs(page, owner, address);
+    await cardLink(page, TITLE).click();
+    await expect(names(page).first()).toBeVisible();
+    await page.route(cardUrl(id), (route) => refuse(route, 500, 'INTERNAL'));
+    await comeBack(page);
+    await expect(button(page, 'Try again')).toBeVisible();
+    await button(page, 'Close card').click();
+    await expect(panel(page)).toHaveCount(0);
+    await page.unroute(cardUrl(id));
+    // Held, so that the panel opens with the failure of before still in it.
+    const held = await holdAnswer(page, cardUrl(id), 'GET');
+    await cardLink(page, TITLE).click();
+    await expect(button(page, 'Try again')).toBeVisible();
+    await held.release();
+    await expect(button(page, 'Try again')).toHaveCount(0);
+    await expectKeyboardScrolls(page);
+  });
 
   test('closes with a pull of the handle only', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });

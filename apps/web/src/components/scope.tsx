@@ -17,6 +17,7 @@ import { type ReactNode, useState } from 'react';
 import { request } from '../lib/api/client';
 import { ApiError } from '../lib/api/errors';
 import type { Schema } from '../lib/api/parse';
+import { readFailedAgain } from '../lib/query/use-list';
 import { ReadFailure, RequireSession } from '../lib/session/require-session';
 import { PageHeading } from './page-heading';
 import { TextLink } from './text-link';
@@ -59,8 +60,7 @@ export function readScope<T extends Schema>(path: `/${string}`, schema: T) {
 /**
  * The read behind `<Scope>`, for a part of a page that says "loading", "gone" and "failed" in its
  * own way. `refusal` is set only by an answer to this visit: one from an earlier visit says nothing
- * about now. `data` is never a refusal. `again` reads everything on the page that failed, not this
- * read alone: a page shows one failure at a time, and the next one would only take its place.
+ * about now. `data` is never a refusal. `again` is `readFailedAgain()`.
  */
 export function useScopeRead<T extends Schema>(
   queryKey: readonly string[],
@@ -85,8 +85,7 @@ export function useScopeRead<T extends Schema>(
     refusal: isRefusal && dataUpdatedAt !== earlier ? data : undefined,
     error,
     isFetchedAfterMount,
-    again: () =>
-      cache.refetchQueries({ type: 'active', predicate: ({ state }) => state.status === 'error' }),
+    again: () => readFailedAgain(cache),
   };
 }
 

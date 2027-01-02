@@ -2,7 +2,7 @@
 // layout renders the card panel and the panel reads this.
 'use client';
 
-import type { BoardSummary, CurrentUser } from '@workaholyx/contracts';
+import type { BoardSummary, CurrentUser, StatusLabels } from '@workaholyx/contracts';
 import { createContext, useContext } from 'react';
 
 /** One snapshot of the board: its columns are all that the API sends, the cancelled cards too. */
@@ -10,6 +10,8 @@ interface Shown extends BoardSummary {
   readonly user: CurrentUser;
   /** An effective Workspace Owner. It decides what is offered; the API decides what is done. */
   readonly isWorkspaceOwner: boolean;
+  /** The workspace's names of all six statuses, also of one without a column. */
+  readonly labels: StatusLabels;
   /** The server's time, the same moment for every card. */
   readonly now: Date;
 }

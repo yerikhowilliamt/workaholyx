@@ -378,6 +378,48 @@ test.describe('one workspace', () => {
     expect(reads.sort()).toEqual([`GET /organizations/${organization}`, `GET /workspaces/${id}`]);
   });
 
+  test('reads again with the "Try again" of a list all that failed, and nothing else', async ({
+    page,
+  }) => {
+    const account = await verifiedAccount();
+    const organization = await insertedOrganization({ member: account, name: 'Acme' });
+    const id = await insertedWorkspace(organization, account, 'Design');
+    await openAs(page, account, `/workspaces/${id}`);
+    await expect(main(page).getByRole('heading', { name: 'No boards yet' })).toBeVisible();
+    const workspace = `**/api/workspaces/${id}`;
+    const urls = [workspace, `**/api/organizations/${organization}`, `${workspace}/boards`];
+    for (const url of urls) await page.route(url, (route) => refuse(route, 429, 'RATE_LIMITED'));
+    for (const url of urls) await comeBackAndRead(page, url);
+    // One above the page, which shows one of its two failures at a time, and one of the list.
+    await expect(main(page).getByRole('alert')).toHaveCount(2);
+    for (const url of urls) await page.unroute(url);
+    const ofList = page.getByRole('region', { name: 'Boards' });
+    const tryAgain = async () => {
+      await ofList.getByRole('button', { name: 'Try again' }).click();
+      await expect(main(page).getByRole('alert')).toHaveCount(0);
+    };
+    expect((await received(tryAgain)).sort()).toEqual([
+      `GET /organizations/${organization}`,
+      `GET /workspaces/${id}`,
+      `GET /workspaces/${id}/boards`,
+    ]);
+
+    // Only the list failed now: the workspace and the organization are not read with it. A refusal
+    // is kept as data and not as a failure, and the list is read again all the same.
+    for (const [status, code] of [
+      [429, 'RATE_LIMITED'],
+      [403, 'FORBIDDEN'],
+    ] as const) {
+      await page.route(`${workspace}/boards`, (route) => refuse(route, status, code));
+      await comeBackAndRead(page, `${workspace}/boards`);
+      // A refusal reads the workspace again: that has to be over before the reads are counted.
+      await comeBackAndRead(page, workspace);
+      await expect(ofList.getByRole('alert')).toBeVisible();
+      await page.unroute(`${workspace}/boards`);
+      expect(await received(tryAgain)).toEqual([`GET /workspaces/${id}/boards`]);
+    }
+  });
+
   test('shows nothing of the workspace or organization seen before', async ({ page }) => {
     const account = await verifiedAccount();
     const acme = await insertedOrganization({ member: account, name: 'Acme' });

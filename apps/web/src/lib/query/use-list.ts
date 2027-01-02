@@ -1,4 +1,10 @@
-import { type InfiniteData, useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  hashKey,
+  type InfiniteData,
+  type QueryClient,
+  useInfiniteQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
 import { requestPage } from '../api/client';
 import { ApiError } from '../api/errors';
@@ -23,9 +29,12 @@ export function useList<T extends Schema>(
   path: `/${string}`,
   schema: T,
   {
+    enabled = true,
     gcTime,
     refused,
   }: {
+    /** False while nobody has asked for the list: nothing is read. */
+    enabled?: boolean;
     /** How long the rows stay in memory after the list has left the page, in ms. */
     gcTime?: number;
     refused?: () => void;
@@ -34,6 +43,7 @@ export function useList<T extends Schema>(
   const cache = useQueryClient();
   const query = useInfiniteQuery({
     queryKey: key,
+    enabled,
     // A refusal takes the place of a page. As an error it would stand beside the rows, and the next
     // read without an answer would bring them back.
     queryFn: ({ pageParam, signal }): Promise<Page<T> | ApiError> =>
@@ -96,7 +106,7 @@ export function useList<T extends Schema>(
         read = await (read.isFetching ? readWhole() : query.fetchNextPage());
       }
     },
-    again: () => query.refetch(),
+    again: () => readFailedAgain(cache, key),
     update: (change) => {
       const changed = (item: Page<T>['data'][number]) => {
         const next = change(item);
@@ -114,6 +124,19 @@ export function useList<T extends Schema>(
       );
     },
   };
+}
+
+/**
+ * What "Try again" reads: everything on the page that failed, not one read alone, because a page
+ * shows one failure at a time and the next one would only take its place. `also` is read whether it
+ * counts as failed or not: a list keeps its refusal as data.
+ */
+export function readFailedAgain(cache: QueryClient, also?: readonly string[]) {
+  const named = also && hashKey(also);
+  return cache.refetchQueries({
+    type: 'active',
+    predicate: ({ state, queryHash }) => state.status === 'error' || queryHash === named,
+  });
 }
 
 /** Null after the last page, and after a refusal. */
