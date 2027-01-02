@@ -61,10 +61,19 @@ interface Shown {
   readonly now: Date;
 }
 
+/** The short name of the zone now, as it is written after a time. */
+export function zoneName(timeZone: string, now: Date): string {
+  return momentText(now.toISOString(), timeZone, now).replace(/^.* /, '');
+}
+
 export function HistoryEntry({ change, labels, timeZone, now }: Shown & { change: Change }) {
   const { fromStatus, toStatus, disputeClosesAt } = change;
-  // The zone is named once above the list. It is the last word and holds no space.
-  const when = (instant: string) => momentText(instant, timeZone, now).replace(/ \S+$/, '');
+  // The zone named above the list is left out. Another one, as with summer time, stays.
+  const above = ` ${zoneName(timeZone, now)}`;
+  const when = (instant: string) => {
+    const text = momentText(instant, timeZone, now);
+    return text.endsWith(above) ? text.slice(0, -above.length) : text;
+  };
   const [first, ...more] = sentences(change);
   return (
     <li className="flex flex-col gap-1">

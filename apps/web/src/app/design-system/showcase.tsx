@@ -175,7 +175,6 @@ const PANEL_STATES: CardSummary[] = [
 ];
 
 const REVISION = {
-  failed: false,
   reason: <p className="whitespace-pre-wrap">The total of March does not match the bank.</p>,
 };
 const LABELS = {

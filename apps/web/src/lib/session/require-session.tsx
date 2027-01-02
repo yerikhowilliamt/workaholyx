@@ -2,7 +2,7 @@
 
 import type { CurrentUser } from '@workaholyx/contracts';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { type ReactNode, useEffect, useLayoutEffect, useRef } from 'react';
+import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef } from 'react';
 import { Alert } from '../../components/ui/alert';
 import { Button } from '../../components/ui/button';
 import { Spinner } from '../../components/ui/spinner';
@@ -82,21 +82,27 @@ export function ReadFailure({
   again,
   variant,
   text,
+  target,
 }: {
   error: unknown;
   again: () => Promise<unknown>;
   variant?: 'secondary';
   /** Said in the place of the error's own words. */
   text?: string | undefined;
+  /** Takes the focus when "Try again" had it and the failure is over. */
+  target?: RefObject<HTMLElement | null>;
 }) {
   const retry = useAction(async () => {
     await again();
   });
   const focused = useRef<Element>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  const hadFocus = useRef(false);
   // Runs while the button is still in the page.
   useLayoutEffect(
     () => () => {
       const active = document.activeElement;
+      hadFocus.current = active === button.current;
       // A panel looks after its own focus. A failure of the page behind it that ends in the same
       // moment would otherwise move that page, and the focus out of the panel.
       focused.current = active?.closest('[role="dialog"]') ? null : active;
@@ -113,10 +119,21 @@ export function ReadFailure({
     },
     [],
   );
+  useEffect(
+    () => () => {
+      if (hadFocus.current) target?.current?.focus();
+    },
+    [target],
+  );
   return (
     <>
       <Alert tone="danger">{text ?? errorText(error)}</Alert>
-      <Button variant={variant} loading={retry.pending} onClick={() => void retry.run()}>
+      <Button
+        ref={button}
+        variant={variant}
+        loading={retry.pending}
+        onClick={() => void retry.run()}
+      >
         Try again
       </Button>
     </>

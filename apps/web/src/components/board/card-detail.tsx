@@ -5,7 +5,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { type CardDetail as Card, cardDetailSchema, idParamSchema } from '@workaholyx/contracts';
 import { CornerUpLeft } from 'lucide-react';
 import Link from 'next/link';
-import { type ReactNode, useEffect, useRef } from 'react';
+import { type ReactNode, type RefObject, useEffect, useRef } from 'react';
 import { boardHref, boardKey } from '../../app/(app)/workspaces/board-list';
 import { momentText } from '../../lib/deadline';
 import { cacheKey } from '../../lib/query/keys';
@@ -18,7 +18,7 @@ import { SheetTitle } from '../ui/sheet';
 import { Spinner } from '../ui/spinner';
 import { Deadline } from './board-card';
 import { useBoard } from './board-context';
-import { History, revisionOf, useFocusAfterFailure, useHistory } from './card-history';
+import { History, Reason, takeLostFocus, useFocusAfterFailure, useHistory } from './card-history';
 import { STATUS_ICONS } from './columns';
 import { PRIORITIES } from './history-entry';
 import { PriorityGlyph } from './priority-glyph';
@@ -74,12 +74,14 @@ function ReadCard({ cardId, close }: Props) {
     () =>
       void cache.invalidateQueries({ queryKey: cacheKey({ user }, cardId, 'card'), exact: true }),
   );
+  // "Revision requested" with its reason: where "Try again" under it leaves the focus.
+  const row = useRef<HTMLDivElement>(null);
   // Until the answer is there, the card as the board shows it names the panel.
   const known = columns.flatMap((column) => column.cards).find(({ id }) => id === cardId);
 
   if (isGone) {
     return (
-      <Panel title="Card not found">
+      <Panel title="Card not found" gone>
         <Gone close={close} />
       </Panel>
     );
@@ -107,7 +109,7 @@ function ReadCard({ cardId, close }: Props) {
             statusName={statusName}
             timeZone={workspace.timezone}
             now={now}
-            revision={revisionOf(history)}
+            revision={{ reason: <Reason history={history} row={row} />, row }}
           />
           <History history={history} />
         </>
@@ -124,11 +126,13 @@ export function Panel({
   title,
   top,
   failed = false,
+  gone = false,
   children,
 }: {
   title: string | undefined;
   top?: ReactNode;
   failed?: boolean;
+  gone?: boolean;
   children: ReactNode;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
@@ -136,6 +140,10 @@ export function Panel({
     heading.current?.focus();
   }, []);
   useFocusAfterFailure(failed, heading);
+  // What held the focus can have left with the card. A focus on the board stays where it is.
+  useEffect(() => {
+    if (gone) takeLostFocus(heading.current);
+  }, [gone]);
   return (
     <>
       {/* As high as the close button, which stands over its end. */}
@@ -205,7 +213,10 @@ interface Shown {
   readonly timeZone: string;
   readonly now: Date;
   /** What is known about the last request for a revision. It is read outside: nothing here reads. */
-  readonly revision?: { readonly failed: boolean; readonly reason: ReactNode };
+  readonly revision?: {
+    readonly reason: ReactNode;
+    readonly row?: RefObject<HTMLDivElement | null>;
+  };
 }
 
 /** Every state of the card with what it means, the most important first (design.md §5.1). */
@@ -216,8 +227,6 @@ export function Banners({
   now,
   revision,
 }: Shown & { card: BannerCard }) {
-  const row = useRef<HTMLDivElement>(null);
-  useFocusAfterFailure(revision?.failed === true, row);
   return (
     <>
       {cardStates(card, timeZone, now).map((state) => {
@@ -231,7 +240,7 @@ export function Banners({
       })}
       {card.revisionRequested && (
         <div
-          ref={row}
+          ref={revision?.row}
           tabIndex={-1}
           className="flex gap-3 rounded-sm bg-foreground/5 px-3 py-2 outline-none"
         >

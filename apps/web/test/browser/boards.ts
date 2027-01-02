@@ -268,12 +268,15 @@ export async function retitleCard(cardId: string, title: string, raise: boolean)
   });
 }
 
-/** A card that asks for a revision, which only one in progress does. */
-export async function askRevision(cardId: string): Promise<void> {
+/**
+ * A card that asks for a revision, which only one in progress does. `asked` false takes the request
+ * away again, as handing the work in does.
+ */
+export async function askRevision(cardId: string, asked = true): Promise<void> {
   await inDatabase(async (client) => {
     await client.query(
-      `UPDATE cards SET status = 'IN_PROGRESS', revision_requested = true WHERE id = $1`,
-      [cardId],
+      `UPDATE cards SET status = 'IN_PROGRESS', revision_requested = $2 WHERE id = $1`,
+      [cardId, asked],
     );
   });
 }

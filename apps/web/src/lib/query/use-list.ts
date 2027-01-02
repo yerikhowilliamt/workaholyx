@@ -1,5 +1,4 @@
 import {
-  hashKey,
   type InfiniteData,
   type QueryClient,
   useInfiniteQuery,
@@ -106,7 +105,7 @@ export function useList<T extends Schema>(
         read = await (read.isFetching ? readWhole() : query.fetchNextPage());
       }
     },
-    again: () => readFailedAgain(cache, key),
+    again: () => readFailedAgain(cache),
     update: (change) => {
       const changed = (item: Page<T>['data'][number]) => {
         const next = change(item);
@@ -128,14 +127,17 @@ export function useList<T extends Schema>(
 
 /**
  * What "Try again" reads: everything on the page that failed, not one read alone, because a page
- * shows one failure at a time and the next one would only take its place. `also` is read whether it
- * counts as failed or not: a list keeps its refusal as data.
+ * shows one failure at a time and the next one would only take its place.
  */
-export function readFailedAgain(cache: QueryClient, also?: readonly string[]) {
-  const named = also && hashKey(also);
+export function readFailedAgain(cache: QueryClient) {
   return cache.refetchQueries({
     type: 'active',
-    predicate: ({ state, queryHash }) => state.status === 'error' || queryHash === named,
+    // A list keeps its refusal as a page, so its read does not count as failed.
+    predicate: ({ state }) =>
+      state.status === 'error' ||
+      (state.data as Partial<InfiniteData<unknown>> | undefined)?.pages?.some(
+        (page) => page instanceof ApiError,
+      ) === true,
   });
 }
 

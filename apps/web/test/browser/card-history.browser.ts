@@ -3,18 +3,20 @@
 // stood in for, the test says so.
 import { expect, type Locator, type Page, test } from '@playwright/test';
 import { cardChangeTypeSchema } from '@workaholyx/contracts';
-import { expectAccessible } from './accessible';
+import { expectAccessible, settled } from './accessible';
 import { clientAddress } from './accounts';
 import { askRevision, boardWithPeople, card, cardHistory, column, insertedCard } from './boards';
 import { expectFingerSize } from './finger-size';
 import {
   button,
   comeBack,
+  comeBackAndRead,
   holdAnswer,
   openAs,
   received,
   refuse,
   setStatusName,
+  setWorkspace,
 } from './organizations';
 
 // Far from the workspace's zone, so that a time written in the browser's zone is seen.
@@ -292,7 +294,7 @@ test('says that the older history could not be read', async ({ page }) => {
   await page.route(historyUrl(id), (route) => refuse(route, 429, 'RATE_LIMITED'));
   await showHistory(page);
   const failure = panel(page).getByRole('alert');
-  await expect(failure).not.toContainText('older');
+  await expect(failure).not.toContainText('history');
   await expect(failure).toHaveText(/Too many/);
   await page.unroute(historyUrl(id));
 
@@ -302,7 +304,7 @@ test('says that the older history could not be read', async ({ page }) => {
     if (request.url().includes('/changes?cursor=')) later += 1;
   });
   await button(page, 'Try again').click();
-  await expect(failure).toHaveText('The older history could not be read.');
+  await expect(failure).toHaveText('The history could not be read.');
   // The 25 that were read are the oldest.
   await expect(list(page)).toHaveCount(0);
   await expect(panel(page).getByLabel('Loading')).toHaveCount(0);
@@ -460,6 +462,232 @@ test('says that the reason could not be read', async ({ page }) => {
   await expect(revision(page)).not.toContainText('The totals');
 });
 
+for (const opened of [false, true]) {
+  for (const read of ['held', 'failing'] as const) {
+    const name = `the history ${opened ? 'open' : 'closed'}, its next read ${read}`;
+    test(`never shows the reason of an earlier revision: ${name}`, async ({ page }) => {
+      const { owner, id, cardAddress } = await oneCard();
+      await askRevision(id);
+      await cardHistory(id, owner, [{ type: 'REVISION_REQUESTED', reason: 'The totals' }]);
+      await openAs(page, owner, cardAddress);
+      await expect(revision(page)).toHaveText('Revision requestedThe totals');
+      if (opened) await showHistory(page);
+      // Handed in, and seen so by the "Try again" of the card, which reads the card alone: what the
+      // history held before stays as old as it was.
+      const cardApi = `**/api/cards/${id}`;
+      await page.route(cardApi, (route) => refuse(route, 429, 'RATE_LIMITED'));
+      await comeBackAndRead(page, historyUrl(id));
+      await expect(panel(page).getByRole('alert')).toHaveCount(1);
+      await cardHistory(id, owner, [{ type: 'SUBMITTED', summary: 'Corrected.' }]);
+      await askRevision(id, false);
+      await page.unroute(cardApi);
+      await button(page, 'Try again').click();
+      await expect(panel(page).getByText('Revision requested')).toHaveCount(0);
+      if (opened) await expect(entries(page)).toHaveCount(3);
+      // Sent back again.
+      await cardHistory(id, owner, [{ type: 'REVISION_REQUESTED', reason: 'The receipts' }]);
+      await askRevision(id);
+      if (read === 'failing') {
+        // A failure that is tried again by itself: it is no error for some seconds.
+        await page.route(historyUrl(id), (route) => refuse(route, 503, 'INTERNAL'));
+        await comeBack(page);
+        await expect(revision(page)).toHaveText('Revision requested');
+        await expect(revision(page)).not.toContainText('The totals');
+        return;
+      }
+      const held = await holdAnswer(page, historyUrl(id), 'GET');
+      await comeBack(page);
+      await held.arrived;
+      await expect(revision(page)).toHaveText('Revision requested');
+      await held.release();
+      await expect(revision(page)).toHaveText('Revision requestedThe receipts');
+    });
+  }
+}
+
+test('keeps nothing of the history after the panel is closed', async ({ page }) => {
+  const { owner, address, id } = await oneCard();
+  await askRevision(id);
+  await cardHistory(id, owner, [{ type: 'REVISION_REQUESTED', reason: 'The totals' }]);
+  await openAs(page, owner, address);
+  await card(page, TITLE).getByRole('link').click();
+  await expect(revision(page)).toHaveText('Revision requestedThe totals');
+  await panel(page).getByRole('button', { name: 'Close' }).click();
+  await expect(panel(page)).toHaveCount(0);
+  // Sent back again while the panel was closed: the tab never saw the card without the flag.
+  await cardHistory(id, owner, [
+    { type: 'SUBMITTED', summary: 'Corrected.' },
+    { type: 'REVISION_REQUESTED', reason: 'The receipts' },
+  ]);
+  const held = await holdAnswer(page, historyUrl(id), 'GET');
+  await card(page, TITLE).getByRole('link').click();
+  await held.arrived;
+  await expect(revision(page)).toHaveText('Revision requested');
+  await held.release();
+  await expect(revision(page)).toHaveText('Revision requestedThe receipts');
+});
+
+for (const finished of ['APPROVED', 'COMPLETED'] as const) {
+  test(`shows no reason that a decision has left behind: ${finished}`, async ({ page }) => {
+    const { owner, id, cardAddress } = await oneCard();
+    await askRevision(id);
+    // Stood in for: a decision on a dispute, which the database takes only with its whole case.
+    await standIn(page, id, [
+      { changeType: 'REVISION_REQUESTED', reason: 'Settled long ago' },
+      { changeType: finished },
+      { changeType: 'RESOLUTION_APPLIED' },
+    ]);
+    await openAs(page, owner, cardAddress);
+    await showHistory(page);
+    await expect(entries(page)).toHaveCount(3);
+    await expect(revision(page)).toHaveText('Revision requested');
+  });
+}
+
+test('asks for the history at every opening, whatever the clock says', async ({ page }) => {
+  const { owner, address, id } = await oneCard();
+  await openAs(page, owner, address);
+  await card(page, TITLE).getByRole('link').click();
+  await showHistory(page);
+  await expect(entries(page)).toHaveCount(1);
+  await panel(page).getByRole('button', { name: 'Close' }).click();
+  await expect(panel(page)).toHaveCount(0);
+  await cardHistory(id, owner, [{ type: 'STARTED' }]);
+  // What was read before now lies in the future.
+  await page.clock.setSystemTime(new Date(Date.now() - 60 * 60_000));
+  await card(page, TITLE).getByRole('link').click();
+  await showHistory(page);
+  await expect(entries(page)).toHaveCount(2);
+});
+
+test('gives the focus to the place whose "Try again" was pressed', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 600 });
+  const { owner, id, cardAddress } = await oneCard();
+  await askRevision(id);
+  await cardHistory(id, owner, [{ type: 'REVISION_REQUESTED', reason: 'The totals' }]);
+  await openAs(page, owner, cardAddress);
+  await showHistory(page);
+  await expect(entries(page)).toHaveCount(2);
+  await page.route(historyUrl(id), (route) => refuse(route, 429, 'RATE_LIMITED'));
+  await comeBack(page);
+  // One under "Revision requested", one above the history.
+  await expect(panel(page).getByRole('alert')).toHaveCount(2);
+  await page.unroute(historyUrl(id));
+  await button(page, 'Try again').last().click();
+  await expect(panel(page).getByRole('alert')).toHaveCount(0);
+  await expect(historyHeading(page)).toBeFocused();
+  // And the upper one, while the history failed with it.
+  await page.route(historyUrl(id), (route) => refuse(route, 429, 'RATE_LIMITED'));
+  await comeBack(page);
+  await expect(panel(page).getByRole('alert')).toHaveCount(2);
+  await page.unroute(historyUrl(id));
+  await button(page, 'Try again').first().click();
+  await expect(panel(page).getByRole('alert')).toHaveCount(0);
+  await expect(revision(page)).toBeFocused();
+});
+
+test('moves a lost focus to "Card not found"', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 600 });
+  const { owner, id, cardAddress } = await oneCard();
+  await openAs(page, owner, cardAddress);
+  await expect(names(page).first()).toBeVisible();
+  // Stood in for: a card that is gone before its history is asked for.
+  for (const url of [historyUrl(id), `**/api/cards/${id}`]) {
+    await page.route(url, (route) => refuse(route, 404, 'NOT_FOUND'));
+  }
+  await button(page, 'Show history').press('Enter');
+  await expect(panel(page).getByRole('heading', { name: 'Card not found' })).toBeFocused();
+});
+
+test('leaves a focus on the board when the card is gone', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 600 });
+  const { owner, id, cardAddress } = await oneCard();
+  await openAs(page, owner, cardAddress);
+  await expect(names(page).first()).toBeVisible();
+  const link = card(page, TITLE).getByRole('link');
+  await link.focus();
+  await page.route(`**/api/cards/${id}`, (route) => refuse(route, 404, 'NOT_FOUND'));
+  await comeBack(page);
+  await expect(panel(page).getByRole('heading', { name: 'Card not found' })).toBeVisible();
+  await expect(link).toBeFocused();
+});
+
+test('stops reading once a card that asked for a revision is gone', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 600 });
+  const { owner, id, cardAddress } = await oneCard();
+  await askRevision(id);
+  await cardHistory(id, owner, [{ type: 'REVISION_REQUESTED', reason: 'The totals' }]);
+  await openAs(page, owner, cardAddress);
+  await showHistory(page);
+  await expect(entries(page)).toHaveCount(2);
+  const reads: string[] = [];
+  page.on('request', (request) => {
+    if (request.url().includes(`/cards/${id}`)) reads.push(request.url());
+  });
+  // Gone with its history: a refused history reads the card again, which must not go round.
+  for (const url of [historyUrl(id), `**/api/cards/${id}`]) {
+    await page.route(url, (route) => refuse(route, 404, 'NOT_FOUND'));
+  }
+  await comeBack(page);
+  await expect(panel(page).getByRole('heading', { name: 'Card not found' })).toBeFocused();
+  // Nothing announces that no further request comes: a loop would send hundreds in this second.
+  await page.waitForTimeout(1_000);
+  expect(reads.length).toBeLessThanOrEqual(6);
+  await expect(panel(page).getByRole('heading', { name: 'Card not found' })).toBeFocused();
+});
+
+test('reads a refused history again with the "Try again" of the card', async ({ page }) => {
+  const { owner, id, cardAddress } = await oneCard();
+  await openAs(page, owner, cardAddress);
+  await expect(names(page).first()).toBeVisible();
+  await page.route(historyUrl(id), (route) => refuse(route, 404, 'NOT_FOUND'));
+  await showHistory(page);
+  await expect(panel(page).getByRole('alert')).toHaveCount(1);
+  await page.route(`**/api/cards/${id}`, (route) => refuse(route, 429, 'RATE_LIMITED'));
+  await comeBackAndRead(page, `**/api/cards/${id}`);
+  await expect(panel(page).getByRole('alert')).toHaveCount(2);
+  await page.unroute(historyUrl(id));
+  await page.unroute(`**/api/cards/${id}`);
+  await button(page, 'Try again').first().click();
+  await expect(entries(page)).toHaveCount(1);
+  await expect(panel(page).getByRole('alert')).toHaveCount(0);
+});
+
+test('names the zone of a time that is not in the zone above the list', async ({ page }) => {
+  const { owner, workspace, id, cardAddress } = await oneCard();
+  await setWorkspace(workspace, { timezone: 'Europe/Berlin', reviewRequired: true });
+  // One half of the year in summer time, one not: on every day one of the two is not today's zone.
+  await cardHistory(
+    id,
+    owner,
+    ['01', '07'].map((month) => ({
+      type: 'STARTED',
+      at: new Date(`2025-${month}-15T12:00:00.000Z`),
+      closesAt: new Date(`2099-${month}-20T12:00:00.000Z`),
+    })),
+  );
+  const today = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Berlin',
+    timeZoneName: 'short',
+  })
+    .formatToParts(new Date())
+    .find(({ type }) => type === 'timeZoneName')?.value;
+  const inZone = (zone: string) => (zone === today ? '' : ` ${zone}`);
+  await openAs(page, owner, cardAddress);
+  await showHistory(page);
+  await expect(panel(page).getByText(`Newest first · ${String(today)}`)).toBeVisible();
+  await expect(lines(entries(page).nth(0))).toHaveText([
+    'Olivia Owner started the work',
+    `15 Jul 2025, 14:00${inZone('CEST')}`,
+    `Final on 20 Jul 2099, 14:00${inZone('CEST')}`,
+  ]);
+  await expect(lines(entries(page).nth(1))).toHaveText([
+    'Olivia Owner started the work',
+    `15 Jan 2025, 13:00${inZone('CET')}`,
+    `Final on 20 Jan 2099, 13:00${inZone('CET')}`,
+  ]);
+});
+
 for (const scheme of ['dark', 'light'] as const) {
   test(`is accessible, by keyboard and on a phone: ${scheme}`, async ({ page }) => {
     await page.emulateMedia({ colorScheme: scheme });
@@ -475,6 +703,8 @@ for (const scheme of ['dark', 'light'] as const) {
     ]);
     await openAs(page, owner, cardAddress);
     await expect(revision(page)).toHaveText('Revision requestedThe totals');
+    // The panel slides in from below: what is measured on the way can be short by a rounding.
+    await settled(page);
     await expectFingerSize(button(page, 'Show history'));
     await button(page, 'Show history').press('Enter');
     await expect(historyHeading(page)).toBeFocused();
