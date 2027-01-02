@@ -61,6 +61,8 @@ export function Search({ linkOf }: { linkOf: LinkOf }) {
       <PopoverContent
         aria-label="Search cards"
         side={below ? 'bottom' : 'top'}
+        // In the header the button is beside an open card: from its right edge the popover stays clear.
+        align={below ? 'end' : 'center'}
         // 12px from the dock; the floating one has 6px of its own around the button.
         sideOffset={below ? 12 : 18}
         // The input stays by the button, so that it does not move while results arrive. It is first

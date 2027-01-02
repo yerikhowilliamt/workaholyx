@@ -210,6 +210,16 @@ test('makes room for an open card from 1280px', async ({ page }) => {
   await page.keyboard.press('Escape');
   await expect(popover(page)).toHaveCount(0);
 
+  // On a low screen the button is in the header, just left of the panel.
+  await page.setViewportSize({ width: 1280, height: 560 });
+  await searchFor(page, 'only');
+  await expect(results(page)).toHaveCount(1);
+  await settled(page);
+  const low = await box(popover(page));
+  expect(low.x + low.width).toBeLessThanOrEqual(edge);
+  await page.keyboard.press('Escape');
+  await expect(popover(page)).toHaveCount(0);
+
   // Below 1280px the panel lies over the board, and the dock stays in the middle of the screen.
   await page.setViewportSize({ width: 1279, height: 800 });
   await expect.poll(middle).toBe(639.5);
