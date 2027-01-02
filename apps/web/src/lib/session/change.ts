@@ -37,6 +37,10 @@ export function useChange(user: CurrentUser) {
   return <T>(send: () => Promise<T>): Promise<T> =>
     guarded(user.id, () =>
       send().finally(() => {
+        // invalidateQueries() does not cancel a read that has brought no data yet, so what it read
+        // before the change would stand. Both calls stay synchronous: <Leave> cancels the reads
+        // that follow a change as soon as the change has ended.
+        void cache.cancelQueries({ predicate: ({ state }) => state.data === undefined });
         void cache.invalidateQueries();
       }),
     );

@@ -730,6 +730,45 @@ test.describe('creating', () => {
     await expect(main(page).getByText(MAY_EXIST)).toBeVisible();
   });
 
+  // What was read before the change ended is not left standing, also when the list was never read
+  // before: the read under way is given up and a new one made.
+  for (const answer of ['delivered', 'lost'] as const) {
+    test(`shows the new organization in a list first read while it was made, its answer ${answer}`, async ({
+      page,
+    }) => {
+      await openAs(page, await verifiedAccount(), '/organizations/new');
+      const [arrived, left] = [
+        Promise.withResolvers<undefined>(),
+        Promise.withResolvers<undefined>(),
+      ];
+      // The first read reaches the API before the organization is there; its answer waits.
+      const early = await holdAnswer(page, LIST, 'GET');
+      await page.route(LIST, async (route) => {
+        if (route.request().method() !== 'POST') return route.fallback();
+        arrived.resolve(undefined);
+        await left.promise;
+        const made = await route.fetch();
+        await (answer === 'delivered' ? route.fulfill({ response: made }) : route.abort());
+      });
+      await name(page).fill('Acme');
+      await button(page, 'Create organization').click();
+      await arrived.promise;
+      await main(page).getByRole('link', { name: 'Organizations' }).click();
+      await early.arrived;
+      const ended = page.waitForEvent(
+        // The types take one event name at a time.
+        (answer === 'delivered' ? 'requestfinished' : 'requestfailed') as 'requestfailed',
+        (request) => request.method() === 'POST',
+      );
+      left.resolve(undefined);
+      await ended;
+      // One turn of the page, so that what follows the answer has run.
+      await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+      await early.release();
+      await expect(rows(page)).toHaveText(['AcmeOwner']);
+    });
+  }
+
   // The list stands beside the form only after a result nobody has seen; both answers to the form
   // are written here.
   for (const [what, fails] of [

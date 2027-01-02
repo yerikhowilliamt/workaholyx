@@ -1,3 +1,4 @@
+import type { QueryClient } from '@tanstack/react-query';
 import { currentUserSchema } from '@workaholyx/contracts';
 
 const account = (last: number) => ({
@@ -82,5 +83,54 @@ describe('guarded', () => {
     const error = await failure(change.guarded(A.id, send));
     expect(errors.errorText(error)).toMatch(/^Nothing was sent, /);
     expect(send).not.toHaveBeenCalled();
+  });
+});
+
+/** A query on the screen whose reads end only when `answer()` is called. */
+async function observed(cache: QueryClient, key: string) {
+  const { QueryObserver } = await import('@tanstack/react-query');
+  const reads: { signal: AbortSignal; answer: () => void }[] = [];
+  const observer = new QueryObserver(cache, {
+    queryKey: [key],
+    queryFn: ({ signal }) =>
+      new Promise<string>((resolve) => {
+        reads.push({
+          signal,
+          answer: () => {
+            resolve(key);
+          },
+        });
+      }),
+  });
+  observer.subscribe(() => undefined);
+  return reads;
+}
+
+describe('useChange', () => {
+  const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+  it('has started the reads that follow a change when the change has ended, as <Leave> needs', async () => {
+    const actual = await import('@tanstack/react-query');
+    const cache = new actual.QueryClient();
+    jest.resetModules();
+    jest.doMock('@tanstack/react-query', () => ({ ...actual, useQueryClient: () => cache }));
+    const { useChange } = await import('./change');
+    fetched.mockResolvedValue(signedIn(A));
+    const page = await observed(cache, 'page');
+    page[0]?.answer();
+    await turn();
+    // A list beside it, read for the first time.
+    const list = await observed(cache, 'list');
+
+    await useChange(currentUserSchema.parse(A))(() => Promise.resolve());
+    // What <Leave> does with the page it leaves: the read that follows the change is given up.
+    void cache.cancelQueries({ queryKey: ['page'] });
+    await turn();
+
+    expect(page.slice(1).map(({ signal }) => signal.aborted)).toEqual([true]);
+    // The list is read anew: what it was reading can be from before the change.
+    expect(list.map(({ signal }) => signal.aborted)).toEqual([true, false]);
+    cache.clear();
+    jest.dontMock('@tanstack/react-query');
   });
 });
