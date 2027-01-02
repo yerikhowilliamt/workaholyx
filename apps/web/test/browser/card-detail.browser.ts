@@ -5,6 +5,7 @@ import { expectAccessible, settled } from './accessible';
 import { clientAddress, verifiedAccount } from './accounts';
 import {
   askRevision,
+  boardUrl,
   boardWithPeople,
   cancelCard,
   card,
@@ -12,6 +13,7 @@ import {
   disputeCard,
   inMinutes,
   insertedCard,
+  moveCard,
   requestDeletion,
   retitleCard,
 } from './boards';
@@ -32,6 +34,7 @@ import {
   open,
   openAs,
   received,
+  refuse,
 } from './organizations';
 import { webOrigin } from './stack';
 
@@ -152,6 +155,57 @@ test.describe('the address', () => {
     await expect(page).toHaveURL(at(address));
     await expect(heading(page, 'Q1 close')).toBeVisible();
     await expect(page).toHaveTitle('Board · Workaholyx');
+    await expect(cardLink(page, TITLE)).toBeFocused();
+  });
+
+  test('adds one entry for two clicks before the page has answered', async ({ page }) => {
+    const { owner, address, cardAddress } = await oneCard();
+    await openAs(page, owner, address);
+    await cardLink(page, TITLE).evaluate((element: HTMLElement) => {
+      setTimeout(() => {
+        element.click();
+        element.click();
+      });
+    });
+    await expect(title(page)).toHaveText(TITLE);
+    await expect(page).toHaveURL(at(cardAddress));
+    await button(page, 'Close card').click();
+    await expect(panel(page)).toHaveCount(0);
+    await expect(page).toHaveURL(at(address));
+  });
+
+  test('closes again after a second entry of the same card', async ({ page }) => {
+    const { owner, address } = await oneCard();
+    await openAs(page, owner, address);
+    await cardLink(page, TITLE).click();
+    await expect(title(page)).toBeFocused();
+    await page.evaluate(() => {
+      window.history.pushState(window.history.state, '', window.location.href);
+    });
+    await button(page, 'Close card').evaluate(
+      (element: HTMLElement) =>
+        new Promise((done) => {
+          window.addEventListener(
+            'popstate',
+            () => {
+              done(true);
+            },
+            { once: true },
+          );
+          element.click();
+        }),
+    );
+    await button(page, 'Close card').click();
+    await expect(panel(page)).toHaveCount(0);
+    await expect(page).toHaveURL(at(address));
+  });
+
+  test('opens an ID in upper case as the card it is', async ({ page }) => {
+    const { owner, address, id } = await oneCard();
+    await openAs(page, owner, `${address}/cards/${id.toUpperCase()}`);
+    await expect(title(page)).toHaveText(TITLE);
+    await expect(cardLink(page, TITLE)).toHaveAttribute('aria-current', 'true');
+    await button(page, 'Close card').click();
     await expect(cardLink(page, TITLE)).toBeFocused();
   });
 
@@ -296,18 +350,29 @@ test.describe('what it shows', () => {
 
   test('says "Final" only of a settled outcome', async ({ page }) => {
     const { owner, board, address } = await boardWithPeople();
-    const done = (name: string, outcome: 'FINAL' | 'RESOLVED' | 'OPEN_PAST_UNVERIFIED') =>
-      insertedCard(board, owner, { title: name, status: 'DONE', outcome });
-    const settled = [await done('Closed', 'FINAL'), await done('Decided', 'RESOLVED')];
-    const waiting = await done('Waiting', 'OPEN_PAST_UNVERIFIED');
+    const done = (
+      name: string,
+      outcome: 'FINAL' | 'RESOLVED' | 'RESOLUTION' | 'OPEN_PAST_UNVERIFIED' | 'UNDER_CASE',
+    ) => insertedCard(board, owner, { title: name, status: 'DONE', outcome });
+    const settled = [
+      await done('Closed', 'FINAL'),
+      await done('Decided', 'RESOLVED'),
+      await done('Replaced', 'RESOLUTION'),
+    ];
+    const unsettled = [
+      await done('Waiting', 'OPEN_PAST_UNVERIFIED'),
+      await done('Disputed', 'UNDER_CASE'),
+    ];
     await openAs(page, owner, address);
     for (const id of settled) {
       await open(page, `${address}/cards/${id}`);
       await expect(panel(page).getByText('Final', { exact: true })).toBeVisible();
     }
-    await open(page, `${address}/cards/${waiting}`);
-    await expect(names(page).first()).toBeVisible();
-    await expect(panel(page)).not.toContainText('Final');
+    for (const id of unsettled) {
+      await open(page, `${address}/cards/${id}`);
+      await expect(names(page).first()).toBeVisible();
+      await expect(panel(page)).not.toContainText('Final');
+    }
   });
 
   test('says that a card was completed late', async ({ page }) => {
@@ -335,9 +400,11 @@ test.describe('what it shows', () => {
     const { owner, workspace, address } = await boardWithPeople();
     const other = await insertedBoard(workspace, owner, { name: 'Vendors' });
     const elsewhere = await insertedCard(other, owner, { title: 'Elsewhere' });
+    const foreign = await boardWithPeople();
+    const secret = await insertedCard(foreign.board, foreign.owner, { title: 'Secret' });
     await openAs(page, owner, address);
     const shown: string[] = [];
-    for (const id of [elsewhere, '01900000-0000-7000-8000-000000000000', 'no-such-card']) {
+    for (const id of [elsewhere, secret, '01900000-0000-7000-8000-000000000000', 'no-such-card']) {
       const requests = await received(async () => {
         await open(page, `${address}/cards/${id}`);
         await expect(title(page)).toHaveText('Card not found');
@@ -454,6 +521,166 @@ test.describe('the panel', () => {
         await page.keyboard.press('Tab');
         expect(await hasFocusInside(page)).toBe(true);
       }
+    });
+  }
+
+  test('lets the keyboard go to the board from 1280px only', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 600 });
+    const { owner, board, address } = await oneCard();
+    await insertedCard(board, owner, { title: 'Next' });
+    await openAs(page, owner, address);
+    await cardLink(page, TITLE).click();
+    await expect(title(page)).toBeFocused();
+    await button(page, 'Close card').focus();
+    await page.keyboard.press('Tab');
+    expect(await hasFocusInside(page)).toBe(false);
+    await title(page).focus();
+    const isOnNext = () =>
+      cardLink(page, 'Next').evaluate((element) => element === document.activeElement);
+    for (let n = 0; n < 10 && !(await isOnNext()); n += 1) await page.keyboard.press('Shift+Tab');
+    await expect(cardLink(page, 'Next')).toBeFocused();
+
+    await page.setViewportSize({ width: 1279, height: 600 });
+    await expect(page.locator('body')).toHaveCSS('pointer-events', 'none');
+    await expect(title(page)).toBeFocused();
+    // Modal, Tab goes round: from the last control to the first.
+    await button(page, 'Close card').focus();
+    await page.keyboard.press('Tab');
+    await expect(title(page).locator('..')).toBeFocused();
+    for (const key of ['Tab', 'Tab', 'Tab', 'Shift+Tab', 'Shift+Tab', 'Shift+Tab']) {
+      await page.keyboard.press(key);
+      expect(await hasFocusInside(page)).toBe(true);
+    }
+  });
+
+  for (const width of [1024, 1280]) {
+    test(`scrolls a long card by keyboard after Tab: ${String(width)}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 600 });
+      const { owner, address } = await oneCard({
+        description: 'A long line of text. '.repeat(300),
+      });
+      await openAs(page, owner, address);
+      await cardLink(page, TITLE).click();
+      await expect(names(page).first()).toBeVisible();
+      await page.keyboard.press('Tab');
+      await expect(button(page, 'Close card')).toBeFocused();
+      await page.keyboard.press('Shift+Tab');
+      const body = title(page).locator('..');
+      await expect(body).toBeFocused();
+      await page.keyboard.press('PageDown');
+      await expect.poll(() => body.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+    });
+  }
+
+  const isBeside = (page: Page, name: string) =>
+    expect
+      .poll(async () => {
+        const chosen = await box(card(page, name));
+        return chosen.x >= 0 && chosen.x + chosen.width <= (await box(panel(page))).x;
+      })
+      .toBe(true);
+
+  test('keeps the whole chosen card beside the panel in a middle column', async ({ page }) => {
+    await page.setViewportSize({ width: 1366, height: 700 });
+    const { owner, board, address } = await boardWithPeople();
+    await insertedCard(board, owner, { title: 'Waiting', status: 'AWAITING_REVIEW' });
+    await insertedCard(board, owner, { title: 'Reviewing', status: 'IN_REVIEW' });
+    await openAs(page, owner, address);
+    for (const name of ['Waiting', 'Reviewing']) {
+      await cardLink(page, name).click();
+      await expect(title(page)).toHaveText(name);
+      await settled(page);
+      await isBeside(page, name);
+      await button(page, 'Close card').click();
+      await expect(panel(page)).toHaveCount(0);
+    }
+  });
+
+  test('follows the open card into another column, beside the board', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 700 });
+    const { owner, board, address, id } = await oneCard();
+    await openAs(page, owner, address);
+    await cardLink(page, TITLE).click();
+    await expect(names(page).first()).toBeVisible();
+    await moveCard(id, 'IN_REVIEW');
+    await comeBackAndRead(page, boardUrl(board));
+    await expect(column(page, 'In Review').getByRole('article')).toHaveCount(1);
+    await isBeside(page, TITLE);
+  });
+
+  test('follows the open card into another column, on a phone', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const { owner, board, address, id } = await oneCard();
+    await openAs(page, owner, address);
+    await cardLink(page, TITLE).click();
+    await expect(names(page).first()).toBeVisible();
+    // The switcher is behind the panel here, so no finger reaches it: the click is made in the page.
+    const done = page.getByRole('button', { name: /^Done/, includeHidden: true });
+    await done.evaluate((element: HTMLElement) => {
+      element.click();
+    });
+    // A read in which the card has not moved leaves the chosen column.
+    await comeBackAndRead(page, boardUrl(board));
+    await expect(done).toHaveAttribute('aria-pressed', 'true');
+    await moveCard(id, 'IN_REVIEW');
+    await comeBackAndRead(page, boardUrl(board));
+    await button(page, 'Close card').click();
+    await expect(cardLink(page, TITLE)).toBeFocused();
+    await expect(cardLink(page, TITLE)).toBeInViewport();
+  });
+
+  test('says the priority under the pointer, and opens the card there', async ({ page }) => {
+    const { owner, address } = await oneCard({ priority: 'HIGH' });
+    await openAs(page, owner, address);
+    const glyph = card(page, TITLE).getByRole('img', { name: 'Priority: High' });
+    await glyph.waitFor();
+    await card(page, TITLE).hover();
+    await settled(page);
+    const found = await box(glyph);
+    const [x, y] = [found.x + found.width / 2, found.y + found.height / 2];
+    const word = await page.evaluate(
+      ([atX, atY]) =>
+        document.elementFromPoint(atX, atY)?.closest('svg')?.querySelector('title')?.textContent,
+      [x, y] as const,
+    );
+    expect(word).toBe('Priority: High');
+    await expect(glyph.locator('..')).toHaveCSS('cursor', 'pointer');
+    await page.mouse.click(x, y);
+    await expect(title(page)).toHaveText(TITLE);
+  });
+
+  for (const width of [1024, 1280]) {
+    test(`keeps the board where it is through Try again: ${String(width)}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 600 });
+      const { owner, board, address } = await boardWithPeople();
+      let last = '';
+      for (let n = 1; n <= 12; n += 1) {
+        last = await insertedCard(board, owner, { title: `Card ${String(n)}` });
+      }
+      await openAs(page, owner, address);
+      const refuseRead = () => page.route(cardUrl(last), (route) => refuse(route, 500, 'INTERNAL'));
+      const height = () => page.evaluate(() => window.scrollY);
+      const tryAgain = async () => {
+        const before = await height();
+        expect(before).toBeGreaterThan(0);
+        await page.unroute(cardUrl(last));
+        await button(page, 'Try again').click();
+        // The button of a first read leaves when the read starts again, not when it is answered.
+        await expect(names(page).first()).toHaveText('Assignee');
+        await expect(button(page, 'Try again')).toHaveCount(0);
+        await expect(title(page)).toBeFocused();
+        expect(await height()).toBe(before);
+      };
+      await refuseRead();
+      await cardLink(page, 'Card 12').click();
+      await expect(button(page, 'Try again')).toBeVisible();
+      await tryAgain();
+      // A card that was read keeps what it shows when the next read fails.
+      await refuseRead();
+      await comeBack(page);
+      await expect(button(page, 'Try again')).toBeVisible();
+      await expect(names(page).first()).toHaveText('Assignee');
+      await tryAgain();
     });
   }
 
@@ -595,6 +822,8 @@ test.describe('the panel', () => {
     const cursor = () =>
       cardLink(page, TITLE).evaluate((element) => getComputedStyle(element, '::after').cursor);
     await expect.poll(cursor).toBe('default');
+    const glyph = card(page, TITLE).getByRole('img', { name: /^Priority/ });
+    await expect(glyph.locator('..')).toHaveCSS('cursor', 'default');
     await expect(card(page, TITLE)).toHaveCSS('box-shadow', resting);
     await expect(card(page, TITLE)).toHaveCSS('translate', 'none');
     // A card of an archived board can still be read.

@@ -14,6 +14,7 @@ import { Avatar } from '../avatar';
 import { Icon } from '../icon';
 import { useScopeRead } from '../scope';
 import { Alert } from '../ui/alert';
+import { focusableWithoutControl } from '../ui/dialog';
 import { SheetTitle } from '../ui/sheet';
 import { Spinner } from '../ui/spinner';
 import { Deadline } from './board-card';
@@ -88,13 +89,15 @@ function ReadCard({ cardId, close }: Props) {
     >
       {card === undefined ? (
         failed ? (
-          <ReadFailure error={error} again={again} />
+          <ReadFailure error={error} again={again} inPanel />
         ) : (
           <Spinner aria-label="Loading" />
         )
       ) : (
         <>
-          {error !== null && <ReadFailure error={error} again={again} variant="secondary" />}
+          {error !== null && (
+            <ReadFailure error={error} again={again} variant="secondary" inPanel />
+          )}
           <Fields card={card} statusName={statusName} timeZone={workspace.timezone} now={now} />
         </>
       )}
@@ -125,10 +128,9 @@ export function Panel({
   useEffect(() => {
     const isOver = wasFailed.current && !failed;
     wasFailed.current = failed;
-    // "Try again" has left the page with the focus, and its banner sends it to the page's heading.
+    // "Try again" has left the page with the focus.
     const lost: (Element | null | undefined)[] = [
       document.body,
-      document.querySelector('h1'),
       heading.current?.closest('[role="dialog"]'),
     ];
     if (isOver && lost.includes(document.activeElement)) heading.current?.focus();
@@ -137,7 +139,10 @@ export function Panel({
     <>
       {/* As high as the close button, which stands over its end. */}
       <div className="flex min-h-11 shrink-0 items-center gap-2 pr-16 pl-6 max-md:pl-5">{top}</div>
-      <div className="flex min-h-0 flex-col gap-4.5 overflow-y-auto px-6 pt-3 pb-6 max-md:px-5">
+      <div
+        ref={focusableWithoutControl}
+        className="flex min-h-0 flex-col gap-4.5 overflow-y-auto px-6 pt-3 pb-6 max-md:px-5"
+      >
         <SheetTitle
           ref={heading}
           tabIndex={-1}
@@ -181,7 +186,7 @@ export function Status({ card, name }: { card: Pick<Card, 'status' | 'outcome'>;
         <span className="truncate">{name}</span>
       </span>
       {/* Decided by an owner is as final as a window that has closed (design.md 5.1). */}
-      {(finality === 'FINAL' || finality === 'RESOLVED') && (
+      {(finality === 'FINAL' || finality === 'RESOLVED' || finality === 'NOT_APPLICABLE') && (
         <span className="text-label text-muted-foreground">Final</span>
       )}
     </>

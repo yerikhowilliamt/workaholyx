@@ -52,18 +52,21 @@ export function Columns({
   readOnly: boolean;
 }) {
   const [chosen, setChosen] = useState<Status>();
-  const [followed, setFollowed] = useState<string | null>(null);
-  if (selected !== followed) {
-    setFollowed(selected);
-    const held = columns.find(({ cards }) => cards.some(({ id }) => id === selected));
-    if (held !== undefined) setChosen(held.status);
+  const held = columns.find(({ cards }) => cards.some(({ id }) => id === selected))?.status;
+  // Followed when another card is selected or this one changes its column; a phone otherwise keeps
+  // the column that was chosen.
+  const place = held === undefined ? '' : `${held}/${selected ?? ''}`;
+  const [followed, setFollowed] = useState('');
+  if (place !== followed) {
+    setFollowed(place);
+    if (held !== undefined) setChosen(held);
   }
   useEffect(() => {
-    if (selected === null) return;
+    if (selected === null || held === undefined) return;
     document
       .querySelector(`[data-card-id="${CSS.escape(selected)}"]`)
       ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  }, [selected]);
+  }, [selected, held]);
   // A change of the review policy can take the chosen column away.
   const current = (columns.find(({ status }) => status === chosen) ?? columns[0])?.status;
   return (
@@ -76,7 +79,7 @@ export function Columns({
         // A column without a card holds nothing that takes the focus, and the arrow keys have to
         // scroll.
         tabIndex={0}
-        className="-mx-gutter flex snap-x snap-mandatory scroll-px-gutter gap-5 overflow-x-auto px-gutter py-1"
+        className="-mx-gutter flex snap-x snap-mandatory scroll-px-gutter gap-5 overflow-x-auto px-gutter py-1 xl:snap-none"
       >
         {columns.map((column) => (
           <Column

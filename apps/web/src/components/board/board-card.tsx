@@ -117,7 +117,13 @@ export function BoardCard({
       </h3>
       <StateIndicator card={card} timeZone={timeZone} now={now} />
       <div className="mt-auto flex flex-wrap items-center gap-x-2.5 gap-y-2 text-caption tabular-nums">
-        <PriorityGlyph priority={card.priority} />
+        {/* Over the title's link, or the word would not show. The keyboard has that link. */}
+        <span
+          className={cn('relative flex', link && (readOnly ? 'cursor-default' : 'cursor-pointer'))}
+          onClick={link?.open}
+        >
+          <PriorityGlyph priority={card.priority} />
+        </span>
         {card.dueAt !== null && (
           <Deadline card={card} dueAt={card.dueAt} timeZone={timeZone} now={now} />
         )}

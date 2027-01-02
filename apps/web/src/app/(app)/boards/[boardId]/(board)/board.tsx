@@ -117,13 +117,16 @@ function ShownBoard({
   );
 }
 
+/** The card an address names, in the one case the board has IDs in; anything else stays as it is. */
+const cardIn = (path: string) => /\/cards\/([^/]+)\/?$/.exec(path)?.[1]?.toLowerCase() ?? null;
+
 /**
  * The card that is open is the one the address names, so Back, a reload and a sent link work. The
  * address is changed in the browser: no page is asked for.
  */
 function useOpenCard(boardId: string, columns: readonly BoardColumn[]) {
   // Not `useParams()`: it keeps the segments of the page that was loaded.
-  const cardId = /\/cards\/([^/]+)\/?$/.exec(usePathname())?.[1] ?? null;
+  const cardId = cardIn(usePathname());
   const last = useRef<{ id: string; status?: BoardColumn['status'] | undefined }>({ id: '' });
   const leaving = useRef(false);
   useEffect(() => {
@@ -133,8 +136,15 @@ function useOpenCard(boardId: string, columns: readonly BoardColumn[]) {
     if (status !== undefined || last.current.id !== cardId) last.current = { id: cardId, status };
   });
   useEffect(() => {
-    leaving.current = false;
-  }, [cardId]);
+    // Gone back, whatever card the address names now.
+    const arrived = () => {
+      leaving.current = false;
+    };
+    window.addEventListener('popstate', arrived);
+    return () => {
+      window.removeEventListener('popstate', arrived);
+    };
+  }, []);
 
   // Whether this entry of the history was added here, with the board right before it.
   const openedHere = () =>
@@ -148,7 +158,9 @@ function useOpenCard(boardId: string, columns: readonly BoardColumn[]) {
         href,
         open: () => {
           // One Back closes the panel, however many cards were looked at.
-          if (cardId === null) window.history.pushState({ openedHere: true }, '', href);
+          // The address of the window: a second click can come before the page has answered.
+          if (cardIn(window.location.pathname) === null)
+            window.history.pushState({ openedHere: true }, '', href);
           else window.history.replaceState({ openedHere: openedHere() }, '', href);
         },
       };

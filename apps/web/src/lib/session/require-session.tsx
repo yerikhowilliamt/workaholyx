@@ -81,10 +81,13 @@ export function ReadFailure({
   error,
   again,
   variant,
+  inPanel = false,
 }: {
   error: unknown;
   again: () => Promise<unknown>;
   variant?: 'secondary';
+  /** The panel gives the focus to its own heading, and the page behind it must not move. */
+  inPanel?: boolean;
 }) {
   const retry = useAction(async () => {
     await again();
@@ -101,11 +104,12 @@ export function ReadFailure({
     () => () => {
       // The button is gone and took the focus with it, and the page shows below its heading. Not
       // when the focus was elsewhere: the page would jump to its top.
+      if (inPanel) return;
       if (focused.current?.isConnected === false && document.activeElement === document.body) {
         document.querySelector('h1')?.focus();
       }
     },
-    [],
+    [inPanel],
   );
   return (
     <>

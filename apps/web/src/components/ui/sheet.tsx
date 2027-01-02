@@ -75,20 +75,29 @@ export function Sheet({
           }}
         >
           <DragHandle close={close} />
-          {children}
-          {/* Last, so that the keyboard reaches the content first. */}
-          <Tooltip label={closeLabel}>
-            <Primitive.Close asChild>
-              <Button
-                variant="ghost"
-                size="icon"
-                aria-label={closeLabel}
-                className="absolute top-2.5 right-3 max-md:top-11"
-              >
-                <Icon icon={X} />
-              </Button>
-            </Primitive.Close>
-          </Tooltip>
+          {/* Beside the page the keyboard leaves the panel (design.md 4.4). Radix keeps Tab inside
+              it at every width, so the key stops here before it gets there (design.md 8.3). */}
+          <div
+            className="contents"
+            onKeyDown={(event) => {
+              if (beside && event.key === 'Tab') event.stopPropagation();
+            }}
+          >
+            {children}
+            {/* Last, so that the keyboard reaches the content first. */}
+            <Tooltip label={closeLabel}>
+              <Primitive.Close asChild>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  aria-label={closeLabel}
+                  className="absolute top-2.5 right-3 max-md:top-11"
+                >
+                  <Icon icon={X} />
+                </Button>
+              </Primitive.Close>
+            </Tooltip>
+          </div>
         </Primitive.Content>
       </Primitive.Portal>
     </Primitive.Root>

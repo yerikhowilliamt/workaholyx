@@ -203,6 +203,19 @@ export async function askRevision(cardId: string): Promise<void> {
   });
 }
 
+/** Another person's move: the card goes to the end of another column. */
+export async function moveCard(cardId: string, status: Status): Promise<void> {
+  await inDatabase(async (client) => {
+    await client.query(
+      `UPDATE cards c SET status = $2, column_position = (
+           SELECT COALESCE(MAX(column_position), 0) + 1 FROM cards
+            WHERE board_id = c.board_id AND status = $2)
+        WHERE id = $1`,
+      [cardId, status],
+    );
+  });
+}
+
 /** Takes a card off the board, as cancelling it does. */
 export async function cancelCard(cardId: string): Promise<void> {
   await inDatabase(async (client) => {
