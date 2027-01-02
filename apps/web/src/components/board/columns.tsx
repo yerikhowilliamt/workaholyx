@@ -75,7 +75,6 @@ export function Columns({
       <div
         role="region"
         aria-label="Columns"
-        data-columns
         // A column without a card holds nothing that takes the focus, and the arrow keys have to
         // scroll.
         tabIndex={0}

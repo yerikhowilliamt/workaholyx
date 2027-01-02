@@ -19,6 +19,7 @@ import { request, requestPage } from '../../../../../lib/api/client';
 import { errorText, explain } from '../../../../../lib/api/errors';
 import { isLeftAt, useAction } from '../../../../../lib/forms/use-form';
 import { cacheKey } from '../../../../../lib/query/keys';
+import { readFailedAgain } from '../../../../../lib/query/use-list';
 import { useChange } from '../../../../../lib/session/change';
 import { ReadFailure } from '../../../../../lib/session/require-session';
 import { workspaceKey } from '../../workspace-list';
@@ -121,6 +122,7 @@ const isEligible = ({ reviewerEligible, status, organizationStatus }: WorkspaceM
 /** Says so while review is required and nobody can give it. */
 function Reviewer() {
   const { user, workspace } = useWorkspace();
+  const cache = useQueryClient();
   // The API counts no reviewers, so the members are read until one is found.
   const found = useQuery({
     queryKey: cacheKey({ user }, workspace.id, 'eligible-reviewer'),
@@ -141,7 +143,7 @@ function Reviewer() {
     return (
       <div className="flex flex-col gap-2">
         <p>We could not check whether this workspace has an eligible reviewer.</p>
-        <ReadFailure error={found.error} again={() => found.refetch()} variant="secondary" />
+        <ReadFailure error={found.error} again={() => readFailedAgain(cache)} variant="secondary" />
       </div>
     );
   }

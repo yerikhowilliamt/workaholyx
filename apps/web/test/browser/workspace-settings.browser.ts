@@ -10,6 +10,7 @@ import {
   button,
   changes,
   comeBack,
+  comeBackAndRead,
   createCard,
   deactivateInWorkspace,
   heading,
@@ -353,6 +354,33 @@ test('says that it could not look for a reviewer', async ({ page }) => {
   await button(page, 'Try again').click();
   await expect(note(page)).toBeVisible();
   await expect(could).toHaveCount(0);
+});
+
+// The failed reads are stood in for.
+test('reads again with the "Try again" of the review all that failed', async ({ page }) => {
+  const { wanda, workspace, address } = await team();
+  const members = `**/api/workspaces/${workspace}/members?**`;
+  await page.route(members, (route) => refuse(route, 429, 'RATE_LIMITED'));
+  await openAs(page, wanda, `${address}/settings`);
+  const ofReview = review(page).getByRole('button', { name: 'Try again' });
+  await expect(ofReview).toBeVisible();
+  await expect(zone(page)).toBeVisible();
+  await page.route(api(workspace), (route) => refuse(route, 429, 'RATE_LIMITED'));
+  await comeBackAndRead(page, api(workspace));
+  // One above the page, of the workspace, and one of the reviewer.
+  await expect(main(page).getByRole('alert')).toHaveCount(2);
+  await page.unroute(api(workspace));
+  await page.unroute(members);
+  const requests = await received(async () => {
+    await ofReview.click();
+    await expect(main(page).getByRole('alert')).toHaveCount(0);
+    await expect(note(page)).toBeVisible();
+  });
+  // Nothing that had not failed is read with them.
+  expect(requests.sort()).toEqual([
+    `GET /workspaces/${workspace}`,
+    `GET /workspaces/${workspace}/members`,
+  ]);
 });
 
 test('renames the statuses, and says what a new name leaves as it was', async ({ page }) => {

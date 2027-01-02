@@ -6,6 +6,9 @@
 @import 'tailwindcss' source('../');
 @import 'tw-animate-css';
 
+/* A screen too low for a floating dock (section 6.6). */
+@custom-variant short (@media (height <= 580px));
+
 /* Dark is the default theme; the light values replace it on the same element. */
 :root {
   color-scheme: dark;
@@ -58,6 +61,7 @@
 
   --gutter: 16px;
   --bar: 56px;
+  --dock-gap: 12px;
 
   /* shadcn's names, for the copied components. */
   --background: var(--surface-canvas);
@@ -125,6 +129,7 @@
   :root {
     --gutter: clamp(24px, 3vw, 56px);
     --bar: 64px;
+    --dock-gap: 24px;
   }
 }
 
@@ -195,6 +200,9 @@
   --spacing-panel-top: calc(var(--bar) + 12px);
   /* The room Radix measured between the trigger and the edge of the window. */
   --spacing-menu-room: var(--radix-dropdown-menu-content-available-height);
+  --spacing-popover-room: var(--radix-popover-content-available-height);
+  /* The dock is never inside the safe area of the device (section 6.6). */
+  --spacing-dock-gap: max(var(--dock-gap), env(safe-area-inset-bottom));
   --font-sans: var(--font-figtree), ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
 }
 
@@ -211,6 +219,8 @@
   --spacing-sheet: 88dvh;
   --spacing-dialog: 480px;
   --spacing-menu: 160px;
+  /* The search of a board, and never wider than a narrow screen leaves it. */
+  --spacing-popover: min(320px, 100vw - 16px);
   /* The avatar of a card (section 6.2); 22px is not a step of the scale. */
   --spacing-avatar-sm: 22px;
   /* A column of a board beside others, and the narrowest one when all are in sight (section 4.4). */
@@ -221,7 +231,13 @@
   /* The card detail, and the room the board leaves it: its width and its inset (section 4.4). */
   --spacing-panel: 480px;
   --spacing-panel-room: 496px;
+  /*
+   * 112px stay free below the last card (section 6.6): the 48px that <main> keeps below a page and
+   * the 4px of the columns are part of them.
+   */
+  --spacing-dock-room: 60px;
   --blur-scrim: 3px;
+  --blur-dock: 20px;
 
   --font-weight-*: initial;
   --font-weight-normal: 400;
@@ -327,6 +343,16 @@
    */
   [data-bar] * {
     scroll-margin-top: calc(-1 * var(--under-bar));
+  }
+
+  /* What takes the focus must not stay under the floating dock either. */
+  html:has([data-dock]) {
+    scroll-padding-bottom: 112px;
+
+    /* On a low screen it does not float. */
+    @variant short {
+      scroll-padding-bottom: 0;
+    }
   }
 
   * {

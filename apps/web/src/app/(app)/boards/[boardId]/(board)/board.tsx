@@ -14,6 +14,7 @@ import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { ShownContext } from '../../../../../components/board/board-context';
 import { CardDetail } from '../../../../../components/board/card-detail';
 import { Columns } from '../../../../../components/board/columns';
+import { Dock } from '../../../../../components/board/dock';
 import { PageHeading } from '../../../../../components/page-heading';
 import { Scope, ScopeAddress } from '../../../../../components/scope';
 import { Alert } from '../../../../../components/ui/alert';
@@ -83,45 +84,55 @@ function ShownBoard({
   const [shownId, setShownId] = useState(cardId);
   if (cardId !== null && cardId !== shownId) setShownId(cardId);
   return (
-    // The app layout gives a page with this mark the whole width.
-    <div data-board className={cn('flex flex-col gap-6', cardId !== null && 'xl:pr-panel-room')}>
-      <header className="flex flex-col gap-2.5 text-center">
-        <PageHeading className="text-display-lg wrap-anywhere">{summary.board.name}</PageHeading>
-        <p className="text-label text-muted-foreground tabular-nums">
-          {metaText(summary.workspace, columns, now)}
-        </p>
-      </header>
-      {readOnly && (
-        <Alert tone="info" icon={Archive} banner>
-          Archived — read-only
-        </Alert>
-      )}
-      {failure !== false && (
-        <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">{failure}</div>
-      )}
-      <Columns
-        columns={columns}
-        timeZone={summary.workspace.timezone}
-        now={now}
-        selected={cardId}
-        linkOf={linkOf}
-        readOnly={readOnly}
-      />
-      <ShownContext
-        value={{
-          ...summary,
-          user,
-          isWorkspaceOwner: ownsBoards(workspace),
-          labels: workspace.labels,
-          now,
-        }}
+    <ShownContext
+      value={{
+        ...summary,
+        user,
+        isWorkspaceOwner: ownsBoards(workspace),
+        labels: workspace.labels,
+        now,
+      }}
+    >
+      {/* The app layout gives a page with this mark the whole width. The room below is so that the
+          dock hides no card. */}
+      <div
+        data-board
+        className={cn('flex flex-col gap-6 pb-dock-room', cardId !== null && 'xl:pr-panel-room')}
       >
+        <header className="flex flex-col gap-2.5 text-center short:flex-row short:items-center short:justify-between short:gap-4 short:text-left">
+          <div className="flex min-w-0 flex-col gap-2.5">
+            <PageHeading className="text-display-lg wrap-anywhere">
+              {summary.board.name}
+            </PageHeading>
+            <p className="text-label text-muted-foreground tabular-nums">
+              {metaText(summary.workspace, columns, now)}
+            </p>
+          </div>
+          {/* Before the columns for the keyboard, wherever it stands. */}
+          <Dock linkOf={linkOf} />
+        </header>
+        {readOnly && (
+          <Alert tone="info" icon={Archive} banner>
+            Archived — read-only
+          </Alert>
+        )}
+        {failure !== false && (
+          <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">{failure}</div>
+        )}
+        <Columns
+          columns={columns}
+          timeZone={summary.workspace.timezone}
+          now={now}
+          selected={cardId}
+          linkOf={linkOf}
+          readOnly={readOnly}
+        />
         <Sheet open={cardId !== null} close={close} closed={giveFocusBack} closeLabel="Close card">
           {shownId !== null && <CardDetail key={shownId} cardId={shownId} close={close} />}
         </Sheet>
         {children}
-      </ShownContext>
-    </div>
+      </div>
+    </ShownContext>
   );
 }
 
@@ -186,11 +197,11 @@ function useOpenCard(boardId: string, columns: readonly BoardColumn[]) {
     },
     giveFocusBack: () => {
       const { id, status } = last.current;
-      // The card, or else its column, or else, when that is not shown, the columns.
+      // The card, or else its column, or else, when that is not shown, the search.
       for (const selector of [
         `[data-card-id="${CSS.escape(id)}"] a`,
         `#column-${status ?? ''}`,
-        '[data-columns]',
+        '[data-search]',
       ]) {
         const target = document.querySelector<HTMLElement>(selector);
         target?.focus();
